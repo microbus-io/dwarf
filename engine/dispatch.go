@@ -462,8 +462,8 @@ func (e *Engine) claim(ctx context.Context, d *dispatch) (done bool, err error) 
 			return true, errors.Trace(err)
 		}
 	}
-	// The flow's frozen budget seeds the steps this dispatch creates and bounds the subgraph LoadGraph. The
-	// fallback is pure defense; createWithGraphTx always stores a concrete value.
+	// The flow's frozen budget seeds the steps this dispatch creates. The fallback is pure defense;
+	// createWithGraphTx always stores a concrete value.
 	if d.row.flowTimeBudgetMs <= 0 {
 		d.row.flowTimeBudgetMs = int(e.taskTimeBudget().Milliseconds())
 	}
@@ -906,23 +906,32 @@ func (e *Engine) parkSubgraph(ctx context.Context, d *dispatch, subgraphURL stri
 	if d.row.flowDepth >= maxDepth {
 		return errors.Trace(e.resolveFailedSpawn(ctx, d, subgraphURL, errors.New("subgraph depth overflow: subgraphs nest at most %d levels deep", maxDepth, http.StatusLoopDetected)))
 	}
-	// Bound the subgraph LoadGraph by the caller flow's budget (the create-time LoadGraph uses the caller's ctx).
-	loadCtx, loadCancel := context.WithTimeout(workflow.ContextWithBaggage(ctx, d.baggage), time.Duration(d.row.flowTimeBudgetMs)*time.Millisecond)
+	// The spawn's LoadGraph is part of the task's execution, so it runs on the task's context and ends with what is
+	// left of the task's budget; the lease's margin stays for the writes after it. Given a budget of its own, it
+	// outlives the lease after a task that ran long, and lease recovery runs the task again - on every recovery,
+	// for a task that always does. A budget already spent costs the host nothing.
 	var subgraphGraph *workflow.Graph
-	lerr := errors.CatchPanic(func() error {
-		var e2 error
-		// The host call holds no connection and is unbounded, so the turn goes back for its duration -
-		// otherwise one slow LoadGraph per worker parks the shard's turns on something that is not the
-		// database at all - and, like ExecuteTask's, its duration does not age the claim.
-		yieldTurnAway(&ctx, &d.pass, func() {
-			subgraphGraph, e2 = e.host.LoadGraph(loadCtx, subgraphURL)
+	lerr := d.taskCtx.Err()
+	if lerr == nil {
+		lerr = errors.CatchPanic(func() error {
+			var e2 error
+			// The host call holds no connection and can take the rest of the task's budget, so the turn goes back
+			// for its duration - otherwise one slow LoadGraph per worker parks the shard's turns on something that
+			// is not the database at all - and, like ExecuteTask's, its duration does not age the claim.
+			yieldTurnAway(&ctx, &d.pass, func() {
+				subgraphGraph, e2 = e.host.LoadGraph(d.taskCtx, subgraphURL)
+			})
+			return e2
 		})
-		return e2
-	})
-	if lerr == nil && e.diags.Seams().Enabled() && e.diags.Seams().IsFault(diagnostics.Join(diagnostics.FaultLoadGraph, subgraphURL)) {
-		lerr = errors.New("injected fault: "+diagnostics.FaultLoadGraph+" "+subgraphURL, http.StatusInternalServerError)
+		if lerr == nil && e.diags.Seams().Enabled() && e.diags.Seams().IsFault(diagnostics.Join(diagnostics.FaultLoadGraph, subgraphURL)) {
+			lerr = errors.New("injected fault: "+diagnostics.FaultLoadGraph+" "+subgraphURL, http.StatusInternalServerError)
+		}
 	}
-	loadCancel()
+	// Past the deadline the budget cut the load short, whatever the host made of it. A graph that loaded late is
+	// spawned, as a task's late result is taken.
+	if lerr != nil && errors.Is(d.taskCtx.Err(), context.DeadlineExceeded) {
+		lerr = errors.New("subgraph graph %s did not load within the calling task's time budget", subgraphURL, http.StatusRequestTimeout)
+	}
 	// A child that cannot be spawned is delivered to the caller as its subgraph's result, the way a failed child
 	// is: LoadGraph's own error (a panic caught as one), a missing graph as a 404 and a structurally invalid one
 	// as a 400, the same create-time guarantees Create gives. Validation is pure; the child's fan-in map is

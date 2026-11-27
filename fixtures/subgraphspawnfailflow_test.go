@@ -47,6 +47,10 @@ type spawnFailHost struct {
 	unavailable atomic.Int32
 	// flakyLoads counts loads of the flaky child.
 	flakyLoads atomic.Int32
+	// slowDeadline is the deadline of the context the slow child's load was given.
+	slowDeadline atomic.Pointer[time.Time]
+	// spentLoads counts loads of the child requested after its caller's budget ran out.
+	spentLoads atomic.Int32
 }
 
 func (h *spawnFailHost) LoadGraph(ctx context.Context, workflowURL string) (*workflow.Graph, error) {
@@ -62,6 +66,15 @@ func (h *spawnFailHost) LoadGraph(ctx context.Context, workflowURL string) (*wor
 		if h.unavailable.Add(-1) >= 0 {
 			return nil, errors.New("no worker serves %s", workflowURL, http.StatusServiceUnavailable)
 		}
+	case spawnFailPrefix + "/slow":
+		// A graph source that hangs, read by a host that honors its context.
+		if deadline, ok := ctx.Deadline(); ok {
+			h.slowDeadline.Store(&deadline)
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	case spawnFailPrefix + "/spent":
+		h.spentLoads.Add(1)
 	}
 	return h.Mux.LoadGraph(ctx, workflowURL)
 }
@@ -264,5 +277,78 @@ func TestSubgraphSpawnFailFlow(t *testing.T) {
 		assert.Equal(float64(2), stateVal(out.State, "attempt"))
 		assert.Equal(int32(2), attempts.Load())
 		assert.Equal(int32(3), host.flakyLoads.Load())
+	})
+
+	// The child's graph loads within what is left of the calling task's budget: the load is given the task's own
+	// deadline, and a load the deadline cuts short reaches the task as a 408.
+	t.Run("the_load_ends_with_the_tasks_budget", func(t *testing.T) {
+		assert := testarossa.For(t)
+		var taskDeadline atomic.Pointer[time.Time]
+		mux.HandleTask(spawnFailPrefix+"/call-slow", func(ctx context.Context, f *workflow.Flow) error {
+			yield, err := f.Subgraph(spawnFailPrefix+"/slow", nil, nil)
+			if yield {
+				if deadline, ok := ctx.Deadline(); ok {
+					taskDeadline.Store(&deadline)
+				}
+				return nil
+			}
+			f.SetInt("code", errors.StatusCode(err))
+			f.SetString("message", err.Error())
+			return nil
+		})
+		g := workflow.NewGraph("SlowLoad")
+		g.SetURL("Call", spawnFailPrefix+"/call-slow")
+		g.AddTransition("Call", workflow.End)
+		mux.HandleGraph(spawnFailPrefix+"/slow-load", g)
+
+		flowKey, err := eng.Create(ctx, spawnFailPrefix+"/slow-load", nil, &workflow.FlowOptions{TimeBudget: 500 * time.Millisecond})
+		if !assert.NoError(err) {
+			return
+		}
+		out, err := enginetest.BoundedAwait(t, eng, flowKey)
+		if !assert.NoError(err) || !assert.NotNil(out) {
+			return
+		}
+		assert.Equal(workflow.StatusCompleted, out.Status)
+		assert.Equal(float64(http.StatusRequestTimeout), stateVal(out.State, "code"))
+		message, _ := stateVal(out.State, "message").(string)
+		assert.True(strings.Contains(message, "did not load within the calling task's time budget"), "got %q", message)
+		task, load := taskDeadline.Load(), host.slowDeadline.Load()
+		if assert.NotNil(task) && assert.NotNil(load) {
+			assert.True(task.Equal(*load), "the load's deadline %v is not the task's %v", *load, *task)
+		}
+	})
+
+	// A task that spends its whole budget before asking for a subgraph gets the 408 without the host being asked.
+	t.Run("a_spent_budget_skips_the_load", func(t *testing.T) {
+		assert := testarossa.For(t)
+		mux.HandleTask(spawnFailPrefix+"/call-spent", func(ctx context.Context, f *workflow.Flow) error {
+			if !f.GetBool("spent") {
+				f.SetBool("spent", true)
+				<-ctx.Done()
+			}
+			yield, err := f.Subgraph(spawnFailPrefix+"/spent", nil, nil)
+			if yield {
+				return nil
+			}
+			f.SetInt("code", errors.StatusCode(err))
+			return nil
+		})
+		g := workflow.NewGraph("SpentBudget")
+		g.SetURL("Call", spawnFailPrefix+"/call-spent")
+		g.AddTransition("Call", workflow.End)
+		mux.HandleGraph(spawnFailPrefix+"/spent-budget", g)
+
+		flowKey, err := eng.Create(ctx, spawnFailPrefix+"/spent-budget", nil, &workflow.FlowOptions{TimeBudget: 200 * time.Millisecond})
+		if !assert.NoError(err) {
+			return
+		}
+		out, err := enginetest.BoundedAwait(t, eng, flowKey)
+		if !assert.NoError(err) || !assert.NotNil(out) {
+			return
+		}
+		assert.Equal(workflow.StatusCompleted, out.Status)
+		assert.Equal(float64(http.StatusRequestTimeout), stateVal(out.State, "code"))
+		assert.Zero(host.spentLoads.Load())
 	})
 }

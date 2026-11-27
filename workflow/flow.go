@@ -495,9 +495,10 @@ be marshalled or this step already parked, and a 400 if workflowURL is not valid
 
 A child that could not be started comes back the same way, with no child flow created and nothing in out: err
 carries the host's error when the child's graph could not be loaded (a 503 when its source is unreachable), a 404
-when the graph does not exist, a 400 when it is invalid, or a 508 when this flow is already 64 subgraph levels below
-its root, the deepest subgraphs nest. Read the code with errors.StatusCode. Returning err takes the task's onError
-transition, if the graph has one; flow.Retry runs the task again, and its next Subgraph call starts a new child.
+when the graph does not exist, a 400 when it is invalid, a 408 when loading it did not finish within what was left of
+this task's time budget, or a 508 when this flow is already 64 subgraph levels below its root, the deepest subgraphs
+nest. Read the code with errors.StatusCode. Returning err takes the task's onError transition, if the graph has one;
+flow.Retry runs the task again, and its next Subgraph call starts a new child.
 
 	var out ChildOut
 	yield, err := flow.Subgraph(childURL, ChildIn{Value: value}, &out)

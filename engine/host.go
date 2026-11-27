@@ -40,6 +40,10 @@ type Host interface {
 	// cannot be reached right now. At Create the error is returned to the caller; at a subgraph spawn it is
 	// returned to the calling task from flow.Subgraph, status code included, so the task can retry a 503 and
 	// give up on a 404. The engine itself reads no status code.
+	//
+	// At a subgraph spawn the load is part of the calling task's execution: ctx ends with what is left of the
+	// task's time budget, so honor it. A load the budget cuts short, or one the task's budget left no time for,
+	// is returned from flow.Subgraph as a 408.
 	LoadGraph(ctx context.Context, workflowURL string) (graph *workflow.Graph, err error)
 
 	// ExecuteTask executes a single task within a workflow. taskURL is the task's dispatch URL (the real

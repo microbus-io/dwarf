@@ -303,13 +303,21 @@ itself is an engine-side optimization derived at dispatch from the frozen defini
 (`internal/faninmap.New`, built beside the parse in the shared graph layer), not persisted - it is a pure
 function of the structure, computed once per graph per replica rather than per step. The **subgraph-spawn** path
 validates identically, but a spawn that fails (`LoadGraph`'s error or panic, a nil graph as a 404, an invalid one as
-a 400, a caller already at the depth limit as a 508, before `LoadGraph` - see "Size and count limits") does not fail
-the caller step: `resolveFailedSpawn` resolves the park with no child, the error in
+a 400, a load the task's budget cut short as a 408, a caller already at the depth limit as a 508, before `LoadGraph` -
+see "Size and count limits") does not fail the caller step: `resolveFailedSpawn` resolves the park with no child, the error in
 `subgraph_error`, and re-pends the step, so `flow.Subgraph` returns it exactly as it returns a failed child's. The
 task then returns it (onError included) or `flow.Retry`s, which is how a task rides out a 503 for an absent worker.
 **Do not fail the step at the spawn, nor route it straight to `graph.ErrorTransition`**: both skip the task, so a
 503 cannot be retried and the two kinds of subgraph failure take different paths. Pinned by
-`fixtures/subgraphspawnfailflow_test.go`. One
+`fixtures/subgraphspawnfailflow_test.go`.
+**The spawn's `LoadGraph` runs on the task's own context (`d.taskCtx`), within what is left of the task's budget; do
+not give it a budget of its own.** The lease is the budget plus `leaseMargin`, and the margin is the engine's, for the
+writes after the task. Given a fresh budget after a task that ran long, the load outlives the lease: lease recovery
+takes the step back, the stale spawn's park matches no row, and the task runs again - on every recovery, for a task
+that always runs long. A load the deadline cuts short is a 408 whatever the host returned, and a budget already spent
+gets the 408 without calling the host; a graph that loads late is spawned, as a late task result is taken. Pinned by
+the fixture's `the_load_ends_with_the_tasks_budget` (the load's deadline is the task's) and
+`a_spent_budget_skips_the_load`. One
 consequence for graph authors: a graph with no explicit transition to `END` (relying on "no matching
 transition completes the flow") is rejected at `Create` - `Validate` requires an explicit `END` edge.
 The engine has **no creation-time delay** (no `StartAt`):
