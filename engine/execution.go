@@ -19,7 +19,6 @@ package engine
 import (
 	"context"
 	"encoding/json"
-	"slices"
 	"strings"
 
 	"github.com/microbus-io/dwarf/internal/diagnostics"
@@ -112,24 +111,21 @@ func (e *Engine) handleInterrupt(ctx context.Context, d *dispatch, interruptPayl
 		// (the transition transaction, completeFlow) cannot cycle with this path either: the only step rows it
 		// locks besides its own are a cohort's spawn and exit rows, and an interrupting leaf is a member that has
 		// not arrived, so its cohort cannot be resolving while it interrupts.
-		// The chain is as deep as the subgraph nesting, which nothing bounds, so every chain-wide write goes out
-		// inListChunk ids at a time, in one transaction. Ascending, so chunk after chunk takes its row locks in one
-		// order (lockOrder); a single statement over the whole list would instead pass SQL Server's 2,100-parameter
-		// ceiling at a chain of 700 flows.
+		// A chain is at most maxDepth+1 flows, so each chain-wide write is one statement over the whole chain, its
+		// ids ascending (lockOrder). The largest, the flows write below, binds 231 at full depth (its IN list padded
+		// to 100), against SQL Server's 2,100-parameter ceiling.
 		allStepIDs := lockOrder(append([]any{stepID}, chainStepIDs...))
 		// diagnostics.FaultInterruptChainWrite reproduces a deadlock victim dialect-independently: the statement errors and
 		// applies NOTHING, so the leaf stays `running` - the shape that must not read back as a genuine fence.
 		if e.diags.Seams().IsFault(diagnostics.FaultInterruptChainWrite) {
 			tx.ExecContext(ctx, "UPDATE dwarf_steps SET no_such_column=1 WHERE step_id=?", stepID)
 		} else {
-			for chunk := range slices.Chunk(allStepIDs, inListChunk) {
-				ph, ids := inList(chunk)
-				tx.ExecContext(ctx,
-					"UPDATE dwarf_steps SET changes=CASE WHEN step_id=? THEN ? ELSE changes END, changes_bytes=CASE WHEN step_id=? THEN ? ELSE changes_bytes END, interrupt_done=CASE WHEN step_id=? THEN 1 ELSE interrupt_done END, status=?, parked=?, lease_expires=NOW_UTC(), updated_at=NOW_UTC()"+
-						" SEEK_FROM(dwarf_steps, 1(step_id)) WHERE step_id IN ("+ph+") AND status IN ('"+workflow.StatusRunning+"', '"+workflow.StatusInterrupted+"')",
-					append([]any{stepID, changesJSON, stepID, len(changesJSON), stepID, workflow.StatusInterrupted, parkedNone}, ids...)...,
-				)
-			}
+			ph, ids := inList(allStepIDs)
+			tx.ExecContext(ctx,
+				"UPDATE dwarf_steps SET changes=CASE WHEN step_id=? THEN ? ELSE changes END, changes_bytes=CASE WHEN step_id=? THEN ? ELSE changes_bytes END, interrupt_done=CASE WHEN step_id=? THEN 1 ELSE interrupt_done END, status=?, parked=?, lease_expires=NOW_UTC(), updated_at=NOW_UTC()"+
+					" SEEK_FROM(dwarf_steps, 1(step_id)) WHERE step_id IN ("+ph+") AND status IN ('"+workflow.StatusRunning+"', '"+workflow.StatusInterrupted+"')",
+				append([]any{stepID, changesJSON, stepID, len(changesJSON), stepID, workflow.StatusInterrupted, parkedNone}, ids...)...,
+			)
 		}
 
 		// Lease fence - on BOTH the generation AND the leaf's own transition. The combined UPDATE above locked
@@ -206,20 +202,17 @@ func (e *Engine) handleInterrupt(ctx context.Context, d *dispatch, interruptPayl
 			case "sqlite":
 				emptyGuard = "CAST(interrupt_payload AS TEXT)='{}'"
 			}
-			for chunk := range slices.Chunk(allStepIDs, inListChunk) {
-				ph, ids := inList(chunk)
-				tx.ExecContext(ctx,
-					"UPDATE dwarf_steps SET interrupt_payload=?, interrupt_payload_bytes=? SEEK_FROM(dwarf_steps, 1(step_id)) WHERE step_id IN ("+ph+") AND "+emptyGuard,
-					append([]any{payloadJSON, len(payloadJSON)}, ids...)...,
-				)
-			}
+			ph, ids := inList(allStepIDs)
+			tx.ExecContext(ctx,
+				"UPDATE dwarf_steps SET interrupt_payload=?, interrupt_payload_bytes=? SEEK_FROM(dwarf_steps, 1(step_id)) WHERE step_id IN ("+ph+") AND "+emptyGuard,
+				append([]any{payloadJSON, len(payloadJSON)}, ids...)...,
+			)
 		}
 
 		// Each chain flow records the step it stopped at - the leaf in the leaf's flow, the parked caller in each
 		// ancestor (stoppedAt pairs each chain flow with its step) - unless it is already interrupted, where the first
 		// interrupt keeps its record. stopped_step_id is assigned BEFORE status: MySQL evaluates SET assignments left to
-		// right, so a CASE placed after status=? would read the new status. A chunk binds two values per flow for the
-		// CASE and one for the IN list, about 1,500 at inListChunk flows.
+		// right, so a CASE placed after status=? would read the new status.
 		// chainFlowIDs[0] is the leaf's flow and chainFlowIDs[i] the flow of the caller chainStepIDs[i-1].
 		stoppedAt := make(map[int]any, len(chainFlowIDs))
 		for i, chainFlowID := range chainFlowIDs {
@@ -229,20 +222,19 @@ func (e *Engine) handleInterrupt(ctx context.Context, d *dispatch, interruptPayl
 				stoppedAt[chainFlowID.(int)] = chainStepIDs[i-1]
 			}
 		}
-		for chunk := range slices.Chunk(lockOrder(chainFlowIDs), inListChunk) {
-			ph, ids := inList(chunk)
-			args := make([]any, 0, 2*len(chunk)+1+len(ids))
-			for _, chainFlowID := range chunk {
-				args = append(args, chainFlowID, stoppedAt[chainFlowID.(int)])
-			}
-			args = append(args, workflow.StatusInterrupted)
-			args = append(args, ids...)
-			tx.ExecContext(ctx,
-				"UPDATE dwarf_flows SET stopped_step_id=CASE WHEN status='"+workflow.StatusRunning+"' THEN CASE flow_id"+strings.Repeat(" WHEN ? THEN ?", len(chunk))+" ELSE stopped_step_id END ELSE stopped_step_id END, status=?, updated_at=NOW_UTC(), touch=1-touch"+
-					" SEEK_FROM(dwarf_flows, 1(flow_id)) WHERE flow_id IN ("+ph+") AND status IN ('"+workflow.StatusRunning+"', '"+workflow.StatusInterrupted+"')",
-				args...,
-			)
+		flowIDs := lockOrder(chainFlowIDs)
+		ph, ids := inList(flowIDs)
+		args := make([]any, 0, 2*len(flowIDs)+1+len(ids))
+		for _, chainFlowID := range flowIDs {
+			args = append(args, chainFlowID, stoppedAt[chainFlowID.(int)])
 		}
+		args = append(args, workflow.StatusInterrupted)
+		args = append(args, ids...)
+		tx.ExecContext(ctx,
+			"UPDATE dwarf_flows SET stopped_step_id=CASE WHEN status='"+workflow.StatusRunning+"' THEN CASE flow_id"+strings.Repeat(" WHEN ? THEN ?", len(flowIDs))+" ELSE stopped_step_id END ELSE stopped_step_id END, status=?, updated_at=NOW_UTC(), touch=1-touch"+
+				" SEEK_FROM(dwarf_flows, 1(flow_id)) WHERE flow_id IN ("+ph+") AND status IN ('"+workflow.StatusRunning+"', '"+workflow.StatusInterrupted+"')",
+			args...,
+		)
 		return nil
 	})
 	if err != nil {

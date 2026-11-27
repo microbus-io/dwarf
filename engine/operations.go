@@ -1344,15 +1344,13 @@ func (e *Engine) resume(ctx context.Context, flowKey string, data any) error {
 		if e.diags.Seams().IsFault(diagnostics.FaultResumeCommit) {
 			return errors.New("injected fault: " + diagnostics.FaultResumeCommit)
 		}
-		// The chain is as deep as the subgraph nesting, so its writes go out inListChunk ids at a time, ascending, as
-		// handleInterrupt's do (see there).
-		for chunk := range slices.Chunk(lockOrder(append([]any{leafStepID}, parkStepIDs...)), inListChunk) {
-			ph, ids := inList(chunk)
-			tx.ExecContext(ctx, "UPDATE dwarf_steps SET interrupt_payload=?, interrupt_payload_bytes=? SEEK_FROM(dwarf_steps, 1(step_id)) WHERE step_id IN ("+ph+")",
-				append([]any{emptyJSON, len(emptyJSON)}, ids...)...)
-		}
-		for chunk := range slices.Chunk(lockOrder(parkStepIDs), inListChunk) {
-			ph, ids := inList(chunk)
+		// One statement each over the whole chain, at most maxDepth+1 steps, ids ascending, as handleInterrupt's.
+		ph, ids := inList(lockOrder(append([]any{leafStepID}, parkStepIDs...)))
+		tx.ExecContext(ctx, "UPDATE dwarf_steps SET interrupt_payload=?, interrupt_payload_bytes=? SEEK_FROM(dwarf_steps, 1(step_id)) WHERE step_id IN ("+ph+")",
+			append([]any{emptyJSON, len(emptyJSON)}, ids...)...)
+		// A root's own interrupt has no parked caller to re-park.
+		if len(parkStepIDs) > 0 {
+			ph, ids := inList(lockOrder(parkStepIDs))
 			tx.ExecContext(ctx, "UPDATE dwarf_steps SET status=?, parked=?, updated_at=NOW_UTC()"+
 				" SEEK_FROM(dwarf_steps, 1(step_id)) WHERE step_id IN ("+ph+") AND status='"+workflow.StatusInterrupted+"'",
 				append([]any{workflow.StatusRunning, parkedSubgraph}, ids...)...)

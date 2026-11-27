@@ -28,18 +28,14 @@ import (
 	"github.com/microbus-io/testarossa"
 )
 
-// TestInterruptResume_DeepChain pins that an interrupt and its Resume land in a subgraph chain deeper than one
-// statement's bind list can name. Subgraphs nest at most 64 deep, which one chunk holds, so the chain is built past
-// the limit to cross chunk boundaries. A statement naming every flow or step of the chain at once bound 3 per flow
-// at the interrupt and 1 per step at Resume, past SQL Server's 2,100-parameter ceiling at 700 flows and 2,100 steps;
-// the interrupt then rolled back whole, and a retry could not shrink it. At 2,101 flows every chain-wide statement of
-// that form fails on SQL Server, and on every dialect each list spans several chunks, so the pairing of each flow
-// with its stopped step is checked across chunk boundaries.
+// TestInterruptResume_FullDepthChain pins an interrupt and its Resume at the deepest chain subgraphs make - a root
+// and maxDepth levels below it - where each chain-wide write is one statement over the whole chain: every chain
+// flow records the step it stopped at, every chain step carries the payload, and Resume clears it along the chain.
 //
 // The chain is built in the database directly - one running flow per level, each parked on its child, the leaf
-// running under its lease - since no spawn goes past the limit. The interrupt is the leaf dispatch's own write
-// (handleInterrupt); the Resume is the public one.
-func TestInterruptResume_DeepChain(t *testing.T) {
+// running under its lease - so the leaf's interrupt and the Resume are the only writes. The interrupt is the leaf
+// dispatch's own write (handleInterrupt); the Resume is the public one.
+func TestInterruptResume_FullDepthChain(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
 	ctx := context.Background()
@@ -60,7 +56,7 @@ func TestInterruptResume_DeepChain(t *testing.T) {
 	graphJSON, err := json.Marshal(g)
 	assert.Must(assert.NoError(err))
 
-	const depth, token = 2101, "0123456789abcdef"
+	const depth, token = maxDepth + 1, "0123456789abcdef"
 	flowIDs := make([]int, 0, depth) // root first
 	stepIDs := make([]int, 0, depth) // the step each flow stops at: its caller of the next, the leaf last
 	var hour int
@@ -69,8 +65,8 @@ func TestInterruptResume_DeepChain(t *testing.T) {
 		parentFlow, parentStep, root := 0, 0, 0
 		for i := range depth {
 			id, err := tx.InsertReturnID(ctx, "flow_id",
-				"INSERT INTO dwarf_flows (flow_token, workflow_url, workflow_name, graph, graph_hash, status, surgraph_flow_id, surgraph_step_id, root_flow_id) VALUES (?,?,?,?,?,?,?,?,?)",
-				token, "deepchain/g", "Recursive", graphJSON, "", workflow.StatusRunning, parentFlow, parentStep, root)
+				"INSERT INTO dwarf_flows (flow_token, workflow_url, workflow_name, graph, graph_hash, status, surgraph_flow_id, surgraph_step_id, root_flow_id, depth) VALUES (?,?,?,?,?,?,?,?,?,?)",
+				token, "deepchain/g", "Recursive", graphJSON, "", workflow.StatusRunning, parentFlow, parentStep, root, i)
 			if err != nil {
 				return err
 			}

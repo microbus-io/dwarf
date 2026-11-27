@@ -144,8 +144,9 @@ recursion over a tree-shaped input, a nested document or an org chart - rarely p
 reaches hundreds is a loop written as recursion, which keeps a parked caller and its state at every level for the
 flow's life; `Goto` or `Continue` is that loop, and a clear error at the spawn serves its author better. So a chain
 is at most 65 flows, and every walk along one - the interrupt's and Resume's, a child's delivery, Fork's
-`surgraphChain` - is bounded by it. The down-walks of Cancel and Terminate still scale with the tree's width,
-which is not bounded.
+`surgraphChain` - is bounded by it; the interrupt's and Resume's chain writes are one statement each, 231 binds at
+the most. The down-walks of Cancel and Terminate still scale with the tree's width, which is not bounded, and stay
+chunked.
 - **Each flow row holds its `depth`**: 0 for a root (`Create`, `Continue`, Fork's new root), its parent's plus
   one at a spawn's insert (`createSubgraphFlow` reads the parent's with the rest of what the child inherits), and
   the origin's in Fork's clone, which keeps the tree's shape. A clone left at the column's default puts every

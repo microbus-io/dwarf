@@ -564,15 +564,14 @@ janitor's sizing statement, padded to 1, 4, 16 or 64 trees).
 **The chunk is sized to every bind of the statement.** SQL Server rejects a statement with more than **2,100
 parameters**, the tightest ceiling of the dialects (SQLite's is 32,766, PostgreSQL's and MySQL's 65,535), and the
 failure is a hard error that fails the operation every time. `MaxListIDs` leaves 100 for a statement's other binds.
-Any list the engine sizes by a cohort, a subgraph tree, a subgraph chain or a fan-out goes out with
+Any list the engine sizes by a cohort, a subgraph tree or a fan-out goes out with
 `slices.Chunk(ids, inListChunk)` and `inList` (`engine/inlist.go`): 500 ids, a rung of the same lengths, in ascending
 order when the statements lock (`lockOrder`), because some of those statements bind more per id: a
-`CASE WHEN id=? THEN ?` binds two per id, so a chunk carrying one (the interrupt's `stopped_step_id`) binds ~1,500.
-**The interrupt's and Resume's chain writes are chunked too**, though a surgraph chain is at most 65 flows (subgraphs
-nest at most 64 deep, `engine/CLAUDE.md`'s "Size and count limits") and fits one chunk; unchunked, an interrupt 700
-flows deep rolled back on SQL Server every time. Only SQL Server shows the overrun, so `fixtures/wideflow_test.go`
-(wide trees) and `engine/deepchain_test.go` (a 2,101-flow chain, built in the database past the limit to cross
-chunk boundaries) are the pins there. The janitor's lists are capped by its settings (roots per batch at most
+`CASE WHEN id=? THEN ?` binds two per id, so a chunk carrying one (Cancel's `cancel_watermark`) binds ~1,500.
+**A surgraph chain is not chunked**: it is at most 65 flows (subgraphs nest at most 64 deep, `engine/CLAUDE.md`'s
+"Size and count limits"), so the interrupt's and Resume's chain writes are one statement each, the largest at 231
+binds. Only SQL Server shows an overrun, so `fixtures/wideflow_test.go` (wide trees) is the pin there, and
+`engine/deepchain_test.go` holds the chain writes at full depth. The janitor's lists are capped by its settings (roots per batch at most
 `MaxListIDs`, a tree read 256 descendants at a time) and a chunk's step ids are chunked at `MaxListIDs`.
 
 ### MySQL Column Defaults
