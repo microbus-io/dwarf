@@ -151,9 +151,10 @@ const (
 	maxAnchors = 4
 	// listAnchorCap and fieldAnchorCap are how many distinct steps a state's lists may name together, and apart
 	// from them its other refs, before a mint with one successor stores that kind inline (inlinePastCap). Together
-	// they are the most ids one statement of the engine's anchor loader carries.
+	// they are one id short of the most one statement of the engine's anchor loader carries: a forEach branch's
+	// item ref can name one step the shared snapshot the caps were checked on does not, its array's anchor.
 	listAnchorCap  = 400
-	fieldAnchorCap = 100
+	fieldAnchorCap = 99
 )
 
 // Linker mints and resolves state refs for one shard. It is safe for concurrent use.

@@ -129,15 +129,18 @@ A load reads one row per distinct step its refs name, and a list names a step pe
 load - and its flow's final-state flatten, inside `completeFlow`'s locked transaction - would read a row per earlier
 step. `inlinePastCap` bounds it: once a state's lists together name more than `listAnchorCap` (400) distinct steps,
 a mint with one successor stores every list inline in the successor's state, and once its other refs name more than
-`fieldAnchorCap` (100), every one of those. The next mint names that one row for all of it - a list's base entry (`<step>s[:n]`, which `Seed` caches on
+`fieldAnchorCap` (99), every one of those. The next mint names that one row for all of it - a list's base entry (`<step>s[:n]`, which `Seed` caches on
 the minting replica), a field's anchor at that step - so the count starts again from one. A whole list keeps its
 order trivially.
 
-- **The two caps add up to one statement of the engine's loader** (`inListChunk`'s 500 ids, `database.IDList`'s
-  longest list under SQL Server's parameter ceiling), so a load of both kinds at their caps is still one statement.
-  Most of it goes to lists, which name a step per contribution; a field ref names one per large field written by a
-  different step. Lower caps pad to the same 500-id statement: they read fewer rows on a miss and rewrite the value
-  more often.
+- **The two caps add up to one id under a statement of the engine's loader** (`inListChunk`'s 500 ids,
+  `database.IDList`'s longest list under SQL Server's parameter ceiling). The id left over is a `forEach` branch's:
+  the caps are checked on the fan-out's shared snapshot, and a branch's item ref can name one step that snapshot
+  does not, its array's anchor - inlined there among the small anchors, kept in the branch, where the element joins
+  it over the bar. So a load of both kinds at their caps is still one statement. The id is held back for every state,
+  not only a branch's: one limit, at the cost of a linear state inlining its field refs one field sooner. Most of it goes to lists, which
+  name a step per contribution; a field ref names one per large field written by a different step. Lower caps pad
+  to the same 500-id statement: they read fewer rows on a miss and rewrite the value more often.
 - **At a fan-out the value goes into the source's own row, once** (`Rebase`, the engine's `rebaseFanOut`). Inlining
   in the successors would write a copy per branch, and leaving the refs as they are lets a branch name the cap plus
   the source, a nested fan-out one step more per level. So when the refs minted for several successors pass a cap,
@@ -147,6 +150,15 @@ order trivially.
   fields its refs named, which nothing read from it before (the successors that will are inserted in the same
   transaction), so no cached entry of the row goes stale. A mint with no successor is never written, and inlining
   it could fail the column limit for nothing.
+- **With one successor the value stays in the successor's state; do not move it into the step's own row too.** It
+  would save the successor's claim one read of the history from its own row per checkpoint, but:
+  - the step's row keeps its input, so the rewrite holds what the task just deleted beside the history, and can pass
+    the payload limit where the successor's state fits - a 32 KB field deleted beside 43 KB of history: 75 KB
+    against 43 KB;
+  - `Mint`'s own inline at one successor is also what holds a one-item `forEach`'s branch under the cap, since that
+    branch mint, not the shared snapshot, is where the item ref's anchor appears.
+  A fan-out's rewrite has the first of these: a source whose row already holds a large field can pass the limit
+  where each branch would fit.
 - **Count the two kinds apart, each against its own cap.** Inlining a list never removes a field ref's step, so with
   one count a state whose field refs alone reach it inlines every list at every step. And inlining field refs because a list grew
   rewrites a large carried field - a document - at every cap's worth of steps, although it costs one row.
@@ -165,7 +177,8 @@ order trivially.
   cache), `TestRebase`, `TestLinker_SeedList`, and against a real database `TestArrayRefs_LongLoopStaysUnderTheAnchorCap`,
   `TestArrayRefs_WideFanInStoresItsListInline` (both fail with the cap removed) and
   `TestArrayRefs_FanOutPastTheAnchorCapStoresItsInput` (a fan-out and a nested one past the cap; fails without the
-  rebase, its branches naming 401 and 402 steps).
+  rebase, its branches naming 401 and 402 steps) and `TestArrayRefs_ABranchItemRefStaysInOneLoaderStatement` (a
+  two-branch `forEach` at the caps; its branches name 501 steps with `fieldAnchorCap` at 100).
 
 ## The shape: resolve once at dispatch, mint once at the successor write
 

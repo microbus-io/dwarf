@@ -137,14 +137,53 @@ func arrayLen(value json.RawMessage) (int, bool) {
 	if len(v) == 0 || bytes.Equal(v, []byte("null")) {
 		return 0, true
 	}
-	if v[0] != '[' {
+	if len(v) < 2 || v[0] != '[' || v[len(v)-1] != ']' {
 		return 0, false
 	}
-	var elems []json.RawMessage
-	if err := json.Unmarshal(v, &elems); err != nil {
+	// A scan, not a decode: an append fold counts its base, the whole history, at every step, and decoding a
+	// thousand 1 KB messages measured 1.3 ms and 940 KB allocated against 64 us and nothing. It trusts the bytes to
+	// be JSON, which a State's and a Changes' values are, having been decoded into them.
+	n, depth, empty := 0, 0, true
+	for i := 1; i < len(v)-1; i++ {
+		switch v[i] {
+		case ' ', '\t', '\r', '\n':
+			continue
+		case '"':
+			// The closing quote is the first one after an even run of backslashes.
+			for {
+				j := bytes.IndexByte(v[i+1:], '"')
+				if j < 0 {
+					return 0, false
+				}
+				i += 1 + j
+				k := i - 1
+				for v[k] == '\\' {
+					k--
+				}
+				if (i-1-k)%2 == 0 {
+					break
+				}
+			}
+		case '[', '{':
+			depth++
+		case ']', '}':
+			if depth--; depth < 0 {
+				return 0, false
+			}
+		case ',':
+			if depth == 0 {
+				n++
+			}
+		}
+		empty = false
+	}
+	if depth != 0 {
 		return 0, false
 	}
-	return len(elems), true
+	if empty {
+		return 0, true
+	}
+	return n + 1, true
 }
 
 // cohortAppendFolds describes, for each field under the append reducer a cohort folded, how its value came to
@@ -229,11 +268,13 @@ func cohortAppendFolds(spawnState workflow.State, spawnChanges workflow.Changes,
 // it. Applying the changes onto input gives the same state; they store only what the field gained.
 //
 // The common case is a byte prefix - the input array without its closing bracket, then a comma - which costs a
-// memory compare: a task that decodes and re-encodes its history spells it as the engine handed it over, from the
-// minting replica's cache. Only when that misses (the input was read back from a database that respells JSON) are
-// both arrays decoded and compared element by element, by bytes, else decoded and re-encoded with numbers kept as
-// written. That misses only a number spelled two ways, and a miss costs the addition, never the value. The
-// decoding pass runs inside slow, which the caller uses to hand back its database turn while it runs.
+// memory compare: a task that decodes and re-encodes its history spells it as the engine handed it over. Any other
+// rewrite goes to the slow pass, which counts both arrays first: one with no more elements than its input extends
+// nothing, however either is spelled. Only a longer rewrite that spells the input differently - a task whose encoder
+// escapes non-ASCII characters, say - has both arrays decoded and compared element by element, by bytes, else
+// decoded and re-encoded with numbers kept as written. That misses only a number spelled two ways, and a miss costs
+// the addition, never the value. The slow pass runs inside slow, which the caller uses to hand back its database
+// turn while it runs.
 func recordAdditions(c workflow.Changes, input workflow.State, reducers map[string]workflow.Reducer, slow func(func())) {
 	contributed := c.Contributions()
 	var undecided []string
@@ -246,8 +287,8 @@ func recordAdditions(c workflow.Changes, input workflow.State, reducers map[stri
 		if len(base) < 3 || base[0] != '[' || base[len(base)-1] != ']' || len(value) < 3 || value[0] != '[' {
 			continue
 		}
-		// Only the byte prefix needs the value to be the longer: a database's spelling can make the input longer
-		// than its extension (PostgreSQL's jsonb spaces every element), and the decoding pass counts elements.
+		// Only the byte prefix needs the value to be the longer: an input spelled longer than the task writes it
+		// (escaped non-ASCII) can be longer than its extension, so the slow pass goes by elements, not bytes.
 		prefix := bytes.TrimRight(base[:len(base)-1], " \t\r\n")
 		if rest := bytes.TrimLeft(value[min(len(prefix), len(value)):], " \t\r\n"); len(value) > len(base) && len(prefix) > 1 && bytes.HasPrefix(value, prefix) && len(rest) > 0 && rest[0] == ',' {
 			added := append([]byte{'['}, bytes.TrimLeft(rest[1:], " \t\r\n")...)
@@ -262,7 +303,16 @@ func recordAdditions(c workflow.Changes, input workflow.State, reducers map[stri
 	}
 	slow(func() {
 		for _, k := range undecided {
-			if added, ok := addedElements(input.GetJSON(k), contributed.GetJSON(k)); ok {
+			base, value := input.GetJSON(k), contributed.GetJSON(k)
+			// A rewrite with no more elements than its input - a truncation, a replacement - extends nothing. The
+			// count is a scan, about a twentieth of the decoding's cost and allocating nothing, but it is still
+			// linear in the arrays' length - two 64 MiB arrays measured ~190 ms - so it too runs off the turn.
+			if nb, ok := arrayLen(base); ok {
+				if nv, ok := arrayLen(value); ok && nv <= nb {
+					continue
+				}
+			}
+			if added, ok := addedElements(base, value); ok {
 				contributed.Del(k)
 				c.Additions().SetJSON(k, added)
 			}

@@ -1750,12 +1750,16 @@ and `TestChanges_ErrorRouteComposesThroughTheReducers`, each failing with its si
 - **An addition is recorded at persist time, outside a cohort** (`recordAdditions` in `processStep`, before
   `changesJSON`): an addition is relative to the step's own input, and the fan-in folds a member onto the spawn's.
   The persist turn is already held there, so only a byte compare runs under it (the input array, minus its closing
-  bracket, as a prefix of the new one); decoding both arrays, when that misses, runs with the turn handed back
-  (`yieldTurn`) - measured ~2.8 ms per step at 100 respelled 1 KB messages and ~27 ms at 1,000, too long to hold a
-  connection's turn. **Gate only the byte compare on the value being the longer, never the decoding pass:** an
-  input spelled longer than the task writes it - its elements added by a host whose encoder escapes what Go writes
-  plain - makes a rewrite one element longer shorter in bytes than its input, and a length gate in front of both
-  passes stores the whole history at every such step (`TestArrayRefs_ReplaceLoopFromARespelledInput`). Its field is a fold like an `append` contribution (`foldedFields`, `appendFolds`,
+  bracket, as a prefix of the new one). When it misses, the slow pass runs with the turn handed back (`yieldTurn`):
+  it counts both arrays' elements (`arrayLen`), since a rewrite with no more elements than its input - a truncation,
+  a replacement - extends nothing, and decodes both only when the count does not decide - measured ~2.8 ms per step
+  at 100 respelled 1 KB messages and ~27 ms at 1,000, too long to hold a connection's turn. **Do not move the count
+  under the turn:** it allocates nothing, but it is linear in the arrays, ~190 ms for two 64 MiB ones. **Gate the
+  decoding on element counts, never on byte length:** an input spelled longer than the task writes it - its elements
+  added by a host whose encoder escapes what Go writes plain - makes a rewrite one element longer shorter in bytes
+  than its input, and a length gate in front of the decoding pass stores the whole history at every such step
+  (`TestArrayRefs_ReplaceLoopFromARespelledInput`). **Keep `arrayLen` a scan:** every append fold counts its base,
+  the whole history, at every step. Its field is a fold like an `append` contribution (`foldedFields`, `appendFolds`,
   `cohortAppendFolds`), so it is a list or inline and never anchored at the step. `fanInBase` resolves its base
   (`TestArrayRefs_FanOutSourceAddition` loses the history without it), and a branch that writes the field replaces
   the spawn's addition at the fan-in (`TestArrayRefs_BranchRewriteOfASpawnAddition`, a same-length rewrite the

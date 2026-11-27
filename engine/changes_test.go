@@ -491,3 +491,31 @@ func TestChanges_UnreadableColumnIsAnErrorNotNoChanges(t *testing.T) {
 		assert.Equal(0, outcome.State.Len(), "a final state that cannot be read is stored empty")
 	}
 }
+
+// TestArrayLen pins that the scan counts as decoding does: commas and brackets inside strings and nested values,
+// escaped quotes and backslashes, and spacing. A miscount would describe an append fold wrongly, which its list's
+// element check would then refuse, storing the value inline.
+func TestArrayLen(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+
+	for _, s := range []string{
+		`[]`, ` [ ] `, "[\n]", `[1]`, `[1,2,3]`, ` [ 1 , 2 ] `, `[null]`, `[[],{}]`, `[[1,2],{"a":[3,4]},"x,y]",null]`,
+		`["a\"b,c"]`, `["a\\",1]`, `["\\\\\"",2]`, `[{"k":"]"},"}"]`, `["\u005b","\u0022",3]`, `[true,false,-1.5e3]`,
+	} {
+		var elems []json.RawMessage
+		assert.NoError(json.Unmarshal([]byte(s), &elems), s)
+		n, ok := arrayLen(json.RawMessage(s))
+		assert.True(ok, s)
+		assert.Equal(len(elems), n, s)
+	}
+	for _, s := range []string{``, ` `, `null`} {
+		n, ok := arrayLen(json.RawMessage(s))
+		assert.True(ok, "%q", s)
+		assert.Equal(0, n, "%q", s)
+	}
+	for _, s := range []string{`1`, `"x"`, `{"a":[1]}`, `[1`, `["x]`, `[1]]`, `[[1]`} {
+		_, ok := arrayLen(json.RawMessage(s))
+		assert.False(ok, s)
+	}
+}

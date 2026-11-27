@@ -395,10 +395,10 @@ func TestArrayRefs_ReplaceLoopStoresOnlyWhatEachStepAdds(t *testing.T) {
 }
 
 // TestRecordAdditions pins when a write to a field with no reducer is stored as what it gained: its new value is an
-// array that begins with the whole array the field held. A byte prefix is decided at once; anything else is decoded
-// in the slow pass, which the engine runs with its database turn handed back. Elements there compare by bytes, else
-// decoded and re-encoded, so a database's reordering and respacing of the stored input still matches; a number
-// spelled two ways does not, and that costs only the addition.
+// array that begins with the whole array the field held. A byte prefix is decided at once; anything else goes to the
+// slow pass, which the engine runs with its database turn handed back. Elements there compare by bytes, else decoded
+// and re-encoded, so an input reordered and respaced still matches; a number spelled two ways does not, and that costs
+// only the addition.
 func TestRecordAdditions(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
@@ -433,12 +433,14 @@ func TestRecordAdditions(t *testing.T) {
 	for _, tc := range []struct{ name, input, value string }{
 		{"different prefix", `[1,2]`, `[1,3,4]`},
 		{"a byte prefix inside an element", `[1,2]`, `[1,23,4]`},
+		{"a number spelled two ways", `[1]`, `[1.0,2]`},
 		{"same length", `[1,2]`, `[1,2]`},
 		{"shorter", `[1,2]`, `[1]`},
+		{"fewer elements in more bytes", `[1,2,3]`, `["a longer first element",2]`},
+		{"as many elements spelled longer", `[{"a":1},{"b":2}]`, `[{"a": 1}, {"b": 2}]`},
 		{"empty input", `[]`, `[1]`},
 		{"input not an array", `"x"`, `["x",1]`},
 		{"value not an array", `[1]`, `1`},
-		{"a number spelled two ways", `[1]`, `[1.0,2]`},
 	} {
 		c := record(tc.input, tc.value, nil)
 		assert.False(c.Additions().Has("f"), tc.name)
@@ -447,6 +449,40 @@ func TestRecordAdditions(t *testing.T) {
 
 	c = record(`[1]`, `[1,2]`, map[string]workflow.Reducer{"f": workflow.ReducerAppend})
 	assert.False(c.Additions().Has("f"), "a reduced field's write is already a contribution")
+}
+
+// TestRecordAdditions_ACountDecidesARewriteThatDoesNotExtend pins that the slow pass counts before it decodes: a
+// rewrite with no more elements than its input - a truncation, a replacement, the input respelled - extends nothing,
+// and counting both arrays allocates nothing where decoding them allocates for every element. Not parallel:
+// AllocsPerRun counts every goroutine's allocations.
+func TestRecordAdditions_ACountDecidesARewriteThatDoesNotExtend(t *testing.T) {
+	assert := testarossa.For(t)
+
+	elems := make([]string, 1000)
+	for i := range elems {
+		elems[i] = fmt.Sprintf(`{"n":%d,"text":"m%d"}`, i, i)
+	}
+	input, err := workflow.NewState(json.RawMessage(`{"f":[` + strings.Join(elems, ",") + `]}`))
+	assert.Must(assert.NoError(err))
+	for name, value := range map[string]string{
+		"truncated":   `[` + strings.Join(elems[:999], ",") + `]`,
+		"replaced":    `[` + strings.Join(elems[500:], ",") + `,` + strings.Join(elems[:500], ",") + `]`,
+		"respelled":   `[` + strings.Join(elems, ", ") + `]`,
+		"one element": `[{"n":0}]`,
+	} {
+		c := workflow.NewChanges()
+		c.Contributions().SetJSON("f", json.RawMessage(value))
+		passes := 0
+		allocs := testing.AllocsPerRun(10, func() {
+			recordAdditions(c, input, nil, func(pass func()) {
+				passes++
+				pass()
+			})
+		})
+		assert.True(passes > 0, "%s: the rewrite goes to the slow pass", name)
+		assert.True(allocs < 100, "%s: %v allocations a call, as if both arrays were decoded", name, allocs)
+		assert.False(c.Additions().Has("f"), name)
+	}
 }
 
 // TestArrayRefs_ReplaceLoopFromARespelledInput pins additions when a step's input is spelled longer than the task
@@ -858,6 +894,101 @@ func TestArrayRefs_WideFanInStoresItsListInline(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestArrayRefs_ABranchItemRefStaysInOneLoaderStatement pins the one id the caps leave free below the loader's
+// statement: the caps are checked on a fan-out's shared snapshot, and a forEach branch's item ref can name one step
+// that snapshot does not - here the array's anchor, which the shared snapshot inlined among its small anchors. The
+// lists are at their cap and the source's other refs name 100 steps: with the other refs' cap at 100 that is not past
+// it, and each branch names 501 steps.
+func TestArrayRefs_ABranchItemRefStaysInOneLoaderStatement(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	assert := testarossa.For(t)
+
+	g := workflow.NewGraph("BranchItemRef")
+	g.SetReducer("history", workflow.ReducerAppend)
+	const docs = 99
+	path := make([]string, 0, docs+listAnchorCap+1)
+	for i := range docs {
+		task := fmt.Sprintf("Doc%d", i)
+		g.SetURL(task, "branchitemref/"+task)
+		path = append(path, task)
+	}
+	for i := range listAnchorCap {
+		task := fmt.Sprintf("Append%d", i)
+		g.SetURL(task, "branchitemref/append")
+		path = append(path, task)
+	}
+	g.SetURL("Array", "branchitemref/array")
+	g.SetURL("Fan", "branchitemref/fan")
+	for _, task := range []string{"Branch", "Leaf", "InnerJoin", "OuterJoin", "TopJoin"} {
+		g.SetURL(task, "branchitemref/nop")
+	}
+	g.SetFanIn("InnerJoin")
+	g.SetFanIn("OuterJoin")
+	g.SetFanIn("TopJoin")
+	g.AddTransitionChain(append(path, "Array")...)
+	g.AddTransitionForEach("Array", "Fan", "split", "pre")
+	g.AddTransitionForEach("Fan", "Branch", "items", "item")
+	g.AddTransitionForEach("Branch", "Leaf", "empty", "sub")
+	g.AddTransitionChain("Leaf", "InnerJoin", "OuterJoin", "TopJoin", workflow.End)
+	mux := hosts.NewMux()
+	mux.HandleGraph("branchitemref/wf", g)
+	// Each Doc step anchors a large field of its own; each Append step adds one element to a list.
+	for i := range docs {
+		field := fmt.Sprintf("Doc%d", i)
+		mux.HandleTask("branchitemref/"+field, func(ctx context.Context, f *workflow.Flow) error {
+			return f.Set(field, blob(1500))
+		})
+	}
+	mux.HandleTask("branchitemref/append", func(ctx context.Context, f *workflow.Flow) error {
+		return f.Set("history", []string{blob(1100)})
+	})
+	// Array's small fields open an anchor together; Fan drops one of them and anchors a field of its own, so the
+	// array's anchor holds only the small array, which Fan's shared snapshot inlines and each branch's item ref names.
+	mux.HandleTask("branchitemref/array", func(ctx context.Context, f *workflow.Flow) error {
+		if err := f.Set("helper", blob(650)); err != nil {
+			return err
+		}
+		if err := f.Set("items", []string{blob(400), blob(400)}); err != nil {
+			return err
+		}
+		return f.Set("split", []int{1, 2})
+	})
+	mux.HandleTask("branchitemref/fan", func(ctx context.Context, f *workflow.Flow) error {
+		if err := f.Overwrite("helper", nil); err != nil {
+			return err
+		}
+		return f.Set("NewDoc", blob(1500))
+	})
+	mux.HandleTask("branchitemref/nop", func(ctx context.Context, f *workflow.Flow) error { return nil })
+	e := unseeded(NewEngineUnderTest(t.Name()))
+	defer e.Shutdown(ctx)
+	e.SetHost(mux)
+	assert.Must(assert.NoError(e.Startup(t.Context())))
+
+	fk, outcome, err := e.Run(ctx, "branchitemref/wf", nil, nil)
+	assert.Must(assert.NoError(err))
+	assert.Equal(workflow.StatusCompleted, outcome.Status, outcome.Error)
+	assert.Len(outcome.State.GetStrings("history"), listAnchorCap)
+
+	branches := 0
+	for _, r := range loopRows(t, e, fk) {
+		named := map[int]bool{}
+		for _, ref := range r.refs {
+			named[ref.Anchor] = true
+			for _, entry := range ref.List {
+				named[entry.Anchor] = true
+			}
+		}
+		delete(named, 0)
+		assert.True(len(named) <= inListChunk, "%s names %d steps, past one loader statement", r.task, len(named))
+		if r.task == "Branch" {
+			branches++
+		}
+	}
+	assert.Equal(4, branches)
 }
 
 // TestArrayRefs_FanOutPastTheAnchorCapStoresItsInput pins the anchor cap at a fan-out, which inlining in every branch
