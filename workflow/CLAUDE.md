@@ -52,7 +52,7 @@ a task cannot reset it to `false`, `0` or nil; a host's generated wrappers write
 writer diff against a snapshot: a diff drops a branch's contribution that happens to equal the accumulated value
 (`total` 5 under `add`, contribution 5).
 
-**A step's runs compose:** on `flow.Retry()`, `flow.Defer()`, a resumed `Interrupt` or a `Subgraph` re-entry, the re-dispatched
+**A step's runs compose:** on `flow.Retry()`, a host's `flow.Redeliver()`, a resumed `Interrupt` or a `Subgraph` re-entry, the re-dispatched
 carrier's view is `state` with the earlier runs' `changes` folded in, and its `changes` are seeded with them, so
 the run's writes compose onto theirs and the carrier returns the step's WHOLE delta. The engine persists that
 delta as it is. **Never fold the earlier runs' changes onto the carrier's returned changes again**: that counts
@@ -559,25 +559,52 @@ Tasks signal the engine via control methods on the `Flow` carrier (distinct from
   highest `flow_id`), matching `completeSurgraphFlow`/wedge/`Continue`, so even a stray dangling child never renders. `flow.Retry` carries no condition - the task writes the retryable condition explicitly in the surrounding `if`
   (retry-on-any-error is usually wrong). To retry only on a timeout, gate on
   `errors.StatusCode(err) == http.StatusRequestTimeout`.
-- **`flow.Defer(initialDelay, delayMultiplier, maxIntervalDelay, giveUpAfter) (yield bool, err error)`** - run this
-  step again later, as it stands. `Retry`'s arguments, backoff and client-side bound, counted by `Deferrals()` instead of `Attempt()`
-  (`Flow.backoff` is the one shared body). Where `Retry` starts the step over, `Defer` keeps what it resolved -
-  resume data, a subgraph's result and child - and `Attempt()`; both keep the run's writes. **It is the host's wait
-  for an absent worker**, so do not point host guidance back at `Retry`, and do not merge the two counters: a
-  Retry rewind resets `deferrals`, and so does every write that resolves a park (Resume's leaf, the subgraph
-  revive, the two subgraph-error deliveries), so a task's own retries and an outage before the step got its answer
-  spend none of a host's horizon, where a count that mixes them gives a task that has retried itself many times no
-  wait at all. The task's own Defers do share the count with a host's waits: telling them apart needs the carrier to
-  say whose Defer it was, a host signal of its own. Not "sleep": `Sleep` delays the next step. On the wire it reuses the backoff fields under its own `defer` flag, and `deferrals` rides the request.
-  Pinned by `TestFlow_Defer`, the `defer` golden files and `fixtures/deferflow_test.go`.
-- **A cancelled flow cannot back off: `Retry` and `Defer` return its cancellation and arm nothing.** The engine sets
-  it on the carrier (`RawFlow.SetCancellation`, the request's `cancelledError`, an error object as `subgraphError`
-  is) for the one marked step it still runs, the subgraph caller exempt at the claim. A `Defer` keeps the child's
-  result and so the exemption, so without this a caller that defers would run past the Cancel at every claim. The
-  error is handed out as a copy, as `Subgraph`'s is. A remote reply that arms one anyway is the engine's to refuse
-  (`engine/CLAUDE.md`, "A Defer re-pends the step as it stands"). Pinned by `TestFlow_RetryAndDeferReturnTheCancellation`, the
-  `cancelled` golden files and `deferflow_test.go`'s `a_cancelled_caller_stops_deferring` (both a task that returns
-  the cancellation and one that ignores it; each fails with the carrier left unset).
+- **A step is what `Retry` repeats.** A task that retries after a resumed `Interrupt` asks its human again, and after
+  a returned `Subgraph` runs a new child, whose steps have new keys, so a side effect in it happens again. The task
+  that must not repeat them does the work that may need retrying in the next step. **Do not give the task a way to
+  keep a resolved answer across its own `Retry`** (a keeping `Retry`, an `Unpark`, a task-side `Redeliver`): it makes
+  `Retry` mean two things by what the step had resolved.
+- **`flow.Redeliver(initialDelay, delayMultiplier, maxIntervalDelay, giveUpAfter) (yield bool, err error)`** - the
+  HOST's, never a task's: send the step again later, as it stands, because the host could not deliver it (an absent
+  worker, a lost reply). `Retry`'s arguments, backoff and client-side bound, counted by `Redeliveries()` instead of
+  `Attempt()` (`Flow.backoff` is the one shared body). Where `Retry` starts the step over, `Redeliver` keeps what it
+  resolved - resume data, a subgraph's result and child, a subgraph's error too - and `Attempt()`; both keep the
+  run's writes. **Do not merge the two counters:** a Retry rewind resets `redeliveries`, and so does every write that
+  resolves a park (Resume's leaf, the subgraph revive, the two subgraph-error deliveries), so a task's own retries and
+  an outage before the step got its answer spend none of a host's horizon, where a count that mixes them gives a task
+  that has retried itself many times no wait at all. Not "sleep": `Sleep` delays the next step. On the wire it reuses
+  the backoff fields under its own `redeliver` flag, and `redeliveries` rides the request. Pinned by
+  `TestFlow_Redeliver`, the `redeliver` golden files and `fixtures/redeliverflow_test.go`.
+- **A task's `Redeliver` fails its step, through `ValidateResult`, which the host calls.** The carrier cannot tell a
+  task's call from its host's, since both hold the one `*Flow`, but the host can: it redelivers only when it could
+  not reach the task, so a `Redeliver` armed by a task that ran is the task's. `ValidateResult` returns a 400, which
+  the host returns as the task's error: the step fails, or takes its `onError` handler, as for any task error.
+  `hosts.Mux` calls it after the handler, `hosts.Remote` after decoding a reply; the `ResultCarrier` decode keeps
+  reading `redeliver` so the check can see it. **It returns its own error even when the flow carries a
+  cancellation, and the flow then ends `failed`**: a task that arms `Redeliver` has a bug, and a real error wins
+  over a cancellation. Do not return the flow's cancellation from it (the cancellation is a request-only field, which
+  a host decoding the reply with the full `Flow.UnmarshalJSON` overwrites from the reply), and do not have the engine
+  recognize its error to substitute one (an `errors.Is` match does not survive a hop over the wire).
+  - **Two calls arm nothing, and so pass**: a Go task's `Redeliver` in a step of a cancelled flow returns the
+    cancellation first, so that run ends cancelled, and one past its bound returns `(false, nil)`, after which the
+    task returns its own error. Accepted (user, 2026-11-26: the pair is "rare and indicates a bug anyways", and
+    either outcome is fine); the misuse shows on every other run. Do not add a "called" flag to close them.
+  - **The check belongs to the layer that ran the task or decoded its reply.** A host that delegates to `Mux` or
+    `Remote` must not check again: `Remote`'s own wait arms `Redeliver` on the same flow, and a second check reads
+    it as the task's, turning every unreachable-server wait into a 400.
+
+  Pinned by `TestValidateResult`, `redeliverflow_test.go`'s `a_task_that_calls_redeliver` and
+  `a_checked_reply_that_redelivers_fails_even_when_cancelled`, and `hosts`' `TestRemote_MapsReplies` (a raw reply,
+  so a `Remote` without its own check fails it).
+- **A cancelled flow cannot back off: `Retry` and `Redeliver` return its cancellation and arm nothing.** The engine
+  sets it on the carrier (`RawFlow.SetCancellation`, the request's `cancelledError`, an error object as
+  `subgraphError` is) for the one marked step it still runs, the subgraph caller exempt at the claim. A `Redeliver`
+  keeps the child's result and so the exemption, so without this a caller its host keeps redelivering would run past
+  the Cancel at every claim. The error is handed out as a copy, as `Subgraph`'s is. A host that arms one anyway, past
+  the carrier's refusal, is the engine's to refuse (`engine/CLAUDE.md`, "A Redeliver re-pends the step as it
+  stands"). Pinned by `TestFlow_RetryAndRedeliverReturnTheCancellation`, the `cancelled` golden files and
+  `redeliverflow_test.go`'s `a_cancelled_caller_stops_redelivering` (a host that returns the cancellation, one that
+  ignores it and runs the task, and one whose caller routes it to `onError`; each fails with the carrier left unset).
 - **No jitter on retry backoff:** the worker pool already throttles per-replica concurrency, so simultaneous retries
   queue in the pool rather than overwhelm downstream. Jitter would add latency for no throughput benefit.
 - **`flow.Sleep(duration)`** - delay the *next* step's execution by setting its `not_before`. There is no timer:
@@ -593,7 +620,7 @@ Tasks signal the engine via control methods on the `Flow` carrier (distinct from
 
 **Single-park guard.** A step parks at most once - interrupt XOR subgraph, never both and never the other kind on
 re-entry. `processStep` enforces this after the task returns: a competing-signals check fails the step if more than
-one control signal (`Goto`, `Retry`, `Defer`, `Interrupt`, `Subgraph`) is set in one dispatch, and a second check fails the step when the returned flow arms a park while
+one control signal (`Goto`, `Retry`, `Redeliver`, `Interrupt`, `Subgraph`) is set in one dispatch, and a second check fails the step when the returned flow arms a park while
 the step row's materialized `interrupt_done`/`subgraph_done` shows the *other* kind already resolved. The `workflow`
 package's parkers already reject a conflicting second park at the call site; this guard is the trust boundary for an
 untrusted returned flow.

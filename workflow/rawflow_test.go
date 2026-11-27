@@ -24,7 +24,7 @@ import (
 	"github.com/microbus-io/testarossa"
 )
 
-// yieldOf is the yield of a Retry or a Defer that must not return an error.
+// yieldOf is the yield of a Retry or a Redeliver that must not return an error.
 func yieldOf(yield bool, err error) bool {
 	if err != nil {
 		panic(err)
@@ -32,21 +32,21 @@ func yieldOf(yield bool, err error) bool {
 	return yield
 }
 
-// TestRawFlow_DeferDelay pins the backoff the engine applies after a Defer: Retry's, in the number of deferrals,
-// and zero when Defer was not called - a Retry included.
-func TestRawFlow_DeferDelay(t *testing.T) {
+// TestRawFlow_RedeliverDelay pins the backoff the engine applies after a Redeliver: Retry's, in the number of
+// redeliveries, and zero when Redeliver was not called - a Retry included.
+func TestRawFlow_RedeliverDelay(t *testing.T) {
 	assert := testarossa.For(t)
 
 	rf := NewRawFlow()
 	assert.True(yieldOf(rf.Retry(time.Second, 2, 5*time.Second, 0)))
-	assert.Equal(time.Duration(0), rf.DeferDelay(3))
+	assert.Equal(time.Duration(0), rf.RedeliverDelay(3))
 
 	rf = NewRawFlow()
-	assert.True(yieldOf(rf.Defer(time.Second, 2, 5*time.Second, 0)))
+	assert.True(yieldOf(rf.Redeliver(time.Second, 2, 5*time.Second, 0)))
 	assert.Equal(time.Duration(0), rf.RetryDelay(0))
-	assert.Equal(time.Second, rf.DeferDelay(0))
-	assert.Equal(4*time.Second, rf.DeferDelay(2))
-	assert.Equal(5*time.Second, rf.DeferDelay(3))
+	assert.Equal(time.Second, rf.RedeliverDelay(0))
+	assert.Equal(4*time.Second, rf.RedeliverDelay(2))
+	assert.Equal(5*time.Second, rf.RedeliverDelay(3))
 }
 
 // TestRawFlow_RetryDelay pins the backoff the engine applies after a Retry: exponential in the attempt, capped,

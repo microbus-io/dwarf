@@ -72,7 +72,7 @@ type Flow struct {
 	// Control
 	gotoNext         string
 	retry            bool
-	deferred         bool
+	redeliver        bool
 	sleepDuration    time.Duration
 	interrupt        bool
 	interruptPayload State
@@ -93,12 +93,13 @@ type Flow struct {
 	subgraphError  *errors.TracedError
 
 	// cancelledErr is the flow's cancellation, set by the orchestrator when it runs a step of a cancelled flow;
-	// Retry and Defer return it instead of arming.
+	// Retry and Redeliver return it instead of arming.
 	cancelledErr *errors.TracedError
 
-	// Backoff of a Retry or a Defer. attempt counts the step's Retries, deferrals its Defers since the last Retry.
+	// Backoff of a Retry or a Redeliver. attempt counts the step's Retries, redeliveries its Redelivers since it last
+	// started over or got its answer.
 	attempt                int
-	deferrals              int
+	redeliveries           int
 	backoffInitialDelay    time.Duration
 	backoffDelayMultiplier float64
 	backoffMaxDelay        time.Duration
@@ -224,17 +225,16 @@ func (f *Flow) StepCreatedAt() time.Time {
 // Attempt returns the zero-based retry attempt counter for the current step: 0 on the first
 // execution, incremented by the orchestrator on each Retry. A task can gate on it to bound retries
 // by count (e.g. "if flow.Attempt() < 3") instead of, or alongside, Retry's time-based horizon.
-// A Defer leaves it as it is.
+// A host's Redeliver leaves it as it is.
 func (f *Flow) Attempt() int {
 	return f.attempt
 }
 
-// Deferrals returns how many times the current step was deferred since it last started over or got its answer: 0 on
-// its first execution, after a Retry, after a Resume of its Interrupt and when its Subgraph returns, incremented by
-// the orchestrator on each Defer. A host that cannot reach the task defers too, so the count includes deferrals the
-// task never saw.
-func (f *Flow) Deferrals() int {
-	return f.deferrals
+// Redeliveries returns how many times the host redelivered the current step since it last started over or got its
+// answer: 0 on its first execution, after a Retry, after a Resume of its Interrupt and when its Subgraph returns,
+// incremented by the orchestrator on each Redeliver. A host reads it to bound its waits for a worker it cannot reach.
+func (f *Flow) Redeliveries() int {
+	return f.redeliveries
 }
 
 // FlowKey returns the external key of the flow this task is executing in, in the form
@@ -248,7 +248,7 @@ func (f *Flow) FlowKey() string {
 // "{shard}-{hour}-{flowID}-{stepID}-{token}". Useful for correlating logs/traces or calling back into the engine
 // (e.g. Step) for the task's own step. Empty when called outside a dispatched task.
 //
-// The key is the same on every execution of the step - a Retry, a Defer, or a re-run after a crash or an expired claim -
+// The key is the same on every execution of the step - a Retry, a Redeliver, or a re-run after a crash or an expired claim -
 // so it is the idempotency key for a side effect the step makes: pass it to a downstream that deduplicates by it,
 // or record it in the same transaction as the effect. A new step (a loop through Goto), a Fork, a Continue and a
 // new flow each have a new key, and their effects happen again. See
@@ -556,8 +556,8 @@ func (f *Flow) Subgraph(workflowURL string, in any, out any) (yield bool, err er
 
 /*
 Retry asks the orchestrator to run this task again with exponential backoff, starting the step over: a resolved
-Interrupt asks again and a returned Subgraph runs a new child. To come back later and keep what the step resolved,
-use Defer.
+Interrupt asks again and a returned Subgraph runs a new child. A step is what Retry repeats, so a task that must not
+ask its human again, or run its child again, when it retries does the work that may need retrying in the next step.
 
 Retry carries no condition of its own - it is the single retry primitive, called inside whatever error branch the
 task decides is retryable. Keeping the condition explicit at the call site avoids the "retry on every error" trap
@@ -603,38 +603,50 @@ func (f *Flow) Retry(initialDelay time.Duration, delayMultiplier float64, maxInt
 }
 
 /*
-Defer asks the orchestrator to run this step again later, as it stands. Where Retry starts the step over, Defer
-keeps what it resolved: the next run's Interrupt returns the same resume data, its Subgraph the same result of the
-same child, and Attempt stays as it was. Either way the run's writes are kept and the next run adds to them.
+Redeliver is for a host, never for task code: it asks the orchestrator to send this step to its task again later,
+as it stands, because the host could not deliver it - the worker that runs the task could not be reached, or its
+reply was lost. Unlike Retry, it does not start the step over: the next run's Interrupt returns the same resume data,
+its Subgraph the same result of the same child, and Attempt stays as it was. What the step's earlier runs wrote is
+kept.
 
-Defer is for a step that cannot go on yet although nothing about it failed: a dependency rate-limits it after a
-human has answered its Interrupt, say, or a host cannot reach the worker that runs the task.
-
-	var approval Approval
-	if yield, err := flow.Interrupt(request, &approval); yield || err != nil {
-	    return err
-	}
-	err := charge(ctx, approval)
-	if isRateLimited(err) {
-	    if yield, deferErr := flow.Defer(1*time.Second, 2.0, 30*time.Second, 1*time.Hour); yield || deferErr != nil {
-	        return deferErr // nil: later, with the same approval; a Retry would ask for it again
+	err := send(ctx, taskURL, flow)
+	if isUnreachable(err) {
+	    if yield, redeliverErr := flow.Redeliver(1*time.Second, 2.0, 30*time.Second, 10*time.Minute); yield || redeliverErr != nil {
+	        return redeliverErr // nil: sent again later
 	    }
+	    return errors.New("worker unreachable", http.StatusServiceUnavailable)
 	}
-	return err
 
-Its results, arguments, backoff and bound are Retry's, the bound counted by Deferrals instead of Attempt: yield is
-true while the backoff delays of every deferral so far, the next one included, add up to at most giveUpAfter. A
-Retry resets Deferrals, and so does the step resolving an Interrupt or a Subgraph, so the bound covers the deferrals
-since the step last started over or got its answer. A host waiting for an absent worker defers the step too, and
-its waits and the task's own deferrals share the one count.
+Its results, arguments, backoff and bound are Retry's, the bound counted by Redeliveries instead of Attempt: yield is
+true while the backoff delays of every redelivery so far, the next one included, add up to at most giveUpAfter. A
+Retry resets Redeliveries, and so does the step resolving an Interrupt or a Subgraph. A step that runs after its flow
+was cancelled is not redelivered: Redeliver returns the cancellation, which the host returns.
+
+A task that arms Redeliver fails: the host checks what the task returned with ValidateResult, which refuses it. Called
+in a step of a cancelled flow it returns the cancellation first and arms nothing, as Retry does.
 */
-func (f *Flow) Defer(initialDelay time.Duration, delayMultiplier float64, maxIntervalDelay time.Duration, giveUpAfter time.Duration) (yield bool, err error) {
-	yield, err = f.backoff("Defer", initialDelay, delayMultiplier, maxIntervalDelay, giveUpAfter, f.deferrals)
-	f.deferred = yield
+func (f *Flow) Redeliver(initialDelay time.Duration, delayMultiplier float64, maxIntervalDelay time.Duration, giveUpAfter time.Duration) (yield bool, err error) {
+	yield, err = f.backoff("Redeliver", initialDelay, delayMultiplier, maxIntervalDelay, giveUpAfter, f.redeliveries)
+	f.redeliver = yield
 	return yield, err
 }
 
-// backoff records the backoff of a Retry or a Defer, named by signal, whose n earlier runs have backed off, and
+// ValidateResult checks the flow a task returned. A host calls it after the task ran - in its own process, or across
+// a transport whose reply it decoded onto the flow - and returns its error as the task's own, so the step fails, or
+// takes its onError transition, as for any error the task returns. It reports a task that armed Redeliver, which is
+// the host's alone, whether or not the flow was cancelled.
+//
+// The check belongs to the layer that ran the task or decoded its reply. A host that delegates to hosts.Mux or
+// hosts.Remote leaves it to them, and no host checks after its own Redeliver: checked again, a wait the inner host
+// armed reads as the task's.
+func ValidateResult(f *Flow) error {
+	if f.redeliver {
+		return errors.New("Redeliver is for the host, not for a task: a task tries again with Retry", http.StatusBadRequest)
+	}
+	return nil
+}
+
+// backoff records the backoff of a Retry or a Redeliver, named by signal, whose n earlier runs have backed off, and
 // reports whether it is within giveUpAfter. A cancelled flow or an invalid argument records nothing and returns the
 // error.
 func (f *Flow) backoff(signal string, initialDelay time.Duration, delayMultiplier float64, maxIntervalDelay time.Duration, giveUpAfter time.Duration, n int) (yield bool, err error) {

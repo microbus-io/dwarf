@@ -69,7 +69,7 @@ backpressure.
 So resource-accurate control must live in the layer that holds the resource identity. That is the **task itself**
 (it sees its downstream's 429/503, knows the account, and arms `flow.Retry` with an appropriate horizon), or the
 **host adapter** for the one case only it can see - *no responder for the dispatch* (the task's hosting microservice
-is absent), which the host detects and rides out by arming `flow.Defer` on the carrier. The engine just executes,
+is absent), which the host detects and rides out by arming `flow.Redeliver` on the carrier. The engine just executes,
 routes `onError`, and honors the backoff primitives.
 
 A consequence of having no breaker is no probe *election*: each parked step is its own probe and discovers recovery
@@ -472,8 +472,8 @@ READ_COMMITTED_SNAPSHOT the read waits behind a transaction holding the parent's
 - **A subgraph caller resuming after its child (`subgraph_done=1`) is NOT preempted.** It runs once more so the
   child's result reaches its code, and its own mark is applied at its completion write. Preempting it would
   deliver the cancellation without the caller ever seeing what its child did. It runs holding the cancellation,
-  which `flow.Retry` and `flow.Defer` return, so it cannot back off past the Cancel (under "A Defer re-pends the
-  step as it stands").
+  which `flow.Retry` and `flow.Redeliver` return, so it cannot back off past the Cancel (under "A Redeliver re-pends
+  the step as it stands").
 - **An interrupted step resumed after Cancel IS preempted.** Its resume data is new input arriving after the
   cancellation; running on it would keep a cancelled flow acting on a human response.
 
@@ -1005,7 +1005,7 @@ the engine's `TimeBudget`, sized for one surviving sweeper, no crash-detection t
 ### `processStep` and `dispatch` (`dispatch.go`)
 
 `processStep` is a sequence of stages - `claim`, `load`, `startTask`, `execute`, `outcome`, then one of
-`parkInterrupt`/`parkSubgraph`/`retry`/`deferStep`, or `complete` then `transition` - each an `Engine` method taking the run's
+`parkInterrupt`/`parkSubgraph`/`retry`/`redeliverStep`, or `complete` then `transition` - each an `Engine` method taking the run's
 `*dispatch`. A stage returning `done` ends the dispatch (a lost claim, a closed flow, a payload-version deferral, a failed step).
 
 - **`dispatch` is data only: no methods.** Its fields are grouped by the stage that sets them; a later stage reads a
@@ -1427,33 +1427,36 @@ onError-handled error or an externally terminated sibling.
 
 **Retry rejoins its cohort naturally.** `flow.Retry` rewinds the failed step in place - same `step_id`, `lineage_id`,
 `fan_out_ordinal`, just `status='pending'` and the prior error/park slot cleared. The merge query sees one row per
-branch regardless of attempts, so retry can't double-count. A `flow.Defer` re-pends the same row too.
+branch regardless of attempts, so retry can't double-count. A host's `flow.Redeliver` re-pends the same row too.
 
-**A Defer re-pends the step as it stands (`deferStep`).** One statement, fenced and guarded as the Retry rewind
-is (`status='running' AND lease_seq=?`, a zero-row match a no-op), writing the run's `changes`, `deferrals+1` and
-the backoff's `not_before`, and nothing else: `attempt`, the park slots and the subgraph children stay, which is
-the whole difference from a Retry. That is what a host waiting for an absent worker needs - a Retry there asks a
-resumed step's human again and re-runs a returned caller's child - so the host guidance names `Defer`, never
-`Retry`. Its bound counts `deferrals`, which the Retry rewind resets, and so does every write that resolves a park:
-Resume's leaf flip, the subgraph revive (`completeSurgraphFlow`), `deliverSubgraphError` and `resolveFailedSpawn`.
-So a step's own retries, and waits from before it got its answer, spend none of a host's horizon; a Fork's re-parked
-caller starts over at its revive. Three consequences to hold:
-- **A new park-resolving write sets `deferrals=0` too**, or a wait before the park spends the horizon after it.
-  Pinned by `deferflow_test.go`'s `a_resolved_park_starts_the_count_over` (Resume) and
+**A Redeliver re-pends the step as it stands (`redeliverStep`).** One statement, fenced and guarded as the Retry
+rewind is (`status='running' AND lease_seq=?`, a zero-row match a no-op), writing the run's `changes`,
+`redeliveries+1` and the backoff's `not_before`, and nothing else: `attempt`, the park slots and the subgraph children
+stay, which is the whole difference from a Retry. It is the host's alone - its wait for a worker it could not reach -
+and a task that arms one fails through the host's `workflow.ValidateResult` (`workflow/CLAUDE.md`), so the engine
+never sees a task's. Its bound counts `redeliveries`, which the Retry rewind resets, and so does every write that
+resolves a park: Resume's leaf flip, the subgraph revive (`completeSurgraphFlow`), `deliverSubgraphError` and
+`resolveFailedSpawn`. So a step's own retries, and waits from before it got its answer, spend none of a host's
+horizon; a Fork's re-parked caller starts over at its revive. Three consequences to hold:
+- **A new park-resolving write sets `redeliveries=0` too**, or a wait before the park spends the horizon after it.
+  Pinned by `redeliverflow_test.go`'s `a_resolved_park_starts_the_count_over` (Resume) and
   `a_returned_subgraph_starts_the_count_over` (the revive, a failed child, a failed spawn), each failing with its
   own write's reset removed.
-- **Defer keeps a resolved subgraph's ERROR too.** A spawn that failed (`resolveFailedSpawn`) or a failed child is
-  delivered on the same slot, so a task that wants the child spawned again must `Retry`, not `Defer`.
+- **Redeliver keeps a resolved subgraph's ERROR too.** A spawn that failed (`resolveFailedSpawn`) or a failed child is
+  delivered on the same slot, so the redelivered run returns the same error; a task that wants the child spawned
+  again retries.
 - **The exempt subgraph caller runs holding its flow's cancellation** (`execute` sets it on the carrier), which
-  `Retry` and `Defer` return instead of arming. Without it the claim's `subgraph_done` exemption, which a Defer keeps,
-  lets a caller that defers run past the Cancel at every claim. **Do not narrow the exemption instead** to "the task
-  saw the result": a host's Defer for an unreachable worker comes from a run the task never saw, and the row cannot
-  tell the two apart. A Cancel landing mid-run still costs one more run: that run's Defer arms, and the next claim
-  carries the cancellation. **The carrier's refusal is not the enforcement:** a remote host's reply may arm a Retry
-  or Defer anyway, so `execute` takes one from a run that held the cancellation as the cancellation itself. Pinned
-  by `deferflow_test.go`'s `a_cancelled_caller_stops_deferring` and `a_reply_that_defers_past_the_cancellation`
-  (a host forging the Defer; it loops until the test's ceiling without the check).
-Pinned by `fixtures/deferflow_test.go`, `TestDeferRewindVsTerminate_Deterministic` and `hosts`'
+  `Retry` and `Redeliver` return instead of arming. Without it the claim's `subgraph_done` exemption, which a
+  Redeliver keeps, lets a caller its host keeps redelivering run past the Cancel at every claim. **Do not narrow the
+  exemption instead** to "the task saw the result": a host's Redeliver comes from a run the task never saw, and the
+  row cannot tell the two apart. A Cancel landing mid-run still costs one more run: that run's Redeliver arms, and the
+  next claim carries the cancellation. **The carrier's refusal is not the enforcement:** a host may arm a Retry or
+  Redeliver anyway - one that takes a reply unchecked - so `execute` takes one from a run that held the cancellation
+  as the cancellation itself. That takeover reads only a nil return; a host's `ValidateResult` error is the task's
+  own error, and wins (`workflow/CLAUDE.md`). Pinned by `redeliverflow_test.go`'s `a_cancelled_caller_stops_redelivering`
+  and `an_unchecked_reply_that_redelivers_past_the_cancellation` (it loops until the test's ceiling without the
+  check).
+Pinned by `fixtures/redeliverflow_test.go`, `TestRedeliverRewindVsTerminate_Deterministic` and `hosts`'
 `TestRemote_AWaitKeepsAResumedStepsAnswer` (fails with the host waiting on `Retry`).
 
 **Do NOT replace the shared `cohort_arrivals` counter with per-member arrival state.** Every sibling bumps the
@@ -1654,7 +1657,7 @@ than over-suppressing.
   on the skip path - measured at a 0ms interval, it fed an already-spinning refiller (throughput 1,632 -> 941).
 - **EVERY path that re-offers a step to THIS replica must `RelinquishClaim` first**, since the window outlives
   the step's previous dispatch. Five paths do: the recovery-defer reset, the `flow.Retry` rewind and the
-  `flow.Defer` rewind (all `dispatch.go`), `deferNewerPayload` (`payloadver.go`), and **`enqueueStep`** (`operations.go`), which covers
+  `flow.Redeliver` rewind (all `dispatch.go`), `deferNewerPayload` (`payloadver.go`), and **`enqueueStep`** (`operations.go`), which covers
   every cold re-offer site (surgraph revive, a lost child re-arming its caller, `deliverSubgraphError`, the
   resume leaf, Fork's leaf). `enqueueStep`'s is the easy one to miss, because only the empty-partition `Offer`
   exposes it: a revived caller is popped at once and skipped until the window ages out (189 of 500 flows in
@@ -1854,8 +1857,8 @@ format" is decided once, at the claim, and holds for everything the dispatch rea
   show a task attempts that never ran and trip its own give-up policy. Hence `dwarf_steps.payload_deferrals`,
   which Fork does not copy. It counts over the step's whole life, never reset: a step that runs between two
   rollouts (a `flow.Retry`, a resumed interrupt) has less of the hour left in the second. Nor is it the task's
-  `deferrals` (`flow.Defer`'s count), which the task sees and the Retry rewind resets: an hour of rollout counted
-  there would spend a host's whole horizon for an absent worker.
+  `redeliveries` (`flow.Redeliver`'s count), which the Retry rewind resets: an hour of rollout counted there would
+  spend a host's whole horizon for an absent worker.
 - **Do not filter on `payload_ver` in the claim predicate.** An unclaimable step never reaches the deferral, so
   the bound never fires and the step strands silently. Claim-then-defer costs one claim per backoff, during a
   rollout only.
@@ -1933,7 +1936,7 @@ is *recorded*, not *reconstructed*. Every edge lands on at least one endpoint:
   key** (ids collected from `queueCohortRead`'s cohort-member read), not by the
   `(flow_id, lineage_id, task_name)` predicate - which is unindexed and deadlocked concurrent fan-ins on SQL Server
   (the deadlock story is at that write in `dispatch.go`).
-- **flow.Retry** and **flow.Defer**: re-pend the step in place (same row), so `predecessor_id` is preserved. (A `Fork` copies the
+- **flow.Retry** and **flow.Redeliver**: re-pend the step in place (same row), so `predecessor_id` is preserved. (A `Fork` copies the
   step into a new row and remaps `predecessor_id` to the cloned predecessor.)
 - **Entry / subgraph-entry steps**: `predecessor_id` defaults to 0.
 
@@ -2023,7 +2026,7 @@ The rule is: **retry the WRITE, never the task.** Re-dispatching is the one reco
 and it must not be used for failures the task had nothing to do with. So **every post-execution write of a
 step's outcome runs through `persist`** (`persistStepYielding`, or `persistYielding` + `settlePersist` where the
 caller acts only on a landed write): the completion write, the Cancel-covered reroute's follow-up write, the
-transition, `fireFanInDirect`, flow completion, the `flow.Retry` and `flow.Defer` rewinds, the subgraph spawn and `handleInterrupt`. `failStep` is the exception by design: it is
+transition, `fireFanInDirect`, flow completion, the `flow.Retry` and `flow.Redeliver` rewinds, the subgraph spawn and `handleInterrupt`. `failStep` is the exception by design: it is
 the classifier's own clean, payload-free write (below), so it must not route back through the classifier. A new
 outcome write added outside `persist` reopens the loop above. A test fails the rewind
 through it with `FaultRetryRewindErr` and the reroute write with `FaultRerouteWriteErr`, as `FaultPersistErr` does
@@ -3150,8 +3153,9 @@ The worker count is split into two numbers, because they answer different questi
 The worker count is deliberately **not** a backpressure knob: a global cap cannot express "64 concurrent
 LLM calls, 1000 concurrent DB lookups, 200 Jira writes", and a per-task-URL cap is the rate valve's
 wrong axis all over again (see "Backpressure is the task's or host's job"). Per-downstream concurrency
-belongs in the host's `ExecuteTask` (a semaphore keyed on the real provider/account) with `flow.Defer`
-when the downstream says no. The engine sizes workers for throughput, bounded only by what it can see:
+belongs in the host's `ExecuteTask` (a semaphore keyed on the real provider/account): the host redelivers with
+`flow.Redeliver` when its own semaphore refuses before the task runs, and a task the downstream refuses retries with
+`flow.Retry`. The engine sizes workers for throughput, bounded only by what it can see:
 the lease margin.
 
 ### Turn-taking on the database (`internal/database`, `internal/turnstile`) — order the wait, do not remove it

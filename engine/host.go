@@ -54,16 +54,27 @@ type Host interface {
 	// responsibility - tasks must be idempotent. Honor the ctx deadline (it bounds the step's time budget);
 	// a task that ignores it can only be recovered by lease expiry, not cancelled.
 	//
-	// A host that cannot reach the task's worker may wait for it with flow.Defer, up to a horizon of its own:
+	// A host that cannot reach the task's worker may wait for it with flow.Redeliver, up to a horizon of its own:
 	//
-	//	if yield, err := flow.Defer(time.Second, 2, 30*time.Second, horizon); yield || err != nil {
+	//	if yield, err := flow.Redeliver(time.Second, 2, 30*time.Second, horizon); yield || err != nil {
 	//		return err // nil while it waits; the flow's cancellation, which the host must return as it is
 	//	}
 	//	return errors.New("no worker for %s", taskURL, http.StatusServiceUnavailable)
 	//
 	// The step comes back as it stands - its resume data, its subgraph's result, its attempt - and the wait counts
-	// toward flow.Deferrals. A host that drops Defer's error and returns its own fails a cancelled flow's step
+	// toward flow.Redeliveries. A host that drops Redeliver's error and returns its own fails a cancelled flow's step
 	// instead of cancelling it.
+	//
+	// Redeliver is the host's alone. After the task ran, the host checks what it returned with
+	// workflow.ValidateResult and returns that error as the task's, so a task that armed Redeliver fails. The check
+	// belongs to the layer that ran the task or decoded its reply: a host that delegates to hosts.Mux or hosts.Remote
+	// leaves it to them.
+	//
+	//	if err := runTask(ctx, taskURL, flow); err != nil {
+	//		return err
+	//	}
+	//	err := workflow.ValidateResult(flow)
+	//	return errors.Trace(err)
 	//
 	// After ExecuteTask returns, the engine reads only the flow's changes and its control signals. A host that
 	// reaches its task across a process boundary carries the flow as JSON - workflow.RequestCarrier going out,

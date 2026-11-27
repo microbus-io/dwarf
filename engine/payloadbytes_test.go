@@ -97,11 +97,6 @@ func TestPayloadBytes_EveryWriterCountsWhatItWrites(t *testing.T) {
 			return err
 		}
 		f.Set("answer", answer["reply"])
-		if f.Deferrals() == 0 {
-			if yield, err := f.Defer(time.Millisecond, 1, 0, 0); yield || err != nil {
-				return err
-			}
-		}
 		return nil
 	})
 	mux.HandleTask("bytes/call", func(ctx context.Context, f *workflow.Flow) error {
@@ -122,8 +117,6 @@ func TestPayloadBytes_EveryWriterCountsWhatItWrites(t *testing.T) {
 		f.Set("waited", f.GetString("how"))
 		if f.GetString("how") == "retry" {
 			f.Retry(time.Hour, 1, 0, 0)
-		} else {
-			f.Defer(time.Hour, 1, 0, 0)
 		}
 		return nil
 	})
@@ -134,7 +127,16 @@ func TestPayloadBytes_EveryWriterCountsWhatItWrites(t *testing.T) {
 
 	e := NewEngineUnderTest(t.Name())
 	t.Cleanup(func() { e.Shutdown(context.Background()) })
-	e.SetHost(mux)
+	// The host redelivers the answered Ask once, after it wrote, and the Wait that does not retry behind an hour.
+	e.SetHost(redeliveringHost{Mux: mux, redeliver: func(taskURL string, f *workflow.Flow) (time.Duration, bool) {
+		switch {
+		case taskURL == "bytes/ask" && f.Has("answer") && f.Redeliveries() == 0:
+			return time.Millisecond, true
+		case taskURL == "bytes/wait" && f.GetString("how") == "redeliver":
+			return time.Hour, true
+		}
+		return 0, false
+	}})
 	assert.Must(assert.NoError(e.Startup(ctx)))
 	timeout := time.Minute
 
@@ -179,15 +181,15 @@ func TestPayloadBytes_EveryWriterCountsWhatItWrites(t *testing.T) {
 	assert.Must(assert.NoError(err))
 	enginetest.AwaitFlowStatus(t, e, forked, workflow.StatusCompleted, timeout)
 
-	// A Retry and a Defer, each resting pending behind an hour's backoff after its write.
-	for _, how := range []string{"retry", "defer"} {
+	// A Retry and a Redeliver, each resting pending behind an hour's backoff after its write.
+	for _, how := range []string{"retry", "redeliver"} {
 		_, err := e.Create(ctx, "bytes/waits", map[string]any{"how": how}, nil)
 		assert.Must(assert.NoError(err))
 	}
 	assert.Must(assert.True(enginetest.WaitUntil(t, timeout, func() bool {
 		return enginetest.CountRows(t, e, 1, "SELECT COUNT(*) FROM dwarf_steps WHERE task_name='Wait' AND status='"+
-			workflow.StatusPending+"' AND (attempt=1 OR deferrals=1)") == 2
-	}), "the retry and the defer rested"))
+			workflow.StatusPending+"' AND (attempt=1 OR redeliveries=1)") == 2
+	}), "the retry and the redelivery rested"))
 
 	sh, err := e.db.Shard(1)
 	assert.Must(assert.NoError(err))

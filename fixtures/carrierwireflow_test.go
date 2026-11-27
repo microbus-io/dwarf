@@ -17,10 +17,10 @@ limitations under the License.
 /*
 A task reached across a process boundary runs on a carrier that crossed the wire as JSON, and the engine reads
 back only the task's changes and control signals. So the same workflow - reducers, routing on a written field, a
-retry, a sleep, a goto, a subgraph, a fan-out and fan-in, an interrupt, its resume and two deferrals - reaches the
-same outcome whether its tasks run in process, behind the full carrier both ways, behind the request and result
-carriers, or behind a task server whose reply forges the state, the reducers, the attempt, the deferrals and the
-keys.
+retry, a sleep, a goto, a subgraph, a fan-out and fan-in, an interrupt, its resume and two redeliveries by the host -
+reaches the same outcome whether its tasks run in process, behind the full carrier both ways, behind the request and
+result carriers, or behind a task server whose reply forges the state, the reducers, the attempt, the redeliveries and
+the keys.
 */
 package fixtures
 
@@ -90,7 +90,7 @@ func (h *wireHost) ExecuteTask(ctx context.Context, taskURL string, f *workflow.
 		wire["state"] = json.RawMessage(`{"route":"c","count":1000,"forged":true}`)
 		wire["reducers"] = json.RawMessage(`{"count":"replace","log":"replace"}`)
 		wire["attempt"] = json.RawMessage(`99`)
-		wire["deferrals"] = json.RawMessage(`99`)
+		wire["redeliveries"] = json.RawMessage(`99`)
 		wire["flowKey"] = json.RawMessage(`"forged"`)
 		wire["stepKey"] = json.RawMessage(`"forged"`)
 		wire["inBranch"] = json.RawMessage(`true`)
@@ -180,13 +180,8 @@ func registerCarrierWire(mux *hosts.Mux) {
 		if yield || err != nil {
 			return err
 		}
-		// Twice later, keeping the answer; the count is the engine's, whatever a reply says.
-		if f.Deferrals() < 2 {
-			f.Set("log", []any{"defer"})
-			f.Defer(time.Millisecond, 1, time.Millisecond, 0)
-			return nil
-		}
-		f.SetInt("deferrals", f.Deferrals())
+		// The host redelivered the answered step twice; the count is the engine's, whatever a reply says.
+		f.SetInt("redeliveries", f.Redeliveries())
 		f.SetString("answer", out.Answer)
 		return nil
 	})
@@ -199,7 +194,11 @@ func runCarrierWire(t *testing.T, name string, host engine.Host) (status string,
 	ctx := context.Background()
 	eng := engine.NewEngineUnderTest(t.Name() + "#" + name)
 	defer eng.Shutdown(ctx)
-	eng.SetHost(host)
+	// Out of reach twice once the answer is in, keeping it.
+	unreachable := newUnreachableHost(host)
+	unreachable.reach(carrierWirePrefix+"/Ask", redeliverWhen(func(n int, f *workflow.Flow) bool { return n == 2 || n == 3 },
+		time.Millisecond, 1, 0))
+	eng.SetHost(unreachable)
 	assert.Must(assert.NoError(eng.Startup(t.Context())))
 
 	flowKey, err := eng.Create(ctx, carrierWirePrefix+"/g", nil, nil)
@@ -233,8 +232,8 @@ func TestCarrierWireFlow(t *testing.T) {
 		return
 	}
 	// The reference outcome is the one every wire mode must reproduce; check it is the workflow's, not a degenerate one.
-	assert.Equal([]any{"start", "retry", "retry", "b", 1.0, 2.0, 3.0, "join", "defer", "defer"}, want["log"])
-	assert.Equal(2.0, want["deferrals"])
+	assert.Equal([]any{"start", "retry", "retry", "b", 1.0, 2.0, 3.0, "join"}, want["log"])
+	assert.Equal(2.0, want["redeliveries"])
 	assert.Equal(7.0, want["count"])
 	assert.Equal(42.0, want["fromChild"])
 	assert.Equal("yes", want["answer"])

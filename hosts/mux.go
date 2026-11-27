@@ -75,7 +75,8 @@ func (p *Mux) LoadGraph(ctx context.Context, workflowURL string) (graph *workflo
 	return g, nil
 }
 
-// ExecuteTask implements engine.Host.
+// ExecuteTask implements engine.Host. A task that arms flow.Redeliver, which is the host's alone, fails with the error
+// workflow.ValidateResult reports. A host that delegates to Mux does not check again.
 func (p *Mux) ExecuteTask(ctx context.Context, taskURL string, flow *workflow.Flow) error {
 	p.mu.RLock()
 	h, ok := p.tasks[taskURL]
@@ -83,5 +84,9 @@ func (p *Mux) ExecuteTask(ctx context.Context, taskURL string, flow *workflow.Fl
 	if !ok {
 		return errors.New("task not found: %s", taskURL, http.StatusNotFound)
 	}
-	return h(ctx, flow)
+	if err := h(ctx, flow); err != nil {
+		return err
+	}
+	err := workflow.ValidateResult(flow)
+	return errors.Trace(err)
 }

@@ -599,9 +599,10 @@ func TestTerminateVsSubgraphSpawn_Deterministic(t *testing.T) {
 	})
 }
 
-// TestDeferRewindVsTerminate_Deterministic pins the flow.Defer rewind's status='running' guard: a Terminate that
-// terminalizes the running step before the rewind must stop the rewind from reviving the terminated step to pending.
-func TestDeferRewindVsTerminate_Deterministic(t *testing.T) {
+// TestRedeliverRewindVsTerminate_Deterministic pins the flow.Redeliver rewind's status='running' guard: a Terminate
+// that terminalizes the running step before the rewind must stop the rewind from reviving the terminated step to
+// pending.
+func TestRedeliverRewindVsTerminate_Deterministic(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
 	ctx := context.Background()
@@ -615,25 +616,24 @@ func TestDeferRewindVsTerminate_Deterministic(t *testing.T) {
 	mux.HandleGraph("drc/g", g)
 	mux.HandleTask("drc/a", func(ctx context.Context, f *workflow.Flow) error {
 		aRuns++
-		f.Defer(0, 1.0, 0, time.Hour)
 		return nil
 	})
 
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
-	e.SetHost(mux)
+	e.SetHost(redeliveringHost{Mux: mux, redeliver: func(string, *workflow.Flow) (time.Duration, bool) { return 0, true }})
 	assert.Must(assert.NoError(e.Startup(t.Context())))
 
-	e.diags.Seams().Break(diagnostics.CheckpointBeforeDeferRewind)
+	e.diags.Seams().Break(diagnostics.CheckpointBeforeRedeliverRewind)
 	fk, err := e.Create(ctx, "drc/g", nil, nil)
 	assert.NoError(err)
-	assert.True(e.diags.Seams().WaitTimeout(ctx, diagnostics.CheckpointBeforeDeferRewind, 10*time.Second), "engine never reached checkpoint diagnostics.CheckpointBeforeDeferRewind")
+	assert.True(e.diags.Seams().WaitTimeout(ctx, diagnostics.CheckpointBeforeRedeliverRewind, 10*time.Second), "engine never reached checkpoint diagnostics.CheckpointBeforeRedeliverRewind")
 
 	assert.NoError(e.Terminate(ctx, fk, "test"))
 
 	// The flow is terminal already, so wait for A's dispatch itself to end before reading its row.
 	dispatched := e.diags.Seams().Visits(diagnostics.CheckpointClaimedDispatchDone)
-	e.diags.Seams().Resume(diagnostics.CheckpointBeforeDeferRewind)
+	e.diags.Seams().Resume(diagnostics.CheckpointBeforeRedeliverRewind)
 	enginetest.AwaitVisitCount(t, e.diags.Seams(), dispatched+1, 10*time.Second, diagnostics.CheckpointClaimedDispatchDone)
 	enginetest.AwaitFlowStatus(t, e, fk, workflow.StatusTerminated, 10*time.Second)
 
@@ -642,10 +642,10 @@ func TestDeferRewindVsTerminate_Deterministic(t *testing.T) {
 	sh, err := e.db.Shard(shardNum)
 	assert.Must(assert.NoError(err))
 	var stepStatus string
-	var deferrals int
-	assert.NoError(sh.DB().QueryRowContext(ctx, "SELECT status, deferrals FROM dwarf_steps WHERE flow_id=? AND task_name='A'", flowID).Scan(&stepStatus, &deferrals))
+	var redeliveries int
+	assert.NoError(sh.DB().QueryRowContext(ctx, "SELECT status, redeliveries FROM dwarf_steps WHERE flow_id=? AND task_name='A'", flowID).Scan(&stepStatus, &redeliveries))
 	assert.Equal(workflow.StatusTerminated, stepStatus) // not revived to pending
-	assert.Equal(0, deferrals)                          // the rewind did not land
+	assert.Equal(0, redeliveries)                       // the rewind did not land
 	assert.Equal(1, aRuns)                              // no re-dispatch
 	enginetest.AssertInvariants(t, e)
 }

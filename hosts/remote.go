@@ -124,26 +124,27 @@ A proxy in front of the task server may refuse large headers, often past about 8
 way stays small. The request runs under the step's time budget, and the outcome is:
 
   - A 2xx reply: its body is the task's result (workflow.ResultCarrier), its changes and control signals. A 2xx
-    without one, such as a 204, is an error with status 502.
+    without one, such as a 204, is an error with status 502. A result that arms flow.Redeliver, which is the host's
+    alone, is the task's error (workflow.ValidateResult).
   - Any other status: the task's error, with that status and the body as its message (the "error" field of a JSON
     body, or the body's text). A JSON body's other fields are the error's properties, as the errors package encodes
-    them: a task server that encodes the cancellation flow.Retry or flow.Defer returned ends the step cancelled.
-    Remote reads no status as a request to wait, a 429 or a 503 included: a task server that wants the step run
-    again later replies with a result carrying flow.Retry or flow.Defer.
+    them: a task server that encodes the cancellation flow.Retry returned ends the step cancelled. Remote reads
+    no status as a request to wait, a 429 or a 503 included: a task server that wants the step run again later
+    replies with a result carrying flow.Retry.
   - No answer - a server that cannot be reached, or a reply lost after the request was sent: the step is
     dispatched again later, after a backoff from 1s doubling to 30s. Past HTTPRetryHorizon the step fails with
     status 503.
   - No reply within the time budget, the request having been sent: the step fails with status 408.
   - A certificate the client refuses: status 502. A request the client cannot send: status 400.
 
-A step waits with flow.Defer, so it keeps what it has resolved: run again after Resume it has the same resume data,
-and after its subgraph returned the same result. A request sent again after a wait carries the same Dwarf-Attempt.
-The horizon counts the step's deferrals (flow.Deferrals) since it last started over or got its answer, never the
-task's own retries, but the task's own Defers count: a task that has deferred itself many times leaves its step less
-of the horizon. A step that runs after its flow was cancelled does not wait: ExecuteTask returns the cancellation.
+A step waits with flow.Redeliver, so it keeps what it has resolved: run again after Resume it has the same resume
+data, and after its subgraph returned the same result. A request sent again after a wait carries the same
+Dwarf-Attempt. The horizon counts the step's redeliveries (flow.Redeliveries) since it last started over or got its
+answer, never the task's own retries. A step that runs after its flow was cancelled does not wait: ExecuteTask returns
+the cancellation.
 
-Execution is at-least-once. The step key is the same on every run of the step: after a lost reply, after
-flow.Retry or flow.Defer, after Resume and after its subgraph returns. A task server makes the task's side effects idempotent by
+Execution is at-least-once. The step key is the same on every run of the step: after a lost reply, after a wait,
+after flow.Retry, after Resume and after its subgraph returns. A task server makes the task's side effects idempotent by
 it; one that stores replies by it must not replay a reply that carries a control signal, since the next run of the
 step needs a different one. The standard library's client treats a request with an Idempotency-Key as safe to send
 again, and may resend one on a reused connection that fails before the reply, under the same Dwarf-Attempt. A task
@@ -163,8 +164,8 @@ type Remote struct {
 	// budget does: a request sent and unanswered by then fails with status 408.
 	Client *http.Client
 	// HTTPRetryHorizon bounds how long a step waits for a task server that gives no answer: the backoff summed over
-	// the step's deferrals since it last started over or got its answer, its task's own included, as flow.Defer's
-	// giveUpAfter bounds it. Zero is DefaultHTTPRetryHorizon; a negative value fails the step at once.
+	// the step's redeliveries since it last started over or got its answer, as flow.Redeliver's giveUpAfter bounds
+	// it. Zero is DefaultHTTPRetryHorizon; a negative value fails the step at once.
 	HTTPRetryHorizon time.Duration
 }
 
@@ -247,7 +248,8 @@ func (r *Remote) ExecuteTask(ctx context.Context, taskURL string, flow *workflow
 	if err := json.Unmarshal(reply, workflow.ResultCarrier(flow)); err != nil {
 		return errors.New("reply from %s cannot be decoded", taskURL, err, http.StatusBadGateway)
 	}
-	return nil
+	err = workflow.ValidateResult(flow)
+	return errors.Trace(err)
 }
 
 // taskFailure is ExecuteTask's outcome for a request that got no complete reply.
@@ -290,16 +292,16 @@ func graphFailure(ctx context.Context, workflowURL string, err error, p *progres
 	}
 }
 
-// wait defers the step for a task server that gave no answer, and returns nil; past the retry horizon it returns
+// wait redelivers the step for a task server that gave no answer, and returns nil; past the retry horizon it returns
 // cause with status 503, and on a cancelled flow the cancellation.
 func (r *Remote) wait(flow *workflow.Flow, cause error) error {
 	horizon := r.horizon()
 	if horizon < 0 {
 		// No wait at all, but a cancelled flow still answers with its cancellation: no backoff fits a bound this
-		// short, so the Defer arms nothing.
+		// short, so the Redeliver arms nothing.
 		horizon = time.Nanosecond
 	}
-	yield, err := flow.Defer(retryDelay, retryMultiplier, retryMaxDelay, horizon)
+	yield, err := flow.Redeliver(retryDelay, retryMultiplier, retryMaxDelay, horizon)
 	if yield || err != nil {
 		return errors.Trace(err)
 	}
@@ -538,7 +540,7 @@ func asciiJSON(b []byte) string {
 
 // replyError is the error a reply other than a 2xx carries: its status, and the body as its message - the "error"
 // field of a JSON object, else the body's text, else the status line. A JSON object's other fields are the error's
-// properties, as the errors package encodes them, so the cancellation flow.Retry and flow.Defer return keeps its
+// properties, as the errors package encodes them, so the cancellation flow.Retry returns keeps its
 // marker across the wire. Each field is read on its own, so one of an unexpected type costs only itself; the
 // errors package's own statusCode, stack and trace are not properties, and the reply's status stands.
 func replyError(resp *http.Response) error {

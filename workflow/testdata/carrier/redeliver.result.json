@@ -5,7 +5,7 @@
       "b"
     ]
   },
-  "defer": true,
+  "redeliver": true,
   "backoffInitialDelayMillis": 250,
   "backoffDelayMultiplier": 2,
   "backoffMaxDelayMillis": 5000

@@ -19,12 +19,8 @@
       "b"
     ]
   },
-  "defer": true,
   "attempt": 1,
-  "deferrals": 2,
-  "backoffInitialDelayMillis": 250,
-  "backoffDelayMultiplier": 2,
-  "backoffMaxDelayMillis": 5000,
+  "redeliveries": 2,
   "createdAt": "2026-11-07T12:00:00Z",
   "updatedAt": "2026-11-07T12:00:01Z",
   "stepCreatedAt": "2026-11-07T12:00:00.5Z"

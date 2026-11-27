@@ -197,10 +197,10 @@ func TestRemote_AStatusIsTheTasksAnswer(t *testing.T) {
 		graph.AddTransition("Work", workflow.End)
 		mux.HandleGraph(srv.URL+"/graph-"+task, graph)
 	}
-	// A task server that wants the step to wait says so with a Defer of its own.
+	// A task server that wants the step run again later says so with a Retry of its own.
 	mux.HandleTask(srv.URL+"/patient", func(ctx context.Context, f *workflow.Flow) error {
-		if f.Deferrals() < 2 {
-			if yield, err := f.Defer(10*time.Millisecond, 1, 0, time.Minute); yield || err != nil {
+		if f.Attempt() < 2 {
+			if yield, err := f.Retry(10*time.Millisecond, 1, 0, time.Minute); yield || err != nil {
 				return err
 			}
 		}
@@ -226,7 +226,7 @@ func TestRemote_AStatusIsTheTasksAnswer(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	assert.Equal(1, posts["/limited"], "the 429 was not sent again")
-	assert.Equal([]string{"0", "0", "0"}, attempts, "two deferrals, then the task ran, all one attempt")
+	assert.Equal([]string{"0", "1", "2"}, attempts, "two retries, then the task ran")
 }
 
 func TestRemote_AWaitKeepsAResumedStepsAnswer(t *testing.T) {
@@ -295,7 +295,7 @@ func TestRemote_AWaitKeepsAResumedStepsAnswer(t *testing.T) {
 	assert.Equal(int32(1), asked.Load())
 }
 
-func TestRemote_ACancelledCallerStopsDeferring(t *testing.T) {
+func TestRemote_ACancelledCallerStopsRetrying(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
 	ctx := context.Background()
@@ -317,9 +317,9 @@ func TestRemote_ACancelledCallerStopsDeferring(t *testing.T) {
 		if yield, err := f.Subgraph(srv.URL+"/child", nil, nil); yield || err != nil {
 			return err
 		}
-		// The child returned: wait without a bound, which only the cancellation can end.
+		// The child returned: retry without a bound, which only the cancellation can end.
 		runs.Add(1)
-		if yield, err := f.Defer(10*time.Millisecond, 1, 0, 0); yield || err != nil {
+		if yield, err := f.Retry(10*time.Millisecond, 1, 0, 0); yield || err != nil {
 			return err
 		}
 		return nil
@@ -332,13 +332,14 @@ func TestRemote_ACancelledCallerStopsDeferring(t *testing.T) {
 
 	flowKey, err := eng.Create(ctx, srv.URL+"/graph", nil, nil)
 	assert.Must(assert.NoError(err))
-	assert.Must(assert.True(enginetest.WaitUntil(t, time.Minute, func() bool { return runs.Load() >= 2 }), "the caller deferred"))
+	assert.Must(assert.True(enginetest.WaitUntil(t, time.Minute, func() bool { return runs.Load() >= 2 }), "the caller retried"))
 	assert.Must(assert.NoError(eng.Cancel(ctx, flowKey, "stop")))
 	awaitCtx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	outcome, err := eng.Await(awaitCtx, flowKey)
 	if assert.NoError(err) {
-		// The task's Defer returned the cancellation, which crossed the wire as JSON with its marker.
+		// The Cancel reaches the caller retrying without a bound - at its next claim, or through its child - and the
+		// flow ends cancelled. TestRemote_MapsReplies pins the cancellation's marker across the wire.
 		assert.Equal(workflow.StatusCancelled, outcome.Status)
 		assert.Equal("stop", outcome.CancelReason)
 	}
@@ -595,7 +596,7 @@ func TestRemote_MapsReplies(t *testing.T) {
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = w.Write([]byte(`{"error":"boom","statusCode":500}`))
 		case "/cancelled":
-			// The cancellation a task's Defer returned, encoded as the errors package encodes it.
+			// The cancellation a task's Retry returned, encoded as the errors package encodes it.
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = w.Write([]byte(`{"error":"flow cancelled: stop","statusCode":500,"dwarf_type":"cancelled"}`))
@@ -603,6 +604,11 @@ func TestRemote_MapsReplies(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnprocessableEntity)
 			_, _ = w.Write([]byte(`{"error":"validation failed","statusCode":"422","field":"name"}`))
+		case "/redeliver":
+			// A raw reply, not a hosts.Mux's: a task server whose task armed the host's Redeliver.
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"v":1,"changes":{"x":1},"redeliver":true,"backoffInitialDelayMillis":10}`))
 		case "/big-cancelled":
 			// A cancellation whose stack runs past the message's bound.
 			w.Header().Set("Content-Type", "application/json")
@@ -715,13 +721,19 @@ func TestRemote_MapsReplies(t *testing.T) {
 		assert.True(workflow.IsCancelled(err), "the cancellation's marker crosses the wire")
 		assert.Equal("flow cancelled: stop", err.Error())
 		assert.Equal(http.StatusInternalServerError, errors.StatusCode(err))
-		// A status asks for no wait, a 503 and a proxy's 502 included: a server that wants one replies with a Defer.
+		// A reply that arms Redeliver is the task's error: Remote checks it itself, whatever served it.
+		forged := workflow.NewRawFlow()
+		err = remote.ExecuteTask(ctx, srv.URL+"/redeliver", &forged.Flow)
+		assert.Must(assert.Error(err))
+		assert.Equal(http.StatusBadRequest, errors.StatusCode(err))
+		assert.Contains(err.Error(), "Redeliver is for the host")
+		// A status asks for no wait, a 503 and a proxy's 502 included: a server that wants one replies with a Retry.
 		busy := workflow.NewRawFlow()
 		err = remote.ExecuteTask(ctx, srv.URL+"/busy", &busy.Flow)
 		assert.Equal(http.StatusServiceUnavailable, errors.StatusCode(err))
 		assert.Equal("busy", err.Error())
-		_, _, _, deferred := busy.DeferRequested()
-		assert.False(deferred, "a 503 is the task's error, not a wait")
+		_, _, _, redelivered := busy.RedeliverRequested()
+		assert.False(redelivered, "a 503 is the task's error, not a wait")
 		err = remote.ExecuteTask(ctx, srv.URL+"/gateway", workflow.NewFlow())
 		assert.Equal(http.StatusBadGateway, errors.StatusCode(err))
 		err = remote.ExecuteTask(ctx, srv.URL+"/odd", workflow.NewFlow())
@@ -737,8 +749,8 @@ func TestRemote_MapsReplies(t *testing.T) {
 		slow := workflow.NewRawFlow()
 		err = impatient.ExecuteTask(ctx, srv.URL+"/slow", &slow.Flow)
 		assert.Equal(http.StatusRequestTimeout, errors.StatusCode(err))
-		_, _, _, deferred = slow.DeferRequested()
-		assert.False(deferred, "the request was sent: no wait, no resend")
+		_, _, _, redelivered = slow.RedeliverRequested()
+		assert.False(redelivered, "the request was sent: no wait, no resend")
 		err = remote.ExecuteTask(ctx, srv.URL+"/unversioned", workflow.NewFlow())
 		assert.Equal(http.StatusBadGateway, errors.StatusCode(err), "a reply without its carrier version")
 		err = remote.ExecuteTask(ctx, srv.URL+"/empty", workflow.NewFlow())
@@ -785,8 +797,8 @@ func TestRemote_MapsReplies(t *testing.T) {
 		defer lateCancel()
 		lateFlow := workflow.NewRawFlow()
 		assert.NoError(late.ExecuteTask(lateCtx, "http://first.verify:428/task", &lateFlow.Flow), "not a 408")
-		_, _, _, lateDeferred := lateFlow.DeferRequested()
-		assert.True(lateDeferred, "each hop has a progress of its own")
+		_, _, _, lateRedelivered := lateFlow.RedeliverRequested()
+		assert.True(lateRedelivered, "each hop has a progress of its own")
 
 		// A redirect the client cannot follow is the server's answer, not a lost reply to wait for.
 		for _, path := range []string{"/to-ftp", "/bad-location"} {
@@ -794,8 +806,8 @@ func TestRemote_MapsReplies(t *testing.T) {
 			err := remote.ExecuteTask(ctx, srv.URL+path, &unfollowed.Flow)
 			assert.Equal(http.StatusBadGateway, errors.StatusCode(err), path)
 			assert.Contains(err.Error(), "cannot be followed", path)
-			_, _, _, deferred := unfollowed.DeferRequested()
-			assert.False(deferred, path)
+			_, _, _, redelivered := unfollowed.RedeliverRequested()
+			assert.False(redelivered, path)
 		}
 		_, err = remote.LoadGraph(ctx, srv.URL+"/graph-to-ftp")
 		assert.Equal(http.StatusBadGateway, errors.StatusCode(err), "nor is it a graph server that cannot be reached")
@@ -819,8 +831,8 @@ func TestRemote_MapsReplies(t *testing.T) {
 		defer cancel()
 		redirected := workflow.NewRawFlow()
 		assert.NoError(toBlackhole.ExecuteTask(budgetCtx, srv.URL+"/to-blackhole", &redirected.Flow), "not a 408")
-		_, _, _, deferred := redirected.DeferRequested()
-		assert.True(deferred, "the redirected request never reached its server")
+		_, _, _, redelivered := redirected.RedeliverRequested()
+		assert.True(redelivered, "the redirected request never reached its server")
 
 		followed := workflow.NewRawFlow()
 		assert.NoError(remote.ExecuteTask(ctx, srv.URL+"/relocated", &followed.Flow), "a 308 keeps the POST and its body")
@@ -834,7 +846,7 @@ func TestRemote_MapsReplies(t *testing.T) {
 		raw := workflow.NewRawFlow()
 		err = remote.ExecuteTask(ctx, srv.URL+"/loop", &raw.Flow)
 		assert.Equal(http.StatusBadGateway, errors.StatusCode(err), "a redirect loop stops")
-		_, _, _, ok := raw.DeferRequested()
+		_, _, _, ok := raw.RedeliverRequested()
 		assert.False(ok, "a redirect loop is not waited for")
 	})
 
@@ -855,12 +867,12 @@ func TestRemote_MapsReplies(t *testing.T) {
 		}}}
 		lost := workflow.NewRawFlow()
 		assert.NoError(dropped.ExecuteTask(ctx, srv.URL+"/echo", &lost.Flow), "not a 408")
-		_, _, _, lostDeferred := lost.DeferRequested()
-		assert.True(lostDeferred, "a reply the network lost waits")
+		_, _, _, lostRedelivered := lost.RedeliverRequested()
+		assert.True(lostRedelivered, "a reply the network lost waits")
 
 		flow := workflow.NewRawFlow()
 		assert.NoError(down.ExecuteTask(ctx, "http://down.verify:428/task", &flow.Flow))
-		delay, multiplier, maxDelay, ok := flow.DeferRequested()
+		delay, multiplier, maxDelay, ok := flow.RedeliverRequested()
 		if assert.True(ok, "a refused connection defers the step") {
 			assert.Equal(time.Second, delay)
 			assert.Equal(2.0, multiplier)
@@ -878,7 +890,7 @@ func TestRemote_MapsReplies(t *testing.T) {
 		defer cancel()
 		flow = workflow.NewRawFlow()
 		assert.NoError(hanging.ExecuteTask(budgetCtx, "http://blackhole.verify:428/task", &flow.Flow))
-		_, _, _, ok = flow.DeferRequested()
+		_, _, _, ok = flow.RedeliverRequested()
 		assert.True(ok, "a dial cut short by the budget defers the step")
 
 		// A step of a cancelled flow does not wait: the cancellation comes back as the task's error.
@@ -886,7 +898,7 @@ func TestRemote_MapsReplies(t *testing.T) {
 		flow.SetCancellation(errors.New("flow cancelled: stop", "dwarf_type", "cancelled"))
 		cancelled := down.ExecuteTask(ctx, "http://down.verify:428/task", &flow.Flow)
 		assert.True(workflow.IsCancelled(cancelled), "an absent server on a cancelled flow returns the cancellation")
-		_, _, _, ok = flow.DeferRequested()
+		_, _, _, ok = flow.RedeliverRequested()
 		assert.False(ok)
 
 		noWait := &hosts.Remote{Client: down.Client, HTTPRetryHorizon: -1}
@@ -894,14 +906,14 @@ func TestRemote_MapsReplies(t *testing.T) {
 		err := noWait.ExecuteTask(ctx, "http://down.verify:428/task", &flow.Flow)
 		assert.Equal(http.StatusServiceUnavailable, errors.StatusCode(err), "no horizon fails at once")
 		assert.Contains(err.Error(), "cannot be reached")
-		_, _, _, ok = flow.DeferRequested()
+		_, _, _, ok = flow.RedeliverRequested()
 		assert.False(ok)
 
 		flow = workflow.NewRawFlow()
 		flow.SetCancellation(errors.New("flow cancelled: stop", "dwarf_type", "cancelled"))
 		err = noWait.ExecuteTask(ctx, "http://down.verify:428/task", &flow.Flow)
 		assert.True(workflow.IsCancelled(err), "with no horizon too, a cancelled flow gets its cancellation")
-		_, _, _, ok = flow.DeferRequested()
+		_, _, _, ok = flow.RedeliverRequested()
 		assert.False(ok)
 	})
 
@@ -912,7 +924,7 @@ func TestRemote_MapsReplies(t *testing.T) {
 		flow := workflow.NewRawFlow()
 		err := remote.ExecuteTask(ctx, tlsSrv.URL+"/task", &flow.Flow)
 		assert.Equal(http.StatusBadGateway, errors.StatusCode(err))
-		_, _, _, ok := flow.DeferRequested()
+		_, _, _, ok := flow.RedeliverRequested()
 		assert.False(ok, "a certificate the client refuses is not waited for")
 	})
 

@@ -75,10 +75,10 @@ func (f *RawFlow) SetAttempt(attempt int) {
 	f.attempt = attempt
 }
 
-// SetDeferrals sets the count of the step's deferrals since it last started over. Called by the orchestrator before
-// dispatching a task so that Defer can check whether its bound is reached.
-func (f *RawFlow) SetDeferrals(deferrals int) {
-	f.deferrals = deferrals
+// SetRedeliveries sets the count of the step's redeliveries since it last started over or got its answer. Called by
+// the orchestrator before dispatching a task so that Redeliver can check whether its bound is reached.
+func (f *RawFlow) SetRedeliveries(redeliveries int) {
+	f.redeliveries = redeliveries
 }
 
 // SetCreatedAt records when the flow was created. Called by the orchestrator before dispatching a
@@ -138,7 +138,7 @@ func (f *RawFlow) SetSubgraphResolution(result State, err error) {
 	}
 }
 
-// SetCancellation records that the step runs after its flow was cancelled, so Retry and Defer return err instead of
+// SetCancellation records that the step runs after its flow was cancelled, so Retry and Redeliver return err instead of
 // arming. As for SetSubgraphResolution, the error's stack is dropped.
 func (f *RawFlow) SetCancellation(err error) {
 	f.cancelledErr = nil
@@ -178,23 +178,23 @@ func (f *RawFlow) RetryDelay(attempt int) time.Duration {
 	return backoffDelay(f.backoffInitialDelay, f.backoffDelayMultiplier, f.backoffMaxDelay, attempt)
 }
 
-// DeferRequested returns the backoff parameters (initialDelay, multiplier, maxDelay) and true if Defer was
+// RedeliverRequested returns the backoff parameters (initialDelay, multiplier, maxDelay) and true if Redeliver was
 // called.
-func (f *RawFlow) DeferRequested() (initialDelay time.Duration, multiplier float64, maxDelay time.Duration, ok bool) {
-	if !f.deferred {
+func (f *RawFlow) RedeliverRequested() (initialDelay time.Duration, multiplier float64, maxDelay time.Duration, ok bool) {
+	if !f.redeliver {
 		return 0, 0, 0, false
 	}
 	return f.backoffInitialDelay, f.backoffDelayMultiplier, f.backoffMaxDelay, true
 }
 
-// DeferDelay returns the backoff before the next run of a step that called Defer after the given number of
-// deferrals: min(initialDelay * multiplier^deferrals, maxDelay), or zero if Defer was not called. It is the same
-// delay Defer's give-up decision assumes.
-func (f *RawFlow) DeferDelay(deferrals int) time.Duration {
-	if !f.deferred {
+// RedeliverDelay returns the backoff before the next run of a step that called Redeliver after the given number of
+// redeliveries: min(initialDelay * multiplier^redeliveries, maxDelay), or zero if Redeliver was not called. It is the
+// same delay Redeliver's give-up decision assumes.
+func (f *RawFlow) RedeliverDelay(redeliveries int) time.Duration {
+	if !f.redeliver {
 		return 0
 	}
-	return backoffDelay(f.backoffInitialDelay, f.backoffDelayMultiplier, f.backoffMaxDelay, deferrals)
+	return backoffDelay(f.backoffInitialDelay, f.backoffDelayMultiplier, f.backoffMaxDelay, redeliveries)
 }
 
 // backoffDelay is min(initialDelay * multiplier^attempt, maxDelay); a non-positive multiplier or maxDelay
@@ -225,7 +225,7 @@ func backoffDelay(initialDelay time.Duration, multiplier float64, maxDelay time.
 	return time.Duration(delay)
 }
 
-// backoffFits checks delays 0..attempt against budget, with inputs validated by Retry or Defer. The unrounded product
+// backoffFits checks delays 0..attempt against budget, with inputs validated by Retry or Redeliver. The unrounded product
 // advances once per delay so the sum matches backoffDelay's per-attempt rounding without replaying every prefix.
 // Constant and capped tails use division to avoid overflowing either the sum or attempt+1.
 func backoffFits(initialDelay time.Duration, multiplier float64, maxDelay time.Duration, attempt int, budget time.Duration) bool {

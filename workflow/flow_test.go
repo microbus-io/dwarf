@@ -387,58 +387,86 @@ func TestFlow_Retry(t *testing.T) {
 	}
 }
 
-// TestFlow_Defer pins that Defer arms its own signal, with Retry's backoff and arguments, and that its bound counts
-// Deferrals and never Attempt.
-func TestFlow_Defer(t *testing.T) {
+// TestFlow_Redeliver pins that Redeliver arms its own signal, with Retry's backoff and arguments, and that its bound counts
+// Redeliveries and never Attempt.
+func TestFlow_Redeliver(t *testing.T) {
 	assert := testarossa.For(t)
 
 	rf := NewRawFlow()
-	assert.True(yieldOf(rf.Defer(time.Second, 2.0, 10*time.Second, time.Hour)))
-	initialDelay, multiplier, maxDelay, requested := rf.DeferRequested()
+	assert.True(yieldOf(rf.Redeliver(time.Second, 2.0, 10*time.Second, time.Hour)))
+	initialDelay, multiplier, maxDelay, requested := rf.RedeliverRequested()
 	assert.True(requested)
 	assert.Equal(time.Second, initialDelay)
 	assert.Equal(2.0, multiplier)
 	assert.Equal(10*time.Second, maxDelay)
 	_, _, _, retried := rf.RetryRequested()
-	assert.False(retried, "a Defer is not a Retry")
+	assert.False(retried, "a Redeliver is not a Retry")
 
-	// The bound counts Deferrals: delays of 1s, 2s, 4s, 8s, then 10s each sum to 15s + (n-3) x 10s through deferral n,
+	// The bound counts Redeliveries: delays of 1s, 2s, 4s, 8s, then 10s each sum to 15s + (n-3) x 10s through redelivery n,
 	// 3595s at 361 and 3605s at 362. A step on its thousandth attempt starts with the whole bound.
 	f := NewFlow()
 	f.attempt = 1000
-	assert.True(yieldOf(f.Defer(time.Second, 2.0, 10*time.Second, time.Hour)), "the task's retries spend none of it")
-	f.deferrals = 361
-	assert.True(yieldOf(f.Defer(time.Second, 2.0, 10*time.Second, time.Hour)))
-	f.deferrals = 362
-	assert.False(yieldOf(f.Defer(time.Second, 2.0, 10*time.Second, time.Hour)))
-	assert.False(f.deferred)
+	assert.True(yieldOf(f.Redeliver(time.Second, 2.0, 10*time.Second, time.Hour)), "the task's retries spend none of it")
+	f.redeliveries = 361
+	assert.True(yieldOf(f.Redeliver(time.Second, 2.0, 10*time.Second, time.Hour)))
+	f.redeliveries = 362
+	assert.False(yieldOf(f.Redeliver(time.Second, 2.0, 10*time.Second, time.Hour)))
+	assert.False(f.redeliver)
 
-	// And Retry's bound never counts Deferrals.
+	// And Retry's bound never counts Redeliveries.
 	f = NewFlow()
-	f.deferrals = 1000
+	f.redeliveries = 1000
 	assert.True(yieldOf(f.Retry(time.Second, 2.0, 10*time.Second, time.Minute)))
 
 	// Arguments outside the allowed values arm nothing, as for Retry, and leave an armed Retry's backoff alone.
 	f = NewFlow()
 	assert.True(yieldOf(f.Retry(time.Second, 2, 0, 0)))
-	yield, err := f.Defer(-time.Second, 2, 0, 0)
+	yield, err := f.Redeliver(-time.Second, 2, 0, 0)
 	assert.False(yield)
 	assert.Equal(http.StatusBadRequest, errors.StatusCode(err))
-	assert.Contains(err.Error(), "Defer: initialDelay")
-	assert.False(f.deferred)
+	assert.Contains(err.Error(), "Redeliver: initialDelay")
+	assert.False(f.redeliver)
 	assert.Equal(time.Second, f.backoffInitialDelay)
-	yield, err = f.Defer(time.Second, math.NaN(), 0, 0)
+	yield, err = f.Redeliver(time.Second, math.NaN(), 0, 0)
 	assert.False(yield)
 	assert.Contains(err.Error(), "delayMultiplier NaN")
-	assert.False(f.deferred)
+	assert.False(f.redeliver)
 }
 
-// TestFlow_RetryAndDeferReturnTheCancellation pins that a step run after its flow was cancelled cannot back off:
-// Retry and Defer arm nothing and return a copy of the cancellation, which IsCancelled recognizes.
-func TestFlow_RetryAndDeferReturnTheCancellation(t *testing.T) {
+// TestValidateResult pins the host's check of what a task returned: a task that armed Redeliver gets a 400 naming
+// Retry, whether or not its flow was cancelled, and every other result passes.
+func TestValidateResult(t *testing.T) {
+	assert := testarossa.For(t)
+
+	f := NewFlow()
+	assert.NoError(ValidateResult(f))
+	assert.True(yieldOf(f.Retry(time.Second, 2, 0, 0)))
+	f.Sleep(time.Second)
+	assert.NoError(ValidateResult(f), "a task's own signals pass")
+
+	f = NewFlow()
+	assert.True(yieldOf(f.Redeliver(time.Second, 2, 0, 0)))
+	err := ValidateResult(f)
+	assert.Error(err)
+	assert.Equal(http.StatusBadRequest, errors.StatusCode(err))
+	assert.Contains(err.Error(), "Retry")
+	assert.False(IsCancelled(err))
+
+	// A reply decoded onto a flow of a cancelled step fails the same way: the cancellation does not stand in for it.
+	rf := NewRawFlow()
+	rf.SetCancellation(errors.New("flow cancelled", "dwarf_type", "cancelled"))
+	assert.NoError(json.Unmarshal([]byte(`{"v":1,"redeliver":true}`), ResultCarrier(&rf.Flow)))
+	err = ValidateResult(&rf.Flow)
+	assert.Equal(http.StatusBadRequest, errors.StatusCode(err))
+	assert.False(IsCancelled(err))
+}
+
+// TestFlow_RetryAndRedeliverReturnTheCancellation pins that a step run after its flow was cancelled cannot back off:
+// Retry and Redeliver arm nothing and return a copy of the cancellation, which IsCancelled recognizes.
+func TestFlow_RetryAndRedeliverReturnTheCancellation(t *testing.T) {
 	assert := testarossa.For(t)
 	cancellation := errors.New("flow cancelled: maintenance", "dwarf_type", "cancelled")
-	for _, signal := range []string{"Retry", "Defer"} {
+	for _, signal := range []string{"Retry", "Redeliver"} {
 		rf := NewRawFlow()
 		rf.SetCancellation(cancellation)
 		var yield bool
@@ -446,14 +474,14 @@ func TestFlow_RetryAndDeferReturnTheCancellation(t *testing.T) {
 		if signal == "Retry" {
 			yield, err = rf.Retry(time.Second, 2, 0, time.Hour)
 		} else {
-			yield, err = rf.Defer(time.Second, 2, 0, time.Hour)
+			yield, err = rf.Redeliver(time.Second, 2, 0, time.Hour)
 		}
 		assert.False(yield, signal)
 		assert.True(IsCancelled(err), signal)
 		assert.Equal("flow cancelled: maintenance", err.Error(), signal)
 		_, _, _, retried := rf.RetryRequested()
-		_, _, _, deferred := rf.DeferRequested()
-		assert.False(retried || deferred, "%s armed nothing", signal)
+		_, _, _, redelivered := rf.RedeliverRequested()
+		assert.False(retried || redelivered, "%s armed nothing", signal)
 		// A copy: a task that annotates the returned error leaves the carrier's as it was.
 		err.(*errors.TracedError).StatusCode = http.StatusTeapot
 		assert.NotEqual(http.StatusTeapot, rf.cancelledErr.StatusCode, signal)
