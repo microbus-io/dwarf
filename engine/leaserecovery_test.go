@@ -18,8 +18,10 @@ package engine
 
 import (
 	"context"
+	"log/slog"
 	"math"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -28,6 +30,7 @@ import (
 	"github.com/microbus-io/dwarf/hosts"
 	"github.com/microbus-io/dwarf/internal/diagnostics"
 	"github.com/microbus-io/dwarf/internal/enginetest"
+	"github.com/microbus-io/dwarf/internal/janitor"
 	"github.com/microbus-io/dwarf/internal/keys"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/testarossa"
@@ -246,4 +249,174 @@ func TestLeaseRecovery_ResetsPastOneBatch(t *testing.T) {
 			assert.Equal(workflow.StatusCompleted, out.Status)
 		}
 	}
+}
+
+// warnLog records the warnings and errors an engine logs, each with its attributes as text.
+type warnLog struct {
+	mu      sync.Mutex
+	records []loggedRecord
+}
+
+type loggedRecord struct {
+	msg   string
+	attrs map[string]string
+}
+
+func (l *warnLog) Enabled(_ context.Context, level slog.Level) bool { return level >= slog.LevelWarn }
+func (l *warnLog) WithAttrs([]slog.Attr) slog.Handler                { return l }
+func (l *warnLog) WithGroup(string) slog.Handler                     { return l }
+func (l *warnLog) Handle(_ context.Context, r slog.Record) error {
+	rec := loggedRecord{msg: r.Message, attrs: map[string]string{}}
+	r.Attrs(func(a slog.Attr) bool {
+		rec.attrs[a.Key] = a.Value.String()
+		return true
+	})
+	l.mu.Lock()
+	l.records = append(l.records, rec)
+	l.mu.Unlock()
+	return nil
+}
+
+// logged returns the records whose message starts with prefix.
+func (l *warnLog) logged(prefix string) []loggedRecord {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var out []loggedRecord
+	for _, r := range l.records {
+		if strings.HasPrefix(r.msg, prefix) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// TestRecovery_CountsByReasonAndNamesTheStep pins what an operator has to go on after a crash. dwarf_steps_recovered
+// counts a lease recovery and a replayed transition apart, by reason and shard, and carries no task name; lease
+// recovery logs each step it takes back by its task name and its flow's correlation id, never the flow key.
+func TestRecovery_CountsByReasonAndNamesTheStep(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx := context.Background()
+
+	var holdRuns, aRuns atomic.Int32
+	holdStarted, aStarted := make(chan struct{}, 1), make(chan struct{}, 1)
+	holdRelease, aRelease := make(chan struct{}), make(chan struct{})
+	mux := hosts.NewMux()
+	lease := workflow.NewGraph("RecoverLease")
+	lease.SetURL("Hold", "recoverreason/hold")
+	lease.AddTransition("Hold", workflow.End)
+	mux.HandleGraph("recoverreason/lease", lease)
+	mux.HandleTask("recoverreason/hold", func(ctx context.Context, f *workflow.Flow) error {
+		if holdRuns.Add(1) == 1 {
+			holdStarted <- struct{}{}
+			<-holdRelease
+		}
+		return nil
+	})
+	strand := workflow.NewGraph("RecoverStrand")
+	strand.SetURL("A", "recoverreason/a")
+	strand.SetURL("B", "recoverreason/b")
+	strand.AddTransition("A", "B")
+	strand.AddTransition("B", workflow.End)
+	mux.HandleGraph("recoverreason/strand", strand)
+	mux.HandleTask("recoverreason/a", func(ctx context.Context, f *workflow.Flow) error {
+		if aRuns.Add(1) == 1 {
+			aStarted <- struct{}{}
+			<-aRelease
+		}
+		return nil
+	})
+	mux.HandleTask("recoverreason/b", func(ctx context.Context, f *workflow.Flow) error { return nil })
+	reader := sdkmetric.NewManualReader()
+	log := &warnLog{}
+
+	e := NewEngineUnderTest(t.Name())
+	defer e.Shutdown(ctx)
+	releaseHold, releaseA := sync.OnceFunc(func() { close(holdRelease) }), sync.OnceFunc(func() { close(aRelease) })
+	defer releaseHold()
+	defer releaseA()
+	e.SetHost(mux)
+	assert.NoError(e.SetLogger(slog.New(log)))
+	assert.NoError(e.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))))
+	assert.Must(assert.NoError(e.Startup(t.Context())))
+	recovered := func(key, value string) int64 {
+		var rm metricdata.ResourceMetrics
+		assert.Must(assert.NoError(reader.Collect(ctx, &rm)))
+		n, _ := sumCounter(rm, "dwarf_steps_recovered", key, value)
+		return n
+	}
+	started := func(ch chan struct{}, name string) {
+		select {
+		case <-ch:
+		case <-time.After(15 * time.Second * enginetest.TimeoutScale()):
+			t.Fatalf("%s never started", name)
+		}
+	}
+
+	// A step whose lease lapsed while its task ran.
+	fk, err := e.Create(ctx, "recoverreason/lease", nil, nil)
+	assert.Must(assert.NoError(err))
+	started(holdStarted, "Hold")
+	shard, hour, flowID, _, err := keys.ParseFlowKey(fk)
+	assert.Must(assert.NoError(err))
+	sh, err := e.db.Shard(shard)
+	assert.Must(assert.NoError(err))
+	db := sh.DB()
+	var holdStepID int
+	assert.NoError(db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE flow_id=? AND task_name='Hold'", flowID).Scan(&holdStepID))
+	_, err = db.ExecContext(ctx, "UPDATE dwarf_steps SET lease_expires=DATE_ADD_MILLIS(NOW_UTC(), -60000) WHERE step_id=?", holdStepID)
+	assert.NoError(err)
+	e.recoverLeases(ctx)
+
+	assert.Equal(int64(1), recovered("reason", janitor.JobLeaseRecovery))
+	assert.Equal(int64(1), recovered("shard", strconv.Itoa(shard)))
+	assert.Zero(recovered("task_name", "Hold"))
+	if lines := log.logged("Lease recovery: "); assert.Len(lines, 1) {
+		assert.Equal("Hold", lines[0].attrs["task"])
+		assert.Equal(strconv.Itoa(holdStepID), lines[0].attrs["step"])
+		assert.Equal(keys.CorrelationID(shard, hour, flowID), lines[0].attrs["flow"])
+	}
+	releaseHold()
+	out, err := enginetest.BoundedAwait(t, e, fk)
+	if assert.NoError(err) {
+		assert.Equal(workflow.StatusCompleted, out.Status)
+	}
+
+	// A step that completed and lost its transition: the worker is held in A while the test writes the completion a
+	// dying worker would have, and moves the generation so the worker's own writes are fenced off.
+	fk2, err := e.Create(ctx, "recoverreason/strand", nil, nil)
+	assert.Must(assert.NoError(err))
+	started(aStarted, "A")
+	_, _, flowID2, _, err := keys.ParseFlowKey(fk2)
+	assert.Must(assert.NoError(err))
+	var aStepID int
+	assert.NoError(db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE flow_id=? AND task_name='A'", flowID2).Scan(&aStepID))
+	_, err = db.ExecContext(ctx,
+		"UPDATE dwarf_steps SET status='"+workflow.StatusCompleted+"', changes=?, advancing=1, lease_seq=lease_seq+1,"+
+			" lease_expires=DATE_ADD_MILLIS(NOW_UTC(), -60000), updated_at=NOW_UTC() WHERE step_id=?", []byte(`{}`), aStepID)
+	assert.NoError(err)
+	aDone := diagnostics.Join(diagnostics.CheckpointClaimedDispatchDone, strconv.Itoa(shard), strconv.Itoa(aStepID))
+	aDoneBase := e.diags.Seams().Visits(aDone)
+	releaseA()
+	enginetest.AwaitVisitCount(t, e.diags.Seams(), aDoneBase+1, 15*time.Second, aDone)
+	assert.NoError(e.recoverOrphanedFlows(ctx, db, shard))
+
+	assert.Equal(int64(1), recovered("reason", janitor.JobOrphanRepair))
+	assert.Equal(int64(1), recovered("reason", janitor.JobLeaseRecovery))
+	assert.Equal(int64(2), recovered("shard", strconv.Itoa(shard)))
+	out, err = enginetest.BoundedAwait(t, e, fk2)
+	if assert.NoError(err) {
+		assert.Equal(workflow.StatusCompleted, out.Status)
+	}
+	assert.Equal(int32(1), aRuns.Load(), "a replayed transition does not run its task again")
+
+	// No line the engine logged carries a flow key, which is a write capability.
+	log.mu.Lock()
+	for _, r := range log.records {
+		for k, v := range r.attrs {
+			assert.False(strings.Contains(v, fk) || strings.Contains(v, fk2), "%q logged a flow key under %q", r.msg, k)
+		}
+	}
+	log.mu.Unlock()
+	enginetest.AssertInvariants(t, e)
 }

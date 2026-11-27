@@ -141,8 +141,8 @@ func (c *measureOpts[K]) get(k K, build func(K) *attrOpts) *attrOpts {
 type stateBytesKey struct{ workflow, column string }
 
 type stepExecKey struct {
-	task, status string
-	shard        int
+	status string
+	shard  int
 }
 
 type shardOperationKey struct {
@@ -188,8 +188,8 @@ func (e *Engine) initMetrics() error {
 	// Unit-denominated counters end with the unit (…_bytes), per the Prometheus naming convention.
 	m.flowsStarted = ctr("dwarf_flows_started", "Counts flows that have been started, by workflow, by the shard they were placed on, and by priority. The shard attribute measures PLACEMENT: a replica places a new flow on a shard it dispatches, or by each shard's declared Weight once any weight other than 1 is set, so a skew here means the fleet's work is not spread the way the Create calls or the weights intended, and one shard's steps carry more than their share. The increase of this minus that of dwarf_flows_closed over a window is how many open flows were gained or lost in it, per shard and per priority; read it as a rate, since each replica's counters restart from zero with the replica. Note a closed-loop caller makes starts and terminations equal by construction - only an open-loop arrival rate lets a shortfall here indict the CALLER rather than the engine.")
 	m.flowsClosed = ctr("dwarf_flows_closed", "Counts flows that have closed - reached a terminal status - by workflow, by the shard holding them, by priority, and BY WHICH terminal status - completed, failed, terminated, or cancelled. All four are counted, so dwarf_flows_started minus this does not drift upward by every flow that did not finish cleanly. Subgraph children are counted here and as starts, so a tree nets to zero. Split by status for the failure/termination/cancellation rates; dwarf_steps_executed{status} is the step-level view of the same thing.")
-	m.stepsExecuted = ctr("dwarf_steps_executed", "Counts steps that have been executed, by the shard holding them. The shard attribute is what turns this into per-shard dispatch throughput - the quantity a per-shard piston, pool and partition all separately govern, and the one a fleet-wide total hides.")
-	m.stepsRecovered = ctr("dwarf_steps_recovered", "Counts steps reset to pending because their worker is gone - a running step whose lease expired (its task runs again), or a completed step whose transition never committed (it is replayed from its recorded completion; its task does not run again) - the crash-recovery path. A nonzero rate means workers are dying or overrunning their lease.")
+	m.stepsExecuted = ctr("dwarf_steps_executed", "Counts steps that have been executed, by disposition (status) and by the shard holding them. The shard attribute is what turns this into per-shard dispatch throughput - the quantity a per-shard piston, pool and partition all separately govern, and the one a fleet-wide total hides.")
+	m.stepsRecovered = ctr("dwarf_steps_recovered", "Counts steps reset to pending because their worker is gone - the crash-recovery path - by the shard holding them and by reason: lease_recovery for a running step whose lease expired (its task runs again), orphan_repair for a completed step whose transition never committed (it is replayed from its recorded completion; its task does not run again). A nonzero lease_recovery rate means workers are dying or overrunning their lease; each step it takes back is logged at warn with its task name and its flow's correlation id.")
 	m.stepsUnwedged = ctr("dwarf_steps_unwedged", "Counts parked steps recovered by the wedge sweep, labelled by park type. A nonzero value signals a latent bug whose effect the sweep papered over.")
 	m.stepsWriteRetried = ctr("dwarf_steps_write_retried", "Counts in-place retries of a step's persistence write after a non-contention database error. The task is NOT re-executed; only the write is retried. A rising count tracks database flakiness, not workflow failure.")
 	m.stepsWriteFailed = ctr("dwarf_steps_write_failed", "Counts steps terminalized because their outcome could not be persisted while the database was reachable - i.e. the payload, not the database, was the problem. A nonzero value signals a latent bug (an unstorable value, a column/packet limit, a constraint violation), like dwarf_steps_unwedged.")
@@ -570,17 +570,15 @@ func (e *Engine) metricStepOffered(ctx context.Context) {
 	e.metrics.stepsOffered.Add(ctx, 1)
 }
 
-func (e *Engine) metricStepExecuted(ctx context.Context, taskName, status string, shardNum int) {
+func (e *Engine) metricStepExecuted(ctx context.Context, status string, shardNum int) {
 	if e.metrics == nil {
 		return
 	}
-	// Step disposition keys by task name (graph topology - "which task"), not by task_url (the downstream
-	// endpoint, which several task names may share). The shard is the third axis and the one that
-	// makes per-shard dispatch rate readable: a piston, a pool and a residue class are all per shard, so a
-	// fleet-wide total cannot show one shard falling behind the others.
-	opts := e.metrics.stepExecOpts.get(stepExecKey{task: taskName, status: status, shard: shardNum}, func(k stepExecKey) *attrOpts {
-		return newAttrOpts(attribute.String("task_name", k.task), attribute.String("status", k.status),
-			shardAttr(k.shard))
+	// Step dispositions are counted by status and shard, never by task name: a host may build a graph per flow, so
+	// task names are unbounded. The shard makes per-shard dispatch rate readable: a piston, a pool and a residue class
+	// are all per shard, so a fleet-wide total cannot show one shard falling behind the others.
+	opts := e.metrics.stepExecOpts.get(stepExecKey{status: status, shard: shardNum}, func(k stepExecKey) *attrOpts {
+		return newAttrOpts(attribute.String("status", k.status), shardAttr(k.shard))
 	})
 	e.metrics.stepsExecuted.Add(ctx, 1, opts.add...)
 }
@@ -650,11 +648,12 @@ func (e *Engine) metricPlacementSkipped(ctx context.Context, shardNum int) {
 	e.metrics.placementSkipped.Add(ctx, 1, metric.WithAttributes(shardAttr(shardNum)))
 }
 
-func (e *Engine) metricStepsRecovered(ctx context.Context, n int) {
+// metricStepsRecovered counts n steps a recovery job took back on a shard; the reason is the job's name.
+func (e *Engine) metricStepsRecovered(ctx context.Context, reason string, shardNum, n int) {
 	if e.metrics == nil || n <= 0 {
 		return
 	}
-	e.metrics.stepsRecovered.Add(ctx, int64(n))
+	e.metrics.stepsRecovered.Add(ctx, int64(n), metric.WithAttributes(attribute.String("reason", reason), shardAttr(shardNum)))
 }
 
 // metricStepWriteRetried counts a retry of the WRITE, never of the task. It is the signal that the database is
@@ -670,12 +669,13 @@ func (e *Engine) metricStepWriteRetried(ctx context.Context, shardNum int) {
 }
 
 // metricStepWriteFailed is an alarm, not a statistic: the engine could reach the database and still could not
-// store the step's outcome, so the payload is at fault and the failure is permanent.
-func (e *Engine) metricStepWriteFailed(ctx context.Context, taskName string) {
+// store the step's outcome, so the payload is at fault and the failure is permanent. It carries no task name, which is
+// unbounded; the error logged beside it names the task.
+func (e *Engine) metricStepWriteFailed(ctx context.Context) {
 	if e.metrics == nil {
 		return
 	}
-	e.metrics.stepsWriteFailed.Add(ctx, 1, metric.WithAttributes(attribute.String("task_name", taskName)))
+	e.metrics.stepsWriteFailed.Add(ctx, 1)
 }
 
 // metricStepClaimLost records a claim CAS that matched no row. Unlabelled: a lost claim knows only the

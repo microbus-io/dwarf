@@ -206,7 +206,7 @@ func (e *Engine) failStep(ctx context.Context, d *dispatch, taskErr error, held 
 		return true, nil
 	}
 	// The step is now failed (or cancelled) regardless of whether the whole flow fails - count it.
-	e.metricStepExecuted(ctx, taskName, stepStatus, shardNum)
+	e.metricStepExecuted(ctx, stepStatus, shardNum)
 
 	if !failFlow || loss.status == "" {
 		return false, nil

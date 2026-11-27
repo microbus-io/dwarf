@@ -3359,18 +3359,22 @@ SDK, so unconfigured/standalone/test use pays nothing. Instruments are built onc
 `initRuntime`, so every `Startup` gets them) from `mp.Meter("github.com/microbus-io/dwarf")` - that
 scope distinguishes dwarf's metrics; **service identity lives in the provider's Resource, not in per-metric
 attributes** (no `service.name` on data points - cardinality explosion, off-spec). The only attributes attached are
-the metric-specific labels: `workflow`, `status`, `task_name` (on `dwarf_steps_executed`), `priority` (on the
+the metric-specific labels: `workflow`, `status`, `priority` (on the
 flow lifecycle counters and the per-band backlog gauges), `park_type`, `role` (on the db-phase pair), `op` (on
 `dwarf_shard_operation_seconds`, `dwarf_ingress_operations` and `dwarf_flows_removed`), `status_code` (on
-`dwarf_ingress_operations`), `shard`, `column` (on the byte counters), `reason` (on `dwarf_flows_reaped`) and `side`
-(on `dwarf_flows_removed`). `priority` and `workflow` assume the host uses a bounded set of each;
-the host drops either with a metric View if it does not. Never `fairness_key` (unbounded cardinality): per-priority
-backlog and age are aggregate-only gauges.
+`dwarf_ingress_operations`), `shard`, `column` (on the byte counters), `reason` (on `dwarf_flows_reaped` and
+`dwarf_steps_recovered`) and `side` (on `dwarf_flows_removed`). `priority` and `workflow` assume the host uses a
+bounded set of each; the host drops either with a metric View if it does not. **Never `fairness_key` or
+`task_name`** (unbounded cardinality: a tenant per key, and a host may build a graph per flow): per-priority backlog
+and age are aggregate-only gauges, and a step a counter needs to name - one lease recovery takes back, one whose
+outcome could not be stored - is named in the line logged beside the count, by task name and the flow's correlation
+id.
 
 **8 counters, incremented inline** at their logical event sites: `dwarf_flows_started`
 (start path), `dwarf_flows_closed` (completeFlow), `dwarf_steps_executed` (every terminal step
-disposition - completed/failed/interrupted/subgraph/retried/deferred/error_routed), `dwarf_steps_recovered`
-(recoverExpiredLeases lease recovery, and the orphan sweep's rewinds), `dwarf_steps_unwedged{park_type}` (the parked-step wedge sweep; a
+disposition - completed/failed/interrupted/subgraph/retried/deferred/error_routed), `dwarf_steps_recovered{reason,shard}`
+(`lease_recovery` for recoverExpiredLeases, which also logs each step it takes back at warn, and `orphan_repair` for the
+orphan sweep's rewinds - the janitor jobs' names), `dwarf_steps_unwedged{park_type}` (the parked-step wedge sweep; a
 nonzero value flags a latent bug), `dwarf_flows_orphaned` (a stranded flow the orphan sweep could NOT repair
 because no step carries the `advancing` flag - the flow-level sibling of `dwarf_steps_unwedged`, counted at the
 same site as its error log; the flows it does repair count in `dwarf_steps_recovered`),

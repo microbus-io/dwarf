@@ -883,7 +883,7 @@ func (e *Engine) parkInterrupt(ctx context.Context, d *dispatch, interruptPayloa
 		return e.handleInterrupt(ctx, d, interruptPayload)
 	}), heldRunning)
 	if landed {
-		e.metricStepExecuted(ctx, d.row.taskName, workflow.StatusInterrupted, d.shard)
+		e.metricStepExecuted(ctx, workflow.StatusInterrupted, d.shard)
 	}
 	return err
 }
@@ -1035,7 +1035,7 @@ func (e *Engine) parkSubgraph(ctx context.Context, d *dispatch, subgraphURL stri
 		return nil
 	}
 	e.metricStateWriteBytes(ctx, d.row.workflowURL, "changes", len(d.changesJSON))
-	e.metricStepExecuted(ctx, taskName, "subgraph", d.shard)
+	e.metricStepExecuted(ctx, "subgraph", d.shard)
 	return nil
 }
 
@@ -1086,7 +1086,7 @@ func (e *Engine) resolveFailedSpawn(ctx context.Context, d *dispatch, subgraphUR
 	// own still-live entry.
 	e.claims.RelinquishClaim(d.shard, d.stepID)
 	e.metricStateWriteBytes(ctx, d.row.workflowURL, "changes", len(d.changesJSON))
-	e.metricStepExecuted(ctx, taskName, "subgraph", d.shard)
+	e.metricStepExecuted(ctx, "subgraph", d.shard)
 	e.enqueueStepDue(ctx, d.shard, d.stepID, d.row.lineageID, d.row.flowPriority)
 	return nil
 }
@@ -1157,7 +1157,7 @@ func (e *Engine) retry(ctx context.Context, d *dispatch) error {
 		// within a cycle of coming due, and offering it now would only cache a hint no worker may claim.
 		e.enqueueStepDue(ctx, d.shard, d.stepID, d.row.lineageID, d.row.flowPriority)
 	}
-	e.metricStepExecuted(ctx, taskName, "retried", d.shard)
+	e.metricStepExecuted(ctx, "retried", d.shard)
 	return nil
 }
 
@@ -1200,7 +1200,7 @@ func (e *Engine) redeliverStep(ctx context.Context, d *dispatch) error {
 	if redeliverSleepMs == 0 {
 		e.enqueueStepDue(ctx, d.shard, d.stepID, d.row.lineageID, d.row.flowPriority)
 	}
-	e.metricStepExecuted(ctx, taskName, "redelivered", d.shard)
+	e.metricStepExecuted(ctx, "redelivered", d.shard)
 	return nil
 }
 
@@ -1409,12 +1409,12 @@ func (e *Engine) complete(ctx context.Context, d *dispatch) (done bool, err erro
 		if debugLog {
 			e.diags.Logger().DebugContext(ctx, "Task error routed", "task", taskName, "workflow", d.row.workflowURL)
 		}
-		e.metricStepExecuted(ctx, taskName, "error_routed", d.shard)
+		e.metricStepExecuted(ctx, "error_routed", d.shard)
 	} else {
 		if debugLog {
 			e.diags.Logger().DebugContext(ctx, "Task completed", "task", taskName, "workflow", d.row.workflowURL)
 		}
-		e.metricStepExecuted(ctx, taskName, workflow.StatusCompleted, d.shard)
+		e.metricStepExecuted(ctx, workflow.StatusCompleted, d.shard)
 	}
 	// A successor inherits a Cancel mark only from a source that was not itself covered: a covered source has
 	// already had its cancellation delivered (or overridden by its own error), and what it routes to next is

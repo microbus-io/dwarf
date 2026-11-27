@@ -327,7 +327,7 @@ func (e *Engine) failOnPersistError(ctx context.Context, d *dispatch, writeErr e
 	// A nonzero dwarf_steps_write_failed means a write the engine could not land was permanent - a latent bug
 	// (an unstorable payload, a column/packet limit, a constraint violation), not a transient blip. It is an
 	// alarm, like dwarf_steps_unwedged.
-	e.metricStepWriteFailed(ctx, taskName)
+	e.metricStepWriteFailed(ctx)
 	e.diags.Logger().ErrorContext(ctx, "Step failed: its outcome could not be persisted and the database is reachable, so the failure is permanent",
 		"step", stepID, "task", taskName, "error", writeErr)
 	return nil

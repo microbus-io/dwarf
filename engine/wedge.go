@@ -163,34 +163,42 @@ func (e *Engine) wedgeSweep(ctx context.Context, db *sequel.DB, shard int) error
 // a transient DB error costs one deferred pass and needs no retry or backoff of its own.
 func (e *Engine) recoverExpiredLeases(ctx context.Context, db *sequel.DB, shard int) error {
 	const expired = "status='" + workflow.StatusRunning + "' AND parked=0 AND lease_expires<=NOW_UTC()"
-	rows, err := db.QueryContext(ctx, "SELECT step_id FROM dwarf_steps WHERE "+expired)
+	rows, err := db.QueryContext(ctx, "SELECT step_id, task_name, flow_id, flow_created_hour FROM dwarf_steps WHERE "+expired)
 	if err != nil {
 		e.logSweepError(ctx, "Lease recovery sweep: selecting expired steps", "shard", shard, "error", err)
 		return errors.Trace(err)
 	}
-	var stepIDs []int
+	type expiredStep struct {
+		stepID, flowID, flowHour int
+		taskName                 string
+	}
+	var steps []expiredStep
 	for rows.Next() {
-		var id int
-		if err := rows.Scan(&id); err != nil {
+		var s expiredStep
+		if err := rows.Scan(&s.stepID, &s.taskName, &s.flowID, &s.flowHour); err != nil {
 			rows.Close()
-			e.logSweepError(ctx, "Lease recovery sweep: scanning expired step id", "shard", shard, "error", err)
+			e.logSweepError(ctx, "Lease recovery sweep: scanning expired step", "shard", shard, "error", err)
 			return errors.Trace(err)
 		}
-		stepIDs = append(stepIDs, id)
+		steps = append(steps, s)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		e.logSweepError(ctx, "Lease recovery sweep: iterating expired steps", "shard", shard, "error", err)
 		return errors.Trace(err)
 	}
-	if len(stepIDs) > 0 {
+	if len(steps) > 0 {
 		e.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointLeaseRecoverySelected)
 	}
 	// e.leaseRecoveryBatch caps each UPDATE's bound IN (...) list. One batch covers any realistic pass.
-	for len(stepIDs) > 0 {
-		batch := stepIDs[:min(len(stepIDs), e.leaseRecoveryBatch, database.MaxListIDs)]
-		stepIDs = stepIDs[len(batch):]
-		ph, args := database.IDList(batch)
+	for len(steps) > 0 {
+		batch := steps[:min(len(steps), e.leaseRecoveryBatch, database.MaxListIDs)]
+		steps = steps[len(batch):]
+		ids := make([]int, len(batch))
+		for i, s := range batch {
+			ids[i] = s.stepID
+		}
+		ph, args := database.IDList(ids)
 		res, err := db.ExecContext(ctx,
 			"UPDATE dwarf_steps SET status=?, not_before=NOW_UTC(), updated_at=NOW_UTC()"+
 				" SEEK_FROM(dwarf_steps, 1(step_id)) WHERE step_id IN ("+ph+") AND "+expired,
@@ -201,7 +209,16 @@ func (e *Engine) recoverExpiredLeases(ctx context.Context, db *sequel.DB, shard 
 			return errors.Trace(err)
 		}
 		if recovered, _ := res.RowsAffected(); recovered > 0 {
-			e.metricStepsRecovered(ctx, int(recovered))
+			e.metricStepsRecovered(ctx, janitor.JobLeaseRecovery, shard, int(recovered))
+		}
+		// Each step is named, so an operator can find one that keeps coming back - a step that crashes its replica
+		// every time - and stop its flow; the metric carries no task name, which is unbounded. The flow is named by
+		// its token-free correlation id, never its key, which is a write capability. A step that completed between
+		// the select and the reset is left alone by the reset but still logged here; the counter, read from the
+		// reset, does not count it.
+		for _, s := range batch {
+			e.diags.Logger().WarnContext(ctx, "Lease recovery: a step's lease expired, so its task runs again",
+				"flow", keys.CorrelationID(shard, s.flowHour, s.flowID), "step", s.stepID, "task", s.taskName)
 		}
 	}
 	return nil
@@ -594,7 +611,7 @@ func (e *Engine) sweepOpenFlows(ctx context.Context, db *sequel.DB, shard int, a
 		case rewound > 0:
 			e.diags.Logger().WarnContext(ctx, "Orphan sweep: replaying steps whose transition never committed",
 				"flow", keys.CorrelationID(shard, o.hour, o.flowID), "steps", rewound)
-			e.metricStepsRecovered(ctx, int(rewound))
+			e.metricStepsRecovered(ctx, janitor.JobOrphanRepair, shard, int(rewound))
 		case alarm && locked && held == 0:
 			e.diags.Logger().ErrorContext(ctx, "Orphaned flow: running with all steps terminal and no successor",
 				"flow", keys.CorrelationID(shard, o.hour, o.flowID))
