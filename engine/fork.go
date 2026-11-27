@@ -334,11 +334,9 @@ type forkChild struct {
 // cloneTree clones the whole closed tree rooted at rootFlowID into a fresh flow tree and returns the new
 // root's flow id. It walks the tree with an explicit LIFO worklist rather than recursion: each flow is cloned
 // to completion by cloneOneFlow, which returns its kept subgraph-caller children to enqueue. Only ONE flow's
-// clone state (its step metadata, id map, and that flow's graph/baggage JSON) is live at a time, and the
-// goroutine stack stays O(1) at any nesting depth. Depth-proportional recursion here would instead hold every
-// ancestor's clone state simultaneously and, at pathological depth, overflow the goroutine stack - which is
-// fatal (unrecoverable by errors.CatchPanic, unlike a host-call panic). Children are pushed in reverse so they
-// pop in discovery order (DFS preorder), keeping cloned-id assignment stable.
+// clone state (its step metadata, id map, and that flow's graph/baggage JSON) is live at a time, where recursion
+// would hold every ancestor's at once. Children are pushed in reverse so they pop in discovery order (DFS
+// preorder), keeping cloned-id assignment stable.
 func (e *Engine) cloneTree(ctx context.Context, tx *sequel.Tx, cc *forkClone, rootFlowID int) (int, error) {
 	stack := []forkChild{{originFlowID: rootFlowID, isRoot: true}}
 	var rootNewID int
@@ -379,11 +377,11 @@ func (e *Engine) cloneOneFlow(ctx context.Context, tx *sequel.Tx, cc *forkClone,
 
 	var status, workflowURL, workflowName, traceParent, cancelReason, graphHash, flowError string
 	var graphJSON, baggageJSON, finalStateJSON []byte
-	var deleteOnCompletion, originStoppedStepID, originPayloadVer int
+	var deleteOnCompletion, originStoppedStepID, originPayloadVer, depth int
 	err := tx.QueryRowContext(ctx,
-		"SELECT status, workflow_url, workflow_name, graph, graph_hash, baggage, trace_parent, delete_on_completion, stopped_step_id, cancel_reason, payload_ver, final_state, error FROM "+cc.src.flows+" WHERE flow_id=?",
+		"SELECT status, workflow_url, workflow_name, graph, graph_hash, baggage, trace_parent, delete_on_completion, stopped_step_id, cancel_reason, payload_ver, final_state, error, depth FROM "+cc.src.flows+" WHERE flow_id=?",
 		originFlowID,
-	).Scan(&status, &workflowURL, &workflowName, &graphJSON, &graphHash, &baggageJSON, &traceParent, &deleteOnCompletion, &originStoppedStepID, &cancelReason, &originPayloadVer, &finalStateJSON, &flowError)
+	).Scan(&status, &workflowURL, &workflowName, &graphJSON, &graphHash, &baggageJSON, &traceParent, &deleteOnCompletion, &originStoppedStepID, &cancelReason, &originPayloadVer, &finalStateJSON, &flowError, &depth)
 	if err == nil {
 		// Each flow of the tree has its own format (a subgraph child is created in its creator's), and the clone
 		// copies its rows, so it keeps the origin's.
@@ -417,14 +415,15 @@ func (e *Engine) cloneOneFlow(ctx context.Context, tx *sequel.Tx, cc *forkClone,
 	// The origin's cancel reason comes along: a kept fan-out branch lost to the origin's cancellation is a loss
 	// the clone inherits, and a fork whose only losses are such branches resolves cancelled - so it reports the
 	// reason that explains it, rather than a cancellation nobody gave a reason for. cancel_watermark is
-	// deliberately NOT copied: the fork is not under cancellation, so none of its steps may pass one on.
-	columns := "flow_token, workflow_url, workflow_name, graph, graph_bytes, graph_hash, baggage, baggage_bytes, status, surgraph_flow_id, surgraph_step_id, forked_from_step, trace_parent, delete_on_completion, priority, fairness_key, fairness_weight, time_budget_ms, engine_id, cancel_reason, payload_ver, final_state, final_state_bytes, error"
-	values := "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?"
+	// deliberately NOT copied: the fork is not under cancellation, so none of its steps may pass one on. Each flow
+	// keeps its depth, since the clone keeps the tree's shape.
+	columns := "flow_token, workflow_url, workflow_name, graph, graph_bytes, graph_hash, baggage, baggage_bytes, status, surgraph_flow_id, surgraph_step_id, forked_from_step, trace_parent, delete_on_completion, priority, fairness_key, fairness_weight, time_budget_ms, engine_id, cancel_reason, payload_ver, final_state, final_state_bytes, error, depth"
+	values := "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?"
 	flowToken := cc.rootFlowToken
 	if !isRoot {
 		flowToken = keys.RandomIdentifier(16)
 	}
-	args := []any{flowToken, workflowURL, workflowName, graphJSON, len(graphJSON), graphHash, baggageJSON, len(baggageJSON), newStatus, newSurgFlowID, newSurgStepID, forkedFromStep, newTrace, deleteOnCompletion, flowPriority, flowFairnessKey, flowFairnessWeight, flowBudget, e.engineID, cancelReason, originPayloadVer, finalStateJSON, len(finalStateJSON), flowError}
+	args := []any{flowToken, workflowURL, workflowName, graphJSON, len(graphJSON), graphHash, baggageJSON, len(baggageJSON), newStatus, newSurgFlowID, newSurgStepID, forkedFromStep, newTrace, deleteOnCompletion, flowPriority, flowFairnessKey, flowFairnessWeight, flowBudget, e.engineID, cancelReason, originPayloadVer, finalStateJSON, len(finalStateJSON), flowError, depth}
 	var self []string
 	if isRoot {
 		self = append(self, "root_flow_id")

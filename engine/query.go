@@ -64,7 +64,7 @@ type listRow struct {
 const summaryColumns = "f.flow_id, f.flow_token, f.created_hour, f.workflow_url, f.workflow_name, f.status, s.task_name," +
 	" f.error, f.cancel_reason, f.created_at, f.started_at, f.updated_at, f.priority, f.fairness_key, f.surgraph_flow_id," +
 	" f.trace_parent, f.archived_at, f.surgraph_step_id, ps.flow_created_hour AS parent_step_hour," +
-	" ps.step_token AS parent_step_token, f.root_flow_id, rf.created_hour AS root_flow_hour, rf.flow_token AS root_flow_token"
+	" ps.step_token AS parent_step_token, f.root_flow_id, rf.created_hour AS root_flow_hour, rf.flow_token AS root_flow_token, f.depth"
 
 // treeUnstamped is archiver.VisibleSQL over summaryJoins' f and rf: the flow's tree is not marked for deletion, and a
 // child's root is there. It reads the root's stamp, not the flow's: only a root is stamped, and a stamped tree's
@@ -98,7 +98,7 @@ func scanListRow(rows *sequel.Rows, shardIdx int, withDay bool) (listRow, error)
 	dest := []any{&lr.flowID, &flowToken, &flowHour, &lr.summary.WorkflowURL, &lr.summary.WorkflowName,
 		&lr.summary.Status, &taskName, &flowError, &cancelReason, &lr.summary.CreatedAt, &lr.summary.StartedAt,
 		&lr.summary.UpdatedAt, &lr.summary.Priority, &lr.summary.FairnessKey, &surgraphFlowID, &traceParent, &archivedAt,
-		&surgraphStepID, &parentStepHour, &parentStepToken, &rootFlowID, &rootFlowHour, &rootFlowToken}
+		&surgraphStepID, &parentStepHour, &parentStepToken, &rootFlowID, &rootFlowHour, &rootFlowToken, &lr.summary.Depth}
 	if withDay {
 		dest = append(dest, &lr.day)
 	}

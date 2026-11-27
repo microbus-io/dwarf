@@ -56,18 +56,20 @@ type FlowStep struct {
 	PrevKey string `json:"prevKey,omitzero"`
 	NextKey string `json:"nextKey,omitzero"`
 	// Subgraph reports that the step called a subgraph. SubgraphKey is the child flow's key, SubgraphURL and
-	// SubgraphName are the child workflow's URL and display name, and SubHistory is the child flow's own
-	// history, nested the same way. When the step called its subgraph more than once (a Retry), they describe
-	// the latest call. Set only by Engine.History; empty from Engine.Step.
+	// SubgraphName are the child workflow's URL and display name, SubgraphDepth is how many subgraph levels
+	// below its root the child is (as FlowSummary.Depth), and SubHistory is the child flow's own history, nested
+	// the same way. When the step called its subgraph more than once (a Retry), they describe the latest call. Set
+	// only by Engine.History; empty from Engine.Step.
 	//
 	// SubgraphKey is a read handle: pass it to Engine.Snapshot for the child's result, or to Await, Poll,
 	// Fingerprint or History. Operations that change a flow (Resume, Terminate, Cancel, Delete, Continue) reject
 	// it; they take the root's key.
-	Subgraph     bool       `json:"subgraph,omitzero"`
-	SubgraphKey  string     `json:"subgraphKey,omitzero"`
-	SubgraphURL  string     `json:"subgraphURL,omitzero"`
-	SubgraphName string     `json:"subgraphName,omitzero"`
-	SubHistory   []FlowStep `json:"subHistory,omitzero"`
+	Subgraph      bool       `json:"subgraph,omitzero"`
+	SubgraphKey   string     `json:"subgraphKey,omitzero"`
+	SubgraphURL   string     `json:"subgraphURL,omitzero"`
+	SubgraphName  string     `json:"subgraphName,omitzero"`
+	SubgraphDepth int        `json:"subgraphDepth,omitzero"`
+	SubHistory    []FlowStep `json:"subHistory,omitzero"`
 	// State is the step's input: the state the task received.
 	State State `json:"state,omitzero"`
 	// Changes is what the task wrote. A field it overwrote holds its new value, and a field it deleted

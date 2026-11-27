@@ -61,6 +61,7 @@ left behind.
 | A running flow has a step that will advance it | `running flow with zero non-terminal steps` | |
 | `created` is transient (Fork's clone only) | `flow at rest in created`, `step at rest in created` | |
 | Tree links resolve within one tree | `dangling surgraph link`, `root_flow_id not resolving to a self-root`, `cross-flow DAG edge` | |
+| A flow's depth is its parent's plus one, a root's 0 | `depth not one below the parent's` | `fixtures/subgraphdepthflow_test.go` |
 | One durable advancement per obligation | `completed step still advancing on an open flow`, `successor inserted twice by one transition`, `cohort converged more than once` | `lostcommit_test.go` |
 | Cohort accounting | `cohort counter overshoot`, `cohort converged before it resolved, or with a loss` | `cohortbatch_test.go`, `cohortlock_test.go` |
 | A park is settled by the child that owns it | `waiting caller without an open child owning its park`, `open child whose caller does not hold its park`, `step neither waiting nor terminal still naming a park owner` | `subgraphspawn_test.go`, `ownershipfence_test.go` |

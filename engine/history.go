@@ -99,6 +99,7 @@ type subgraphChild struct {
 	flowKey      string
 	workflowURL  string
 	workflowName string
+	depth        int
 }
 
 // loadSubgraphChildren returns, for the whole subgraph tree flowID belongs to, a map from each surgraph
@@ -109,7 +110,7 @@ type subgraphChild struct {
 // already holds, every mutation of it is rejected.
 func (e *Engine) loadSubgraphChildren(ctx context.Context, db *sequel.DB, t flowTables, shardNum int, flowID int) (map[int]subgraphChild, error) {
 	rows, err := db.QueryContext(ctx,
-		"SELECT flow_id, flow_token, created_hour, surgraph_step_id, workflow_url, workflow_name FROM "+t.flows+
+		"SELECT flow_id, flow_token, created_hour, surgraph_step_id, workflow_url, workflow_name, depth FROM "+t.flows+
 			" WHERE root_flow_id=(SELECT root_flow_id FROM "+t.flows+" WHERE flow_id=?) AND surgraph_step_id>0 ORDER BY flow_id",
 		flowID,
 	)
@@ -119,9 +120,9 @@ func (e *Engine) loadSubgraphChildren(ctx context.Context, db *sequel.DB, t flow
 	defer rows.Close()
 	childByCaller := map[int]subgraphChild{}
 	for rows.Next() {
-		var childFlowID, childHour, callerStepID int
+		var childFlowID, childHour, callerStepID, depth int
 		var token, url, name string
-		err := rows.Scan(&childFlowID, &token, &childHour, &callerStepID, &url, &name)
+		err := rows.Scan(&childFlowID, &token, &childHour, &callerStepID, &url, &name, &depth)
 		if err != nil {
 			return nil, errors.Trace(err)
 		}
@@ -130,6 +131,7 @@ func (e *Engine) loadSubgraphChildren(ctx context.Context, db *sequel.DB, t flow
 			flowKey:      keys.NewFlowKey(shardNum, childHour, childFlowID, strings.TrimSpace(token)),
 			workflowURL:  strings.TrimSpace(url),
 			workflowName: strings.TrimSpace(name),
+			depth:        depth,
 		}
 	}
 	return childByCaller, errors.Trace(rows.Err())
@@ -200,6 +202,7 @@ func assembleHistory(flowID int, childByCaller map[int]subgraphChild, stepsByFlo
 			steps[i].SubgraphKey = child.flowKey
 			steps[i].SubgraphURL = child.workflowURL
 			steps[i].SubgraphName = child.workflowName
+			steps[i].SubgraphDepth = child.depth
 			steps[i].SubHistory = sub
 		}
 	}

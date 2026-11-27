@@ -98,6 +98,7 @@ The `migrations/*.sql` migration files carry **no prose comments by design** - o
 | `stopped_step_id` | The step the flow STOPPED at: the step that completed or lost it, or its interrupted step; `0` while it runs, and for a stop with no single step (Terminate of a running flow, a failed cohort resolved by a completing arrival). Written only by writes the row takes anyway - never per step (`engine/CLAUDE.md`). Read by the lists' join for `StoppedTaskName` |
 | `surgraph_flow_id` | Parent (surgraph) flow id if this is a subgraph flow; `0` otherwise |
 | `surgraph_step_id` | PK of the parent's parked surgraph step - the **sole** link from a subgraph child to the step that launched it, so completion/interrupt/resume bind to that exact step even with parallel parked surgraph steps at one depth. Do not link by the caller's step depth: it is ambiguous across parallel callers at one depth |
+| `depth` | How many subgraph levels below its root the flow is: `0` for a root (`Create`, `Continue`, Fork's new root), the parent's plus one at a subgraph spawn's insert, copied by Fork's clone. Write-once. The claim reads it, and a spawn from a flow at 64 is refused before `LoadGraph` (`engine/CLAUDE.md`, "Size and count limits"). Read by the lists (`FlowSummary.Depth`) and `History` (`FlowStep.SubgraphDepth`). Unindexed |
 | `root_flow_id` | Denormalized **tree-membership** index: the `flow_id` of the root of this flow's subgraph tree, so the whole tree (root + all subgraph descendants) is reachable in one query (`WHERE root_flow_id=?`) instead of a recursive `surgraph_flow_id` walk. Write-once at creation, immutable: a top-level flow (`Create`/`Run`/`Continue`/`Fork`) is its **own** root (`root_flow_id = its own flow_id`, so the root's own row matches the scan); a subgraph child **inherits** the parent's. Single-shard by construction (subgraph parent-shard affinity). It augments, does **not** replace, `surgraph_flow_id`/`surgraph_step_id`: it answers *which flows are in the tree* (membership/set), not *who is whose parent* (structure) - ordered/structural walks (`surgraphChain`, `interruptedSubgraphChain`) still use the surgraph links. See "Denormalized root pointer" |
 | `trace_parent` | W3C `traceparent` of the flow's root "workflow" span, minted at `Create` (or, for a subgraph, parented to the caller step's span). Reconstructed as the parent of every per-step span. Not inherited by `Continue`, which mints a new root span for its new flow; a subgraph inherits the caller step's context, not this column. See "Tracing" |
 | `delete_on_completion` | Set from `FlowOptions.DeleteOnCompletion` at `Create`; `1` makes the flow *schedule* its own deletion (stamp `delete_after_ms`) when it reaches `completed`. Root-only (not inherited by children); `failed`/`cancelled`/`interrupted` flows are never auto-deleted. See "Data Retention" |
@@ -567,10 +568,11 @@ Any list the engine sizes by a cohort, a subgraph tree, a subgraph chain or a fa
 `slices.Chunk(ids, inListChunk)` and `inList` (`engine/inlist.go`): 500 ids, a rung of the same lengths, in ascending
 order when the statements lock (`lockOrder`), because some of those statements bind more per id: a
 `CASE WHEN id=? THEN ?` binds two per id, so a chunk carrying one (the interrupt's `stopped_step_id`) binds ~1,500.
-**A surgraph chain is not bounded**: it is as deep as the subgraph nesting, which nothing limits, so the interrupt's
-and Resume's chain writes are chunked too; unchunked, an interrupt 700 flows deep rolled back on SQL Server every time.
-Only SQL Server shows the overrun, so `fixtures/wideflow_test.go` (wide trees) and `engine/deepchain_test.go` (a
-2,101-flow chain) are the pins there. The janitor's lists are capped by its settings (roots per batch at most
+**The interrupt's and Resume's chain writes are chunked too**, though a surgraph chain is at most 65 flows (subgraphs
+nest at most 64 deep, `engine/CLAUDE.md`'s "Size and count limits") and fits one chunk; unchunked, an interrupt 700
+flows deep rolled back on SQL Server every time. Only SQL Server shows the overrun, so `fixtures/wideflow_test.go`
+(wide trees) and `engine/deepchain_test.go` (a 2,101-flow chain, built in the database past the limit to cross
+chunk boundaries) are the pins there. The janitor's lists are capped by its settings (roots per batch at most
 `MaxListIDs`, a tree read 256 descendants at a time) and a chunk's step ids are chunked at `MaxListIDs`.
 
 ### MySQL Column Defaults

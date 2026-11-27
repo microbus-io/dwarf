@@ -453,7 +453,7 @@ func (e *Engine) claim(ctx context.Context, d *dispatch) (done bool, err error) 
 	d.claimed = true
 
 	if flowRead {
-		err = readFlowRow(ctx, d, "flow_token, status, workflow_url, baggage, trace_parent, created_at, updated_at, priority, fairness_key, fairness_weight, time_budget_ms, cancel_reason, graph_hash, payload_ver", flowDest...)
+		err = readFlowRow(ctx, d, "flow_token, status, workflow_url, baggage, trace_parent, created_at, updated_at, priority, fairness_key, fairness_weight, time_budget_ms, cancel_reason, graph_hash, payload_ver, depth", flowDest...)
 		if err != nil {
 			return true, errors.Trace(err)
 		}
@@ -897,6 +897,10 @@ func (e *Engine) parkSubgraph(ctx context.Context, d *dispatch, subgraphURL stri
 	// package's code arms the URL without it.
 	if !workflow.IsValidURL(subgraphURL) {
 		return errors.Trace(e.resolveFailedSpawn(ctx, d, subgraphURL, errors.New("cannot start subgraph: invalid workflow URL %q", subgraphURL, http.StatusBadRequest)))
+	}
+	// Before LoadGraph, so a refused spawn costs the host nothing. The claim read the depth, which never changes.
+	if d.row.flowDepth >= maxDepth {
+		return errors.Trace(e.resolveFailedSpawn(ctx, d, subgraphURL, errors.New("subgraph depth overflow: subgraphs nest at most %d levels deep", maxDepth, http.StatusLoopDetected)))
 	}
 	// Bound the subgraph LoadGraph by the caller flow's budget (the create-time LoadGraph uses the caller's ctx).
 	loadCtx, loadCancel := context.WithTimeout(workflow.ContextWithBaggage(ctx, d.baggage), time.Duration(d.row.flowTimeBudgetMs)*time.Millisecond)

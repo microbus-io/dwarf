@@ -29,15 +29,16 @@ import (
 )
 
 // TestInterruptResume_DeepChain pins that an interrupt and its Resume land in a subgraph chain deeper than one
-// statement's bind list can name. Nothing bounds subgraph nesting, and a statement naming every flow or step of the
-// chain at once bound 3 per flow at the interrupt and 1 per step at Resume, past SQL Server's 2,100-parameter
-// ceiling at 700 flows and 2,100 steps; the interrupt then rolled back whole, and a retry could not shrink it. At
-// 2,101 flows every chain-wide statement of that form fails on SQL Server, and on every dialect each list spans
-// several chunks, so the pairing of each flow with its stopped step is checked across chunk boundaries.
+// statement's bind list can name. Subgraphs nest at most 64 deep, which one chunk holds, so the chain is built past
+// the limit to cross chunk boundaries. A statement naming every flow or step of the chain at once bound 3 per flow
+// at the interrupt and 1 per step at Resume, past SQL Server's 2,100-parameter ceiling at 700 flows and 2,100 steps;
+// the interrupt then rolled back whole, and a retry could not shrink it. At 2,101 flows every chain-wide statement of
+// that form fails on SQL Server, and on every dialect each list spans several chunks, so the pairing of each flow
+// with its stopped step is checked across chunk boundaries.
 //
 // The chain is built in the database directly - one running flow per level, each parked on its child, the leaf
-// running under its lease - as spawning 2,101 subgraphs through the API would take minutes. The interrupt is the
-// leaf dispatch's own write (handleInterrupt); the Resume is the public one.
+// running under its lease - since no spawn goes past the limit. The interrupt is the leaf dispatch's own write
+// (handleInterrupt); the Resume is the public one.
 func TestInterruptResume_DeepChain(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)

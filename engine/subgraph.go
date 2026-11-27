@@ -35,6 +35,9 @@ import (
 	"github.com/microbus-io/sequel"
 )
 
+// maxDepth is how many levels below its root a subgraph may nest: a flow at this depth spawns no subgraph.
+const maxDepth = 64
+
 // createSubgraphFlow creates a subgraph flow for a dynamic subgraph transition. callerStepDepth is the
 // caller step's step_depth, so the child's entry step (and thus its whole subtree) is numbered as a
 // continuation of the caller (callerStepDepth+1). parkCaller runs first in the child's insert transaction, so
@@ -55,11 +58,11 @@ func (e *Engine) createSubgraphFlow(ctx context.Context, shardNum int, surgraphF
 	// Inherit the parent's frozen scheduling/budget and its baggage, all passed into the child's insert so
 	// the child is fully formed (surgraph-linked + baggage) in one transaction.
 	var inherited workflow.FlowOptions
-	var inheritedBudgetMs, rootFlowID int
+	var inheritedBudgetMs, rootFlowID, parentDepth int
 	err = db.QueryRowContext(ctx,
-		"SELECT priority, fairness_key, fairness_weight, time_budget_ms, root_flow_id FROM dwarf_flows WHERE flow_id=?",
+		"SELECT priority, fairness_key, fairness_weight, time_budget_ms, root_flow_id, depth FROM dwarf_flows WHERE flow_id=?",
 		surgraphFlowID,
-	).Scan(&inherited.Priority, &inherited.FairnessKey, &inherited.FairnessWeight, &inheritedBudgetMs, &rootFlowID)
+	).Scan(&inherited.Priority, &inherited.FairnessKey, &inherited.FairnessWeight, &inheritedBudgetMs, &rootFlowID, &parentDepth)
 	if err != nil {
 		return "", errors.Trace(err)
 	}
@@ -71,7 +74,7 @@ func (e *Engine) createSubgraphFlow(ctx context.Context, shardNum int, surgraphF
 	// can never complete before its parent pointer is set or before the caller is parked (either would lose the
 	// parent's revive). The child's "workflow" span is parented to the caller step's span (callerTraceParent),
 	// nesting the subtree under the launching task.
-	childKey, err := e.createWithGraph(ctx, shardNum, subgraphWorkflowURL, subgraphGraph, childState, callerTraceParent, &inherited, surgraphFlowID, callerStepDepth, surgraphStepID, rootFlowID, parkCaller)
+	childKey, err := e.createWithGraph(ctx, shardNum, subgraphWorkflowURL, subgraphGraph, childState, callerTraceParent, &inherited, surgraphFlowID, callerStepDepth, surgraphStepID, rootFlowID, parentDepth+1, parkCaller)
 	// diagnostics.FaultSubgraphSpawnCommitLost reports an error for a spawn whose transaction COMMITTED - a commit
 	// whose acknowledgement was lost - so a test can prove a retried spawn does not create a second child.
 	if err == nil && e.diags.Seams().Enabled() && e.diags.Seams().IsFault(diagnostics.Join(diagnostics.FaultSubgraphSpawnCommitLost, subgraphWorkflowURL)) {

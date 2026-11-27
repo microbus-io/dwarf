@@ -90,11 +90,12 @@ workaround and the shape any future guard must take. On the engine side: no ingr
 `Fork`'s overrides, `Continue`'s `additionalState`) returns a 400 for one, and `workflow.NewState` normalizes each
 input without range-checking it. Text is checked: see "What one column can store" below.
 
-### Size and count limits are the host's job, not the engine's
+### Size and count limits are the host's job, not the engine's - nesting depth apart
 
-The engine enforces **no** size or count bound as policy (the storage limit below is the one bound, and it is not policy) - not on initial state, `baggage`, the per-flow-frozen
-graph JSON, interrupt/resume payloads, `forEach` fan-out width (one step row + full state snapshot per array
-element), or subgraph nesting depth. This is the **same structural reason** as backpressure and the absent
+The engine enforces **no** size or count bound as policy (the storage limit below is a storage fact, and nesting
+depth, below, is structure) - not on initial state, `baggage`, the per-flow-frozen
+graph JSON, interrupt/resume payloads, or `forEach` fan-out width (one step row + full state snapshot per array
+element). This is the **same structural reason** as backpressure and the absent
 time-budget ceiling: the sizing that matters is workload-defined and keyed on identity the engine cannot see.
 A cap that fits a small control flow would reject a document-processing workflow that legitimately channels
 tens of megabytes of state per flow, and picking one number for both is impossible - so the engine refuses to
@@ -137,13 +138,28 @@ rule `Graph.Validate` holds names and task URLs to (`workflow.IsValidURL`, `work
 an `onErr`, a `subgraph_error` - is made storable instead of refused (`deliveredError`): refusing it would lose the
 error itself.
 
-Subgraph nesting depth is the one axis that is *also* a crash vector if handled carelessly: `Fork` clones the
-tree with an **explicit LIFO worklist** (`cloneTree` drives `cloneOneFlow` per flow), not recursion, so
-arbitrarily deep nesting costs O(1) goroutine stack and only one flow's clone state is live at a time. **Do not
-make the clone recursive:** a recursive walk holds every ancestor's clone state (including each flow's
-`graph`/`baggage` JSON) on the stack at once and, at pathological depth, overflows the goroutine stack - fatal,
-since a Go stack overflow is *not* recoverable by `errors.CatchPanic`, unlike a host-call panic. Deep nesting
-costs only bounded storage (one flow row + step rows per level), which falls back under the host-quota rule above.
+**Subgraph nesting is bounded at 64 levels below the root** (`maxDepth`), the one count the engine holds. It is
+not a workload size the host can judge: depth is structure, like a call stack, and the legitimate deep shape -
+recursion over a tree-shaped input, a nested document or an org chart - rarely passes 20 levels. The shape that
+reaches hundreds is a loop written as recursion, which keeps a parked caller and its state at every level for the
+flow's life; `Goto` or `Continue` is that loop, and a clear error at the spawn serves its author better. So a chain
+is at most 65 flows, and every walk along one - the interrupt's and Resume's, a child's delivery, Fork's
+`surgraphChain` - is bounded by it. The down-walks of Cancel and Terminate still scale with the tree's width,
+which is not bounded.
+- **Each flow row holds its `depth`**: 0 for a root (`Create`, `Continue`, Fork's new root), its parent's plus
+  one at a spawn's insert (`createSubgraphFlow` reads the parent's with the rest of what the child inherits), and
+  the origin's in Fork's clone, which keeps the tree's shape. A clone left at the column's default puts every
+  cloned flow at depth 0, and a fork at the deepest step then nests 64 levels further.
+- **The check is in `parkSubgraph`, before the host's `LoadGraph`**, on the depth the claim read with the flow's
+  other columns (it never changes, so the claim's copy is current). It refuses through `resolveFailedSpawn` with a
+  508 (`http.StatusLoopDetected`), so `flow.Subgraph` returns it as any failed spawn, and the task can route it by
+  `onError`. Before `LoadGraph`, a refused spawn costs the host nothing and is fixed work in the leased phase.
+- **Do not make the limit a setting**: a configurable one is the policy knob this section refuses.
+
+Pinned by `fixtures/subgraphdepthflow_test.go` (a chain to the limit, the spawn past it, and a Fork at the deepest
+step, which nests 64 levels further with the depth uncopied) and by the invariant checker's `depth not one below
+the parent's`. `Fork` clones the tree with an explicit LIFO worklist (`cloneTree` drives `cloneOneFlow` per flow),
+not recursion, so only one flow's clone state - its `graph`/`baggage` JSON among it - is live at a time.
 
 ### Configuration (`Set*` methods)
 
@@ -286,7 +302,8 @@ itself is an engine-side optimization derived at dispatch from the frozen defini
 (`internal/faninmap.New`, built beside the parse in the shared graph layer), not persisted - it is a pure
 function of the structure, computed once per graph per replica rather than per step. The **subgraph-spawn** path
 validates identically, but a spawn that fails (`LoadGraph`'s error or panic, a nil graph as a 404, an invalid one as
-a 400) does not fail the caller step: `resolveFailedSpawn` resolves the park with no child, the error in
+a 400, a caller already at the depth limit as a 508, before `LoadGraph` - see "Size and count limits") does not fail
+the caller step: `resolveFailedSpawn` resolves the park with no child, the error in
 `subgraph_error`, and re-pends the step, so `flow.Subgraph` returns it exactly as it returns a failed child's. The
 task then returns it (onError included) or `flow.Retry`s, which is how a task rides out a 503 for an absent worker.
 **Do not fail the step at the spawn, nor route it straight to `graph.ErrorTransition`**: both skip the task, so a
@@ -560,7 +577,8 @@ either trap.
 
 `cloneTree` drives this per flow (`cloneOneFlow`) over an explicit
 LIFO worklist of kept subgraph-caller children, skipping the leaf fork step (which re-spawns a fresh child) -
-iterative rather than recursive so nesting depth costs O(1) goroutine stack (see "Size and count limits").
+iterative rather than recursive, so one flow's clone state is live at a time. Each cloned flow keeps its origin's
+`depth` (see "Size and count limits").
 
 *Interrupted-kept-step guard.* `cloneOneFlow` copies a kept step's status verbatim, so a kept `interrupted`
 step would clone into the running fork as an orphan - unresumable (`Resume` needs the flow `interrupted`, but the

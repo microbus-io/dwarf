@@ -217,7 +217,7 @@ func createOnShard(ctx context.Context, e *Engine, shard int) (string, error) {
 	defer done()
 	state, _ := workflow.NewState(nil)
 	opts := e.resolveFlowOptions(&workflow.FlowOptions{TimeBudget: impairBudget})
-	return e.createWithGraph(ctx, shard, "impair/g", graph, state, "", opts, 0, 0, 0, 0, nil)
+	return e.createWithGraph(ctx, shard, "impair/g", graph, state, "", opts, 0, 0, 0, 0, 0, nil)
 }
 
 // runOnShard runs n flows on a shard at once and returns how long each took from Create to its Await returning, and

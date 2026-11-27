@@ -57,13 +57,13 @@ type claimRow struct {
 	flowFairnessWeight                         int
 	flowTimeBudgetMs                           int
 	flowCancelReason, graphHash                string
-	flowPayloadVer                             int
+	flowPayloadVer, flowDepth                  int
 	dest                                       [claimStepCols + claimFlowCols]any
 }
 
 const (
 	claimStepCols = 26
-	claimFlowCols = 14
+	claimFlowCols = 15
 )
 
 // destinations points dest at the fields and returns the step's and the flow's scan destinations, which
@@ -76,7 +76,7 @@ func (r *claimRow) destinations() (step, flow []any) {
 		&r.stepCancelling, &r.replaying, &r.replayGoto, &r.replaySleepLeftMs, &r.replayOnError, &r.payloadDeferrals, &r.createdHour,
 		&r.flowToken, &r.flowStatus, &r.workflowURL, &r.baggageJSON, &r.traceParent, &r.flowCreatedAt,
 		&r.flowUpdatedAt, &r.flowPriority, &r.flowFairnessKey, &r.flowFairnessWeight, &r.flowTimeBudgetMs,
-		&r.flowCancelReason, &r.graphHash, &r.flowPayloadVer,
+		&r.flowCancelReason, &r.graphHash, &r.flowPayloadVer, &r.flowDepth,
 	}
 	return r.dest[:claimStepCols], r.dest[claimStepCols:]
 }
@@ -236,5 +236,5 @@ var (
 		" FROM dwarf_flows f" +
 		" WHERE s.step_id=? AND " + claimEligible("s.") + " AND f.flow_id=s.flow_id" +
 		" RETURNING " + claimCols("s.") + "," +
-		" f.flow_token, f.status, f.workflow_url, f.baggage, f.trace_parent, f.created_at, f.updated_at, f.priority, f.fairness_key, f.fairness_weight, f.time_budget_ms, f.cancel_reason, f.graph_hash, f.payload_ver"
+		" f.flow_token, f.status, f.workflow_url, f.baggage, f.trace_parent, f.created_at, f.updated_at, f.priority, f.fairness_key, f.fairness_weight, f.time_budget_ms, f.cancel_reason, f.graph_hash, f.payload_ver, f.depth"
 )

@@ -84,6 +84,9 @@ var invariantChecks = []invariantCheck{
 	{"root_flow_id not resolving to a self-root",
 		"SELECT COUNT(*) FROM dwarf_flows f WHERE NOT EXISTS (" +
 			"SELECT 1 FROM dwarf_flows r WHERE r.flow_id=f.root_flow_id AND r.root_flow_id=r.flow_id)"},
+	{"depth not one below the parent's",
+		"SELECT COUNT(*) FROM dwarf_flows f WHERE (f.surgraph_flow_id=0 AND f.depth<>0)" +
+			" OR (f.surgraph_flow_id>0 AND EXISTS (SELECT 1 FROM dwarf_flows p WHERE p.flow_id=f.surgraph_flow_id AND p.depth<>f.depth-1))"},
 	{"cross-flow DAG edge",
 		"SELECT COUNT(*) FROM dwarf_steps s WHERE" +
 			" (s.successor_id<>0 AND EXISTS (SELECT 1 FROM dwarf_steps t WHERE t.step_id=s.successor_id AND t.flow_id<>s.flow_id))" +

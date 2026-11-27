@@ -135,7 +135,7 @@ func (e *Engine) create(ctx context.Context, workflowURL string, initialState an
 	// second turn deadlock against each other.
 	ctx, doneTurn := e.opTurn(ctx, shardNum, "create")
 	defer doneTurn()
-	flowKey, err = e.createWithGraph(ctx, shardNum, workflowURL, graph, state, "", opts, 0, 0, 0, 0, nil)
+	flowKey, err = e.createWithGraph(ctx, shardNum, workflowURL, graph, state, "", opts, 0, 0, 0, 0, 0, nil)
 	return flowKey, errors.Trace(err)
 }
 
@@ -160,6 +160,7 @@ type flowSeed struct {
 	surgraphStepID     int
 	callerStepDepth    int
 	rootFlowID         int
+	depth              int // how many subgraph levels below its root the flow sits: 0 for a root
 	priority           int
 	fairnessKey        string
 	fairnessWeight     int
@@ -183,9 +184,9 @@ func (e *Engine) insertFlowTx(ctx context.Context, tx *sequel.Tx, s flowSeed) (n
 	// `WHERE root_flow_id=?` without a recursive surgraph walk. A known root is bound; a new root's is a "self"
 	// column, taking the new row's own id (selfFlowInsertSQL), so a retry, with a new flow_id, recomputes it
 	// rather than reusing the prior attempt's.
-	columns := "flow_token, workflow_url, workflow_name, graph, graph_bytes, graph_hash, baggage, baggage_bytes, trace_parent, status, surgraph_flow_id, surgraph_step_id, delete_on_completion, priority, fairness_key, fairness_weight, time_budget_ms, engine_id, payload_ver, started_at"
-	values := "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW_UTC()"
-	args := []any{s.flowToken, s.workflowURL, s.workflowName, s.graphJSON, len(s.graphJSON), s.graphHash, s.baggageJSON, len(s.baggageJSON), s.traceParent, workflow.StatusRunning, s.surgraphFlowID, s.surgraphStepID, s.deleteOnCompletion, s.priority, s.fairnessKey, s.fairnessWeight, s.timeBudgetMs, s.engineID, payloadVer}
+	columns := "flow_token, workflow_url, workflow_name, graph, graph_bytes, graph_hash, baggage, baggage_bytes, trace_parent, status, surgraph_flow_id, surgraph_step_id, depth, delete_on_completion, priority, fairness_key, fairness_weight, time_budget_ms, engine_id, payload_ver, started_at"
+	values := "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW_UTC()"
+	args := []any{s.flowToken, s.workflowURL, s.workflowName, s.graphJSON, len(s.graphJSON), s.graphHash, s.baggageJSON, len(s.baggageJSON), s.traceParent, workflow.StatusRunning, s.surgraphFlowID, s.surgraphStepID, s.depth, s.deleteOnCompletion, s.priority, s.fairnessKey, s.fairnessWeight, s.timeBudgetMs, s.engineID, payloadVer}
 	if s.cancelled {
 		columns, values, args = columns+", cancel_reason", values+", ?", append(args, s.cancelReason)
 	}
@@ -308,9 +309,10 @@ func selfFlowFixupArgs(flowID int64, selfColumns int) []any {
 // parent-linked before it can be dispatched and complete - otherwise its completion could not revive the
 // parent. (The parent caller is parked by beforeInsert, in the same transaction, the complementary half of
 // that ordering.) callerStepDepth is the caller step's step_depth (0 for a top-level flow): the entry step
-// is created at callerStepDepth+1, so a subgraph's depths continue from the caller (informational only).
+// is created at callerStepDepth+1, so a subgraph's depths continue from the caller (informational only). depth is
+// the new flow's own: 0 for a top-level flow, its parent's plus one for a subgraph child.
 // beforeInsert, when not nil, runs first in the insert's transaction; an error from it rolls the insert back.
-func (e *Engine) createWithGraph(ctx context.Context, shardNum int, workflowURL string, graph *workflow.Graph, initialState workflow.State, parentTraceParent string, opts *workflow.FlowOptions, surgraphFlowID, callerStepDepth, surgraphStepID, rootFlowID int, beforeInsert func(tx *sequel.Tx, seed *flowSeed) error) (flowKey string, err error) {
+func (e *Engine) createWithGraph(ctx context.Context, shardNum int, workflowURL string, graph *workflow.Graph, initialState workflow.State, parentTraceParent string, opts *workflow.FlowOptions, surgraphFlowID, callerStepDepth, surgraphStepID, rootFlowID, depth int, beforeInsert func(tx *sequel.Tx, seed *flowSeed) error) (flowKey string, err error) {
 	entryPoint := graph.EntryPoint()
 	if entryPoint == "" {
 		return "", errors.New("workflow has no entry point", http.StatusBadRequest)
@@ -384,6 +386,7 @@ func (e *Engine) createWithGraph(ctx context.Context, shardNum int, workflowURL 
 		surgraphStepID:     surgraphStepID,
 		callerStepDepth:    callerStepDepth,
 		rootFlowID:         rootFlowID,
+		depth:              depth,
 		priority:           opts.Priority,
 		fairnessKey:        opts.FairnessKey,
 		fairnessWeight:     opts.FairnessWeight,
