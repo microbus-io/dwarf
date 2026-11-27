@@ -209,9 +209,9 @@ func appendInto(name string, base any, incoming any, dedupe bool) (any, error) {
 type unionNumber string
 
 // unionKey is what union compares an element by: the element with every number in it, at any depth, replaced by
-// its value. A fold decodes numbers as json.Number, and comparing those by literal would let the database's
-// respelling split one value in two - Postgres writes 1e-7 back as 0.0000001 and 1e+21 in full - while Go writes
-// a float64 past 1e21 or under 1e-6 in exponent form. Other values compare as decoded.
+// its value. A fold decodes numbers as json.Number, and comparing those by literal would let two writers'
+// spellings split one value in two - Python writes 1e-7 as 1e-07, and a writer can spell 1e+21 in full - while Go
+// writes a float64 past 1e21 or under 1e-6 in exponent form. Other values compare as decoded.
 func unionKey(v any) any {
 	switch v := v.(type) {
 	case json.Number:
@@ -352,7 +352,7 @@ func writeUnionKey(b *strings.Builder, v any) bool {
 
 // numberValueKey spells a JSON number by its value: an integer literal as its exact integer, so ids past 2^53 stay
 // distinct; any other number by its float64 in Go's shortest form - in full when it is whole, so 1, 1.0 and 1e0
-// match, and 1e23 matches the 100000000000000000000000 a database respells it as. A whole float is not keyed by
+// match, and 1e23 matches the 100000000000000000000000 another writer can spell it as. A whole float is not keyed by
 // its exact binary integer: past 2^53 that differs from the decimal every writer spells (1e23 is
 // 99999999999999991611392 in binary). A literal that does not parse as a finite float64 keeps its literal.
 func numberValueKey(lit string) string {

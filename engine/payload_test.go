@@ -248,40 +248,32 @@ func TestPayloadSize_PercentInTaskName(t *testing.T) {
 	assert.NotContains(outcome.Error, "%!")
 }
 
-// TestPayloadText_NamesWhatPostgresRefuses pins unstorableText's verdicts: invalid UTF-8, a NUL and an unpaired
-// surrogate escape are named; an escaped backslash before u0000 is text, and a surrogate pair is a character.
-func TestPayloadText_NamesWhatPostgresRefuses(t *testing.T) {
+// TestPayloadText_NamesWhatADialectRefuses pins unstorableText's verdicts: invalid UTF-8 and a NUL byte are named;
+// an escape is text, whatever it escapes - a NUL, or a surrogate that is not half of a pair.
+func TestPayloadText_NamesWhatADialectRefuses(t *testing.T) {
 	assert := testarossa.For(t)
 
 	for payload, want := range map[string]string{
 		`{"a":"x"}`:                      "",
-		`{"a":"\\u0000"}`:                "",
-		`{"a":"\\\\u0000"}`:              "",
+		`{"a":"\u0000"}`:                 "",
+		`{"a\u0000":1}`:                  "",
+		`{"a":"\ud800"}`:                 "",
+		`{"a":"\ude00"}`:                 "",
 		`{"a":"\ud83d\ude00"}`:           "",
-		`{"a":"\uD83D\uDE00"}`:           "",
-		`{"a":"\u00e9\n\"\\"}`:           "",
 		`{"a":"caf` + "\xc3\xa9" + `"}`:  "",
-		`{"a":"\u0000"}`:                 "a NUL character",
-		`{"a":"\\\u0000"}`:               "a NUL character",
+		`{"a":"x\`:                       "",
 		`{"a":"x` + "\x00" + `"}`:        "a NUL character",
-		`{"a\u0000":1}`:                  "a NUL character",
 		`{"a":"x` + "\xff" + `"}`:        "invalid UTF-8",
 		`{"a":"` + "\xed\xa0\x80" + `"}`: "invalid UTF-8",
-		`{"a":"\ud800"}`:                 "an unpaired surrogate escape",
-		`{"a":"\ud800x"}`:                "an unpaired surrogate escape",
-		`{"a":"\ud800\n"}`:               "an unpaired surrogate escape",
-		`{"a":"\ud800\ud800"}`:           "an unpaired surrogate escape",
-		`{"a":"\ude00"}`:                 "an unpaired surrogate escape",
-		`{"a":"\ud83d\ude00\ude00"}`:     "an unpaired surrogate escape",
-		`{"a":"x\`:                       "",
 	} {
 		assert.Equal(want, unstorableText([]byte(payload)), "%s", payload)
 	}
 }
 
 // TestPayloadText_CreateAndResumeRefuseUnstorableText pins the check at the door on every dialect: initial state,
-// baggage or resume data holding a NUL, invalid UTF-8 or an unpaired surrogate escape is a 400 naming the field, and
-// a refused Create inserts nothing. PostgreSQL refuses these values and the other dialects store them.
+// baggage or resume data holding invalid UTF-8 is a 400 naming the field, and a refused Create inserts nothing -
+// PostgreSQL and MySQL refuse such a value, SQLite and SQL Server store it. A NUL and an unpaired surrogate are
+// written as escapes, which every dialect stores as written, so they pass and reach the task.
 func TestPayloadText_CreateAndResumeRefuseUnstorableText(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -298,7 +290,7 @@ func TestPayloadText_CreateAndResumeRefuseUnstorableText(t *testing.T) {
 		if yield || err != nil {
 			return err
 		}
-		return nil
+		return f.Set("answer", answer["nul"])
 	})
 
 	e := NewEngineUnderTest(t.Name())
@@ -306,40 +298,40 @@ func TestPayloadText_CreateAndResumeRefuseUnstorableText(t *testing.T) {
 	e.SetHost(mux)
 	assert.Must(assert.NoError(e.Startup(t.Context())))
 
-	unstorable := []any{
-		"a\x00b",
-		json.RawMessage("\"a\xffb\""),
-		json.RawMessage(`"\ud800"`),
-	}
-	for _, v := range unstorable {
-		_, err := e.Create(ctx, "pt/door/wf", map[string]any{"ok": 1, "doc": v}, nil)
-		assert.Equal(http.StatusBadRequest, errors.StatusCode(err), "%q: %v", v, err)
-		assert.Contains(errors.Convert(err).Error(), `initial state holds`, "%q", v)
-		assert.Contains(errors.Convert(err).Error(), `field "doc"`, "%q", v)
-		_, err = e.Create(ctx, "pt/door/wf", nil, &workflow.FlowOptions{Baggage: map[string]any{"doc": v}})
-		assert.Equal(http.StatusBadRequest, errors.StatusCode(err), "baggage %q: %v", v, err)
-	}
+	unstorable := json.RawMessage("\"a\xffb\"")
+	_, err := e.Create(ctx, "pt/door/wf", map[string]any{"ok": 1, "doc": unstorable}, nil)
+	assert.Equal(http.StatusBadRequest, errors.StatusCode(err), "%v", err)
+	assert.Contains(errors.Convert(err).Error(), `initial state holds invalid UTF-8`)
+	assert.Contains(errors.Convert(err).Error(), `field "doc"`)
+	_, err = e.Create(ctx, "pt/door/wf", nil, &workflow.FlowOptions{Baggage: map[string]any{"doc": unstorable}})
+	assert.Equal(http.StatusBadRequest, errors.StatusCode(err), "baggage: %v", err)
 	flows, err := enginetest.ListAll(ctx, e, workflow.Query{})
 	assert.NoError(err)
 	assert.Len(flows, 0, "a refused Create must insert nothing")
 
-	flowKey, err := e.Create(ctx, "pt/door/wf", nil, nil)
+	escaped := map[string]any{"nul": "a\x00b", "surrogate": json.RawMessage(`"\ud800"`)}
+	flowKey, err := e.Create(ctx, "pt/door/wf", escaped, &workflow.FlowOptions{Baggage: escaped})
 	assert.Must(assert.NoError(err))
 	outcome, err := e.Await(ctx, flowKey)
 	assert.Must(assert.NoError(err))
 	assert.Must(assert.Equal(workflow.StatusInterrupted, outcome.Status, outcome.Error))
-	for _, v := range unstorable {
-		err := e.Resume(ctx, flowKey, map[string]any{"doc": v})
-		assert.Equal(http.StatusBadRequest, errors.StatusCode(err), "resume %q: %v", v, err)
-	}
-	assert.NoError(e.Resume(ctx, flowKey, map[string]any{"doc": "fine"}))
+	err = e.Resume(ctx, flowKey, map[string]any{"doc": unstorable})
+	assert.Equal(http.StatusBadRequest, errors.StatusCode(err), "resume: %v", err)
+	assert.NoError(e.Resume(ctx, flowKey, escaped))
 	outcome, err = e.Await(ctx, flowKey)
 	assert.NoError(err)
 	assert.Equal(workflow.StatusCompleted, outcome.Status, outcome.Error)
+	for _, field := range []string{"nul", "answer"} {
+		var got string
+		_, err := outcome.State.Get(field, &got)
+		assert.NoError(err)
+		assert.Equal("a\x00b", got, field)
+	}
 }
 
-// TestPayloadText_UnstorableChangesFailTheStepOnce pins the check on a task's changes: a value PostgreSQL refuses
-// fails the step at once on every dialect, naming the field, and the task is not run again.
+// TestPayloadText_UnstorableChangesFailTheStepOnce pins the check on a task's changes: invalid UTF-8, which
+// PostgreSQL and MySQL refuse, fails the step at once on every dialect, naming the field, and the task is not run
+// again. A NUL and an unpaired surrogate, written as escapes, are stored.
 func TestPayloadText_UnstorableChangesFailTheStepOnce(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -350,9 +342,9 @@ func TestPayloadText_UnstorableChangesFailTheStepOnce(t *testing.T) {
 		value   any
 		problem string
 	}{
-		{"nul", "a\x00b", "a NUL character"},
 		{"utf8", json.RawMessage("\"a\xffb\""), "invalid UTF-8"},
-		{"surrogate", json.RawMessage(`"\ud800"`), "an unpaired surrogate escape"},
+		{"nul", "a\x00b", ""},
+		{"surrogate", json.RawMessage(`"\ud800"`), ""},
 	}
 	runs := make([]atomic.Int32, len(cases))
 	mux := hosts.NewMux()
@@ -379,9 +371,13 @@ func TestPayloadText_UnstorableChangesFailTheStepOnce(t *testing.T) {
 		if !assert.NoError(err, c.name) {
 			continue
 		}
-		assert.Equal(workflow.StatusFailed, outcome.Status, c.name)
-		assert.Contains(outcome.Error, "changes of task 'A' holds "+c.problem, c.name)
-		assert.Contains(outcome.Error, `field "raw"`, c.name)
+		if c.problem == "" {
+			assert.Equal(workflow.StatusCompleted, outcome.Status, "%s: %s", c.name, outcome.Error)
+		} else {
+			assert.Equal(workflow.StatusFailed, outcome.Status, c.name)
+			assert.Contains(outcome.Error, "changes of task 'A' holds "+c.problem, c.name)
+			assert.Contains(outcome.Error, `field "raw"`, c.name)
+		}
 		assert.Equal(int32(1), runs[i].Load(), "%s: the task must run exactly once", c.name)
 	}
 }
@@ -404,7 +400,7 @@ func TestPayloadText_ContinueForkAndInterruptRefuseUnstorableText(t *testing.T) 
 	park.AddTransition("Ask", workflow.End)
 	mux.HandleGraph("pt/later/park", park)
 	mux.HandleTask("pt/later/ask", func(ctx context.Context, f *workflow.Flow) error {
-		yield, err := f.Interrupt(map[string]any{"doc": "a\x00b"}, nil)
+		yield, err := f.Interrupt(map[string]any{"doc": json.RawMessage("\"a\xffb\"")}, nil)
 		if yield || err != nil {
 			return err
 		}
@@ -420,24 +416,24 @@ func TestPayloadText_ContinueForkAndInterruptRefuseUnstorableText(t *testing.T) 
 	flowKey, outcome, err := e.Run(ctx, "pt/later/wf", nil, nil)
 	assert.Must(assert.NoError(err))
 	assert.Must(assert.Equal(workflow.StatusCompleted, outcome.Status, outcome.Error))
-	_, err = e.Continue(ctx, flowKey, map[string]any{"doc": "a\x00b"})
+	_, err = e.Continue(ctx, flowKey, map[string]any{"doc": json.RawMessage("\"a\xffb\"")})
 	assert.Equal(http.StatusBadRequest, errors.StatusCode(err), "Continue: %v", err)
 	history, err := e.History(ctx, flowKey)
 	assert.Must(assert.NoError(err))
 	assert.Must(assert.True(len(history) > 0))
-	_, err = e.Fork(ctx, history[0].StepKey, map[string]any{"doc": "a\x00b"})
+	_, err = e.Fork(ctx, history[0].StepKey, map[string]any{"doc": json.RawMessage("\"a\xffb\"")})
 	assert.Equal(http.StatusBadRequest, errors.StatusCode(err), "Fork: %v", err)
 
 	_, outcome, err = e.Run(ctx, "pt/later/park", nil, nil)
 	assert.Must(assert.NoError(err))
 	assert.Equal(workflow.StatusFailed, outcome.Status)
-	assert.Contains(outcome.Error, "interrupt payload holds a NUL character")
+	assert.Contains(outcome.Error, "interrupt payload holds invalid UTF-8")
 }
 
-// TestPayloadText_AnUnstorableErrorStillReachesItsHandler pins that an error holding a NUL, in its message and in a
-// property, is made storable for its onError handler rather than refused: the handler runs and reads the message
-// and the status code, and the property is dropped.
-func TestPayloadText_AnUnstorableErrorStillReachesItsHandler(t *testing.T) {
+// TestPayloadText_AnErrorHoldingANULReachesItsHandler pins that an error holding a NUL, in its message and in a
+// property, reaches its onError handler: the message sanitized, as every error message stored for a task is, and the
+// property as given.
+func TestPayloadText_AnErrorHoldingANULReachesItsHandler(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	assert := testarossa.For(t)
@@ -475,7 +471,7 @@ func TestPayloadText_AnUnstorableErrorStillReachesItsHandler(t *testing.T) {
 	if onErr := routed.Load(); assert.NotNil(onErr, "the handler did not run") {
 		assert.Equal("downstream said: bad\uFFFDbyte", (*onErr)["error"])
 		assert.Equal(float64(http.StatusTeapot), (*onErr)["statusCode"])
-		assert.NotContains(*onErr, "detail")
+		assert.Equal("x\x00y", (*onErr)["detail"])
 	}
 }
 

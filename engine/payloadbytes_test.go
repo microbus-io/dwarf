@@ -37,9 +37,8 @@ var payloadBytesColumns = map[string][]string{
 
 // TestPayloadBytes_EveryWriterCountsWhatItWrites drives every writer of a payload column - Create, a successor, a
 // retry, an interrupt and its Resume, a subgraph's park and result, a fan-in with branches and one without, a
-// completion, a failure, a Terminate, and a Fork inside a subgraph (the clone, the leaf, the re-parked caller) - and checks each row's byte counts. On SQLite and SQL
-// Server, which store the bytes as written, each count equals the stored length; on PostgreSQL and MySQL, which
-// re-spell JSON, each count of a value that was written is not zero.
+// completion, a failure, a Terminate, and a Fork inside a subgraph (the clone, the leaf, the re-parked caller) - and checks each row's byte counts. Every dialect
+// stores a payload's bytes as written, so each count equals the stored length.
 func TestPayloadBytes_EveryWriterCountsWhatItWrites(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
@@ -195,22 +194,21 @@ func TestPayloadBytes_EveryWriterCountsWhatItWrites(t *testing.T) {
 	assert.Must(assert.NoError(err))
 	db := sh.DB()
 	driver := db.DriverName()
-	exact := ""
+	exact := "OCTET_LENGTH(%s)"
 	switch driver {
 	case "sqlite":
 		exact = "LENGTH(CAST(%s AS BLOB))"
 	case "mssql":
 		exact = "DATALENGTH(%s)"
+	case "mysql", "mariadb":
+		exact = "LENGTH(%s)"
 	}
 	for table, columns := range payloadBytesColumns {
 		for _, col := range columns {
 			var rows, unwritten, mismatched int
-			check := "0"
-			if exact != "" {
-				// A count of 0 with the column's default {} is a value never written.
-				length := fmt.Sprintf(exact, col)
-				check = "SUM(CASE WHEN " + col + "_bytes=" + length + " OR (" + col + "_bytes=0 AND " + length + "=2) THEN 0 ELSE 1 END)"
-			}
+			// A count of 0 with the column's default {} is a value never written.
+			length := fmt.Sprintf(exact, col)
+			check := "SUM(CASE WHEN " + col + "_bytes=" + length + " OR (" + col + "_bytes=0 AND " + length + "=2) THEN 0 ELSE 1 END)"
 			// A count of 0 is a value never written; the columns every row has written must not hold one.
 			err := db.QueryRowContext(ctx, "SELECT COUNT(*), SUM(CASE WHEN "+col+"_bytes=0 THEN 1 ELSE 0 END), "+check+
 				" FROM "+table).Scan(&rows, &unwritten, &mismatched)

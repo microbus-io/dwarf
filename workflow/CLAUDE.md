@@ -275,7 +275,7 @@ explicit; `Parse` into a `map[string]any` is the escape hatch, visible at the ca
    every fold, while the splice costs a fixed handful of allocations whatever the size (`BenchmarkFold_*`
    measures both). `ApplyAll` collects the pieces and joins them once, so a wide fan-in stays linear. The
    splice keeps every element's bytes as given. Pinned by `TestAppendRaw_EqualsTheDecodingFold` and
-   `TestConcatRaw_EqualsTheDecodingFold` (every input shape, escapes and the database's re-spelled whitespace
+   `TestConcatRaw_EqualsTheDecodingFold` (every input shape, escapes and another encoder's whitespace
    included). `concat` splices between the quotes, which is exact because JSON escapes are self-contained -
    except a UTF-16 surrogate pair escaped across two writes, which a decoding fold turns into two U+FFFD and
    the splice reunites; Go's encoder never escapes that way. **The splice trusts its input to be well-formed**
@@ -305,9 +305,9 @@ explicit; `Parse` into a `map[string]any` is the escape hatch, visible at the ca
 
 **Stored bytes are NOT canonical, and nothing compares them.** `Set` keeps what `json.Marshal` writes (a
 map's keys sorted, a struct's in declaration order), a `json.RawMessage` and `SetJSON` keep the caller's
-bytes as given, and a column read keeps the database's spelling (JSONB/JSON re-space and reorder). Every
-comparison that exists decodes first - `union` over decoded values, with every number compared by value
-(`unionKey`), since the database respells numbers too. A byte-comparing `union` (raw elements
+bytes as given, and a remote host's changes keep its encoder's spelling. Every comparison that exists decodes
+first - `union` over decoded values, with every number compared by value (`unionKey`), since another encoder
+spells numbers its own way too. A byte-comparing `union` (raw elements
 compared instead of decoded ones) therefore cannot assume canonical input: it must canonicalize what it
 compares, or every write path above must be made canonical first.
 
@@ -341,13 +341,11 @@ ingress. It fails *silently*, which is why the punt is a real exposure to revisi
   (`1e300` is fine). **Workaround: carry a large id as a string** (the `id_str` pattern 64-bit-id APIs
   already publish).
 
-  **Storage is exact, carried and folded alike - except on MySQL beyond 64 bits.** Raw field storage means a
-  carried field is never decoded, so it round-trips exactly into the next step's `state`, `final_state`, a
-  `Fork` and a `Continue`; and because a read does not memoize, even reading one leaves storage exact. The one
-  exception is the database itself: **MySQL's `JSON` stores an integer outside its 64-bit range (above 2^64-1 or
-  below -2^63) as a double** (`12345678901234567890123` -> `1.2345678901234568e22`), and an exact `add` fold can
-  produce such a sum. Postgres respells a literal but keeps its value; SQLite and SQL Server keep the bytes.
-  **Do not decode carried fields at
+  **Storage is exact, carried and folded alike.** Raw field storage means a carried field is never decoded, so it
+  round-trips exactly into the next step's `state`, `final_state`, a `Fork` and a `Continue`; a read does not
+  memoize, so even reading one leaves storage exact; and every dialect stores the bytes as written
+  (`internal/migrations/CLAUDE.md`). A JSON column type would not: MySQL's `JSON` stores an integer outside its
+  64-bit range as a double (`12345678901234567890123` -> `1.2345678901234568e22`). **Do not decode carried fields at
   dispatch:** that stores `...800` from the first hop onward. A forEach decodes nothing either: it splits its source
   into raw elements (`engine/transitions.go`). A fold is the one place that decodes and writes
   back, so it decodes numbers as `json.Number` (`decodeValue`, and the cohort record in
@@ -357,9 +355,9 @@ ingress. It fails *silently*, which is why the punt is a real exposure to revisi
   (`unionKey`): an integer literal by its exact integer, any other number by its float64 in Go's shortest decimal,
   so `1`, `1.0` and `1e0` are one element while two ids past 2^53 stay two. Do not key a whole float by its exact
   binary integer: past 2^53 that is not the decimal any writer spells (`1e23` is `99999999999999991611392`), so
-  `1e+23` from Go and `100000000000000000000000` from Postgres would land twice. Do not compare literals: the database is a non-Go writer -
-  Postgres JSONB writes `1e-7` back as `0.0000001` and `1e+21` in full, MySQL `1e+21` as `1e21` - so the same
-  value arriving once from a column and once from a task would land twice. Pinned by `TestState_FoldsKeepNumbersExact`
+  `1e+23` from Go and `100000000000000000000000` from another writer would land twice. Do not compare literals:
+  writers spell a number differently - Go writes `1e-7`, Python `1e-07` - so the same value arriving from two
+  writers would land twice. Pinned by `TestState_FoldsKeepNumbersExact`
   and the large-integer cases of `TestCohortFold_ProjectionEqualsContributions`.
 
   Two consequences worth holding. **The rounding is per-READER, not per-field**: a plain `Get` into an `any`
@@ -367,9 +365,9 @@ ingress. It fails *silently*, which is why the punt is a real exposure to revisi
   straight into an `int`, which is exact at any int64 magnitude - and neither does a `when` expression: it
   compares a >2^53 id as an integer rather than through a float64 (`boolexp` v1.2+ normalizes a JSON
   integer literal to an exact `int64` instead of decoding it through `float64`).
-- **Not part of the punt: text PostgreSQL refuses.** A NUL, invalid UTF-8 and an unpaired surrogate escape ARE
-  refused, on every dialect, at every payload write (`checkPayload`; `engine/CLAUDE.md`, "What one column can
-  store"). The `Flow` writers do not check: a task's writes reach the engine's check as its `changes`.
+- **Not part of the punt: text a dialect refuses.** Invalid UTF-8 and a NUL byte ARE refused, on every dialect,
+  at every payload write (`checkPayload`; `engine/CLAUDE.md`, "What one column can store"); an escape - `\u0000`, a
+  lone surrogate's - is stored as written. The `Flow` writers do not check: a task's writes reach the engine's check as its `changes`.
 
 If a 2^53 guard is ever added, it must run on the RAW marshaled bytes *before* the decode (the decode rounds
 a >2^53 integer to `float64`, so checking the decoded value is too late) and must NOT re-check the engine's own

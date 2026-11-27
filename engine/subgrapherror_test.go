@@ -31,8 +31,8 @@ import (
 )
 
 // TestSubgraphError_ReachesTheCallerWhole pins the subgraph_error column: a failed child's error reaches the
-// caller's flow.Subgraph with its status code and properties, its message made storable (a NUL in it would
-// otherwise be refused by a JSONB column inside the child's terminating transaction), and a caller retried after
+// caller's flow.Subgraph with its status code and properties, its message sanitized as every error message stored for
+// a task is (a NUL in it replaced), and a caller retried after
 // it sees no error on the re-run child. When the properties make the JSON too big to store, the caller still
 // gets the message and status code.
 func TestSubgraphError_ReachesTheCallerWhole(t *testing.T) {

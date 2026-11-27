@@ -64,7 +64,7 @@ differently under concurrent INSERT/UPDATE load. Pick by deployment shape.
 
 **PostgreSQL - recommended for production.** MVCC means concurrent INSERTs do not lock each other on secondary
 indexes; no gap locks at default `READ COMMITTED`; the fan-out/fan-in pattern runs deadlock-free at any worker
-concurrency. Use Postgres 13+ for `JSONB` and partial indexes. For throughput, give each server a
+concurrency. Use Postgres 13+. For throughput, give each server a
 `max_connections` of at least twice the connection budget of the shards it hosts (the engine clamps a derived
 budget to half the limit) and `shared_buffers` to ~25% of host RAM.
 

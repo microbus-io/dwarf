@@ -50,7 +50,7 @@ func stepColumn(t *testing.T, e *Engine, taskName, column string) []string {
 	return out
 }
 
-// decoded is a stored JSON column decoded, so dialects that re-space what they store compare equal.
+// decoded is a stored JSON column decoded, so one value spelled by different encoders compares equal.
 func decoded(t *testing.T, column string) any {
 	t.Helper()
 	assert := testarossa.For(t)

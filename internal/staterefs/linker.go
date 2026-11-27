@@ -25,7 +25,7 @@ limitations under the License.
 // shard's Linker shares, under one budget. It has two operations:
 //
 //	cache := staterefs.NewCache(1 << 30)
-//	linker := staterefs.New(driver, shardIndex, cache)
+//	linker := staterefs.New(shardIndex, cache)
 //	stateJSON, refsJSON, err := linker.Mint(merged, changes, inherited, anchorID, successors, inlineOnly, item, folds)
 //	materialized, err := linker.Resolve(ctx, state, refs, nil, load)
 //
@@ -139,19 +139,8 @@ const (
 	budget = 24 * 1024
 	// minField is the absolute floor no width scaling may cross. A ref replaces a field's bytes with a refs
 	// entry (~20-25 bytes stored: two JEntries, the key, an integer), so a field smaller than a few times
-	// that LOSES bytes on every branch. It is deliberately NOT adjusted by the dialect factor below: both
-	// sides of that comparison are stored bytes, so the inflation cancels.
+	// that LOSES bytes on every branch.
 	minField = 64
-	// postgresInflation is how much marshalled-JSON-TEXT length understates what PostgreSQL's jsonb actually
-	// stores for the shape a fan-out replicates: measured 862 bytes stored for a 183-byte text array of 64
-	// small ints (4.7x, rounded to 5). jsonb spends ~4 bytes per element on top of the value, so the gap is
-	// widest for arrays/objects of many small scalars - exactly a forEach source array - and closes to ~1x
-	// for one large string. This is an approximation with a known failure direction (string-heavy state refs
-	// ~5x more eagerly than its true cost warrants), not a calibrated model: a structural estimator was
-	// considered and rejected because at a fan-out the bar is already tiny (73 bytes at N=64, 18 at N=256),
-	// so a 5x error moves nothing across it. That is also why it applies ONLY at n>1 - the linear bar is
-	// where estimate accuracy would genuinely decide cases.
-	postgresInflation = 5
 	// minItem is the bar for storing a forEach element as an item ref: about three times the item ref's own
 	// stored entry, which is a little larger than a plain ref's (the array's field name and the index ride
 	// in it). Below it the element is cheaper inline.
@@ -169,9 +158,8 @@ const (
 
 // Linker mints and resolves state refs for one shard. It is safe for concurrent use.
 type Linker struct {
-	driver string
-	shard  int
-	cache  *lru.Cache[cacheKey, *cachedField]
+	shard int
+	cache *lru.Cache[cacheKey, *cachedField]
 
 	// loading holds the fields a ResolveShared is reading right now. A concurrent one missing the same field
 	// waits on it rather than reading the row again.
@@ -191,12 +179,9 @@ type flight struct {
 	entry *cachedField
 }
 
-// New creates a Linker for the shard with the given index and SQL driver name, caching in cache. The driver
-// only corrects the size estimate at a fan-out (see inflation) and is fixed for a shard's life, which is why
-// it is bound here rather than passed per call.
-func New(driver string, shard int, cache *Cache) *Linker {
+// New creates a Linker for the shard with the given index, caching in cache.
+func New(shard int, cache *Cache) *Linker {
 	return &Linker{
-		driver:  driver,
 		shard:   shard,
 		cache:   cache.lru,
 		loading: map[cacheKey]*flight{},
@@ -216,26 +201,6 @@ func (l *Linker) key(flowToken string, anchor int, field string, col byte) cache
 func (l *Linker) store(k cacheKey, value json.RawMessage) *cachedField {
 	f, _ := l.cache.LoadOrStoreWeighted(k, &cachedField{bytes: value}, int64(len(value))+entryOverhead)
 	return f
-}
-
-// inflation is the factor by which marshalled-JSON-text length understates this dialect's stored size.
-// PostgreSQL is the ONLY dialect that needs correcting, which is a measured fact rather than a default:
-// for the same 183-byte text array of 64 small ints, PostgreSQL jsonb stores 862 bytes (4.7x) while MySQL
-// 8.4 binary JSON stores 197 (1.08x) and MariaDB 11.8 stores it verbatim (its JSON column is a LONGTEXT
-// alias, 1.00x). The schema's other two column types cannot inflate at all - SQL Server holds
-// VARBINARY(MAX) and SQLite TEXT, both the marshalled bytes as-is. PostgreSQL is the outlier because jsonb
-// spends a 4-byte JEntry per element AND widens every number to arbitrary-precision numeric, so an array
-// of small ints is close to its worst case; the other binary format (MySQL's) packs small integers inline
-// behind variable-width offsets and stays near 1x.
-//
-// MySQL and MariaDB have genuinely different JSON storage engines, and a MariaDB opened from a DSN in the
-// MySQL driver's own format reports the driver name "mysql", so a factor keyed on the driver name could not
-// always tell them apart - but both measure ~1x, so no factor and no server-version probe is needed.
-func (l *Linker) inflation(successors int) int {
-	if successors > 1 && l.driver == "pgx" {
-		return postgresInflation
-	}
-	return 1
 }
 
 // candidateFloor is the per-field bar for being a ref CANDIDATE at all. Once an anchor is open the marginal
@@ -266,14 +231,11 @@ func candidateFloor(successors int) int {
 // "at N=100 even a few hundred bytes pays" case above could never actually fire. A forEach's branch count
 // IS its source array's element count, so an un-ref'd array costs N copies of an N-element array -
 // quadratic, and worse again under nesting - which is what that dead clamp was silently buying.
-func openThreshold(successors int, inflation int) int {
+func openThreshold(successors int) int {
 	if successors < 1 {
 		successors = 1
 	}
-	if inflation < 1 {
-		inflation = 1
-	}
-	return max(minField, min(threshold, budget/successors)) / inflation
+	return max(minField, min(threshold, budget/successors))
 }
 
 // mentions reports whether a state holds a field AT ALL - a value, or a null. Has alone is wrong for the mint:
@@ -334,7 +296,7 @@ func (l *Linker) Mint(merged workflow.State, changes workflow.Changes, inherited
 	// the cost state refs exists to avoid. Only fields headed for INLINE storage (or new-ref candidacy) are
 	// marshalled here.
 	raw := make(map[string]json.RawMessage, merged.Len())
-	bar := openThreshold(successors, l.inflation(successors))
+	bar := openThreshold(successors)
 	for k := range merged.Names() {
 		if f, folded := folds[k]; folded && !literal(k) {
 			data := merged.GetJSON(k)

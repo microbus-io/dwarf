@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -448,16 +449,18 @@ func TestRecordAdditions(t *testing.T) {
 	assert.False(c.Additions().Has("f"), "a reduced field's write is already a contribution")
 }
 
-// TestArrayRefs_ReplaceLoopFromARespelledInput pins additions when the database hands a step its input in a longer
-// spelling than the task writes: PostgreSQL's jsonb spaces every element, so after a few dozen elements a rewrite one
-// element longer is shorter in bytes than its input. Unseeded, every step reads its input from the database, and
-// every step still stores only the message it added.
+// TestArrayRefs_ReplaceLoopFromARespelledInput pins additions when a step's input is spelled longer than the task
+// writes it: each step here adds its message as a host that escapes non-ASCII spells it (Python's json.dumps writes
+// an accented letter as a six-byte escape), and rewrites the earlier ones as Go spells them, two bytes a letter. From
+// the third step on a rewrite one message longer is shorter in bytes than its input, and every step still stores
+// only the message it added.
 func TestArrayRefs_ReplaceLoopFromARespelledInput(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	assert := testarossa.For(t)
 
-	const steps = 60
+	const steps = 20
+	accented := strings.Repeat("\u00e9", 50)
 	g := workflow.NewGraph("RespelledLoop")
 	chain := make([]string, 0, steps+1)
 	for i := range steps {
@@ -473,7 +476,16 @@ func TestArrayRefs_ReplaceLoopFromARespelledInput(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		return f.Set("messages", append(history, loopMsg{N: len(history), Text: blob(100)}))
+		plain, err := json.Marshal(history)
+		if err != nil {
+			return err
+		}
+		added := `{"n":` + strconv.Itoa(len(history)) + `,"text":` + strconv.QuoteToASCII(accented) + `}`
+		value := "[" + added + "]"
+		if len(history) > 0 {
+			value = string(plain[:len(plain)-1]) + "," + added + "]"
+		}
+		return f.Set("messages", json.RawMessage(value))
 	})
 	e := unseeded(NewEngineUnderTest(t.Name()))
 	defer e.Shutdown(ctx)

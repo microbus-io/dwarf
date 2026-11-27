@@ -56,7 +56,7 @@ func TestLinker_CacheBoundedByBytes(t *testing.T) {
 	}
 	// Room for two entries, not three.
 	budget := 2*charge(size) + size/2
-	linker := New("sqlite", 1, NewCache(budget))
+	linker := New(1, NewCache(budget))
 
 	for id := 1; id <= 3; id++ {
 		_, err := linker.Resolve(ctx, testFlow, newState(), Refs{"doc": {Anchor: id}}, nil, anchors.load)
@@ -87,7 +87,7 @@ func TestLinker_SmallFieldsChargedTheirBytes(t *testing.T) {
 	for id := 1; id <= 8; id++ {
 		anchors.rows[id] = Anchor{Changes: map[string]json.RawMessage{"doc": payload(1024)}}
 	}
-	linker := New("sqlite", 1, NewCache(8*charge(1024)))
+	linker := New(1, NewCache(8*charge(1024)))
 	for id := 1; id <= 8; id++ {
 		_, err := linker.Resolve(ctx, testFlow, newState(), Refs{"doc": {Anchor: id}}, nil, anchors.load)
 		assert.NoError(err)
@@ -107,7 +107,7 @@ func TestLinker_FieldLargerThanCacheIsNotCached(t *testing.T) {
 		1: {Changes: map[string]json.RawMessage{"small": payload(100)}},
 		2: {Changes: map[string]json.RawMessage{"big": payload(20000)}},
 	}}
-	linker := New("sqlite", 1, NewCache(10000))
+	linker := New(1, NewCache(10000))
 
 	_, err := linker.Resolve(ctx, testFlow, newState(), Refs{"small": {Anchor: 1}}, nil, anchors.load)
 	assert.NoError(err)
@@ -143,7 +143,7 @@ func TestLinker_SplitChargedToItsArray(t *testing.T) {
 	}}
 	arrayCharge := charge(len(array))
 	splitCharge := 3*elemSize + splitOverhead
-	linker := New("sqlite", 1, NewCache(arrayCharge+splitCharge+100))
+	linker := New(1, NewCache(arrayCharge+splitCharge+100))
 
 	_, err := linker.Resolve(ctx, testFlow, newState(), Refs{"pages": {Anchor: 7}}, nil, anchors.load)
 	assert.NoError(err)
@@ -178,7 +178,7 @@ func TestLinker_ArrayAndElementShareOneEntry(t *testing.T) {
 	anchors := &fakeAnchors{rows: map[int]Anchor{
 		7: {Changes: map[string]json.RawMessage{"pages": json.RawMessage(`["a","b","c"]`)}},
 	}}
-	linker := New("sqlite", 1, NewCache(testCacheBytes))
+	linker := New(1, NewCache(testCacheBytes))
 	_, err := linker.Resolve(ctx, testFlow, newState(), Refs{"pages": {Anchor: 7}, "page": {Anchor: 7, Field: "pages", Path: []int{1}}}, nil, anchors.load)
 	assert.NoError(err)
 	assert.Equal(1, linker.cache.Len())
@@ -219,7 +219,7 @@ func TestLinker_SplitsRaceEviction(t *testing.T) {
 		return out, nil
 	}
 	budget := 2 * (charge(4*1000+10) + 6*elemSize + 3*splitOverhead)
-	linker := New("sqlite", 1, NewCache(budget))
+	linker := New(1, NewCache(budget))
 
 	var wg sync.WaitGroup
 	errs := make(chan error, 64*8)
@@ -267,7 +267,7 @@ func TestLinker_ShardsShareOneCache(t *testing.T) {
 
 	const size = 10000
 	cache := NewCache(2*charge(size) + size/2)
-	one, two := New("sqlite", 1, cache), New("sqlite", 2, cache)
+	one, two := New(1, cache), New(2, cache)
 	rows := func(text string) *fakeAnchors {
 		return &fakeAnchors{rows: map[int]Anchor{
 			7: {Changes: map[string]json.RawMessage{"doc": json.RawMessage(`"` + text + strings.Repeat("x", size-2-len(text)) + `"`)}},
@@ -313,7 +313,7 @@ func TestLinker_ReissuedStepIDIsNotServedAcrossFlows(t *testing.T) {
 	assert := testarossa.For(t)
 	ctx := context.Background()
 
-	linker := New("sqlite", 1, NewCache(1<<20))
+	linker := New(1, NewCache(1<<20))
 	lost := &fakeAnchors{rows: map[int]Anchor{7: {Changes: map[string]json.RawMessage{"doc": json.RawMessage(`"lost"`)}}}}
 	state := newState()
 	_, err := linker.Resolve(ctx, "aaaaaaaaaaaaaaaa", state, Refs{"doc": {Anchor: 7}}, nil, lost.load)

@@ -32,7 +32,7 @@ import (
 // engine host the run is measuring. Documents in different rows may repeat, since each is compressed on its own.
 //
 // Each document is also known by its record count and the sum of its records' ids, so a task handed one can check it
-// arrived whole (holds) without comparing bytes, which the database does not keep: PostgreSQL's JSONB reorders keys.
+// arrived whole (holds) without comparing bytes, which a JSON column type does not keep: PostgreSQL's JSONB reorders keys.
 // The documents are drawn from a generator seeded by the size alone, so every process builds the same ones: a scatter
 // element written by one replica is read by another, or by the same replica after a restart, and a per-process random
 // pool would fail every such read.

@@ -337,8 +337,8 @@ func AssertOutcomesKept(t *testing.T, e Engine, before Outcomes) (removed []stri
 	return removed
 }
 
-// sameJSON reports whether two stored JSON values are equal by value. Stored bytes are not canonical - PostgreSQL and
-// MySQL re-spell what they store - so they are decoded first, numbers as json.Number to stay exact.
+// sameJSON reports whether two stored JSON values are equal by value. Stored bytes are not canonical - one value can
+// be spelled by different encoders - so they are decoded first, numbers as json.Number to stay exact.
 func sameJSON(a, b []byte) bool {
 	if bytes.Equal(a, b) {
 		return true

@@ -343,7 +343,7 @@ const truncatedMark = " ... [truncated]"
 // sanitizeErrorMessage makes a message storable in a text column: control bytes and invalid UTF-8 are replaced,
 // and a message over maxErrorBytes is cut on a rune boundary and marked. A driver error can quote the offending
 // value back at you, so the message carrying "this value is unstorable" can itself be unstorable - Postgres
-// rejects a NUL and invalid UTF-8 in `text` just as in `jsonb`, and MySQL a value over the column's size. Replace
+// rejects a NUL and invalid UTF-8 in `text`, and MySQL a value over the column's size. Replace
 // and cut, never reject: the message is diagnostic, and a mangled one still names the failure, while a rejected
 // one leaves failStep unable to land, which the classifier reads as the database being down.
 func sanitizeErrorMessage(msg string) string {

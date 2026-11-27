@@ -121,19 +121,18 @@ at each such step (`internal/staterefs/CLAUDE.md`). Pinned by `engine/payload_te
 set the column's byte count (`<column>_bytes`) in the same statement, or every sum of the counts reads that payload
 as empty (`TestPayloadBytes_EveryWriterCountsWhatItWrites`).
 
-**`checkPayload` also refuses text PostgreSQL refuses, on every dialect** (`unstorableText`, a 400): invalid UTF-8,
-a NUL (a raw byte or `\u0000`) and a `\u` escape of a surrogate that is not half of a pair. JSONB rejects all three
-(`SQLSTATE 22P05` for the NUL). SQLite and SQL Server store all three, MySQL invalid UTF-8 and the NUL, MariaDB
-the NUL (both refuse a surrogate escape in a `JSON` column), so without the check a flow carrying one passes the
-SQLite suite and fails on PostgreSQL at the step's completion UPDATE. The check runs on the
-marshalled bytes, where a Go string's invalid UTF-8 is already U+FFFD (`encoding/json`'s replacement, accepted
-rather than walked for), so invalid UTF-8 and surrogate escapes arrive only in bytes passed through as given - a
-`json.RawMessage` given to `Set`, a remote host's `changes` - which the `append`/`concat` splice would carry
-forward. **Do not search for the bytes `\u0000`:** `\\u0000` is the text `\u0000`, so the scan consumes each
-escape whole. The derived payloads (successor, fan-in and final state) are built from checked inputs and are
-checked anyway: the scan is linear and cheap beside the write, and one call at every write leaves none to forget.
-Pinned by `TestPayloadText_NamesWhatPostgresRefuses`, `TestPayloadText_CreateAndResumeRefuseUnstorableText` and
-`TestPayloadText_UnstorableChangesFailTheStepOnce`. A Terminate or Cancel reason is held to the same text rule
+**`checkPayload` also refuses text a dialect refuses, on every dialect** (`unstorableText`, a 400): invalid UTF-8,
+which PostgreSQL's `TEXT` and MySQL's `utf8mb4` columns refuse, and a NUL byte, which PostgreSQL refuses. SQLite and
+SQL Server store both, so without the check a flow carrying one passes the SQLite suite and fails on PostgreSQL at
+the step's completion UPDATE. **An escape is text:** every payload column stores its bytes as written, so a
+`\u0000`, or a `\u` escape of a lone surrogate (which Go decodes to U+FFFD), is stored like any other characters -
+do not refuse one. The check runs on the marshalled bytes, where a Go string's invalid UTF-8 is already U+FFFD
+(`encoding/json`'s replacement) and its NUL the escape `\u0000`, so both arrive only in bytes passed through as given
+- a `json.RawMessage` given to `Set`, a remote host's `changes` - which the `append`/`concat` splice would carry
+forward. The derived payloads (successor, fan-in and final state) are built from checked inputs and are checked
+anyway: the scan is linear and cheap beside the write, and one call at every write leaves none to forget. Pinned
+by `TestPayloadText_NamesWhatADialectRefuses`, `TestPayloadText_CreateAndResumeRefuseUnstorableText` and
+`TestPayloadText_UnstorableChangesFailTheStepOnce` (each also stores the escapes). A Terminate or Cancel reason is held to the same text rule
 (`checkReason`), a list or Purge text filter likewise (`queryClauses`), and a workflow URL and a Goto target to the
 rule `Graph.Validate` holds names and task URLs to (`workflow.IsValidURL`, `workflow.IsValidName`). An error the engine stores for a task to read -
 an `onErr`, a `subgraph_error` - is made storable instead of refused (`deliveredError`): refusing it would lose the
@@ -1082,8 +1081,8 @@ not parallelism:
   is in `internal/graphcache/CLAUDE.md`). Dispatch and `flowGraph` read the `graph` column (dispatch on its own
   turn) only when both layers miss. Every intern goes through `internGraph`, which makes a parse failure a
   `permanentError`. `Create` seeds the cache only on a replica that dispatches the shard, and after the commit.
-  `graph_hash` is carried verbatim by `Continue` and `Fork`, never recomputed: they copy the graph, and on
-  Postgres and MySQL the copied bytes are re-spelled, so their hash would differ.
+  `graph_hash` is carried verbatim by `Continue` and `Fork`, never recomputed: a copy is its source's graph and
+  keeps its key.
 - **A transition's successors go in as multi-row INSERTs** (`successorBatch`), in power-of-two chunks of at
   most 64 rows (24 binds each, under SQL Server's 2,100-parameter ceiling). The ids come back by `RETURNING`/`OUTPUT`
   and are matched to rows by `step_token`, since neither promises VALUES order. MySQL inserts row by row: it has no
@@ -1745,10 +1744,10 @@ and `TestChanges_ErrorRouteComposesThroughTheReducers`, each failing with its si
   The persist turn is already held there, so only a byte compare runs under it (the input array, minus its closing
   bracket, as a prefix of the new one); decoding both arrays, when that misses, runs with the turn handed back
   (`yieldTurn`) - measured ~2.8 ms per step at 100 respelled 1 KB messages and ~27 ms at 1,000, too long to hold a
-  connection's turn. **Gate only the byte compare on the value being the longer, never the decoding pass:**
-  PostgreSQL's `jsonb` spaces every element, so after a few dozen ~100-byte elements a rewrite one element longer is
-  shorter in bytes than its input, and a length gate in front of both passes stored the whole history at every step
-  that read its input from the database (`TestArrayRefs_ReplaceLoopFromARespelledInput`, PostgreSQL only). Its field is a fold like an `append` contribution (`foldedFields`, `appendFolds`,
+  connection's turn. **Gate only the byte compare on the value being the longer, never the decoding pass:** an
+  input spelled longer than the task writes it - its elements added by a host whose encoder escapes what Go writes
+  plain - makes a rewrite one element longer shorter in bytes than its input, and a length gate in front of both
+  passes stores the whole history at every such step (`TestArrayRefs_ReplaceLoopFromARespelledInput`). Its field is a fold like an `append` contribution (`foldedFields`, `appendFolds`,
   `cohortAppendFolds`), so it is a list or inline and never anchored at the step. `fanInBase` resolves its base
   (`TestArrayRefs_FanOutSourceAddition` loses the history without it), and a branch that writes the field replaces
   the spawn's addition at the fan-in (`TestArrayRefs_BranchRewriteOfASpawnAddition`, a same-length rewrite the
@@ -2126,7 +2125,7 @@ payloads via `computeFinalState`. If an unreadable value had already landed in a
 way, `failStep` would error, and the classifier would misread it as "the database is down" - restoring the very
 loop this closes. So `computeFinalState` failing on this path falls back to `final_state='{}'`, and the error
 message passes `sanitizeErrorMessage` before it goes into a text column: control bytes and invalid UTF-8 replaced
-(Postgres rejects both in `text` as in `jsonb`, so a driver error quoting the offending value back could kill the
+(Postgres rejects both in `text`, so a driver error quoting the offending value back could kill the
 clean write), and cut to `maxErrorBytes` (MySQL's `TEXT` refuses a value over 65,535 bytes; measured on MySQL 8,
 an uncut 100 KB task error left the step for lease recovery and the task re-running).
 

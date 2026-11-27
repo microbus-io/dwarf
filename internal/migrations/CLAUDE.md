@@ -92,7 +92,7 @@ The `migrations/*.sql` migration files carry **no prose comments by design** - o
 | `workflow_url` | URL of the workflow graph this flow runs (the resolve key passed to `Create` and the host's `LoadGraph`) |
 | `workflow_name` | The graph's human-friendly display name (`NewGraph(name)`), denormalized from `graph.Name()` at every insert (`insertFlowTx`) and copied by `Fork`'s clone. Read by the lists (`FlowSummary.WorkflowName`, the `Query.WorkflowName` equality filter and the free-text search) and by `History`'s subgraph-child map. Deliberately unindexed, like every list filter (see "The lists get no live indexes of their own") |
 | `graph` | JSON of the workflow graph, frozen at `Create` time |
-| `graph_hash` | Hex SHA-256 (64 chars) of the `graph` bytes as `Create` stored them (`graphcache.HashOf`), carried verbatim by `Continue` and `Fork` - never recomputed from a copied column, whose bytes Postgres and MySQL re-spell. Keys the replica's shared graph-parse layer with `workflow_url`, so a dispatch that misses the per-flow cache finds the parse without reading `graph`; returned by the claim's flow read (the joined row on Postgres). `NOT NULL` with no default: every insert binds it. Never a fast or truncated hash - a collision runs a flow on another flow's graph. See `internal/graphcache/CLAUDE.md` |
+| `graph_hash` | Hex SHA-256 (64 chars) of the `graph` bytes as `Create` stored them (`graphcache.HashOf`), carried verbatim by `Continue` and `Fork` - never recomputed from a copied column: a copy is its source's graph and keeps its key. Keys the replica's shared graph-parse layer with `workflow_url`, so a dispatch that misses the per-flow cache finds the parse without reading `graph`; returned by the claim's flow read (the joined row on Postgres). `NOT NULL` with no default: every insert binds it. Never a fast or truncated hash - a collision runs a flow on another flow's graph. See `internal/graphcache/CLAUDE.md` |
 | `baggage` | JSON of the opaque `baggage` map captured at `Create` and passed to every `LoadGraph`/`ExecuteTask` call. Flow-scoped and frozen at `Create`; the engine does not interpret it |
 | `status` | Flow lifecycle: `created`/`running`/`interrupted`/`completed`/`failed`/`terminated`/`cancelled`. `created` is internal/transient only (Fork's clone holds its new root `created` until the clone is mapped) - a flow is never externally observed in `created`; Create inserts it `running` |
 | `stopped_step_id` | The step the flow STOPPED at: the step that completed or lost it, or its interrupted step; `0` while it runs, and for a stop with no single step (Terminate of a running flow, a failed cohort resolved by a completing arrival). Written only by writes the row takes anyway - never per step (`engine/CLAUDE.md`). Read by the lists' join for `StoppedTaskName` |
@@ -103,8 +103,8 @@ The `migrations/*.sql` migration files carry **no prose comments by design** - o
 | `trace_parent` | W3C `traceparent` of the flow's root "workflow" span, minted at `Create` (or, for a subgraph, parented to the caller step's span). Reconstructed as the parent of every per-step span. Not inherited by `Continue`, which mints a new root span for its new flow; a subgraph inherits the caller step's context, not this column. See "Tracing" |
 | `delete_on_completion` | Set from `FlowOptions.DeleteOnCompletion` at `Create`; `1` makes the flow *schedule* its own deletion (stamp `delete_after_ms`) when it reaches `completed`. Root-only (not inherited by children); `failed`/`cancelled`/`interrupted` flows are never auto-deleted. See "Data Retention" |
 | `delete_after_ms` | Milliseconds added to `updated_at` to compute the reap time; `0` = keep (default), `>0` = the janitor's deletion jobs delete the flow's whole subtree (keyed on `root_flow_id`) once `updated_at + delete_after_ms <= NOW`. Stamped on the **root** only - by DeleteOnCompletion (= the 1-min grace, outcome observable meanwhile), by `Delete` of a closed flow not archived yet (= 1ms, due immediately), and by expiration in the UPDATE that terminates the root (= 1ms). `delete_after_ms > 0` always implies a terminal status; such a flow, and every flow of its tree, is excluded from the lists/`History` but still serves its outcome to `Snapshot`/`Await`, and `Step` serves its steps until the stamp is due. A tree larger than a batch is deleted in chunks, the root last. Indexed `WHERE delete_after_ms > 0` (partial on pgx/mssql/sqlite, full on mysql). See "Data Retention" |
-| `final_state` | JSON state computed at termination - the full merged state of the terminal step(s), unfiltered. Narrowing happens in the workflow's terminal task via `flow.Del`. **Typed `JSON` on MySQL, not `TEXT`** - it carries arbitrary workflow output (same as `state`/`changes`, both `JSON` on MySQL), so a `TEXT` column would silently cap terminal state at 64 KB **on MySQL only** (pgx `TEXT` = 1 GB, mssql `VARBINARY(MAX)`, sqlite `TEXT` have no such limit), failing/truncating a large-output flow on one dialect. Never regress it to `TEXT`; it is never compared in a `WHERE`/`CASE`, so it dodges the JSON-`=` landmine below |
-| `graph_bytes` / `baggage_bytes` / `final_state_bytes` | The length of the column before it as the engine wrote it, set by the same statement that writes the value; `0` for a value never written (`final_state` before the close). On PostgreSQL and MySQL the stored JSON may be re-spelled, so the count is the written size, not the stored one. They give a row's payload size without reading the payload. Unindexed: an index would make the close's write non-HOT. Every write of one of these payloads must set its count - pinned by `TestPayloadBytes_EveryWriterCountsWhatItWrites`, which drives every writer and, on SQLite and SQL Server, compares each count with the stored length. Each widens the row by 4 bytes, so the HOT check in the fillfactor section below applies |
+| `final_state` | JSON state computed at termination - the full merged state of the terminal step(s), unfiltered. Narrowing happens in the workflow's terminal task via `flow.Del`. A payload column like the rest (see "Payload columns store the bytes as written") |
+| `graph_bytes` / `baggage_bytes` / `final_state_bytes` | The length of the column before it as the engine wrote it, set by the same statement that writes the value; `0` for a value never written (`final_state` before the close). They give a row's payload size without reading the payload. Unindexed: an index would make the close's write non-HOT. Every write of one of these payloads must set its count - pinned by `TestPayloadBytes_EveryWriterCountsWhatItWrites`, which drives every writer and compares each count with the stored length. Each widens the row by 4 bytes, so the HOT check in the fillfactor section below applies |
 | `forked_from_step` | `Fork` provenance: the *original* fork-point `step_id` this flow was cloned from; `0` for a non-fork flow. Subsumes the origin flow id (derivable via the step's `flow_id`) and pins the exact divergence node. See "Fork" |
 | `created_at` | UTC creation time. Append-only and PK-correlated. Surfaced to tasks via `Flow.CreatedAt()`. A `Fork` clone is a new flow with its own `created_at` = fork time. **Deliberately unindexed on `dwarf_flows`**: no query on the flows table filters or orders on it (`ListOpen`'s window anchors on `updated_at`, and `ListClosed`'s and `Purge`'s on `archived_at`, the correct "time since finished" retention signal, and only closed flows are purged). The fairness scheduler's `created_at` ordering runs on the **steps** copy, which *is* indexed (see `dwarf_steps.created_at`); the flows copy is never a hot-path order/filter key. A `dwarf_flows.created_at` index would be pure write amplification; if a "created in window X" analytics filter is ever added, add the index with the `Query` field then |
 | `created_hour` | The flow's creation hour: whole hours since 2000-01-01 00:00 UTC. **Written by the column's DEFAULT, on the database clock**, never bound from Go, so the key cannot disagree with the database at an hour boundary. The expression is per dialect because rounding is: `FLOOR` on PostgreSQL and MySQL (a `CAST` there rounds), `DATEDIFF(HOUR, ...)` on SQL Server (which counts hour boundaries, i.e. truncates), and integer division of `STRFTIME('%s')` on SQLite (not every SQLite build has `FLOOR`). 262968 is 2000-01-01 in hours since the Unix epoch. Read back by the INSERT that creates the flow (`RETURNING`/`OUTPUT`, or a `SELECT` by `LAST_INSERT_ID()` on MySQL - `queueInsertFlow`) and by Fork's clone, since the key carries it. Write-once; every step of the flow carries it as `flow_created_hour`. A Fork clone or a `Continue` turn is a new flow with its own hour. Every key-holder gate checks it with `flow_token` (`internal/keys/CLAUDE.md`). Unindexed: every read by it also names the primary key |
@@ -576,31 +576,42 @@ binds. Only SQL Server shows an overrun, so `fixtures/wideflow_test.go` (wide tr
 
 ### MySQL Column Defaults
 
-In `-- DRIVER: mysql mariadb` schema sections, `TEXT`/`BLOB`/`JSON` columns cannot take a bare literal `DEFAULT` (MySQL error
+In `-- DRIVER: mysql mariadb` schema sections, `TEXT`/`LONGTEXT`/`BLOB`/`JSON` columns cannot take a bare literal `DEFAULT` (MySQL error
 1101); the value must be a parenthesized expression default, `DEFAULT ('{}')` (MySQL 8.0.13+). The same applies to
 function defaults other than `CURRENT_TIMESTAMP`, which is why `NOW_UTC()` expands parenthesized. `VARCHAR`/`CHAR`
 keep bare literal defaults. Postgres, SQL Server, and SQLite permit bare literal defaults on text/JSON types, so this
-is MySQL-only. Mirror the parenthesized form on every MySQL `TEXT`/`JSON` column or fresh MySQL deployments fail to
+is MySQL-only. Mirror the parenthesized form on every MySQL `TEXT`/`LONGTEXT` column or fresh MySQL deployments fail to
 migrate.
 
-**Comparing a payload column to a string literal is a THREE-WAY dialect split.** `WHERE json_col = '{}'` returns zero
-rows on MySQL - the JSON-typed column is not implicitly compared against the bare SQL string `'{}'` (you'd need
-`CAST(json_col AS CHAR) = '{}'` or `json_col = CAST('{}' AS JSON)`). On **SQL Server the payload columns are
+**Comparing a payload column to a string literal splits off two dialects.** On **SQL Server the payload columns are
 `VARBINARY(MAX)`** (see "Payload columns are binary on SQL Server" below), so the literal must be the **byte** form
 `0x7B7D`; a varchar literal happens to be accepted there through an implicit conversion, but the same conversion is
-*rejected outright* in a `DEFAULT`, so do not lean on that asymmetry. Only SQLite (`TEXT`) and Postgres (`JSONB`,
-which casts the unknown literal) match `'{}'` directly. A single shared query string is therefore wrong on two of
-four dialects. The `interrupt_payload='{}'` first-writer-wins guard in `handleInterrupt` (`execution.go`) is the
-case in point: written as one shared string, its payload write matches nothing on MySQL and `flow.Interrupt` payloads
-come back empty. It branches on `db.DriverName()` - `CAST(interrupt_payload AS CHAR)='{}'` for MySQL,
-`interrupt_payload=0x7B7D` for SQL Server.
+*rejected outright* in a `DEFAULT`, so do not lean on that asymmetry. On **SQLite** a bound `[]byte` is stored as a
+BLOB whatever the column's declared type, and a BLOB never equals a text literal, so the comparison reads
+`CAST(col AS TEXT)`. PostgreSQL's `TEXT` and MySQL's `LONGTEXT` match `'{}'` directly. The `interrupt_payload='{}'`
+first-writer-wins guard in `handleInterrupt` (`execution.go`) is the case in point: it branches on
+`db.DriverName()` - `interrupt_payload=0x7B7D` for SQL Server, `CAST(interrupt_payload AS TEXT)='{}'` for SQLite.
 **Assignments** (`SET col=?`) and the column `DEFAULT` are unaffected by the *comparison* rule - only `=`/`<>`
 comparisons in a `WHERE`/`CASE` need the per-driver treatment. Any new query comparing a payload column to a literal
 must apply the same treatment.
 
+### Payload columns store the bytes as written
+
+**Every payload column keeps the bytes the engine wrote, on every dialect**: `TEXT` on PostgreSQL, `LONGTEXT` on
+MySQL and MariaDB (`utf8mb4_bin`, as the rest of the table), `VARBINARY(MAX)` on SQL Server, `TEXT` on SQLite. No SQL
+reads inside a payload, so nothing needs a JSON type, and a JSON type costs the bytes:
+- **Do not type one `JSONB`, or MySQL's `JSON`, and do not pass a value through either in a statement** (a
+  `CAST(... AS JSONB)` into the column). Both store a parsed form and hand back their own spelling - a space after
+  every `:` and `,`, keys reordered, escapes rewritten - so a step's input no longer matches the bytes the step
+  before it wrote: `recordAdditions`' byte prefix misses, and every later step of a rewrite loop decodes its whole
+  history (`engine/CLAUDE.md`). They also parse every value on write and print it on read.
+- **Never MySQL's `TEXT` either**: it holds 64 KB, so a large state fails or truncates on MySQL alone.
+- Pinned by `TestPayload_StoredAsWritten` (an object's key order and spacing read back as written) and
+  `TestPayloadBytes_EveryWriterCountsWhatItWrites` (every count equals the stored length, on every dialect).
+
 ### Payload columns are binary on SQL Server, and every payload bind is a Go `[]byte`
 
-On the `-- DRIVER: mssql` blocks the eleven JSON payload columns - `dwarf_flows.graph`/`baggage`/`final_state` and
+On the `-- DRIVER: mssql` blocks the eleven payload columns - `dwarf_flows.graph`/`baggage`/`final_state` and
 `dwarf_steps.state`/`changes`/`interrupt_payload`/`state_refs`/`state_reduced`/`resume_data`/`subgraph_result`/
 `subgraph_error` - are **`VARBINARY(MAX) NOT NULL DEFAULT 0x7B7D`** (`0x7B7D` is `{}`), not `NVARCHAR(MAX)`. The
 genuinely-textual columns (`error`, `cancel_reason`, `workflow_url`, `workflow_name`, `task_name`, `task_url`,
@@ -616,7 +627,7 @@ mojibake, with **no error at write time**, surfacing much later as a JSON decode
 []byte -> VARBINARY: "{\"name\":\"Graph\",\"x\":1}"  (correct)
 ```
 
-SQLite/Postgres/MySQL accept a `[]byte` **or** a `string` for their text/JSON columns, so nothing outside SQL Server
+SQLite/Postgres/MySQL accept a `[]byte` **or** a `string` for their text columns, so nothing outside SQL Server
 can catch the difference. A `string(...)` conversion at a payload bind site looks like redundant ceremony and, on
 an `NVARCHAR` column, is a load-bearing encoding conversion: deleting it corrupts every flow on SQL Server.
 
@@ -647,7 +658,7 @@ keys and URLs hold). An index built before such an update is out of order after 
 `REINDEX`: on `fairness_key` that is the selection index, the dispatch fetch's. `"C"` orders by bytes, never changes,
 and is the order Go and the other dialects use.
 - **The free-text and payload columns keep the database's collation**: `error`, `cancel_reason` (Search lowercases
-  both, and under `"C"` `lower()` changes only ASCII letters) and `final_state`. Nothing indexes or orders them.
+  both, and under `"C"` `lower()` changes only ASCII letters) and every payload column. Nothing indexes or orders them.
 - **A new `VARCHAR` column needs `COLLATE "C"`**, in the live migration and its archive twin.
   `TestCollation_PostgresIdentityColumnsAreC` fails without it. A `"C"` column compared with a default-collation one
   is not an error (a non-default collation wins over the default); two different non-default ones are.

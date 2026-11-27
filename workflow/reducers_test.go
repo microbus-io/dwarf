@@ -425,7 +425,7 @@ func st(pairs ...any) State {
 
 // TestAppendRaw_EqualsTheDecodingFold pins that splicing an append as bytes yields the same list as decoding the
 // base and every contribution, appending and re-encoding - on every input shape a stored or marshalled value can
-// take, including the whitespace a database re-spells a column with.
+// take, including the whitespace another encoder writes.
 func TestAppendRaw_EqualsTheDecodingFold(t *testing.T) {
 	assert := testarossa.For(t)
 	bases := []string{``, `null`, `[]`, `[ ]`, `[1]`, `[1, 2]`, ` [ {"a": [1, 2]} , "x" ] `, `[[1],[2]]`, `[null]`}
@@ -482,8 +482,8 @@ func TestAppendRaw_EqualsTheDecodingFold(t *testing.T) {
 }
 
 // TestConcatRaw_EqualsTheDecodingFold pins that splicing a concat as bytes yields the same string as decoding the
-// base and every contribution, concatenating and re-encoding - escapes, multi-byte text and the whitespace a
-// database re-spells a column with included.
+// base and every contribution, concatenating and re-encoding - escapes, multi-byte text and the whitespace an
+// encoder other than Go writes included.
 func TestConcatRaw_EqualsTheDecodingFold(t *testing.T) {
 	assert := testarossa.For(t)
 	bases := []string{``, `null`, `""`, `"abc"`, ` "a\"b\\c" `, `"line\nnext\té"`, `"héllo 😀"`, `"<&"`}

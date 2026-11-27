@@ -112,7 +112,7 @@ func (e *Engine) failStep(ctx context.Context, d *dispatch, taskErr error, held 
 	}
 
 	// The message lands in a text column, so it is sanitized: a control byte echoed out of a driver error (a
-	// NUL, which Postgres rejects in `text` exactly as it does in `jsonb`) would kill the very write that is
+	// NUL, which Postgres rejects in `text`) would kill the very write that is
 	// supposed to be the clean one, and failOnPersistError would misread that as an unreachable database.
 	errMsg := sanitizeErrorMessage(taskErr.Error())
 	// A cancellation settles the step as cancelled. Either value differs from the running/completed row it

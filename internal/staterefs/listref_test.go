@@ -110,7 +110,7 @@ func TestLinker_ResolveList(t *testing.T) {
 	want := []any{"a", "b", "c", "d", "y", "z", "s1", "c1"}
 
 	state := newState()
-	_, err := New("sqlite", 1, NewCache(testCacheBytes)).Resolve(ctx, testFlow, state, Refs{"log": list}, nil, anchors.load)
+	_, err := New(1, NewCache(testCacheBytes)).Resolve(ctx, testFlow, state, Refs{"log": list}, nil, anchors.load)
 	assert.NoError(err)
 	assert.Equal(want, stateVal(state, "log"))
 	assert.Equal(1, len(anchors.calls), "every anchor of the list in one Loader call")
@@ -123,7 +123,7 @@ func TestLinker_ResolveList(t *testing.T) {
 	assert.Equal(Read{ID: 14, State: true, Changes: true}, byID[14])
 
 	// Flatten splices the same array into the state document.
-	flat, err := New("sqlite", 1, NewCache(testCacheBytes)).Flatten(ctx, testFlow, []byte(`{"n":1}`), Refs{"log": list}, anchors.load)
+	flat, err := New(1, NewCache(testCacheBytes)).Flatten(ctx, testFlow, []byte(`{"n":1}`), Refs{"log": list}, anchors.load)
 	assert.NoError(err)
 	var doc map[string]any
 	assert.NoError(json.Unmarshal(flat, &doc))
@@ -133,7 +133,7 @@ func TestLinker_ResolveList(t *testing.T) {
 	// A range past the array's end is an error, never a shorter array.
 	var past Ref
 	assert.NoError(json.Unmarshal([]byte(`"11c[:2];10s[:2]"`), &past))
-	_, err = New("sqlite", 1, NewCache(testCacheBytes)).Resolve(ctx, testFlow, newState(), Refs{"log": past}, nil, anchors.load)
+	_, err = New(1, NewCache(testCacheBytes)).Resolve(ctx, testFlow, newState(), Refs{"log": past}, nil, anchors.load)
 	assert.Error(err)
 }
 
@@ -153,7 +153,7 @@ func TestLinker_MintFoldList(t *testing.T) {
 	mint := func(t *testing.T, merged workflow.State, changes workflow.Changes, inherited Refs, folds map[string]Fold) (workflow.State, Refs) {
 		t.Helper()
 		assert := testarossa.For(t)
-		stateJSON, refsJSON, err := New("sqlite", 1, NewCache(testCacheBytes)).Mint(merged, changes, inherited, step, Linear, nil, nil, folds)
+		stateJSON, refsJSON, err := New(1, NewCache(testCacheBytes)).Mint(merged, changes, inherited, step, Linear, nil, nil, folds)
 		assert.NoError(err)
 		var stored workflow.State
 		assert.NoError(stored.UnmarshalJSON(stateJSON))
@@ -252,7 +252,7 @@ func TestLinker_MintItemThroughList(t *testing.T) {
 		var src Ref
 		assert.NoError(json.Unmarshal([]byte(list), &src))
 		merged := mustState(map[string]any{"items": elements, "item": elements[index]})
-		stateJSON, refsJSON, err := New("sqlite", 1, NewCache(testCacheBytes)).Mint(merged, workflow.NewChanges(), Refs{"items": src}, 42, len(elements), nil, &Item{Key: "item", Source: "items", Index: index}, nil)
+		stateJSON, refsJSON, err := New(1, NewCache(testCacheBytes)).Mint(merged, workflow.NewChanges(), Refs{"items": src}, 42, len(elements), nil, &Item{Key: "item", Source: "items", Index: index}, nil)
 		assert.NoError(err)
 		var stored workflow.State
 		assert.NoError(stored.UnmarshalJSON(stateJSON))
@@ -276,7 +276,7 @@ func TestLinker_SeedList(t *testing.T) {
 	assert := testarossa.For(t)
 	ctx := context.Background()
 
-	linker := New("sqlite", 1, NewCache(testCacheBytes))
+	linker := New(1, NewCache(testCacheBytes))
 	changes := workflow.NewChanges()
 	changes.Contributions().SetJSON("log", json.RawMessage(`["c","d"]`))
 	merged := mustState(map[string]any{"log": []string{"a", "b", "c", "d"}})
@@ -292,7 +292,7 @@ func TestLinker_SeedList(t *testing.T) {
 	assert.Equal([][]int{{7}}, anchors.calls, "the seeded contribution is not read")
 
 	// An addition is seeded the same way: it is what the step's changes hold of the field.
-	linker = New("sqlite", 1, NewCache(testCacheBytes))
+	linker = New(1, NewCache(testCacheBytes))
 	added := workflow.NewChanges()
 	added.Additions().SetJSON("log", json.RawMessage(`["c","d"]`))
 	linker.Seed(testFlow, 42, merged, added, []byte(`{"log":"7[:2];42c[:2]"}`))
@@ -305,7 +305,7 @@ func TestLinker_SeedList(t *testing.T) {
 
 	// A list that starts with the value the step was handed in its own state - as it does once that value was
 	// stored inline - has that entry seeded too, from the folded value's first elements.
-	linker = New("sqlite", 1, NewCache(testCacheBytes))
+	linker = New(1, NewCache(testCacheBytes))
 	linker.Seed(testFlow, 42, merged, changes, []byte(`{"log":"42s[:2];42c[:2]"}`))
 	var based Ref
 	assert.NoError(json.Unmarshal([]byte(`"42s[:2];42c[:2]"`), &based))
@@ -344,7 +344,7 @@ func TestLinker_MintInlinesPastTheCap(t *testing.T) {
 		for k := range folds {
 			changes.Contributions().SetJSON(k, json.RawMessage(`{"n":-1}`))
 		}
-		stateJSON, refsJSON, err := New("sqlite", 1, NewCache(testCacheBytes)).Mint(merged, changes, inherited, step, successors, nil, nil, folds)
+		stateJSON, refsJSON, err := New(1, NewCache(testCacheBytes)).Mint(merged, changes, inherited, step, successors, nil, nil, folds)
 		assert.NoError(err)
 		var stored workflow.State
 		assert.NoError(stored.UnmarshalJSON(stateJSON))
@@ -427,7 +427,7 @@ func TestLinker_MintInlinesPastTheCap(t *testing.T) {
 		assert.Equal(string(merged.GetJSON("doc")), string(stored.GetJSON("doc")))
 
 		// The next mint names the one row now holding them all.
-		_, nextRefsJSON, err := New("sqlite", 1, NewCache(testCacheBytes)).Mint(stored, workflow.NewChanges(), nil, step+1, Linear, nil, nil, nil)
+		_, nextRefsJSON, err := New(1, NewCache(testCacheBytes)).Mint(stored, workflow.NewChanges(), nil, step+1, Linear, nil, nil, nil)
 		assert.NoError(err)
 		steps := map[int]bool{}
 		for _, r := range mustParse(nextRefsJSON) {
@@ -482,7 +482,7 @@ func TestLinker_AppendLoopStaysUnderTheCap(t *testing.T) {
 		input, err := workflow.NewState(stateJSON)
 		assert.Must(assert.NoError(err))
 		anchors.calls = nil
-		_, err = New("sqlite", 1, NewCache(testCacheBytes)).Resolve(ctx, testFlow, input, refs, nil, anchors.load)
+		_, err = New(1, NewCache(testCacheBytes)).Resolve(ctx, testFlow, input, refs, nil, anchors.load)
 		assert.Must(assert.NoError(err))
 		for _, ids := range anchors.calls {
 			assert.True(len(ids) <= listAnchorCap, "step %d reads %d steps", step, len(ids))
@@ -500,7 +500,7 @@ func TestLinker_AppendLoopStaysUnderTheCap(t *testing.T) {
 		merged := input.Clone()
 		assert.Must(assert.NoError(merged.Apply(changes, reducers)))
 		folds := map[string]Fold{"log": {Base: step - 1, Parts: []Part{{Step: step, Added: 1}}}}
-		nextState, nextRefsJSON, err := New("sqlite", 1, NewCache(testCacheBytes)).Mint(merged, changes, refs, step, Linear, nil, nil, folds)
+		nextState, nextRefsJSON, err := New(1, NewCache(testCacheBytes)).Mint(merged, changes, refs, step, Linear, nil, nil, folds)
 		assert.Must(assert.NoError(err))
 
 		changesJSON, err := json.Marshal(changes)
@@ -525,7 +525,7 @@ func TestLinker_AppendLoopStaysUnderTheCap(t *testing.T) {
 
 	final, err := workflow.NewState(stateJSON)
 	assert.Must(assert.NoError(err))
-	_, err = New("sqlite", 1, NewCache(testCacheBytes)).Resolve(ctx, testFlow, final, refs, nil, anchors.load)
+	_, err = New(1, NewCache(testCacheBytes)).Resolve(ctx, testFlow, final, refs, nil, anchors.load)
 	assert.NoError(err)
 	var history []msg
 	_, err = final.Get("log", &history)
@@ -589,11 +589,11 @@ func TestLinker_ResolveReadsAnAddition(t *testing.T) {
 	var list Ref
 	assert.NoError(json.Unmarshal([]byte(`"15s[:1];15c[:2]"`), &list))
 	state := newState()
-	_, err := New("sqlite", 1, NewCache(testCacheBytes)).Resolve(ctx, testFlow, state, Refs{"log": list}, nil, anchors.load)
+	_, err := New(1, NewCache(testCacheBytes)).Resolve(ctx, testFlow, state, Refs{"log": list}, nil, anchors.load)
 	assert.NoError(err)
 	assert.Equal([]any{"a", "x", "y"}, stateVal(state, "log"))
 
-	_, err = New("sqlite", 1, NewCache(testCacheBytes)).Resolve(ctx, testFlow, newState(), Refs{"log": {Anchor: 15}}, nil, anchors.load)
+	_, err = New(1, NewCache(testCacheBytes)).Resolve(ctx, testFlow, newState(), Refs{"log": {Anchor: 15}}, nil, anchors.load)
 	assert.Error(err, "a whole-field ref never resolves to the stale input of a step that extended the field")
 }
 
@@ -607,7 +607,7 @@ func TestIsUnresolvable(t *testing.T) {
 
 	anchors := &fakeAnchors{rows: map[int]Anchor{7: {Changes: cols(map[string]any{"log": []string{"a"}})}}}
 	resolve := func(refs Refs, load Loader) error {
-		_, err := New("sqlite", 1, NewCache(testCacheBytes)).Resolve(ctx, testFlow, newState(), refs, nil, load)
+		_, err := New(1, NewCache(testCacheBytes)).Resolve(ctx, testFlow, newState(), refs, nil, load)
 		return err
 	}
 	var past Ref
@@ -680,7 +680,7 @@ func TestRebase(t *testing.T) {
 		changes := workflow.NewChanges()
 		changes.Contributions().SetJSON("log", json.RawMessage(`{"n":-1}`))
 		merged := mustState(map[string]any{"log": append(slices.Clone(msgs), map[string]any{"n": -1}), "doc": blob(threshold)})
-		_, refsJSON, err := New("sqlite", 1, NewCache(testCacheBytes)).Mint(merged, changes, kept, step, 3, nil, nil, map[string]Fold{"log": {Base: len(msgs), Parts: []Part{{Step: step, Single: true}}}})
+		_, refsJSON, err := New(1, NewCache(testCacheBytes)).Mint(merged, changes, kept, step, 3, nil, nil, map[string]Fold{"log": {Base: len(msgs), Parts: []Part{{Step: step, Single: true}}}})
 		assert.NoError(err)
 		refs := mustParse(refsJSON)
 		assert.Equal(Ref{List: []Ref{{Anchor: step, Col: ColState, Span: &Span{From: 0, To: len(msgs)}}, {Anchor: step, Col: ColChanges}}}, refs["log"])

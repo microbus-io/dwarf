@@ -73,8 +73,8 @@ are decoded in the statement, so the transition holds no second copy of them bes
 */
 const successorArraySQL = "INSERT INTO dwarf_steps (" + successorCols + ")" +
 	" SELECT CAST(? AS BIGINT), CAST(? AS INT), u.step_token, u.task_name, u.task_url," +
-	" CAST(convert_from(u.state, 'UTF8') AS JSONB), u.state_bytes, CAST(convert_from(u.state_refs, 'UTF8') AS JSONB)," +
-	" CAST(convert_from(u.state_reduced, 'UTF8') AS JSONB), CAST(? AS VARCHAR), CAST(? AS SMALLINT), CAST(? AS INT)," +
+	" convert_from(u.state, 'UTF8'), u.state_bytes, convert_from(u.state_refs, 'UTF8')," +
+	" convert_from(u.state_reduced, 'UTF8'), CAST(? AS VARCHAR), CAST(? AS SMALLINT), CAST(? AS INT)," +
 	" CAST(? AS BIGINT), u.fan_out_ordinal, CAST(? AS BIGINT), DATE_ADD_MILLIS(NOW_UTC(), CAST(? AS BIGINT)), CAST(? AS INT)," +
 	" CAST(? AS VARCHAR), CAST(? AS INT), CAST(? AS BIGINT), CAST(? AS INT)," +
 	" (SELECT CASE WHEN CAST(? AS INT)=1 AND CAST(? AS BIGINT) <= cancel_watermark THEN 1 ELSE 0 END" +

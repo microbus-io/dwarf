@@ -175,7 +175,9 @@ matching one before working there:**
 - **Timestamps:** never bind a Go `time.Time` into SQL; write with `NOW_UTC()`/`DATE_ADD_MILLIS`. On PostgreSQL a time
   column is `TIMESTAMP(3)`, never `TIMESTAMPTZ` (a non-UTC session shifts every stored instant) nor a bare `TIMESTAMP`
   (microseconds, finer than the millisecond `NOW_UTC()`). (`internal/migrations/CLAUDE.md`)
-- **MySQL JSON compare:** `json_col = '{}'` never matches on MySQL - use a per-driver `CAST(... AS CHAR)`. (`internal/migrations/CLAUDE.md`)
+- **Payload columns keep the bytes as written:** `TEXT` on PostgreSQL, `LONGTEXT` on MySQL/MariaDB - never `JSONB` or
+  MySQL's `JSON`, nor a cast through either, which hand back the database's own spelling. Comparing one to `'{}'`
+  takes `0x7B7D` on SQL Server and `CAST(... AS TEXT)` on SQLite. (`internal/migrations/CLAUDE.md`)
 - **Stored JSON bytes are not canonical, and nothing compares them.** Every comparison decodes first (`union`
   dedupes decoded values, numbers by value; `Fingerprint` hashes `status|count|max(updated_at)`). What JSON storage buys is Go
   TYPE normalization, so never hand a reducer a caller's Go value that has not been marshalled.
@@ -189,9 +191,10 @@ matching one before working there:**
   the reducer and go back out as JSON - so it decodes numbers as `json.Number` and stays exact; a new fold site
   must too. Engine code that passes stored values on (a forEach's elements) moves their bytes, never decoded
   values. (`workflow/CLAUDE.md`)
-- **Text PostgreSQL refuses is refused on every dialect.** A payload holding a NUL, invalid UTF-8 or an unpaired
-  surrogate escape fails `checkPayload` (a 400), which every payload column write calls. The other dialects store
-  some of it (all of them a NUL), so without the check a flow that passes the SQLite suite fails on PostgreSQL.
+- **Text a dialect refuses is refused on every dialect.** A payload holding invalid UTF-8 or a NUL byte fails
+  `checkPayload` (a 400), which every payload column write calls: PostgreSQL refuses both and MySQL invalid UTF-8,
+  while SQLite and SQL Server store both, so without the check a flow that passes the SQLite suite fails on
+  PostgreSQL. An escape is text: a `\u0000`, or a `\u` escape of a lone surrogate, is stored as written.
   Names are held to more: a graph name and task name pass `workflow.IsValidName`, a task URL and workflow URL
   `workflow.IsValidURL` - 1 to 512 printable ASCII characters (the columns' width), not padded with a space.
   (`engine/CLAUDE.md`)

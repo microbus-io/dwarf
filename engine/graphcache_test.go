@@ -107,7 +107,7 @@ func TestGraphCache_FlowsShareOneParse(t *testing.T) {
 		entries = append(entries, cg)
 
 		// The column read path (a cold flow, or completion's flowGraph) interns under the row's graph_hash, so it
-		// lands on Create's entry even where the dialect re-spells the stored bytes.
+		// lands on Create's entry even where the stored bytes are spelled otherwise.
 		sh, err := e.db.Shard(shard)
 		assert.Must(assert.NoError(err))
 		db := sh.DB()

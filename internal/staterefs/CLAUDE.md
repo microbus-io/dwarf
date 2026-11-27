@@ -105,10 +105,9 @@ contribution's elements it keeps is decided on decoded values inside the fold, w
 | `1201s[:2];1202c[:2];1204c` | a list: entries concatenated; an entry without a range is one element |
 | `1204c;` | a list of one entry |
 
-- **One string per list, not JSON arrays.** `jsonb` spends ~4 bytes of entry header per array element and widens
-  every number to `numeric`: six entries took 294 bytes as integer arrays against 68 as one string, measured on
-  Postgres 18. The lists are the part that still grows n² (each step stores its whole list), so this is the
-  constant on it - ~11 bytes per contributing step.
+- **One string per list, not JSON arrays.** An entry as an array of integers spends brackets and separators on
+  every field, and the list is the part that grows with the history (each step stores its own, up to the anchor
+  cap), so this is the constant on it - ~11 bytes per contributing step.
 - **No letter keeps the whole-field lookup; ranges name their column.** A step that received a field inline in
   `state` and contributed to it in `changes` holds both, and only a range must choose.
 - **Every entry names its step.** A list is carried unchanged, and each entry points at literal bytes, so refs
@@ -246,15 +245,9 @@ wider than `budget/floor` = 24: the bar sat at a flat 1024 at width 25 and at wi
 source array stayed inline in all N branches — N copies of an N-element array, quadratic and worse under
 nesting. The clamp is `minField`, which is the break-even against a refs entry's own ~26 stored bytes.
 
-**The Postgres inflation factor is an approximation with a known failure direction, and that is why it is
-gated to `n>1`.** Marshalled-JSON-text length understates what `jsonb` stores: measured 862 bytes for a
-183-byte text array of 64 small ints (4.7x), against MySQL 8.4 at 197 (1.08x) and MariaDB 11.8 verbatim
-(1.00x); SQL Server `VARBINARY(MAX)` and SQLite `TEXT` cannot inflate at all. String-heavy state therefore
-refs ~5x more eagerly than its true cost warrants. A structural estimator was considered and rejected because
-at a fan-out the bar is already tiny (73 bytes at N=64, 18 at N=256), so a 5x error moves nothing across it —
-whereas the linear bar is exactly where estimate accuracy would decide cases, so the factor never
-applies there. A narrow fan-out on PostgreSQL takes `threshold/5` (~200 bytes). MySQL and MariaDB share the driver name `mysql` and have genuinely different JSON engines, but
-both measure ~1x, so the ambiguity is moot and no server-version probe is needed.
+**A field's marshalled length is its stored size, on every dialect,** because every payload column keeps the
+bytes as written (`internal/migrations/CLAUDE.md`), so the policy has no dialect term. A JSON column type would
+break that: PostgreSQL's `jsonb` stores a 183-byte text array of 64 small ints in 862 bytes.
 
 ## Invariants that cost bugs to find
 
@@ -450,8 +443,8 @@ else 1 GiB (`engine/staterefs.go` `stateCacheBudget`).
   a nested field's arrays split in parallel; the first split stored for a path is kept and charged.
 - **`store` keeps an existing entry** (`lru.LoadOrStoreWeighted`). A field's bytes are immutable, so a second
   store - `Seed` after a read, a second ref to the same field in one `loadInto`, a concurrent `Resolve` - would
-  only throw away the first entry's splits. Byte spellings can differ (`Seed` stores Go-marshalled bytes, a
-  Postgres read returns `jsonb`'s), which is harmless because both are the same value. Pinned by
+  only throw away the first entry's splits. Byte spellings can differ (`Seed` stores the bytes in hand, a read
+  the stored ones, which can differ in whitespace), which is harmless because both are the same value. Pinned by
   `TestLinker_ArrayAndElementShareOneEntry`.
 - **A field larger than the whole budget is not cached.** `store` still returns the entry, so the resolve
   that read it serves and splits from it, and `ResolveShared` hands the same entry to its waiters through the
@@ -467,8 +460,7 @@ else 1 GiB (`engine/staterefs.go` `stateCacheBudget`).
 
 ## One Linker per shard, one Cache per replica
 
-A Linker serves one shard: it holds the shard's driver (the only dialect-dependent term in the policy, a
-property of the shard's handle) and the shard's single-flight `loading` map. Every Linker of a replica reads
+A Linker serves one shard: it holds the shard's single-flight `loading` map. Every Linker of a replica reads
 through one `Cache`, under one budget. A `step_id` is a per-shard auto-increment, so the cache key carries the
 shard (`Linker.key`); without it, step 7 of shard 1 would be served for step 7 of shard 2.
 

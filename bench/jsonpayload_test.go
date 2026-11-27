@@ -75,7 +75,7 @@ func TestJSONPayload_HoldsKnowsItsDocumentsWhole(t *testing.T) {
 	doc := j.docs[0]
 	assert.True(j.holds(doc))
 
-	// The database keeps the document's records, not its bytes: re-encoded with its keys in another order (as
+	// A JSON column type keeps the document's records, not its bytes: re-encoded with its keys in another order (as
 	// JSONB stores it) it is still the same document.
 	var records []map[string]any
 	assert.NoError(json.Unmarshal(doc, &records))

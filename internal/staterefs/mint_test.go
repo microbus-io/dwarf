@@ -56,33 +56,24 @@ func TestOpenThreshold(t *testing.T) {
 	assert := testarossa.For(t)
 
 	// Linear: the full threshold, never lower.
-	assert.Equal(threshold, openThreshold(1, 1))
-	assert.Equal(threshold, openThreshold(0, 1)) // degenerate n is clamped to 1
+	assert.Equal(threshold, openThreshold(1))
+	assert.Equal(threshold, openThreshold(0)) // degenerate n is clamped to 1
 
 	// Fan-out: the bar is never above the linear one, and falls as budget/N once that is lower ...
-	assert.Equal(threshold, openThreshold(8, 1))
-	assert.Equal(budget/64, openThreshold(64, 1))
-	assert.True(openThreshold(64, 1) < threshold)
+	assert.Equal(threshold, openThreshold(8))
+	assert.Equal(budget/64, openThreshold(64))
+	assert.True(openThreshold(64) < threshold)
 
 	// ... and KEEPS falling past floor, down to minField. Clamping at the floor instead made
 	// the 1/N term dead code for every fan-out wider than budget/floor = 24, which is what let
 	// a forEach source array stay inline in all N branches - the quadratic case this policy exists to stop.
-	assert.Equal(budget/100, openThreshold(100, 1))
-	assert.True(openThreshold(100, 1) < floor)
-	assert.Equal(minField, openThreshold(10000, 1)) // floors at minField, never 0
-
-	// The dialect factor divides the bar, and applies only at a fan-out.
-	assert.Equal(1, New("pgx", 1, NewCache(testCacheBytes)).inflation(1))
-	assert.Equal(postgresInflation, New("pgx", 1, NewCache(testCacheBytes)).inflation(64))
-	assert.Equal(1, New("sqlite", 1, NewCache(testCacheBytes)).inflation(64))
-	assert.Equal(1, New("mysql", 1, NewCache(testCacheBytes)).inflation(64))
-	assert.Equal(openThreshold(64, 1)/postgresInflation, openThreshold(64, postgresInflation))
-	// Linear is untouched by the dialect on every driver - that is where estimate accuracy would decide cases.
-	assert.Equal(threshold, openThreshold(1, New("pgx", 1, NewCache(testCacheBytes)).inflation(1)))
+	assert.Equal(budget/100, openThreshold(100))
+	assert.True(openThreshold(100) < floor)
+	assert.Equal(minField, openThreshold(10000)) // floors at minField, never 0
 
 	// Monotone in N: more branches never raise the bar.
 	for n := 1; n < 64; n++ {
-		assert.True(openThreshold(n+1, 1) <= openThreshold(n, 1))
+		assert.True(openThreshold(n+1) <= openThreshold(n))
 	}
 }
 
@@ -119,7 +110,7 @@ func TestLinker_MintTiers(t *testing.T) {
 	mint := func(t *testing.T, state workflow.State, changes workflow.State, inherited Refs, successors int) (workflow.State, Refs) {
 		t.Helper()
 		assert := testarossa.For(t)
-		stateJSON, refsJSON, err := New("sqlite", 1, NewCache(testCacheBytes)).Mint(state, workflow.ChangesOf(changes), inherited, anchor, successors, nil, nil, nil)
+		stateJSON, refsJSON, err := New(1, NewCache(testCacheBytes)).Mint(state, workflow.ChangesOf(changes), inherited, anchor, successors, nil, nil, nil)
 		assert.NoError(err)
 		var stored workflow.State
 		_ = stored.UnmarshalJSON(stateJSON)
@@ -239,7 +230,7 @@ func TestLinker_MintTiers(t *testing.T) {
 		// dangle. Even a huge element stays inline. (The same inlineOnly set carries a cohort member's contribution
 		// past the fan-in's mint, whose bytes are likewise not in the anchor's row.)
 		state := mustState(map[string]any{"item": blob(50000), "doc": blob(50000)})
-		stateJSON, refsJSON, err := New("sqlite", 1, NewCache(testCacheBytes)).Mint(state, workflow.ChangesOf(mustState(map[string]any{})), nil, anchor, 32, map[string]bool{"item": true}, nil, nil)
+		stateJSON, refsJSON, err := New(1, NewCache(testCacheBytes)).Mint(state, workflow.ChangesOf(mustState(map[string]any{})), nil, anchor, 32, map[string]bool{"item": true}, nil, nil)
 		assert.NoError(err)
 		var stored workflow.State
 		_ = stored.UnmarshalJSON(stateJSON)
@@ -254,23 +245,24 @@ func TestLinker_MintTiers(t *testing.T) {
 		assert := testarossa.For(t)
 		// THE motivating case, and the one that regressed silently for as long as the open threshold clamped at
 		// floor. A forEach's branch count IS its source array's element count, so leaving the array
-		// inline costs N copies of an N-element array - quadratic, and worse under nesting. A 64-element int
-		// array marshals to ~183 bytes, which a flat 1024 bar would reject outright.
-		items := make([]any, 64)
-		for i := range items {
-			items[i] = i
+		// inline costs N copies of an N-element array - quadratic, and worse under nesting. A 128-element int
+		// array marshals to ~400 bytes, which a flat 1024 bar would reject outright.
+		ints := func(n int) []any {
+			out := make([]any, n)
+			for i := range out {
+				out[i] = i
+			}
+			return out
 		}
-		state := mustState(map[string]any{"items": items, "item": 7, "itemIndex": 7, "itemCount": 64})
+		state := mustState(map[string]any{"items": ints(128), "item": 7, "itemIndex": 7, "itemCount": 128})
 		noRef := map[string]bool{"item": true, "itemIndex": true, "itemCount": true}
 
-		// PostgreSQL: jsonb stores this array ~4.7x larger than its text length, which the dialect factor
-		// corrects for, so the array refs.
-		stateJSON, refsJSON, err := New("pgx", 1, NewCache(testCacheBytes)).Mint(state, workflow.ChangesOf(mustState(map[string]any{})), nil, anchor, 64, noRef, nil, nil)
+		stateJSON, refsJSON, err := New(1, NewCache(testCacheBytes)).Mint(state, workflow.ChangesOf(mustState(map[string]any{})), nil, anchor, 128, noRef, nil, nil)
 		assert.NoError(err)
 		var stored workflow.State
 		_ = stored.UnmarshalJSON(stateJSON)
 		refs := mustParse(refsJSON)
-		assert.Equal(anchor, refs["items"].Anchor, "the forEach source array must be ref'd at width 64")
+		assert.Equal(anchor, refs["items"].Anchor, "the forEach source array must be ref'd at width 128")
 		assert.False(stored.Has("items"), "one stored copy on the spawn row, not one per branch")
 		// The synthesized per-branch bookkeeping is still never ref'd - its bytes are in no step row.
 		for _, k := range []string{"item", "itemIndex", "itemCount"} {
@@ -278,12 +270,11 @@ func TestLinker_MintTiers(t *testing.T) {
 			assert.True(stored.Has(k))
 		}
 
-		// A narrow fan-out keeps it inline: at width 4 the array is ~9 bytes and the quadratic term is nothing.
-		few := make([]any, 4)
-		for i := range few {
-			few[i] = i
-		}
-		_, refsFew := mint(t, mustState(map[string]any{"items": few}), mustState(map[string]any{}), nil, 4)
+		// Below the break-even the array stays inline: 64 copies of a 64-element array (~183 bytes) are less than
+		// the budget a cache-missed read must buy, and at width 4 the array is ~9 bytes.
+		_, refs64 := mint(t, mustState(map[string]any{"items": ints(64)}), mustState(map[string]any{}), nil, 64)
+		assert.NotContains(refs64, "items", "64 copies of 183 bytes are under the budget")
+		_, refsFew := mint(t, mustState(map[string]any{"items": ints(4)}), mustState(map[string]any{}), nil, 4)
 		assert.NotContains(refsFew, "items", "a 4-element array is not worth a refs entry")
 	})
 

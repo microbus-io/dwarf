@@ -112,9 +112,8 @@ func (e *Engine) buildActors(ctx context.Context, dayLength time.Duration) error
 			piston:  p,
 			archive: archiver.New(db, dayLength, migrations.Archive()),
 			latch:   e.newLatchBoard(idx),
-			// The linker needs the shard's driver name - the only dialect-dependent term in the size policy - and
-			// caches resolved payload bytes under step ids, which are unique only within a shard.
-			linker: staterefs.New(db.DriverName(), idx, e.stateCache),
+			// The linker caches resolved payload bytes under step ids, which are unique only within a shard.
+			linker: staterefs.New(idx, e.stateCache),
 		}
 		a.janitor = janitor.New(sh, e.diags)
 		a.janitor.SetManual(e.janitorManual)
