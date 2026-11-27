@@ -115,8 +115,9 @@ retry it and `failFlowTx`/`terminalFinalState` take an oversized final state as 
 refs keep carried fields out of `state`, so mid-flow the binding column is a step's `changes`; but every flow
 boundary flattens (`final_state`, `Continue`, subgraph in/out, Fork's leaf), so the whole state must fit when the
 flow ends. A fold under a reducer other than `append` is stored inline, so it can still
-grow a `state` past the limit mid-flow; the anchor cap inlines only anchors below the bar for opening one
-(`internal/staterefs`). Pinned by `engine/payload_test.go`. A new payload column write must call `checkPayload`. It must also
+grow a `state` past the limit mid-flow; `maxAnchors` inlines only anchors below the bar for opening one, and past
+the anchor cap a state's lists, or its other refs, are stored inline whole, so a long history must fit the column
+at each such step (`internal/staterefs/CLAUDE.md`). Pinned by `engine/payload_test.go`. A new payload column write must call `checkPayload`. It must also
 set the column's byte count (`<column>_bytes`) in the same statement, or every sum of the counts reads that payload
 as empty (`TestPayloadBytes_EveryWriterCountsWhatItWrites`).
 
@@ -1744,7 +1745,10 @@ and `TestChanges_ErrorRouteComposesThroughTheReducers`, each failing with its si
   The persist turn is already held there, so only a byte compare runs under it (the input array, minus its closing
   bracket, as a prefix of the new one); decoding both arrays, when that misses, runs with the turn handed back
   (`yieldTurn`) - measured ~2.8 ms per step at 100 respelled 1 KB messages and ~27 ms at 1,000, too long to hold a
-  connection's turn. Its field is a fold like an `append` contribution (`foldedFields`, `appendFolds`,
+  connection's turn. **Gate only the byte compare on the value being the longer, never the decoding pass:**
+  PostgreSQL's `jsonb` spaces every element, so after a few dozen ~100-byte elements a rewrite one element longer is
+  shorter in bytes than its input, and a length gate in front of both passes stored the whole history at every step
+  that read its input from the database (`TestArrayRefs_ReplaceLoopFromARespelledInput`, PostgreSQL only). Its field is a fold like an `append` contribution (`foldedFields`, `appendFolds`,
   `cohortAppendFolds`), so it is a list or inline and never anchored at the step. `fanInBase` resolves its base
   (`TestArrayRefs_FanOutSourceAddition` loses the history without it), and a branch that writes the field replaces
   the spawn's addition at the fan-in (`TestArrayRefs_BranchRewriteOfASpawnAddition`, a same-length rewrite the

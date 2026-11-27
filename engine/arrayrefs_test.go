@@ -425,6 +425,10 @@ func TestRecordAdditions(t *testing.T) {
 	assert.Equal(`[3,{"c":4}]`, string(c.Additions().GetJSON("f")))
 	assert.Equal(1, slowPasses, "a respelled prefix takes the decoding pass")
 
+	c = record(`[{"a": 1, "b": "x"}, {"a": 2, "b": "y"}]`, `[{"a":1,"b":"x"},{"a":2,"b":"y"},3]`, nil)
+	assert.Equal(`[3]`, string(c.Additions().GetJSON("f")), "an input spelled longer than the value extending it - a database's spacing - still yields the addition")
+	assert.Equal(2, slowPasses)
+
 	for _, tc := range []struct{ name, input, value string }{
 		{"different prefix", `[1,2]`, `[1,3,4]`},
 		{"a byte prefix inside an element", `[1,2]`, `[1,23,4]`},
@@ -442,6 +446,57 @@ func TestRecordAdditions(t *testing.T) {
 
 	c = record(`[1]`, `[1,2]`, map[string]workflow.Reducer{"f": workflow.ReducerAppend})
 	assert.False(c.Additions().Has("f"), "a reduced field's write is already a contribution")
+}
+
+// TestArrayRefs_ReplaceLoopFromARespelledInput pins additions when the database hands a step its input in a longer
+// spelling than the task writes: PostgreSQL's jsonb spaces every element, so after a few dozen elements a rewrite one
+// element longer is shorter in bytes than its input. Unseeded, every step reads its input from the database, and
+// every step still stores only the message it added.
+func TestArrayRefs_ReplaceLoopFromARespelledInput(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	assert := testarossa.For(t)
+
+	const steps = 60
+	g := workflow.NewGraph("RespelledLoop")
+	chain := make([]string, 0, steps+1)
+	for i := range steps {
+		n := fmt.Sprintf("L%d", i)
+		g.SetURL(n, "respelledloop/step")
+		chain = append(chain, n)
+	}
+	g.AddTransitionChain(append(chain, workflow.End)...)
+	mux := hosts.NewMux()
+	mux.HandleGraph("respelledloop/wf", g)
+	mux.HandleTask("respelledloop/step", func(ctx context.Context, f *workflow.Flow) error {
+		history, err := rewriteHistory(f)
+		if err != nil {
+			return err
+		}
+		return f.Set("messages", append(history, loopMsg{N: len(history), Text: blob(100)}))
+	})
+	e := unseeded(NewEngineUnderTest(t.Name()))
+	defer e.Shutdown(ctx)
+	e.SetHost(mux)
+	assert.Must(assert.NoError(e.Startup(t.Context())))
+
+	fk, err := e.Create(ctx, "respelledloop/wf", nil, nil)
+	assert.Must(assert.NoError(err))
+	awaitLoop(t, e, fk, steps)
+
+	sh, err := e.db.Shard(1)
+	assert.Must(assert.NoError(err))
+	for _, r := range loopRows(t, e, fk) {
+		if r.task == "L0" {
+			continue
+		}
+		var changesJSON []byte
+		assert.NoError(sh.DB().QueryRowContext(ctx, "SELECT changes FROM dwarf_steps WHERE step_id=?", r.stepID).Scan(&changesJSON))
+		c, err := changesOf(changesJSON)
+		assert.NoError(err)
+		n, _ := arrayLen(c.Additions().GetJSON("messages"))
+		assert.Equal(1, n, "%s stores the one message it added", r.task)
+	}
 }
 
 // rewriteHistory reads "messages", fails unless it is messages 0..k-1, and returns it.
@@ -657,5 +712,235 @@ func TestArrayRefs_ListAtTrunkFanInAfterInnerCohort(t *testing.T) {
 		}
 		assert.NotNil(r.refs["log"].List, "the trunk fan-in stores the outer field as a list")
 		assert.True(r.state.Has("inner"), "the field the inner fan-ins' parts carry stays inline")
+	}
+}
+
+// listAnchorCap is internal/staterefs' cap on the distinct steps a state's lists name before a mint with one
+// successor stores them inline.
+const listAnchorCap = 400
+
+// TestArrayRefs_LongLoopStaysUnderTheAnchorCap pins the anchor cap on an agent loop long enough to pass it twice: no
+// step's list names more than the cap's steps, the history is stored inline in a step's state once per cap's steps,
+// and every step still sees the whole history in order - for an append field, and for a field with no reducer whose
+// task writes the whole history (an addition).
+func TestArrayRefs_LongLoopStaysUnderTheAnchorCap(t *testing.T) {
+	t.Parallel()
+
+	const steps = 2*listAnchorCap + 100
+	for _, mode := range []string{"append", "replace"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			assert := testarossa.For(t)
+
+			prefix := "anchorcap-" + mode
+			g := workflow.NewGraph("LongLoop")
+			if mode == "append" {
+				g.SetReducer("messages", workflow.ReducerAppend)
+			}
+			chain := make([]string, 0, steps+1)
+			for i := range steps {
+				n := fmt.Sprintf("L%d", i)
+				g.SetURL(n, prefix+"/step")
+				chain = append(chain, n)
+			}
+			g.AddTransitionChain(append(chain, workflow.End)...)
+			mux := hosts.NewMux()
+			mux.HandleGraph(prefix+"/wf", g)
+			mux.HandleTask(prefix+"/step", func(ctx context.Context, f *workflow.Flow) error {
+				var history []loopMsg
+				if _, err := f.Get("messages", &history); err != nil {
+					return err
+				}
+				if err := checkLoopHistory(history); err != nil {
+					return fmt.Errorf("%s: %w", f.StepKey(), err)
+				}
+				msg := loopMsg{N: len(history), Text: blob(100)}
+				if mode == "append" {
+					return f.Set("messages", []loopMsg{msg})
+				}
+				return f.Set("messages", append(history, msg))
+			})
+			e := unseeded(NewEngineUnderTest(t.Name()))
+			defer e.Shutdown(ctx)
+			e.SetHost(mux)
+			assert.Must(assert.NoError(e.Startup(t.Context())))
+
+			fk, err := e.Create(ctx, prefix+"/wf", nil, nil)
+			assert.Must(assert.NoError(err))
+			awaitLoop(t, e, fk, steps)
+
+			inline := 0
+			for _, r := range loopRows(t, e, fk) {
+				named := map[int]bool{}
+				for _, entry := range r.refs["messages"].List {
+					named[entry.Anchor] = true
+				}
+				assert.True(len(named) <= listAnchorCap, "%s's list names %d steps", r.task, len(named))
+				var history []loopMsg
+				if _, err := r.state.Get("messages", &history); err == nil && len(history) > listAnchorCap {
+					inline++
+				}
+			}
+			assert.Equal(2, inline, "the history is stored inline once per listAnchorCap steps")
+		})
+	}
+}
+
+// TestArrayRefs_WideFanInStoresItsListInline pins the anchor cap at a trunk fan-in, whose one fold adds a part per
+// branch: past the cap the fan-in's state holds the folded value inline, in branch order; at or below it, a list
+// naming each branch. Every successor of the fan-out shares the spawn's refs, which the cap leaves alone.
+func TestArrayRefs_WideFanInStoresItsListInline(t *testing.T) {
+	t.Parallel()
+
+	for _, width := range []int{listAnchorCap, listAnchorCap + 20} {
+		t.Run(fmt.Sprintf("width_%d", width), func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			assert := testarossa.For(t)
+
+			prefix := fmt.Sprintf("widefanin-%d", width)
+			g := workflow.NewGraph("WideFanIn")
+			g.SetReducer("messages", workflow.ReducerAppend)
+			g.SetURL("Fan", prefix+"/nop")
+			g.SetURL("Work", prefix+"/work")
+			g.SetURL("Join", prefix+"/nop")
+			g.SetFanIn("Join")
+			g.AddTransitionForEach("Fan", "Work", "items", "item")
+			g.AddTransitionChain("Work", "Join", workflow.End)
+			assert.NoError(g.Validate())
+			mux := hosts.NewMux()
+			mux.HandleGraph(prefix+"/wf", g)
+			mux.HandleTask(prefix+"/nop", func(ctx context.Context, f *workflow.Flow) error { return nil })
+			mux.HandleTask(prefix+"/work", func(ctx context.Context, f *workflow.Flow) error {
+				return f.Set("messages", []loopMsg{{N: f.GetInt("itemIndex"), Text: blob(50)}})
+			})
+			e := unseeded(NewEngineUnderTest(t.Name()))
+			defer e.Shutdown(ctx)
+			e.SetHost(mux)
+			assert.Must(assert.NoError(e.Startup(t.Context())))
+
+			items := make([]int, width)
+			for i := range items {
+				items[i] = i
+			}
+			fk, err := e.Create(ctx, prefix+"/wf", map[string]any{"items": items}, nil)
+			assert.Must(assert.NoError(err))
+			awaitLoop(t, e, fk, width)
+
+			for _, r := range loopRows(t, e, fk) {
+				if r.task != "Join" {
+					continue
+				}
+				if width > listAnchorCap {
+					assert.NotContains(r.refs, "messages")
+					var history []loopMsg
+					_, err := r.state.Get("messages", &history)
+					assert.NoError(err)
+					assert.Len(history, width)
+					assert.NoError(checkLoopHistory(history), "inline in branch order")
+				} else {
+					assert.Len(r.refs["messages"].List, width, "a list naming each branch")
+					assert.False(r.state.Has("messages"))
+				}
+			}
+		})
+	}
+}
+
+// TestArrayRefs_FanOutPastTheAnchorCapStoresItsInput pins the anchor cap at a fan-out, which inlining in every branch
+// would pay for with a copy each: a fan-out source whose append takes the history past the cap stores its input
+// inline in its own row instead, under its transition's fence, and every branch names that one row. A branch that
+// appends and fans out again adds one step. Every step sees the whole history in order, and the fan-ins fold it.
+func TestArrayRefs_FanOutPastTheAnchorCapStoresItsInput(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	assert := testarossa.For(t)
+
+	const prefix = "fanoutcap"
+	g := workflow.NewGraph("FanOutCap")
+	g.SetReducer("messages", workflow.ReducerAppend)
+	// The flow starts with one message past the bar, so the list names a step from the first append on, and the
+	// fan-out source's input names exactly listAnchorCap steps.
+	chain := make([]string, 0, listAnchorCap+1)
+	for i := range listAnchorCap {
+		n := fmt.Sprintf("L%d", i)
+		g.SetURL(n, prefix+"/step")
+		chain = append(chain, n)
+	}
+	g.SetURL("Fan", prefix+"/step")
+	g.SetURL("B", prefix+"/step")
+	g.SetURL("C", prefix+"/check")
+	g.SetURL("J2", prefix+"/nop")
+	g.SetURL("J1", prefix+"/nop")
+	g.SetFanIn("J2")
+	g.SetFanIn("J1")
+	g.AddTransitionChain(append(chain, "Fan")...)
+	g.AddTransitionForEach("Fan", "B", "items", "item")
+	g.AddTransitionForEach("B", "C", "inner", "sub")
+	g.AddTransitionChain("C", "J2", "J1", workflow.End)
+	assert.Must(assert.NoError(g.Validate()))
+	mux := hosts.NewMux()
+	mux.HandleGraph(prefix+"/wf", g)
+	mux.HandleTask(prefix+"/step", func(ctx context.Context, f *workflow.Flow) error {
+		history, err := rewriteHistory(f)
+		if err != nil {
+			return err
+		}
+		return f.Set("messages", []loopMsg{{N: len(history), Text: blob(100)}})
+	})
+	mux.HandleTask(prefix+"/check", func(ctx context.Context, f *workflow.Flow) error {
+		history, err := rewriteHistory(f)
+		if err == nil && len(history) != listAnchorCap+3 {
+			err = fmt.Errorf("%s sees %d messages", f.StepKey(), len(history))
+		}
+		return err
+	})
+	mux.HandleTask(prefix+"/nop", func(ctx context.Context, f *workflow.Flow) error { return nil })
+	e := unseeded(NewEngineUnderTest(t.Name()))
+	defer e.Shutdown(ctx)
+	e.SetHost(mux)
+	assert.Must(assert.NoError(e.Startup(t.Context())))
+
+	fk, outcome, err := e.Run(ctx, prefix+"/wf", map[string]any{
+		"messages": []loopMsg{{N: 0, Text: blob(2000)}},
+		"items":    []int{0, 1},
+		"inner":    []int{0, 1},
+	}, nil)
+	assert.Must(assert.NoError(err))
+	assert.Equal(workflow.StatusCompleted, outcome.Status, outcome.Error)
+	var history []loopMsg
+	_, err = outcome.State.Get("messages", &history)
+	assert.NoError(err)
+	if assert.Len(history, listAnchorCap+4, "the trunk's, the source's, and each branch's") {
+		assert.NoError(checkLoopHistory(history[:listAnchorCap+3]))
+		assert.Equal(listAnchorCap+2, history[listAnchorCap+3].N)
+	}
+
+	sh, err := e.db.Shard(1)
+	assert.Must(assert.NoError(err))
+	var fan int
+	for _, r := range loopRows(t, e, fk) {
+		named := map[int]bool{}
+		for _, entry := range r.refs["messages"].List {
+			named[entry.Anchor] = true
+		}
+		assert.True(len(named) <= listAnchorCap, "%s's list names %d steps", r.task, len(named))
+		switch r.task {
+		case "Fan":
+			fan = r.stepID
+			var stored []loopMsg
+			_, err := r.state.Get("messages", &stored)
+			assert.NoError(err)
+			assert.Len(stored, listAnchorCap+1, "the source's input, stored in its own row")
+			assert.NotContains(r.refs, "messages")
+			var stateBytes int
+			assert.NoError(sh.DB().QueryRowContext(ctx, "SELECT state_bytes FROM dwarf_steps WHERE step_id=?", r.stepID).Scan(&stateBytes))
+			assert.True(stateBytes >= r.stateSize/2 && stateBytes > listAnchorCap*100, "the row counts the state it now holds: %d", stateBytes)
+		case "B":
+			assert.Equal(map[int]bool{fan: true}, named, "a branch names the source's row alone")
+		case "C":
+			assert.Len(named, 2, "the source's row, and the branch that appended and fanned out again")
+		}
 	}
 }

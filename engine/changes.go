@@ -243,11 +243,13 @@ func recordAdditions(c workflow.Changes, input workflow.State, reducers map[stri
 		}
 		base := bytes.TrimSpace(input.GetJSON(k))
 		value := bytes.TrimSpace(contributed.GetJSON(k))
-		if len(base) < 3 || base[0] != '[' || base[len(base)-1] != ']' || len(value) <= len(base) || value[0] != '[' {
+		if len(base) < 3 || base[0] != '[' || base[len(base)-1] != ']' || len(value) < 3 || value[0] != '[' {
 			continue
 		}
+		// Only the byte prefix needs the value to be the longer: a database's spelling can make the input longer
+		// than its extension (PostgreSQL's jsonb spaces every element), and the decoding pass counts elements.
 		prefix := bytes.TrimRight(base[:len(base)-1], " \t\r\n")
-		if rest := bytes.TrimLeft(value[min(len(prefix), len(value)):], " \t\r\n"); len(prefix) > 1 && bytes.HasPrefix(value, prefix) && len(rest) > 0 && rest[0] == ',' {
+		if rest := bytes.TrimLeft(value[min(len(prefix), len(value)):], " \t\r\n"); len(value) > len(base) && len(prefix) > 1 && bytes.HasPrefix(value, prefix) && len(rest) > 0 && rest[0] == ',' {
 			added := append([]byte{'['}, bytes.TrimLeft(rest[1:], " \t\r\n")...)
 			contributed.Del(k)
 			c.Additions().SetJSON(k, added)

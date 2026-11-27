@@ -120,9 +120,53 @@ contribution's elements it keeps is decided on decoded values inside the fold, w
   guard and test (`cohortAppendFolds`, `TestArrayRefs_BranchRewriteOfASpawnAddition`). The mint writes explicit
   range ends: `mintItem` places a `forEach` element in a list by entry lengths, and an open end has none.
 - **A list neither counts toward `maxAnchors` nor is inlined by it**: it names an anchor per contributing step by
-  design, and a cold read of it is one chunked query, after which the cache serves the steps that follow.
+  design, and what bounds that is the anchor cap (below).
 - Pinned by `TestRef_Grammar`, `TestLinker_ResolveList`, `TestLinker_MintFoldList`,
   `TestLinker_MintItemThroughList`, `TestLinker_SeedList`, `TestInlineExcessAnchors_SkipsLists`, `TestRef_Remap`.
+
+## The anchor cap: a load reads a bounded number of rows
+
+A load reads one row per distinct step its refs name, and a list names a step per contribution, so an agent loop's
+load - and its flow's final-state flatten, inside `completeFlow`'s locked transaction - would read a row per earlier
+step. `inlinePastCap` bounds it: once a state's lists together name more than `listAnchorCap` (400) distinct steps,
+a mint with one successor stores every list inline in the successor's state, and once its other refs name more than
+`fieldAnchorCap` (100), every one of those. The next mint names that one row for all of it - a list's base entry (`<step>s[:n]`, which `Seed` caches on
+the minting replica), a field's anchor at that step - so the count starts again from one. A whole list keeps its
+order trivially.
+
+- **The two caps add up to one statement of the engine's loader** (`inListChunk`'s 500 ids, `database.IDList`'s
+  longest list under SQL Server's parameter ceiling), so a load of both kinds at their caps is still one statement.
+  Most of it goes to lists, which name a step per contribution; a field ref names one per large field written by a
+  different step. Lower caps pad to the same 500-id statement: they read fewer rows on a miss and rewrite the value
+  more often.
+- **At a fan-out the value goes into the source's own row, once** (`Rebase`, the engine's `rebaseFanOut`). Inlining
+  in the successors would write a copy per branch, and leaving the refs as they are lets a branch name the cap plus
+  the source, a nested fan-out one step more per level. So when the refs minted for several successors pass a cap,
+  the source re-stores its input with that kind's refs inlined - its `state`, `state_bytes` and `state_refs`, in
+  the transition's own-row write, under its `lease_seq` fence - and the successors are minted again from it, naming
+  that row. It is the one write to a completed step's payload, and it changes no value: it adds to the row the
+  fields its refs named, which nothing read from it before (the successors that will are inserted in the same
+  transaction), so no cached entry of the row goes stale. A mint with no successor is never written, and inlining
+  it could fail the column limit for nothing.
+- **Count the two kinds apart, each against its own cap.** Inlining a list never removes a field ref's step, so with
+  one count a state whose field refs alone reach it inlines every list at every step. And inlining field refs because a list grew
+  rewrites a large carried field - a document - at every cap's worth of steps, although it costs one row.
+- **Inline the whole kind, never one ref at a time to get under the cap.** Lists that grow on the same steps name
+  the same rows, so inlining the longest leaves them all read; and shaving one ref per mint is invariant 7's trap,
+  a large field rewritten at every step. Inlined whole, the kind names one row and crosses the cap again only a
+  cap's worth of steps later.
+- **The cost is the rewrite**: a list of n contributions writes about n²/(2·`listAnchorCap`) elements in checkpoints,
+  set against each step's own list, which the cap holds to `listAnchorCap` entries of ~11 bytes. If it binds, the
+  alternative is tiers - the inlined elements written as an anchor row of their own, rewriting each about log n times.
+- **A checkpoint must fit the column.** The value is stored inline there, so a history past the payload limit
+  fails at its next checkpoint rather than at the flow's end, where the final state has to fit anyway.
+- **A ref whose value `merged` lacks keeps it** - a carried ref a fan-in did not resolve. A fan-in is one mint, and
+  the next dispatched step's mint resolves everything.
+- Pinned by `TestLinker_MintInlinesPastTheCap`, `TestLinker_AppendLoopStaysUnderTheCap` (every load from a cold
+  cache), `TestRebase`, `TestLinker_SeedList`, and against a real database `TestArrayRefs_LongLoopStaysUnderTheAnchorCap`,
+  `TestArrayRefs_WideFanInStoresItsListInline` (both fail with the cap removed) and
+  `TestArrayRefs_FanOutPastTheAnchorCapStoresItsInput` (a fan-out and a nested one past the cap; fails without the
+  rebase, its branches naming 401 and 402 steps).
 
 ## The shape: resolve once at dispatch, mint once at the successor write
 
@@ -267,10 +311,11 @@ both measure ~1x, so the ambiguity is moot and no server-version probe is needed
    rewrites one large field - the carry multiplier refs exist to remove. What the count buys - a shorter resolve IN-list - is paid only on a cache miss, and the minting
    replica's cache holds the anchors (`Seed`, and the dispatch resolve); a miss reads them all in one round
    trip, and the steps after it hit. The bar is this mint's own price for an
-   anchor, so a ref below it is one the policy would not have opened. With no hard count, a state names an anchor
-   per large-field writer, so the IN list is the workload's length: the engine's loader chunks it at
-   `inListChunk` (SQL Server rejects a statement past 2,100 parameters; pinned against it by
-   `TestStateRefs_AnchorLoaderChunksPastTheParameterCeiling`). Pinned by
+   anchor, so a ref below it is one the policy would not have opened. A state names an anchor per large-field
+   writer up to the anchor cap, which then inlines every field ref at once (above) - the opposite of this trap,
+   since the fields then share one row. The caps hold a load to one statement; a list stored before them can name
+   more, so the engine's loader still chunks the ids at `inListChunk` (SQL Server rejects a statement past 2,100
+   parameters; pinned against it by `TestStateRefs_AnchorLoaderChunksPastTheParameterCeiling`). Pinned by
    `TestLinker_MintTiers`'s `over_max_anchors_inlines_only_small_anchors` and `large_anchors_survive_any_count`,
    and against a real database `TestStateRefs_ManyLargeWritersStayByRef` (fails with the size test removed).
 
