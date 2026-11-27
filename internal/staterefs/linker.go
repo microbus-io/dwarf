@@ -149,12 +149,6 @@ const (
 	// resolve IN-list on a cache miss. It is not a hard cap: an anchor at or above the bar for opening one is
 	// kept however many there are (inlineExcessAnchors). The scheme is correct at any value.
 	maxAnchors = 4
-	// listAnchorCap and fieldAnchorCap are how many distinct steps a state's lists may name together, and apart
-	// from them its other refs, before a mint with one successor stores that kind inline (inlinePastCap). Together
-	// they are one id short of the most one statement of the engine's anchor loader carries: a forEach branch's
-	// item ref can name one step the shared snapshot the caps were checked on does not, its array's anchor.
-	listAnchorCap  = 400
-	fieldAnchorCap = 99
 )
 
 // Linker mints and resolves state refs for one shard. It is safe for concurrent use.
@@ -275,11 +269,6 @@ func mentions(s workflow.State, field string) bool {
 // changes, which hold contributions - so it is never anchored here. Past the bar it becomes a list pointing at the rows
 // that hold its elements; below it, or when the list cannot account for every element, it is inline.
 //
-// With one successor, a state whose lists together would name more than a fixed number of steps stores them
-// inline instead, and so does one whose other refs would, so the rows a load reads stay bounded however long
-// the flow runs; the next mint names the successor's row for all of it. A mint with several successors keeps
-// its refs - inlining there would write a copy per successor - and Rebase keeps them under the caps instead.
-//
 // Minting needs no database read: merged was resolved at dispatch, so every literal is already in hand and
 // "inlining" is simply declining to omit a field.
 func (l *Linker) Mint(merged workflow.State, changes workflow.Changes, inherited Refs, anchorID int, successors int, inlineOnly map[string]bool, item *Item, folds map[string]Fold) ([]byte, []byte, error) {
@@ -372,9 +361,6 @@ func (l *Linker) Mint(merged workflow.State, changes workflow.Changes, inherited
 	}
 
 	inlineExcessAnchors(raw, refs, merged, bar)
-	if successors == Linear {
-		inlinePastCap(raw, refs, merged)
-	}
 
 	stateJSON, err := json.Marshal(raw)
 	if err != nil {
@@ -440,72 +426,6 @@ func foldList(f Fold, base Ref, hasBase bool, anchorID int, folded json.RawMessa
 		return Ref{}, false
 	}
 	return Ref{List: entries}, true
-}
-
-// inlinePastCap stores a kind of ref inline once its refs name more distinct steps than its cap: every list past
-// listAnchorCap, or every other ref past fieldAnchorCap. The values go into the successor's state, and its next mint names that one row for all of them
-// (foldList's base entry for a list, an anchor at that step for a field), so the count starts again from one.
-//
-// The two kinds are counted apart. A list names a step per contribution and grows with the flow's history; any
-// other ref names one step per field, so a large field carried the whole flow costs one row and is never rewritten
-// because a list grew. Every ref of the kind goes, not only the longest list: lists that grow on the same steps
-// name the same rows, and inlining one would leave them all read. A ref whose value merged does not hold - a
-// carried one a fan-in did not resolve - keeps its ref.
-func inlinePastCap(raw map[string]json.RawMessage, refs Refs, merged workflow.State) {
-	lists, fields := pastCap(refs)
-	if !lists && !fields {
-		return
-	}
-	for k, ref := range refs {
-		if (ref.List != nil && lists || ref.List == nil && fields) && merged.Has(k) {
-			raw[k] = merged.GetJSON(k)
-			delete(refs, k)
-		}
-	}
-}
-
-// pastCap reports whether refs' lists together name more distinct steps than listAnchorCap, and whether its other
-// refs name more than fieldAnchorCap.
-func pastCap(refs Refs) (lists bool, fields bool) {
-	listSteps, fieldSteps := map[int]bool{}, map[int]bool{}
-	for _, ref := range refs {
-		if ref.List == nil {
-			fieldSteps[ref.Anchor] = true
-		}
-		for _, e := range ref.List {
-			listSteps[e.Anchor] = true
-		}
-	}
-	return len(listSteps) > listAnchorCap, len(fieldSteps) > fieldAnchorCap
-}
-
-// Rebase keeps the loads of a step's several successors under the anchor caps, which Mint holds only for one
-// successor: past them, inlining in every successor would write a copy for each. Given the refs Mint returned for
-// them, it reports whether either kind names more steps than its cap, and if so returns the step's own refs with
-// every ref of that kind the successors still use taken out. The caller stores those fields' values, from input, in
-// the step's own state column, and mints again from kept: every successor then names that one row for all of them.
-//
-// input is the step's resolved input and inherited its refs, as Mint was given them. A list the step overwrote, or a
-// field it rewrote, is not used by the successors and stays in kept.
-func Rebase(input workflow.State, inherited Refs, mintedJSON []byte) (kept Refs, rebased bool, err error) {
-	minted, err := Parse(mintedJSON)
-	if err != nil {
-		return nil, false, errors.Trace(err)
-	}
-	lists, fields := pastCap(minted)
-	if !lists && !fields {
-		return inherited, false, nil
-	}
-	kept = Refs{}
-	for k, ref := range inherited {
-		m, used := minted[k]
-		out := used && input.Has(k) &&
-			(lists && ref.List != nil && m.List != nil || fields && ref.List == nil && m.List == nil && m.Anchor == ref.Anchor)
-		if !out {
-			kept[k] = ref
-		}
-	}
-	return kept, len(kept) < len(inherited), nil
 }
 
 // mintItem replaces a forEach element's literal with an item ref into its source array, when the array is
@@ -645,9 +565,8 @@ func (l *Linker) ResolveShared(ctx context.Context, flowToken string, state work
 // Seed caches the bytes of every field a Mint anchored at anchorID, so a successor resolving them is served
 // without a read. merged and changes are the state and the step's changes Mint was given, and refsJSON the
 // refs it returned. It takes the plain refs pointing at anchorID, whose bytes are in merged, and a list's
-// entries reading anchorID's changes, whose bytes are the contribution in changes, or its state, the value the
-// step was handed - the first elements of the folded value in merged. An inherited ref points at an earlier
-// anchor and an item ref is served from its array's entry.
+// entries reading anchorID's changes, whose bytes are the contribution in changes. An inherited ref points at
+// an earlier anchor and an item ref is served from its array's entry.
 //
 // Call it only once the anchor step's own payload has committed, and before its successors are offered for
 // dispatch.
@@ -662,28 +581,19 @@ func (l *Linker) Seed(flowToken string, anchorID int, merged workflow.State, cha
 	for field, ref := range refs {
 		if ref.List != nil {
 			for _, e := range ref.List {
-				if e.Anchor != anchorID {
+				if e.Anchor != anchorID || e.Col != ColChanges {
 					continue
 				}
 				name := e.field(field)
-				var value json.RawMessage
+				value := changes.Contributions().GetJSON(name)
 				switch {
-				case e.Col == ColState && e.Span != nil && e.Span.From == 0 && e.Span.To >= 0 && len(e.Path) == 0:
-					// The base foldList leaves in the step's own state: the whole field the step was handed, so
-					// the folded value's first elements.
-					if elems, err := splitArray(merged.GetJSON(name)); err == nil && e.Span.To <= len(elems) {
-						value = joinArray(elems[:e.Span.To])
-					}
-				case e.Col != ColChanges:
 				case changes.IsOverwritten(name):
 					value = changes.Overwrites().GetJSON(name)
 				case changes.Additions().Has(name):
 					value = changes.Additions().GetJSON(name)
-				default:
-					value = changes.Contributions().GetJSON(name)
 				}
 				if len(value) > 0 {
-					l.store(l.key(flowToken, anchorID, name, e.Col), value)
+					l.store(l.key(flowToken, anchorID, name, ColChanges), value)
 				}
 			}
 			continue

@@ -369,6 +369,70 @@ func TestStateRefs_ManyLargeWritersStayByRef(t *testing.T) {
 	assert.Len(refs, writers, "every writer's field is carried by ref")
 }
 
+// TestStateRefs_LargeFieldsStayByRefUntilCleanup pins that a workflow can carry more than a column's worth of
+// state across distinct anchors, then trim it before completion. Each individual write fits the column limit.
+func TestStateRefs_LargeFieldsStayByRefUntilCleanup(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	assert := testarossa.For(t)
+
+	const writers = 101
+	const fieldSize = 1500
+	const payloadLimit = 100_000
+	value := blob(fieldSize)
+	g := workflow.NewGraph("RefsUntilCleanup")
+	mux := hosts.NewMux()
+	chain := make([]string, 0, writers+2)
+	for i := range writers {
+		field := fmt.Sprintf("W%d", i)
+		url := "refs/cleanup/" + field
+		g.SetURL(field, url)
+		mux.HandleTask(url, func(ctx context.Context, f *workflow.Flow) error {
+			f.SetString(field, value)
+			return nil
+		})
+		chain = append(chain, field)
+	}
+	g.SetURL("Cleanup", "refs/cleanup/trim")
+	g.AddTransitionChain(append(chain, "Cleanup", workflow.End)...)
+	mux.HandleGraph("refs/cleanup/wf", g)
+	mux.HandleTask("refs/cleanup/trim", func(ctx context.Context, f *workflow.Flow) error {
+		for i := range writers {
+			field := fmt.Sprintf("W%d", i)
+			if f.GetString(field) != value {
+				return fmt.Errorf("cleanup received an incorrect value for %s", field)
+			}
+			if err := f.Overwrite(field, nil); err != nil {
+				return err
+			}
+		}
+		f.SetInt("cleaned", writers)
+		return nil
+	})
+
+	e := unseeded(NewEngineUnderTest(t.Name()))
+	defer e.Shutdown(context.Background())
+	e.SetHost(mux)
+	e.maxPayloadBytes = payloadLimit
+	assert.Must(assert.NoError(e.Startup(ctx)))
+
+	_, outcome, err := e.Run(ctx, "refs/cleanup/wf", nil, nil)
+	assert.Must(assert.NoError(err))
+	assert.Must(assert.Equal(workflow.StatusCompleted, outcome.Status, outcome.Error))
+	assert.Equal(1, outcome.State.Len())
+	assert.Equal(writers, outcome.State.GetInt("cleaned"))
+
+	ids := stepIDsByTask(t, e, "Cleanup")
+	assert.Must(assert.Len(ids, 1))
+	_, refs, stored := stepRefsOf(t, e, ids[0])
+	anchors := map[int]bool{}
+	for _, ref := range refs {
+		anchors[ref.Anchor] = true
+	}
+	assert.Len(anchors, writers, "the cleanup step carries each field by its original anchor")
+	assert.True(stored < fieldSize, "the cleanup step stores a large field inline")
+}
+
 // TestStateRefs_CarryAcrossFanOut is the end-to-end shape the design exists for, asserted on what is actually
 // STORED. A large document is fanned out over N branches: the payload must be written ONCE (at the anchor) and
 // every branch's step row must carry a ref instead of a copy - while each branch's task still sees the whole

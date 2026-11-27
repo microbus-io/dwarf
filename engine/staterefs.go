@@ -85,8 +85,8 @@ func decodeAnchorColumn(data []byte, fields *map[string]json.RawMessage) error {
 
 // anchorLoader adapts a shard handle to the Linker's Loader: one query for every anchor at once, which is
 // what the policy's "an anchor's other fields are free" tier is priced on - split into chunks of inListChunk
-// only past that many (the staterefs anchor caps hold a load to one chunk, but a list stored before them can name
-// more), and into two queries when some anchors need their state and others only their changes. A list
+// only past that many (a list ref names an anchor per contributing step, and a state an anchor per large-field
+// writer, so the count is the workload's), and into two queries when some anchors need their state and others only their changes. A list
 // reads its contributions from changes alone, and those steps' state holds their own lists, so reading it too
 // would make a cold read of a long list cost the square of its length.
 //
@@ -230,34 +230,6 @@ func (e *Engine) resolveReducedRefs(ctx context.Context, tx sequel.Executor, sha
 	if readBytes > 0 {
 		e.metricStateReadBytes(ctx, workflowURL, "state_ref", readBytes)
 	}
-	return errors.Trace(err)
-}
-
-// rebaseFanOut keeps a fan-out's successors under the anchor caps (staterefs.Rebase). Past them it re-stores the
-// dispatched step's input with the refs the successors would read inlined - the same value, the transition's own-row
-// write storing it under that write's fence - and mints the linear successor state again from it, as the branch mints
-// then do. Nothing reads those fields from the step's row before the transition commits: the successors that will are
-// inserted by it.
-func (e *Engine) rebaseFanOut(d *dispatch, taskName string) error {
-	kept, rebased, err := staterefs.Rebase(d.state, d.inheritedRefs, d.linearRefsJSON)
-	if err != nil || !rebased {
-		return errors.Trace(err)
-	}
-	own := d.state.Clone()
-	for k := range kept {
-		own.Del(k)
-	}
-	if d.ownStateJSON, err = json.Marshal(own); err != nil {
-		return errors.Trace(err)
-	}
-	if err := e.checkPayload("state of task '"+stripProto(taskName)+"'", d.ownStateJSON); err != nil {
-		return err
-	}
-	if d.ownRefsJSON, err = json.Marshal(kept); err != nil {
-		return errors.Trace(err)
-	}
-	d.inheritedRefs = kept
-	d.linearStateJSON, d.linearRefsJSON, err = e.linkerFor(d.shard).Mint(d.successorBase, d.changes, d.inheritedRefs, d.stepID, len(d.normalNexts), d.inlineFolded, nil, d.folds)
 	return errors.Trace(err)
 }
 

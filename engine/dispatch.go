@@ -111,9 +111,6 @@ type dispatch struct {
 	linearRefsJSON   []byte
 	inlineFolded     map[string]bool
 	folds            map[string]staterefs.Fold
-	// ownStateJSON and ownRefsJSON, when set, re-store the dispatched step's input in its own row (rebaseFanOut).
-	ownStateJSON []byte
-	ownRefsJSON  []byte
 	// firedFault is a transition test seam that fired while the arrival batch consulted it for this step (see
 	// arrivalBatch). The step's own transaction then returns it on its first attempt, as if it had fired there.
 	firedFault error
@@ -145,7 +142,6 @@ func dropPayload(d *dispatch) {
 	dropInput(d)
 	d.changes, d.successorBase, d.inheritedRefs = workflow.Changes{}, workflow.State{}, nil
 	d.linearStateJSON, d.linearRefsJSON, d.folds, d.inlineFolded = nil, nil, nil, nil
-	d.ownStateJSON, d.ownRefsJSON = nil, nil
 }
 
 // processStep acquires a step, executes its task, and enqueues the next step if applicable.
@@ -1583,9 +1579,6 @@ func (e *Engine) transition(ctx context.Context, d *dispatch) error {
 	// branch re-mints because its state carries the injected element (below).
 	var err error
 	d.linearStateJSON, d.linearRefsJSON, err = e.linkerFor(d.shard).Mint(d.successorBase, d.changes, d.inheritedRefs, d.stepID, len(d.normalNexts), d.inlineFolded, nil, d.folds)
-	if err == nil && len(d.normalNexts) > 1 {
-		err = e.rebaseFanOut(d, taskName)
-	}
 	if err == nil {
 		// Refs keep a carried field out of this column, but a reduced field's folded value, and fields over the
 		// anchor cap, are stored inline - so a state can outgrow the column though no single step wrote that much.
@@ -1735,7 +1728,7 @@ func (e *Engine) transitionTx(ctx context.Context, d *dispatch, tx *sequel.Tx) e
 	d.newStepIDs = d.newStepIDs[:0]
 	d.fanInLineageID = 0
 	d.loss = flowLoss{}
-	d.txBytes = stateByteCount{stateWritten: len(d.ownStateJSON), refsWritten: len(d.ownRefsJSON)}
+	d.txBytes = stateByteCount{}
 	d.flowRowLocked = false
 	taskName, graph := d.row.taskName, d.graph
 
@@ -1877,10 +1870,6 @@ func (e *Engine) transitionTx(ctx context.Context, d *dispatch, tx *sequel.Tx) e
 		if d.isPushTransition {
 			set += "cohort_size=?, "
 			args = append(args, d.cohortSize)
-		}
-		if d.ownStateJSON != nil {
-			set += "state=?, state_bytes=?, state_refs=?, "
-			args = append(args, d.ownStateJSON, len(d.ownStateJSON), d.ownRefsJSON)
 		}
 		args = append(args, d.stepID, d.row.leaseSeq)
 		batch.queue(func(res *sequel.BatchResults) error {

@@ -115,9 +115,8 @@ retry it and `failFlowTx`/`terminalFinalState` take an oversized final state as 
 refs keep carried fields out of `state`, so mid-flow the binding column is a step's `changes`; but every flow
 boundary flattens (`final_state`, `Continue`, subgraph in/out, Fork's leaf), so the whole state must fit when the
 flow ends. A fold under a reducer other than `append` is stored inline, so it can still
-grow a `state` past the limit mid-flow; `maxAnchors` inlines only anchors below the bar for opening one, and past
-the anchor cap a state's lists, or its other refs, are stored inline whole, so a long history must fit the column
-at each such step (`internal/staterefs/CLAUDE.md`). Pinned by `engine/payload_test.go`. A new payload column write must call `checkPayload`. It must also
+grow a `state` past the limit mid-flow; `maxAnchors` inlines only anchors below the bar for opening one
+(`internal/staterefs`). Pinned by `engine/payload_test.go`. A new payload column write must call `checkPayload`. It must also
 set the column's byte count (`<column>_bytes`) in the same statement, or every sum of the counts reads that payload
 as empty (`TestPayloadBytes_EveryWriterCountsWhatItWrites`).
 
