@@ -288,6 +288,11 @@ func (e *Engine) failFlowTx(ctx context.Context, tx sequel.Executor, shardNum, f
 		}
 	}
 	if parentStepID != 0 {
+		// Test checkpoint: a breakpoint here holds the child's flow row and the steps its loss wrote, with the caller
+		// not yet locked, so a test can have Cancel's mark lock the caller and wait on one of those steps before the
+		// delivery waits on the mark. On SQLite a hold here holds the database's write lock, so a test holding it
+		// makes no database call until it lets go.
+		e.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointBeforeFailureDelivery)
 		loss.reDispatchParent, err = e.deliverFlowFailureToParent(ctx, tx, parentStepID, flowID, lossErr)
 		if err != nil {
 			return flowLoss{}, errors.Trace(err)

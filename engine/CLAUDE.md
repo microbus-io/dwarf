@@ -2466,6 +2466,32 @@ InnoDB's deadlock detection on, the default. Pinned by `TestReviveVsTerminate_Ov
 PostgreSQL, each requiring the database to see a deadlock), `TestDeadline_ACompletionCutOffAtItsCallerLeavesTheChildOpen`,
 `TestCompleteFlow_TransientReviveErrorIsRetriedNotLost` and the process-kill test's `caller_revived` point.
 
+**Cancel's mark crosses the same two writes, so it retries its own contention.** The mark runs outside any
+transaction, a statement per chunk of the tree's flows (`updateFlowSteps`; on SQL Server an id read, then updates by
+id), and it can lock a parked caller before its child's steps while the child's completion or failure holds the
+child's step and goes for the caller. MySQL and MariaDB lock in the flow index's order, the parent's flow first; SQL
+Server in ascending step id, which puts a caller before its child's steps; PostgreSQL in its plan's order, so there
+the cycle forms only when the plan reaches the caller first.
+- **A failing step is still `running` in its committed version**, so the mark waits on it on PostgreSQL, MySQL and
+  MariaDB at any isolation level.
+- **A completed step is `completed` in its committed version.** PostgreSQL's mark reads that version and passes the
+  step by. MySQL and MariaDB wait on it at READ COMMITTED too: InnoDB reads a committed version past a row lock (its
+  semi-consistent read) only on a scan of the primary key, and the mark scans the flow index.
+- **Either outcome settles.** The mark's retry (`retryContention`; marking a step again changes nothing) marks the
+  caller the child settled, and the child's retry settles a caller already marked. A caller that runs to its end in
+  the retry's backoff is left as it ended, as a step that ends before the mark is.
+- **Without the retry the deadlock is Cancel's error whenever the database ends the mark.** InnoDB ends the
+  transaction that weighs less, by the rows it changed and the locks it holds. For a child of one step that is the
+  mark at READ COMMITTED, and the child's transaction at REPEATABLE READ, where the mark also holds its subquery's
+  shared lock on the parent's flow row and the flow index's gap locks. A failure that climbs nested fan-outs bumps
+  a spawn row per level in the transaction that delivers it, and from two levels up the mark is the lighter at
+  REPEATABLE READ too.
+
+Pinned by `TestCancelMarkVsChildEnd_Overlapping`: a completion, a failure, and a failure three fan-outs deep, each held
+on PostgreSQL, MySQL and MariaDB and attributed to its own two transactions by seam visits (a second mark attempt, or
+a second pass of the child's transaction). The nested arm requires InnoDB to end the mark, so it fails without the
+retry at either isolation level.
+
 **Failure back to the parent (a subgraph child fails exactly like a top-level flow, never eagerly).** When a
 task inside a subgraph child errors with no `onError`, the child's failure is surfaced to the parent's
 `flow.Subgraph` call as the `err` return (carried in `subgraph_error`, re-dispatching the parked caller step -

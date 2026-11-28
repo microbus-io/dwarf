@@ -219,11 +219,13 @@ const (
 	CheckpointBeforeSpawnResolve     = "beforeSpawnResolve"     // before a failed spawn is delivered to its caller
 	CheckpointBeforeCallerRevive     = "beforeCallerRevive"     // inside a child's completion transaction, the child's flow row written, before its caller's revive
 	CheckpointCallerRevived          = "callerRevived"          // a child's completion committed with its caller's revive, before the caller's doorbell
+	CheckpointBeforeFailureDelivery  = "beforeFailureDelivery"  // inside a child's loss transaction, the child's flow row written, before its loss is delivered to its caller
 
 	// Resume, Cancel, Terminate, Fork, Continue and Delete:
 	CheckpointResumeLeafSelected        = "resumeLeafSelected"        // Resume, after it selected the leaf interrupt and before it reads the leaf's park record
 	CheckpointResumeBeforeFlowWrite     = "resumeBeforeFlowWrite"     // Resume, just before its transaction's flow-status gate write
 	CheckpointCancelBeforeMark          = "cancelBeforeMark"          // Cancel, after its watermark transaction commits, before it marks the steps
+	CheckpointCancelMarkAttempt         = "cancelMarkAttempt"         // Cancel, at each attempt of a chunk's step mark, its contention retries included; counted with Visits
 	CheckpointTerminateAfterScan        = "terminateAfterScan"        // Terminate, after its pre-transaction scan of the tree, before its transaction
 	CheckpointTerminateAfterStepsLocked = "terminateAfterStepsLocked" // Terminate, in its transaction, after its first step UPDATE and before it locks the flow rows
 	CheckpointTerminateAfterRescan      = "terminateAfterRescan"      // Terminate, in its transaction, after its scan for children spawned since the first scan

@@ -1027,14 +1027,22 @@ func (e *Engine) cancel(ctx context.Context, flowKey string, reason string) (err
 	// step preempted in the window between that commit and this statement, and deliver the cancellation a
 	// second time to the handler written to catch it. A chunk holds whole flows; on SQL Server a flow of many steps is
 	// marked a list of steps at a time (updateFlowSteps).
+	//
+	// The mark locks a parked caller before its child's steps, and a child's completion or failure locks them the
+	// other way round, so the two can deadlock (TestCancelMarkVsChildEnd_Overlapping). The mark is not in a
+	// transaction, so it retries its own contention; marking a step again changes nothing.
 	for chunk := range slices.Chunk(allFlowIDs, inListChunk) {
 		if e.diags.Seams().IsFault(diagnostics.FaultCancelMarkErr) {
 			return errors.New("injected fault: " + diagnostics.FaultCancelMarkErr)
 		}
-		_, err = updateFlowSteps(ctx, db, "cancelling=1", nil, chunk,
-			"status IN ('"+workflow.StatusPending+"', '"+workflow.StatusRunning+"', '"+workflow.StatusInterrupted+"')"+
-				" AND step_id <= (SELECT f.cancel_watermark FROM dwarf_flows f WHERE f.flow_id=dwarf_steps.flow_id)",
-		)
+		err = retryContention(ctx, func() error {
+			e.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointCancelMarkAttempt)
+			_, err := updateFlowSteps(ctx, db, "cancelling=1", nil, chunk,
+				"status IN ('"+workflow.StatusPending+"', '"+workflow.StatusRunning+"', '"+workflow.StatusInterrupted+"')"+
+					" AND step_id <= (SELECT f.cancel_watermark FROM dwarf_flows f WHERE f.flow_id=dwarf_steps.flow_id)",
+			)
+			return err
+		})
 		if err != nil {
 			return errors.Trace(err)
 		}
