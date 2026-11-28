@@ -97,8 +97,14 @@ load-bearing beyond the race: the lock is a lease the runner renews while it wor
 or whose renewal fails, leaves the migration to a peer that runs it again over whatever the first made.
 `TestArchiver_EveryArchiveStatementIsIdempotent` replays a day's whole migration over its tables.
 
-**sequel's `Migrate` takes no context**, so an `ensure` in flight runs its migration to the end however its caller
-is cancelled; `MigrateDays` and the drops check the context between days, and that is the granularity of a stop.
+**Each `Migrate` runs on its caller's context**, so a stop ends a migration in flight, not only the walk between
+days - though sequel's marking a file complete and giving up its lock are not stopped, and can hold the call up to 15
+seconds past it. **At `Startup` both `EnsureToday` and `MigrateDays` take no deadline of a kind**, the host's `Startup`
+context only: a new archive migration changes today's tables, which hold the rows archived so far, as it does every
+retained day's, and its cost grows with those rows - one past a deadline would fail every `Startup`. **After it,
+archive retention's batch bounds `Maintain` with its Long deadline**: it makes the days ahead, empty, and meets a
+populated today only in a rolling upgrade's window, when a new-build dispatcher ensures a day an old build made - one
+more reason an archive migration must stay cheap on a full table.
 
 **Today comes from the database clock**, read as whole seconds since the Unix epoch and divided in Go. A Go clock
 skewed across midnight from the database would ensure the wrong days, and doing the division in Go avoids each

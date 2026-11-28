@@ -954,8 +954,8 @@ func (e *Engine) Startup(ctx context.Context) error {
 // Shutdown does not consult ctx: it waits for the steps in flight to finish (each task is bounded by its
 // time budget), and a deadline or cancellation on ctx does not make it return sooner. Background maintenance
 // in progress - crash recovery, removing deleted flows, dropping expired archive days - is abandoned rather than
-// waited for, and is completed by another replica or the next start. Making an archive day's tables is the
-// exception: once begun it runs to its end, so Shutdown can wait for it.
+// waited for, and is completed by another replica or the next start. Making an archive day's tables is stopped too,
+// but can hold Shutdown for up to 15 seconds while it gives up its migration lock.
 func (e *Engine) Shutdown(ctx context.Context) error {
 	e.lifecycleMu.Lock()
 	defer e.lifecycleMu.Unlock()

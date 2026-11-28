@@ -307,15 +307,14 @@ func (e *Engine) archiveDayLength() time.Duration {
 // after the shards' schema migrations, before anything reads a day.
 func (e *Engine) startArchives(ctx context.Context) error {
 	return errors.Trace(e.db.OnEach(ctx, func(ctx context.Context, db *sequel.DB, shard int) error {
-		// The retained days, every one read in the catalog and migrated: work that spans the shard's days.
-		ctx, endDeadline := e.deadlineLong(ctx, shard)
-		defer endDeadline()
 		a := e.archiveOn(shard)
+		// On Startup's own context, as the live tables' migration is: today's tables hold the rows archived so far,
+		// and a new archive migration changes them, as it does every retained day's - a cost that grows with the rows,
+		// where one past a deadline would fail every Startup.
 		err := a.EnsureToday(ctx)
 		if err == nil {
 			err = a.MigrateDays(ctx, e.retentionDays)
 		}
-		err = database.Deadlined(ctx, err)
 		if err != nil {
 			return errors.New("shard %d", shard, err)
 		}

@@ -185,7 +185,7 @@ func TestArchiver_EveryArchiveStatementIsIdempotent(t *testing.T) {
 	dayFS, err := migrations.ArchiveDay(migrations.Archive(), 9000)
 	assert.NoError(err)
 	// A sequence with no records runs every migration again, over the day's tables.
-	assert.NoError(db.Migrate(t.Name(), dayFS))
+	assert.NoError(db.Migrate(t.Context(), t.Name(), dayFS))
 }
 
 // TestArchiver_RacingEnsuresConverge pins that replicas making the same day at once all succeed with one pair of

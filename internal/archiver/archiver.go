@@ -169,8 +169,9 @@ func (a *Archive) ensure(ctx context.Context, day int) error {
 	if err != nil {
 		return errors.Trace(err)
 	}
-	// The migration runs to its end once started: it takes no context.
-	err = a.db.Migrate(migrations.SequenceName(day), dayFS)
+	// Bounded by its caller's context: Startup's, the host's, since today's tables can hold rows a new migration
+	// changes; then archive retention's batch, which makes the days ahead, empty.
+	err = a.db.Migrate(ctx, migrations.SequenceName(day), dayFS)
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -285,7 +286,7 @@ func (a *Archive) migrateExisting(ctx context.Context, day int) error {
 	if err != nil {
 		return errors.Trace(err)
 	}
-	err = a.db.Migrate(migrations.SequenceName(day), dayFS)
+	err = a.db.Migrate(ctx, migrations.SequenceName(day), dayFS)
 	if err == nil {
 		return nil
 	}

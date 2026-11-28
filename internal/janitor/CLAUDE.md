@@ -76,8 +76,8 @@ and the recovery jobs' included.
   the turn is not counted. Every job finds its work by a scan of the shard - closed or stamped roots, running steps,
   open flows - so a batch is work that spans flows however small its writes, and one deadline covers every job, the
   recovery passes, expiration and archive retention alike. A call inside a batch that is optional takes a shorter one
-  of its own (the recovery passes' registry read, the Sonar's). sequel's `Migrate`, which archive retention runs to
-  make a day, takes no context, so the deadline ends the pass between days, not inside one. **Inside a batch a job
+  of its own (the recovery passes' registry read, the Sonar's). Archive retention's `Migrate`, making a day, runs on
+  the batch's context, so the deadline ends a day's migration in flight too. **Inside a batch a job
   tells a stop from the deadline** (`stopped`): the context ends either way, and a deadline is the batch failing,
   which takes the failure path - split, held, its failure episode begun. Read as a stop, a batch too large for its
   deadline kept its position and size and failed whole on every pass. A round's checks read the job's own context,
@@ -113,9 +113,10 @@ before the jobs start over, so two never run one job. `Stop` ends the run: it ca
 janitor never resumes. A batch in flight is abandoned - its statement cancelled, its transaction rolled back - which
 strands nothing: every write is one statement or one transaction. Jobs have no deadline, so cancellation is the only
 thing that ends a blocked one; the engine stops the janitors before it drains its workers for that reason
-(`engine/CLAUDE.md`). **The one exception is archive retention making a day**: sequel's `Migrate` takes no context, so
-a `Stop`, or a `Resume` after a `Pause`, waits for a migration in flight - up to sequel's 15-second lock lease when a
-peer died holding the day's lock - and the engine resumes under its pools lock. Accepted: a day is made once a day.
+(`engine/CLAUDE.md`). **Archive retention making a day can hold a stop up to 15 seconds**: sequel's `Migrate` stops
+on the batch's context, but marking a file complete and giving up its lock are not stopped by it, so a `Stop`, or a
+`Resume` after a `Pause`, can wait that long - and the engine resumes under its pools lock. Accepted: a day is made
+once a day.
 Pinned by `TestJanitor_PauseAndResume`, `TestJanitor_ABlockedStatementIsCancelled` (a pause and
 a stop, inside a statement that never ends by itself), `TestJanitor_StopCancelsABlockedJob` and the engine's
 `TestJanitor_APauseOrShutdownCancelsABatchInFlight`.

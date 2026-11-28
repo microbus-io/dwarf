@@ -107,8 +107,11 @@ misclassed by them as fixed work.
   rides on the error of the call that failed, so it says which call the deadline cut short, where a record of the
   deadline firing anywhere in an operation would also claim an error the operation went on to return of its own.
 - **A shard's calls as it opens - its measurements and its owner check - take the short timeout as a plain context
-  deadline** (`openDeadline`): no `Shard` exists yet to count them. The schema migration that runs first is not
-  bounded: sequel's `Migrate` takes no context.
+  deadline** (`openDeadline`): no `Shard` exists yet to count them. **The schema migration that runs first takes no
+  deadline of a kind**, only `Open`'s context, the host's `Startup`'s: its cost grows with the data it changes - an
+  index built on a large table, a column rewritten - and **do not bound it with one**: a migration that cannot finish
+  in the time fails every `Startup` of every replica, and retried from its start it never does. The host's context
+  bounds a hang.
 - **Every statement of a transaction runs on the deadline's context, not the caller's.** `database/sql` rolls a
   transaction back when its context ends, but only once the statement in flight returns, and a statement on a
   context with no deadline never does.

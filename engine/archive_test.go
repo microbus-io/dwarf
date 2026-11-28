@@ -67,7 +67,7 @@ func makeArchiveDay(t *testing.T, e *Engine, day int) error {
 	if err != nil {
 		return err
 	}
-	return db.Migrate(migrations.SequenceName(day), dayFS)
+	return db.Migrate(context.Background(), migrations.SequenceName(day), dayFS)
 }
 
 // TestRetention_SetRetentionRules pins the setter: a negative count is a 400, 0 is allowed, and it cannot change once

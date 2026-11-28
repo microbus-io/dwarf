@@ -288,7 +288,7 @@ func makeArchiveDay(t *testing.T, r *rig, day int) error {
 	if err != nil {
 		return err
 	}
-	return r.db.Migrate(migrations.SequenceName(day), dayFS)
+	return r.db.Migrate(r.t.Context(), migrations.SequenceName(day), dayFS)
 }
 
 // treeCount returns how many flows and steps of the tree rooted at rootID the two tables hold.

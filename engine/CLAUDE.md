@@ -4072,14 +4072,12 @@ Each shard keeps a pair of archive tables per UTC day (the mechanism and its tra
   engine's loop (`archiveLoop`, `refreshArchives`) makes one catalog read (`Refresh`) per pass interval on each shard
   this replica only reads, since the locates there need the days that exist, and a reader's record would otherwise
   date from its Startup.
-- **A drain waits for a day being made.** sequel's `Migrate` takes no context, so a `Shutdown` landing in archive
-  retention's `ensure` waits for that migration - up to sequel's 15-second lock lease when a peer that died holding the
-  day's migration lock has left it to expire. The wait falls in the janitors' stop, before the workers drain, so the
-  workers keep dispatching through it, and a drain still going a registry read cadence in withdraws from the fleet as
-  any long drain does. Accepted: a day is made once a day per shard, in milliseconds unless a peer died holding its
-  lock. The cancel stops the pass between statements everywhere else. The `Shutdown` godoc says so; do not wrap the
-  migration in a goroutine to escape the wait, since the abandoned migration would then run against a pool the drain
-  is closing.
+- **A drain can wait up to 15 seconds for a day being made.** sequel's `Migrate` stops on its context, but marking a
+  file complete and giving up its lock are not stopped by it, so a `Shutdown` landing in archive retention's `ensure`
+  waits that long at most. The wait falls in the janitors' stop, before the workers drain, so the workers keep
+  dispatching through it. Accepted: a day is made once a day per shard, in milliseconds. The cancel stops the pass
+  between statements everywhere else. The `Shutdown` godoc says so; do not wrap the migration in a goroutine to escape
+  the wait, since the abandoned migration would then run against a pool the drain is closing.
 - **`PurgeBefore(t)` drops every day before t's on every shard, whatever the retention**, through one operation turn
   per shard; a 503 for a shard with no archive in the run its set came from (a call straddling a restart that
   changed the shards), and a 400 for a t after today: a dropped day is never made again (`internal/archiver/CLAUDE.md`),

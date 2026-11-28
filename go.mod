@@ -9,7 +9,7 @@ require (
 	github.com/microbus-io/boolexp v1.3.0
 	github.com/microbus-io/errors v1.1.0
 	github.com/microbus-io/seamster v0.4.1
-	github.com/microbus-io/sequel v1.20.2
+	github.com/microbus-io/sequel v1.21.0
 	github.com/microbus-io/testarossa v0.7.4
 	go.opentelemetry.io/otel v1.47.0
 	go.opentelemetry.io/otel/metric v1.47.0
