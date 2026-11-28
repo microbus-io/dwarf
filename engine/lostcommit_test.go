@@ -171,16 +171,33 @@ func awaitDispatched(t *testing.T, e *Engine, shard, stepID int) {
 
 // gate holds a task until it is opened, or until the task's context ends. Open is idempotent, so a test opens it in a
 // defer as well as at the moment it means to.
+//
+// entered is closed when a task first waits on the gate. A test that acts on a step while its task runs waits on it,
+// not on the step's running status: running says only that the step was claimed, and a dispatch that reads its flow
+// row closed after the claim reaps the step without calling the task.
 type gate struct {
-	ch   chan struct{}
-	once sync.Once
+	ch        chan struct{}
+	once      sync.Once
+	entered   chan struct{}
+	enterOnce sync.Once
 }
 
-func newGate() *gate { return &gate{ch: make(chan struct{})} }
+func newGate() *gate { return &gate{ch: make(chan struct{}), entered: make(chan struct{})} }
 
 func (g *gate) open() { g.once.Do(func() { close(g.ch) }) }
 
+// awaitEntered fails the test unless a task waits on the gate within the timeout.
+func (g *gate) awaitEntered(t *testing.T, timeout time.Duration) {
+	t.Helper()
+	select {
+	case <-g.entered:
+	case <-time.After(timeout * enginetest.TimeoutScale()):
+		t.Fatalf("no task waited on the gate within %s", timeout*enginetest.TimeoutScale())
+	}
+}
+
 func (g *gate) wait(ctx context.Context) error {
+	g.enterOnce.Do(func() { close(g.entered) })
 	select {
 	case <-g.ch:
 		return nil
@@ -726,10 +743,8 @@ func TestLostCommit_Terminate(t *testing.T) {
 
 	fk, err := e.Create(ctx, "lcterminate/g", nil, nil)
 	assert.Must(assert.NoError(err))
-	shard, _, flowID, _, _ := keys.ParseFlowKey(fk)
-	assert.True(enginetest.WaitUntil(t, 10*time.Second, func() bool {
-		return enginetest.CountRows(t, e, shard, "SELECT COUNT(*) FROM dwarf_steps WHERE flow_id=? AND task_name='A' AND status='"+workflow.StatusRunning+"'", flowID) == 1
-	}), "A never started")
+	_, _, flowID, _, _ := keys.ParseFlowKey(fk)
+	hold.awaitEntered(t, 10*time.Second) // A's task is running, not merely claimed
 	fault := diagnostics.Join(diagnostics.FaultTerminateCommitLost, strconv.Itoa(flowID))
 	e.diags.Seams().Inject(fault)
 	err = e.Terminate(ctx, fk, "stop")
