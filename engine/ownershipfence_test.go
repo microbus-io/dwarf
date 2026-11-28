@@ -230,12 +230,19 @@ func TestSubgraphRevive_StaleChildDoesNotSettleNewPark(t *testing.T) {
 	}
 	assert.True(enginetest.WaitUntil(t, 10*time.Second, parked), "the caller never parked on the second child")
 
-	// Late deliveries for the first child, and the sweep's gone-child form, all leave the second park alone.
-	assert.NoError(e.completeSurgraphFlow(ctx, shard, rootFlowID, callerID, firstChildID, firstResult))
+	// Late deliveries for the first child, and the sweep's gone-child form, all leave the second park alone, and
+	// each reports that it settled nothing.
+	settled, err := e.completeSurgraphFlow(ctx, shard, rootFlowID, callerID, firstChildID, firstResult)
+	assert.NoError(err)
+	assert.False(settled, "a stale result reported a revive")
 	assert.True(parked(), "the first child's result settled the second child's park")
-	assert.NoError(e.deliverSubgraphError(ctx, shard, callerID, firstChildID, errors.New("stale failure")))
+	settled, err = e.deliverSubgraphError(ctx, shard, callerID, firstChildID, errors.New("stale failure"))
+	assert.NoError(err)
+	assert.False(settled, "a stale failure reported a delivery")
 	assert.True(parked(), "the first child's failure settled the second child's park")
-	assert.NoError(e.deliverSubgraphError(ctx, shard, callerID, 0, errors.New("stale gone child")))
+	settled, err = e.deliverSubgraphError(ctx, shard, callerID, 0, errors.New("stale gone child"))
+	assert.NoError(err)
+	assert.False(settled, "a stale gone-child failure reported a delivery")
 	assert.True(parked(), "a gone-child delivery settled a park whose child exists")
 
 	// The second child completes, and its own result reaches the root.
@@ -428,9 +435,12 @@ func TestSubgraphRevive_StaleDeliveryWaitingOnTheRowLock(t *testing.T) {
 	defer holder.Rollback()
 	_, err = holder.ExecContext(ctx, "SELECT step_id FROM dwarf_steps WHERE step_id=? FOR UPDATE", callerID)
 	assert.Must(assert.NoError(err))
+	var staleRevived bool
 	delivered := make(chan error, 1)
 	go func() {
-		delivered <- e.completeSurgraphFlow(ctx, shard, rootFlowID, callerID, childA, []byte(`{"answer":1}`))
+		var err error
+		staleRevived, err = e.completeSurgraphFlow(ctx, shard, rootFlowID, callerID, childA, []byte(`{"answer":1}`))
+		delivered <- err
 	}()
 	awaitLockWaiter(t, db, "%parked_child_flow_id=0%", 0, "the stale delivery never waited on the caller row")
 
@@ -443,6 +453,7 @@ func TestSubgraphRevive_StaleDeliveryWaitingOnTheRowLock(t *testing.T) {
 	select {
 	case err := <-delivered:
 		assert.NoError(err)
+		assert.False(staleRevived, "the stale delivery reported a revive")
 	case <-time.After(10 * time.Second * enginetest.TimeoutScale()):
 		t.Fatal("the stale delivery never returned")
 	}

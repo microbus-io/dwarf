@@ -32,6 +32,7 @@ import (
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/sequel"
 	"github.com/microbus-io/testarossa"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
 
 // orphanLogCapture records the `flow` attribute of every "Orphaned flow" error log recoverOrphanedFlows emits.
@@ -70,7 +71,9 @@ func (c *orphanLogCapture) seen() []string {
 // but the revive was lost) and asserts the sweep re-drives completeSurgraphFlow so the caller resumes and
 // the flow completes, adopting the child's output. The wedge can't arise naturally (parking before spawning
 // prevents it), so the test forges the state a lost revive leaves and backdates the caller past
-// parkWedgeThreshold, then calls the recovery directly (bypassing the time gate).
+// parkWedgeThreshold, then calls the recovery directly (bypassing the time gate). Two sweeps are held after
+// both selected the caller, as two dispatchers' passes can read one park, and the one wedge counts one
+// dwarf_steps_unwedged: the sweep whose revive matched nothing counts nothing.
 func TestWedgeSweep_SubgraphCallerRevived(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -107,6 +110,7 @@ func TestWedgeSweep_SubgraphCallerRevived(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
+	reader := withManualReader(e)
 	assert.Must(assert.NoError(e.Startup(t.Context())))
 	defer close(release)
 
@@ -147,9 +151,20 @@ func TestWedgeSweep_SubgraphCallerRevived(t *testing.T) {
 		workflow.StatusCompleted, []byte(`{"v":7}`), parentStepID)
 	assert.NoError(err)
 
-	// Recover (minAge=0 bypasses the age guard for the test) and confirm the flow resumes and adopts the
-	// child's output.
-	e.recoverWedgedSubgraphParks(ctx, db, shard, 0)
+	// Recover with two sweeps that both select the caller before either delivers (minAge=0 bypasses the age guard
+	// for the test), and confirm the flow resumes and adopts the child's output.
+	e.diags.Seams().Break(diagnostics.CheckpointWedgeSweepSelected)
+	selected := e.diags.Seams().Visits(diagnostics.CheckpointWedgeSweepSelected)
+	var sweeps sync.WaitGroup
+	for range 2 {
+		sweeps.Go(func() { e.recoverWedgedSubgraphParks(ctx, db, shard, 0) })
+	}
+	bothHeld := enginetest.WaitUntil(t, 30*time.Second, func() bool {
+		return e.diags.Seams().Visits(diagnostics.CheckpointWedgeSweepSelected) == selected+2
+	})
+	e.diags.Seams().Resume(diagnostics.CheckpointWedgeSweepSelected)
+	sweeps.Wait()
+	assert.Must(assert.True(bothHeld, "the two sweeps never both selected the caller"))
 
 	out, err := e.Await(ctx, flowKey)
 	if !assert.NoError(err) {
@@ -158,6 +173,12 @@ func TestWedgeSweep_SubgraphCallerRevived(t *testing.T) {
 	assert.Equal(workflow.StatusCompleted, out.Status)
 	got, _ := stateVal(out.State, "got").(float64)
 	assert.Equal(7, int(got))
+
+	var rm metricdata.ResourceMetrics
+	if assert.NoError(reader.Collect(ctx, &rm)) {
+		unwedged, _ := sumCounter(rm, "dwarf_steps_unwedged", "park_type", "subgraph")
+		assert.Equal(int64(1), unwedged, "the sweep whose revive matched nothing counted an unwedge")
+	}
 }
 
 // TestWedgeSweep_SubgraphCallerWithNoChildFails forges the wedge the sweep's designated last-resort branch

@@ -374,6 +374,11 @@ const wedgedParksSQL = "SELECT s.step_id, s.flow_id, s.flow_created_hour, s.park
 // completion and its failure each settle its caller in the transaction that closes the child, so a step older than
 // parkWedgeThreshold with no non-terminal child is genuinely wedged.
 //
+// Only a delivery that settled the park logs and counts an unwedge. Two dispatchers' sweeps can read one park and
+// both deliver, and on SQL Server without READ_COMMITTED_SNAPSHOT the scan can read a park its child's completion
+// then settles before the delivery. Such a delivery matches no row, and counting it would raise the alarm twice for
+// one wedge, or for a park that was never wedged. Pinned by TestWedgeSweep_SubgraphCallerRevived.
+//
 // The age comparison is `<=`, not `<`, so that minAge=0 means "no age guard" - which is exactly what every
 // caller passing it reads it as. NOW_UTC() is millisecond-precision, so a strict `<` silently excludes a
 // step stamped inside the CURRENT millisecond: a genuinely wedged caller whose park happens to share a tick
@@ -426,14 +431,17 @@ func (e *Engine) recoverWedgedSubgraphParks(ctx context.Context, db *sequel.DB, 
 		switch {
 		case err == sql.ErrNoRows:
 			// The child flow is gone (e.g. deleted/purged): fail the caller so the flow can terminate.
-			e.diags.Logger().ErrorContext(ctx, "Wedge sweep: parked subgraph caller has no child flow; failing it",
-				"shard", shard, "step", w.stepID, "flow", keys.CorrelationID(shard, w.flowHour, w.flowID))
-			if rerr := e.deliverSubgraphError(ctx, shard, w.stepID, childFlowID, errors.New("subgraph flow not found (wedge recovery)")); rerr != nil {
+			delivered, rerr := e.deliverSubgraphError(ctx, shard, w.stepID, childFlowID, errors.New("subgraph flow not found (wedge recovery)"))
+			if rerr != nil {
 				e.logSweepError(ctx, "Wedge sweep: failing orphaned subgraph caller", "shard", shard, "step", w.stepID, "error", rerr)
 				failed = errors.Join(failed, rerr)
 				continue
 			}
-			e.metricStepUnwedged(ctx, "subgraph")
+			if delivered {
+				e.diags.Logger().ErrorContext(ctx, "Wedge sweep: parked subgraph caller had no child flow; failed it",
+					"shard", shard, "step", w.stepID, "flow", keys.CorrelationID(shard, w.flowHour, w.flowID))
+				e.metricStepUnwedged(ctx, "subgraph")
+			}
 		case err != nil:
 			e.logSweepError(ctx, "Wedge sweep: reading child flow", "shard", shard, "step", w.stepID, "error", err)
 			failed = errors.Join(failed, err)
@@ -441,15 +449,14 @@ func (e *Engine) recoverWedgedSubgraphParks(ctx context.Context, db *sequel.DB, 
 			// The scan found no open child, so an open one now is a spawn that landed since - the caller was
 			// revived and parked again. It is not wedged.
 		default:
-			e.diags.Logger().ErrorContext(ctx, "Wedge sweep: reviving wedged subgraph caller",
-				"shard", shard, "step", w.stepID, "childFlow", keys.CorrelationID(shard, childHour, childFlowID), "childStatus", childStatus)
+			var settled bool
 			var rerr error
 			switch childStatus {
 			case workflow.StatusCompleted:
-				rerr = e.completeSurgraphFlow(ctx, shard, w.flowID, w.stepID, childFlowID, childFinalState)
+				settled, rerr = e.completeSurgraphFlow(ctx, shard, w.flowID, w.stepID, childFlowID, childFinalState)
 			case workflow.StatusCancelled:
 				// Delivered as the cancellation itself, as the live path does, so the caller can recognize it.
-				rerr = e.deliverSubgraphError(ctx, shard, w.stepID, childFlowID, cancelmarker.New(strings.TrimSpace(childCancelReason)))
+				settled, rerr = e.deliverSubgraphError(ctx, shard, w.stepID, childFlowID, cancelmarker.New(strings.TrimSpace(childCancelReason)))
 			default:
 				// failed / terminated: deliver the child's error (or a synthesized one) to the caller. The stored
 				// message is passed as an argument, never as the pattern, which would read any % in it as a verb.
@@ -457,14 +464,18 @@ func (e *Engine) recoverWedgedSubgraphParks(ctx context.Context, db *sequel.DB, 
 				if msg == "" {
 					msg = "subgraph " + childStatus
 				}
-				rerr = e.deliverSubgraphError(ctx, shard, w.stepID, childFlowID, errors.New("%s", msg))
+				settled, rerr = e.deliverSubgraphError(ctx, shard, w.stepID, childFlowID, errors.New("%s", msg))
 			}
 			if rerr != nil {
 				e.logSweepError(ctx, "Wedge sweep: reviving subgraph caller", "shard", shard, "step", w.stepID, "error", rerr)
 				failed = errors.Join(failed, rerr)
 				continue
 			}
-			e.metricStepUnwedged(ctx, "subgraph")
+			if settled {
+				e.diags.Logger().ErrorContext(ctx, "Wedge sweep: revived wedged subgraph caller",
+					"shard", shard, "step", w.stepID, "childFlow", keys.CorrelationID(shard, childHour, childFlowID), "childStatus", childStatus)
+				e.metricStepUnwedged(ctx, "subgraph")
+			}
 		}
 	}
 	return failed
@@ -529,14 +540,17 @@ func (e *Engine) recoverOrphanedSubgraphChildren(ctx context.Context, db *sequel
 			e.logSweepError(ctx, "Recovery pass ran past its deadline; the next pass finds what is left", "shard", shard)
 			return ctx.Err() // abandoned by a pause or a stop, or ran out of time; the next pass finds what is left
 		}
-		e.diags.Logger().ErrorContext(ctx, "Wedge sweep: terminating orphaned subgraph child whose parent is terminal",
-			"shard", shard, "childFlow", keys.CorrelationID(shard, o.hour, o.flowID))
-		if rerr := e.terminateOrphanedSubtree(ctx, shard, o.flowID, o.hour, o.token); rerr != nil {
+		ended, rerr := e.terminateOrphanedSubtree(ctx, shard, o.flowID, o.hour, o.token)
+		if rerr != nil {
 			e.logSweepError(ctx, "Wedge sweep: terminating orphaned subgraph child", "shard", shard, "childFlow", keys.CorrelationID(shard, o.hour, o.flowID), "error", rerr)
 			failed = errors.Join(failed, rerr)
 			continue
 		}
-		e.metricStepUnwedged(ctx, "orphaned_child")
+		if ended {
+			e.diags.Logger().ErrorContext(ctx, "Wedge sweep: terminated orphaned subgraph child whose parent is terminal",
+				"shard", shard, "childFlow", keys.CorrelationID(shard, o.hour, o.flowID))
+			e.metricStepUnwedged(ctx, "orphaned_child")
+		}
 	}
 	return failed
 }
@@ -544,11 +558,12 @@ func (e *Engine) recoverOrphanedSubgraphChildren(ctx context.Context, db *sequel
 // terminateOrphanedSubtree terminates an orphaned subgraph child and its own non-terminal descendants, sharing
 // the public Terminate's transaction (terminateSubtree). No surgraph up-walk is needed - and none exists: the
 // ancestor chain is already terminal, which is precisely why the child is orphaned. A child that terminalized
-// concurrently between the sweep's SELECT and this write is a no-op, the outcome the sweep wanted anyway.
-func (e *Engine) terminateOrphanedSubtree(ctx context.Context, shard int, childFlowID, childFlowHour int, childFlowToken string) error {
+// concurrently between the sweep's SELECT and this write - another dispatcher's sweep ended it - is a no-op, the
+// outcome the sweep wanted anyway, and ended reports false so the sweep does not count it.
+func (e *Engine) terminateOrphanedSubtree(ctx context.Context, shard int, childFlowID, childFlowHour int, childFlowToken string) (ended bool, err error) {
 	const reason = "parent flow terminated (orphan recovery)"
-	_, err := e.terminateSubtree(ctx, shard, childFlowID, childFlowHour, childFlowToken, reason, "", false)
-	return errors.Trace(err)
+	ended, err = e.terminateSubtree(ctx, shard, childFlowID, childFlowHour, childFlowToken, reason, "", false)
+	return ended, errors.Trace(err)
 }
 
 // recoverOrphanedFlows repairs the lost transitions of shard - a `completed` step of an open flow whose transition

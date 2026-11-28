@@ -367,14 +367,14 @@ func (e *Engine) reviveCaller(ctx context.Context, tx sequel.Executor, surgraphS
 
 // completeSurgraphFlow revives the caller step parked on childFlowID, a completed child, in a transaction of its own:
 // the wedge sweep's delivery to a caller whose child closed without settling it. A child's own completion revives its
-// caller inside completeFlow's transaction instead.
-func (e *Engine) completeSurgraphFlow(ctx context.Context, shardNum int, surgraphFlowID int, surgraphStepID int, childFlowID int, subgraphFinalStateJSON []byte) error {
+// caller inside completeFlow's transaction instead. It reports whether it revived the caller; a park another delivery
+// settled first matches nothing (reviveCaller).
+func (e *Engine) completeSurgraphFlow(ctx context.Context, shardNum int, surgraphFlowID int, surgraphStepID int, childFlowID int, subgraphFinalStateJSON []byte) (revived bool, err error) {
 	sh, err := e.db.Shard(shardNum)
 	if err != nil {
-		return errors.Trace(err)
+		return false, errors.Trace(err)
 	}
 	db := sh.DB()
-	revived := false
 	dbCtx, dbCancel := e.deadlineShort(ctx, shardNum)
 	err = db.Transact(dbCtx, func(tx *sequel.Tx) error {
 		var err error
@@ -387,14 +387,14 @@ func (e *Engine) completeSurgraphFlow(ctx context.Context, shardNum int, surgrap
 		err = e.commitLostErr(ctx, diagnostics.FaultReviveCommitLost, strconv.Itoa(childFlowID))
 	}
 	if err != nil {
-		return errors.Trace(err)
+		return false, errors.Trace(err)
 	}
 	if revived {
 		e.diags.Logger().DebugContext(ctx, "Resuming surgraph task after subgraph flow completion",
 			"surgraphFlow", surgraphFlowID, "surgraphStep", surgraphStepID)
 		e.enqueueStep(ctx, shardNum, surgraphStepID)
 	}
-	return nil
+	return revived, nil
 }
 
 // dynamicSubgraphParent returns the caller step of the given flow when it is a subgraph child, else 0.
@@ -427,19 +427,20 @@ func (e *Engine) dynamicSubgraphParent(ctx context.Context, db *sequel.DB, flowI
 //   - a terminal child: it went terminal but the revive was lost, and the re-arm is the whole recovery;
 //   - no child: the child flow is GONE. The caller's park and the child's insert commit in one transaction,
 //     so only a bug or a hand-deleted row leaves this, and failing the caller is the only way out.
-func (e *Engine) deliverSubgraphError(ctx context.Context, shardNum int, parentStepID int, childFlowID int, taskErr error) error {
+//
+// It reports whether it re-armed the caller; a park another delivery settled first matches nothing.
+func (e *Engine) deliverSubgraphError(ctx context.Context, shardNum int, parentStepID int, childFlowID int, taskErr error) (delivered bool, err error) {
 	sh, err := e.db.Shard(shardNum)
 	if err != nil {
-		return errors.Trace(err)
+		return false, errors.Trace(err)
 	}
 	db := sh.DB()
-	reDispatchParent := false
 	dbCtx, dbCancel := e.deadlineShort(ctx, shardNum)
 	err = db.Transact(dbCtx, func(tx *sequel.Tx) error {
 		// The parent re-arm is the transaction's first statement and is itself a write (the parked caller
 		// step), so it is write-first.
 		var derr error
-		reDispatchParent, derr = e.deliverFlowFailureToParent(dbCtx, tx, parentStepID, childFlowID, taskErr)
+		delivered, derr = e.deliverFlowFailureToParent(dbCtx, tx, parentStepID, childFlowID, taskErr)
 		return errors.Trace(derr)
 	})
 	err = database.Deadlined(dbCtx, err)
@@ -448,12 +449,12 @@ func (e *Engine) deliverSubgraphError(ctx context.Context, shardNum int, parentS
 		err = e.commitLostErr(ctx, diagnostics.FaultDeliverErrorCommitLost, strconv.Itoa(childFlowID))
 	}
 	if err != nil {
-		return errors.Trace(err)
+		return false, errors.Trace(err)
 	}
-	if reDispatchParent {
+	if delivered {
 		e.enqueueStep(ctx, shardNum, parentStepID)
 	}
-	return nil
+	return delivered, nil
 }
 
 // deliverFlowFailureToParent re-arms a parked parent caller step with a failed or cancelled child flow's

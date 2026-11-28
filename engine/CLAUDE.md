@@ -4702,7 +4702,7 @@ sized in the claim CAS - see "Time Budgets") lapses, and `recoverExpiredLeases` 
      completion/error path. It counts under `park_type="orphaned_child"`.
    Each unwedge increments `dwarf_steps_unwedged{park_type}` (the always-on alarm; a nonzero value means a
    latent bug let a step wedge) and logs at error level (silent under the default discard logger, surfaced once a
-   host injects one).
+   host injects one), but only when its write settled the park or ended the orphan.
 
 ### A long read holds back vacuum, and on `dwarf_steps` the slowdown feeds itself
 
