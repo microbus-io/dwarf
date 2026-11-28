@@ -245,7 +245,7 @@ the coin's whole purpose and is unobservable against a real RNG.
 - **A worker inside the busy bracket when the clock jumps banks the WHOLE jump as busy time**, reads a
   fraction of 1, and silently skips its verdict — surfacing much later as a count short by one. So `round`
   stops the supply, empties the cache and takes every permit of the gate before it moves time: a worker holds
-  its permit from before its pop until its callback begins, so with every permit the test's, no worker is about
+  its permit from before its pop at least until its callback begins, so with every permit the test's, no worker is about
   to enter the bracket or can, and once every worker reads idle none is inside it. **Do not quiesce on idle
   readings alone**, however many in a row: a worker that popped just before them enters the bracket after.
   (`TestCrew_LongTasksDoNotRetire` is the one place that advances without quiescing — there, banking the jump
@@ -255,7 +255,9 @@ the coin's whole purpose and is unobservable against a real RNG.
   Both *visit* the correct count in transit, so `eventually(Resident() == n)` alone passes against either.
   A shrink is therefore asserted with `rests`, on the coin's draws and the size together: every worker draws
   once a round, so the round is over once the draws reach the workers it began with and the crew is down to
-  the count, and a correct crew draws no more after it. **Do not assert a shrink on a size that has stopped
+  the count, and a correct crew draws no more after it - counted once more candidates than workers have been popped
+  since, so some worker has come round its check again: a window never reset draws there, and at the rest itself
+  often none has yet (measured: read at the rest, that mutation slipped 11-13 runs in 20). **Do not assert a shrink on a size that has stopped
   moving for a while** (`settles`): a pause mid-shrink reads as the rest, which fails a correct crew on a
   loaded machine. `settles` is only for a crew a correct build holds still.
 

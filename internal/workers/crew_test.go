@@ -664,10 +664,14 @@ const shrinkPermits = 64
 // when the clock jumps banks the WHOLE jump as busy time, reads a fraction of 1, and silently skips the
 // verdict this round was meant to give it - which shows up much later as a count short by one. So: stop the
 // supply (feed's stop waits, so nothing more can arrive), empty the cache, and take every
-// permit of the gate. A worker takes its permit before its candidate and holds it until its callback begins,
+// permit of the gate. A worker takes its permit before its candidate and holds it at least until its callback begins,
 // so with every permit the test's no worker is between the two, and none can take another: once every worker
 // reads idle, none is inside the bracket or can enter it, and only then does time move. Supply resumes
 // afterwards because a parked worker reaches its check only when something wakes it.
+//
+// A worker counts idle from its spawn, before its goroutine opens its window, so one not yet running when time
+// moves opens its window after the jump and draws no coin this round. The caller has every worker started first:
+// inside the blocker's handler at once, which only a running worker reaches.
 //
 // Growth is held off until the returned stop, by pinning Max to Min. A peer spawned after the jump opens its
 // window at the jumped instant, so the still clock never gives it a verdict and the crew rests one high. The
@@ -705,11 +709,18 @@ func round(t *testing.T, crew *Crew, c *candidates.Cache, clk *fakeClock, stop f
 // wantRolls and the crew is down to want - a correct crew reaches want only at the end, and draws no more after,
 // every window reset to the still instant. The draws and the size are asserted together, never a size the crew
 // merely passes through: a broken floor descends past want, and a window never reset draws again on every pass.
-func rests(t *testing.T, crew *Crew, rolls *atomic.Int64, wantRolls int64, want int, msg string) {
+//
+// The draws are counted only once more candidates than workers have been popped since the rest, by pigeonhole a
+// worker's second pop: it came round its check in between, which a window never reset makes a fresh verdict. Read at
+// the rest itself, the count misses that draw whenever no worker has come round yet - draws arrive a refill apart.
+func rests(t *testing.T, crew *Crew, b *blocker, rolls *atomic.Int64, wantRolls int64, want int, msg string) {
 	t.Helper()
 	assert := testarossa.For(t)
 	assert.True(eventually(func() bool { return rolls.Load() >= wantRolls && crew.Resident() == want }),
 		"%s: %d resident after %d draws, awaiting %d after %d", msg, crew.Resident(), rolls.Load(), want, wantRolls)
+	popped := b.calls.Load()
+	assert.True(eventually(func() bool { return b.calls.Load() > popped+int64(want) }),
+		"%s: the workers never came round again: %d pops since the rest", msg, b.calls.Load()-popped)
 	assert.Equal(wantRolls, rolls.Load(), "%s: one draw a worker", msg)
 }
 
@@ -722,7 +733,7 @@ func rests(t *testing.T, crew *Crew, rolls *atomic.Int64, wantRolls int64, want 
 // transit, so an assertion that only has to observe it once passes against either.
 func settles(crew *Crew) int {
 	last, stable := -1, 0
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(5 * time.Second * timeoutScale)
 	for time.Now().Before(deadline) {
 		if n := crew.Resident(); n != last {
 			last, stable = n, 0
@@ -741,6 +752,7 @@ type blocker struct {
 	ch     atomic.Pointer[chan struct{}]
 	inTask atomic.Int32
 	peak   atomic.Int32
+	calls  atomic.Int64 // every candidate handed to process, held or not
 }
 
 func (b *blocker) arm() { ch := make(chan struct{}); b.ch.Store(&ch) }
@@ -752,6 +764,7 @@ func (b *blocker) release() {
 
 func (b *blocker) process(_ context.Context, _, _ int, release func()) error {
 	release()
+	b.calls.Add(1)
 	ch := b.ch.Load()
 	if ch == nil {
 		return nil
@@ -809,7 +822,7 @@ func TestCrew_SurplusRetiresAndTheCrewGrowsAgain(t *testing.T) {
 	// Phase 2 - the same offered work, now instant, so every worker accrues zero busy against a still clock.
 	// One round is one verdict each, and with a certain coin that is the whole surplus.
 	stop = round(t, crew, c, clk, stop)
-	rests(t, crew, &rolls, 16, 2, "an idle surplus must come to rest at Min")
+	rests(t, crew, &b, &rolls, 16, 2, "an idle surplus must come to rest at Min")
 
 	// Phase 3 - load returns, with Max still binding at 16 and the clock still (so no further verdicts).
 	b.peak.Store(0)
@@ -893,6 +906,7 @@ func TestCrew_RetirementNeverGoesBelowMin(t *testing.T) {
 	crew.Start(context.Background(), 6)
 	assert.Equal(6, crew.Min(), "Start's resident set is Min")
 	assert.True(eventually(func() bool { return crew.Resident() == 32 }), "grow well above Min first")
+	assert.True(eventually(func() bool { return b.inTask.Load() == 32 }), "every worker has started: %d in the handler", b.inTask.Load())
 	b.release()
 
 	// Several rounds, each a verdict for every survivor. The first takes the whole surplus; the rest find
@@ -902,7 +916,7 @@ func TestCrew_RetirementNeverGoesBelowMin(t *testing.T) {
 	for _, workers := range []int64{32, 6, 6} {
 		draws += workers
 		stop = round(t, crew, c, clk, stop)
-		rests(t, crew, &rolls, draws, 6, "retirement must come to rest at Min and never cross it")
+		rests(t, crew, &b, &rolls, draws, 6, "retirement must come to rest at Min and never cross it")
 	}
 
 	stop()
@@ -935,13 +949,14 @@ func TestCrew_TheCoinFlipCanDeclineRetirement(t *testing.T) {
 	crew.Start(context.Background(), 2)
 	assert.True(eventually(func() bool { return crew.Resident() == 8 }),
 		"the crew must grow above Min first, got %d", crew.Resident())
+	assert.True(eventually(func() bool { return b.inTask.Load() == 8 }), "every worker has started: %d in the handler", b.inTask.Load())
 	b.release()
 
 	var rolls atomic.Int64
 	crew.roll = func() float64 { rolls.Add(1); return 0 } // 0 is the LOWEST roll there is, and 0 >= 0
 	for draws := int64(8); draws <= 24; draws += 8 {
 		stop = round(t, crew, c, clk, stop)
-		rests(t, crew, &rolls, draws, 8, "a zero chance must retire nobody")
+		rests(t, crew, &b, &rolls, draws, 8, "a zero chance must retire nobody")
 	}
 
 	stop()
@@ -988,18 +1003,19 @@ func TestCrew_TheCoinFlipShrinksOnlyPartOfTheSurplus(t *testing.T) {
 	defer stop()
 	crew.Start(context.Background(), 4)
 	assert.True(eventually(func() bool { return crew.Resident() == 16 }), "grow to Max first")
+	assert.True(eventually(func() bool { return b.inTask.Load() == 16 }), "every worker has started: %d in the handler", b.inTask.Load())
 	b.release()
 
 	// Round one: 16 verdicts, a quarter of them fatal. The crew must come down - and must NOT collapse.
 	stop = round(t, crew, c, clk, stop)
-	rests(t, crew, &rolls, 16, 12, "one verdict must take a QUARTER of the surplus and then STOP")
+	rests(t, crew, &b, &rolls, 16, 12, "one verdict must take a QUARTER of the surplus and then STOP")
 	assert.True(crew.Resident() > crew.Min(),
 		"and must leave the crew well above Min - a cliff is what the coin exists to prevent")
 
 	// Round two: the survivors re-measure and a quarter of THOSE go. That is the hysteresis - a shrink is
 	// spread across rounds, each priced on a fresh measurement, rather than settled in one.
 	stop = round(t, crew, c, clk, stop)
-	rests(t, crew, &rolls, 28, 9, "the next round takes a quarter of the survivors")
+	rests(t, crew, &b, &rolls, 28, 9, "the next round takes a quarter of the survivors")
 
 	stop()
 	c.Close()
