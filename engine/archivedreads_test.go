@@ -1245,7 +1245,7 @@ func TestArchivedReads_ForkWaitingOnTheMoveForksFromTheArchive(t *testing.T) {
 	}
 	sh, err := e.db.Shard(1)
 	assert.Must(assert.NoError(err))
-	awaitLockWaiter(t, sh.DB(), "%", 200*time.Millisecond, "the Fork's lock never waited on the batch's")
+	awaitLockWaiter(t, sh.DB(), "%FOR NO KEY UPDATE%", 200*time.Millisecond, "the Fork's lock never waited on the batch's")
 	e.diags.Seams().Resume(diagnostics.CheckpointReapBatchLocked)
 	<-reaped
 	r := <-forked

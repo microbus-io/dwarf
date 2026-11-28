@@ -25,10 +25,12 @@ import (
 )
 
 // awaitLockWaiter waits until a session of db's database waits on a lock with a statement LIKE like, read from
-// PostgreSQL's pg_stat_activity: a positive reading, which only a session that reached the lock gives. The other
-// dialects have no view of a lock wait a test can read, so there it waits a fixed elsewhere instead, and a session
-// that has not reached the lock by then is not tested waiting on it. Do not wait for a waiter to STOP waiting: one
-// reads as not waiting for a moment when its deadlock check runs, deadlock_timeout into the wait.
+// PostgreSQL's pg_stat_activity: a positive reading, which only a session that reached the lock gives. Match the
+// statement expected to wait, so another session's wait cannot stand in for it. The other dialects have no view of a
+// lock wait a test can read, so there it sleeps for elsewhere instead, and a session that has not reached the lock by
+// then is not tested waiting on it. Do not wait for a waiter to STOP waiting: one reads as not waiting for a moment
+// when its deadlock check runs, deadlock_timeout into the wait, and a holder released on that reading lets the
+// waiter go on as if it never waited.
 func awaitLockWaiter(t *testing.T, db *sequel.DB, like string, elsewhere time.Duration, msg string) {
 	t.Helper()
 	if db.DriverName() != "pgx" {

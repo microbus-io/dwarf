@@ -122,17 +122,21 @@ func TestJanitor_APauseOrShutdownCancelsABatchInFlight(t *testing.T) {
 	assert.NoError(e.SetHost(noopHost{}))
 	e.janitorManual = false
 	e.janitorIdle = 10 * time.Millisecond
-	e.diags.Seams().Break(diagnostics.CheckpointJanitorBatchTurn)
-	defer e.diags.Seams().Resume(diagnostics.CheckpointJanitorBatchTurn)
+	// One job's batch, counted by its own name: archive retention's round is one batch, run as the janitor resumes, so
+	// the job paused with it held makes no other - its round ends with the batch - and every later one is the resumed
+	// job's. Counted by the bare name, any job's batch released by the pause can arrive after the count is read.
+	turn := diagnostics.Join(diagnostics.CheckpointJanitorBatchTurn, janitor.JobArchiveRetention)
+	e.diags.Seams().Break(turn)
+	defer e.diags.Seams().Resume(turn)
 	assert.Must(assert.NoError(e.Startup(t.Context())))
-	assert.True(e.diags.Seams().WaitTimeout(t.Context(), diagnostics.CheckpointJanitorBatchTurn, 10*time.Second*enginetest.TimeoutScale()))
+	assert.True(e.diags.Seams().WaitTimeout(t.Context(), turn, 10*time.Second*enginetest.TimeoutScale()))
 
 	setRole(e, 1, false)
-	held := e.diags.Seams().Visits(diagnostics.CheckpointJanitorBatchTurn)
+	held := e.diags.Seams().Visits(turn)
 	start := time.Now()
 	setRole(e, 1, true) // waits for the paused jobs to be gone
 	assert.True(time.Since(start) < 10*time.Second*enginetest.TimeoutScale(), "resumed after %v", time.Since(start))
-	enginetest.AwaitVisitCount(t, e.diags.Seams(), held+1, 10*time.Second, diagnostics.CheckpointJanitorBatchTurn) // the resumed jobs run again
+	enginetest.AwaitVisitCount(t, e.diags.Seams(), held+1, 10*time.Second, turn) // the resumed job runs again
 
 	start = time.Now()
 	assert.NoError(e.Shutdown(context.Background()))

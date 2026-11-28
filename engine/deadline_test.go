@@ -361,12 +361,11 @@ func TestDeadline_ACallEndsWithTheLease(t *testing.T) {
 	assert.Must(assert.NoError(err))
 	unblock()
 
-	awaitLockWaiter(t, db, "%", 0, "the failure write never waited on the flow row")
+	awaitLockWaiter(t, db, "%dwarf_flows%", 0, "the failure write never waited on the flow row")
 	// The dispatch returns only once the write gives up, which it cannot do by finishing while the row is held: the
 	// lease ends it, the 1 s budget plus the 1 s margin from the claim, long before its 5-minute medium deadline.
-	// Do not wait for the session to stop waiting instead: a lock waiter reads as not waiting for a moment when its
-	// deadlock check runs, deadlock_timeout into the wait, and a holder released then lets the write commit inside
-	// its lease.
+	// Wait for that rather than for the session to stop waiting (awaitLockWaiter): a holder released on that reading
+	// lets the write commit inside its lease.
 	enginetest.AwaitVisitCount(t, e.diags.Seams(), 1, 10*time.Second, diagnostics.CheckpointClaimedDispatchDone)
 	short, medium, long := sh.Deadlines()
 	assert.Equal(int64(0), short+medium+long, "the lease ended the call, not the call's own deadline")

@@ -330,7 +330,7 @@ func TestDelete_AnArchivedTreeWaitsForAForkOfIt(t *testing.T) {
 	// off to delete the tree.
 	sh, err := e.db.Shard(1)
 	assert.Must(assert.NoError(err))
-	awaitLockWaiter(t, sh.DB(), "%", 500*time.Millisecond, "the Delete never waited on the Fork's lock")
+	awaitLockWaiter(t, sh.DB(), "%SET delete_after_ms=1%", 500*time.Millisecond, "the Delete never waited on the Fork's lock")
 	select {
 	case err := <-deleted:
 		t.Errorf("the Delete finished (%v) while Fork held the archived root", err)

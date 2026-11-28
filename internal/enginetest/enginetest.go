@@ -141,6 +141,10 @@ func AwaitVisits(t *testing.T, seams *seamster.Seamster, n int, timeout time.Dur
 // AwaitVisitCount is AwaitVisits for a test that counts from an earlier moment: it blocks until the checkpoint
 // has been reached want times in all. Read the base with Visits before triggering the events, then wait for
 // base+n, so an arrival landing before the wait begins still counts.
+//
+// While a Break holds a caller at the name, a Waiter armed there is already closed and announces no later arrival,
+// so the wait reads the count each millisecond instead until the next one lands, rather than spinning on the
+// closed channel.
 func AwaitVisitCount(t *testing.T, seams *seamster.Seamster, want int, timeout time.Duration, checkpointName string) {
 	t.Helper()
 	deadline := time.After(timeout * testTimeoutScale)
@@ -152,6 +156,9 @@ func AwaitVisitCount(t *testing.T, seams *seamster.Seamster, want int, timeout t
 		}
 		select {
 		case <-reached:
+			if seams.Visits(checkpointName) == got {
+				time.Sleep(time.Millisecond) // closed by a caller the breakpoint holds, not by an arrival
+			}
 		case <-deadline:
 			t.Fatalf("checkpoint %q reached %d of the %d times awaited within %s",
 				checkpointName, seams.Visits(checkpointName), want, timeout*testTimeoutScale)
