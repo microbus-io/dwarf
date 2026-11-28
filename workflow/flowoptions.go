@@ -46,8 +46,8 @@ type FlowOptions struct {
 	//
 	// Create rejects a negative value, or a positive one below 1ms - the budget is persisted in
 	// milliseconds, so a sub-millisecond value would truncate to zero and dispatch every task with a
-	// deadline that has already passed - and one over just under 24.8 days, the most the stored count of
-	// milliseconds holds. A task that waits for days should Sleep or Interrupt instead.
+	// deadline that has already passed - and one over 24 days. A task that waits for days should Sleep or
+	// Interrupt instead.
 	//
 	// In JSON it is "timeBudgetMillis", an integer number of milliseconds, a positive fraction of one rounded up.
 	TimeBudget time.Duration `json:"-"`

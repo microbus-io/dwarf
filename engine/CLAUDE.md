@@ -2114,8 +2114,10 @@ bounded by the caller flow's budget; the create-time `LoadGraph` runs on the cal
 
 **No engine-imposed SLA ceiling** on `FlowOptions.TimeBudget`, for the reason it owns no deadline an author relies on: a host
 wanting an SLA cap rejects an over-limit budget before `Create`, and a caller setting a very large one owns the
-consequences below. The only bound is storage: `maxTimeBudget`, just under 2^31-1 ms, because the claim's
-`time_budget_ms + ?` is computed as a 32-bit integer on Postgres.
+consequences below. The only bound is storage: `maxTimeBudget`, 24 days, because the claim's `time_budget_ms + ?`
+is computed as a 32-bit integer on Postgres. It is a round number below 2^31-1 ms rather than that limit less the
+margin, so the margin can grow by up to about 0.85 days without moving a limit flows already carry;
+`maxTimeBudgetFits` stops the build if the margin outgrows it.
 
 The worker lease is sized from the **step's own `time_budget_ms`** + `leaseMargin` (10 min), written self-referentially
 in the claim CAS (`lease_expires = DATE_ADD_MILLIS(NOW_UTC(), time_budget_ms + ?)`, only the margin a bind param), so

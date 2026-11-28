@@ -633,9 +633,8 @@ func (e *Engine) SetStateCacheSize(bytes int64) error {
 // FairnessWeight, 0 cannot mean "unset" here: this setter IS the default. It must be at least a millisecond:
 // a shorter positive duration counts as zero, a deadline already passed.
 //
-// The budget is at most just under 24.8 days: it is stored as a 32-bit count of milliseconds. A step whose replica
-// crashes is not run again until its budget has passed, so a task that waits for days should Sleep or Interrupt
-// rather than hold one long call.
+// The budget is at most 24 days. A step whose replica's crash goes unnoticed is not run again until its budget has
+// passed, so a task that waits for days should Sleep or Interrupt rather than hold one long call.
 func (e *Engine) SetTimeBudget(d time.Duration) error {
 	if d < time.Millisecond {
 		return errors.New("time budget must be at least 1ms (it is stored in milliseconds)", http.StatusBadRequest)
@@ -647,11 +646,15 @@ func (e *Engine) SetTimeBudget(d time.Duration) error {
 	return nil
 }
 
-// maxTimeBudget is the longest time budget a flow can carry. time_budget_ms is a 32-bit column, and the claim
-// adds the lease margin to it in SQL (time_budget_ms + ?), which Postgres computes as a 32-bit integer: a budget
-// within the margin of 2^31-1 ms is stored and then fails every claim with "integer out of range", the step
-// retried forever. The headroom is the margin and a minute more.
-const maxTimeBudget = time.Duration(math.MaxInt32)*time.Millisecond - defaultLeaseMargin - time.Minute
+// maxTimeBudget is the longest time budget a flow can carry, a round 24 days. time_budget_ms is a 32-bit column, and
+// the claim adds the lease margin to it in SQL (time_budget_ms + ?), which Postgres computes as a 32-bit integer: a
+// budget within the margin of 2^31-1 ms is stored and then fails every claim with "integer out of range", the step
+// retried forever. Do not derive it from the margin: 24 days leaves about 0.85 days below 2^31-1 ms, so the margin can
+// grow without moving a limit flows already carry. maxTimeBudgetFits fails the build when it no longer fits.
+const maxTimeBudget = 24 * 24 * time.Hour
+
+// maxTimeBudgetFits does not compile when the longest budget, the margin and a minute more overflow the 32-bit sum.
+const maxTimeBudgetFits = uint64(time.Duration(math.MaxInt32)*time.Millisecond - maxTimeBudget - defaultLeaseMargin - time.Minute)
 
 // defaultLeaseMargin is what a step's lease adds to its time budget: the time the step's database work after the task
 // - its completion, its transition, a failure's final state - has before lease recovery or the orphan repair takes the
