@@ -613,9 +613,11 @@ func (e *Engine) terminateOrphanedSubtree(ctx context.Context, shard int, childF
 // OPEN INCLUDES THE WAITERS: sleeping/retrying and subgraph-parked flows are running, and human waits are
 // interrupted, so all are checked on every pass. This cost is paid once a minute on every dispatcher of the shard, and
 // again every five minutes by the alarm, whose own scan runs the same code (sweepOpenFlows): six scans of the open
-// flows every five minutes. Advancing remains deliberately unindexed: it is
-// set and cleared on every step, so indexing it adds two index changes per step on the hottest table. A chunk that
-// fails is skipped rather than ending the pass, so one bad chunk cannot hold back every repair on the shard.
+// flows every five minutes. The alarm's test reads each flow from its newest step (strandedFlowSQL); the repair's
+// cannot, since a pass that finds nothing reads every step from whichever end it starts. Advancing remains
+// deliberately unindexed: it is set and cleared on every step, so indexing it adds two index changes per step on the
+// hottest table. A chunk that fails is skipped rather than ending the pass, so one bad chunk cannot hold back every
+// repair on the shard.
 // The flow row cannot shortcut the search: stopped_step_id is 0 while a flow runs.
 func (e *Engine) recoverOrphanedFlows(ctx context.Context, db *sequel.DB, shard int) error {
 	return e.sweepOpenFlows(ctx, db, shard, false)
@@ -635,6 +637,29 @@ func (e *Engine) recoverOrphanedFlows(ctx context.Context, db *sequel.DB, shard 
 func (e *Engine) alarmStrandedFlows(ctx context.Context, db *sequel.DB, shard int) error {
 	return e.sweepOpenFlows(ctx, db, shard, true)
 }
+
+// strandedFlowSQL is the alarm's test of flow f in sweepOpenFlows' scan: running, with no step open and none
+// completed and still advancing. It asks for the flow's NEWEST such step, NULL exactly when NOT EXISTS would be true,
+// reading idx_dwarf_steps_flow_id backward from the flow's last step through its newest open one. For most open flows
+// that is one row: the newest step holds them - a linear flow's current step, a parked or sleeping last branch, a
+// converging forEach's unclaimed tail. It is nearly the whole flow when only an early step holds it open, a slow first
+// branch behind a finished tail, and the whole flow when none does: the stranded flow the alarm reports, which the
+// re-check under the flow-row lock then counts again.
+//   - Do not write it as NOT EXISTS, which reads the flow from its oldest step on every dialect, so a flow held open by
+//     its newest step is read whole. Measured locally, the statement bound as the sweep binds it, on a forged 1M-step
+//     flow among 2M steps: 0.4-3.6 s, against 0.04-1 ms; held open by its oldest step instead, 0.3-4.3 s for this
+//     form. Forged rows pack tighter than real ones: PostgreSQL read 81k buffers where a seeded 1M-step flow read
+//     976k, in 1.6 s. MySQL 8.4 also ran a chunk of 500 open flows as an anti-join against all of dwarf_steps (1.3 s,
+//     against 4 ms).
+//   - Order by BOTH columns of the index. In a correlated subquery MySQL does not take the outer f.flow_id as a
+//     constant, so ordered by step_id alone it reads every step of the flow to sort the ones that qualify (1.4 s on
+//     the 1M-step flow, against 1 ms).
+//
+// The verdict is pinned by TestOrphanDetection_AFlowHeldOpenAtEitherEnd; the read's direction and cost are a plan,
+// which no test holds.
+const strandedFlowSQL = "(f.status='" + workflow.StatusRunning + "'" +
+	" AND (SELECT s2.step_id FROM dwarf_steps s2 WHERE s2.flow_id=f.flow_id AND (s2.status IN ('" + workflow.StatusCreated + "', '" + workflow.StatusPending + "', '" + workflow.StatusRunning + "', '" + workflow.StatusInterrupted + "')" +
+	" OR (s2.status='" + workflow.StatusCompleted + "' AND s2.advancing=1)) ORDER BY s2.flow_id DESC, s2.step_id DESC LIMIT_OFFSET(1, 0)) IS NULL)"
 
 // orphanFlow is an open flow the orphan sweep found to check under its lock.
 type orphanFlow struct {
@@ -671,11 +696,8 @@ func (e *Engine) sweepOpenFlows(ctx context.Context, db *sequel.DB, shard int, a
 
 	// A flow is a hit for the repair when one of its steps lost its transition and its lease has lapsed, or it was
 	// written by a previous run of this engine's id (previousRun) - whatever its other steps are doing - and for the
-	// alarm when it is running with every step terminal and none flagged.
-	const stranded = "(f.status='" + workflow.StatusRunning + "'" +
-		" AND NOT EXISTS (SELECT 1 FROM dwarf_steps s2 WHERE s2.flow_id=f.flow_id AND (s2.status IN ('" + workflow.StatusCreated + "', '" + workflow.StatusPending + "', '" + workflow.StatusRunning + "', '" + workflow.StatusInterrupted + "')" +
-		" OR (s2.status='" + workflow.StatusCompleted + "' AND s2.advancing=1))))"
-	hit, hitArgs := stranded, []any(nil)
+	// alarm when it is stranded (strandedFlowSQL).
+	hit, hitArgs := strandedFlowSQL, []any(nil)
 	var sonar *peers.Sonar
 	if !alarm {
 		// With the shard's registry trusted, the repair also takes back a gone owner's step before its lease runs out

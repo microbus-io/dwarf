@@ -4637,7 +4637,8 @@ sized in the claim CAS - see "Time Budgets") lapses, and `recoverExpiredLeases` 
    likely plan: PostgreSQL then hashes them and reads all of `dwarf_steps` once per `EXISTS` (the measurements are at
    `recoverOrphanedFlows`). The repair is a job apart from lease recovery so that its runtime delays no lease reset
    (`TestRecoveryJobs_AHeldOrphanRepairDelaysNoLeaseReset`). The alarm runs a scan of its own through the same code
-   (`sweepOpenFlows`), so each dispatcher scans the open flows six times every five minutes.
+   (`sweepOpenFlows`), so each dispatcher scans the open flows six times every five minutes. The alarm's own test reads
+   each flow newest first (`strandedFlowSQL`, whose comment gives what that costs).
    `advancing` remains deliberately unindexed because it is set and cleared on every step; indexing it trades
    scan work for two index changes per step. The flow row offers no shortcut to the flagged step:
    `stopped_step_id` is 0 while a flow runs.

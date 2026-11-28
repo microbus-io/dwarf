@@ -817,3 +817,133 @@ func TestOrphanDetection_IgnoresCompletedSuccessorWindow(t *testing.T) {
 	e.alarmStrandedFlows(ctx, db, shard)
 	assert.Len(capture.seen(), 0, "a stranded flow whose step was touched inside orphanFlowThreshold must not be flagged yet")
 }
+
+// TestOrphanDetection_AFlowHeldOpenAtEitherEnd pins the alarm's scan verdict (strandedFlowSQL) on a running flow with a
+// completed history and one step holding it open, at its newest end and at its oldest, the step asleep or completed and
+// still advancing: none is stranded, and each is once that step closes, when the alarm flags it. The test asks the
+// scan's own verdict, because the re-check under the flow-row lock would hide a scan that judged a flow by the step at
+// one end alone.
+func TestOrphanDetection_AFlowHeldOpenAtEitherEnd(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	assert := testarossa.For(t)
+
+	capture := &orphanLogCapture{}
+	mux := hosts.NewMux()
+	solo := workflow.NewGraph("Solo")
+	solo.SetURL("A", "orphanends.verify:0/a")
+	solo.AddTransition("A", workflow.End)
+	mux.HandleGraph("orphanends.verify:0/solo", solo)
+	mux.HandleTask("orphanends.verify:0/a", func(ctx context.Context, f *workflow.Flow) error { return nil })
+
+	e := NewEngineUnderTest(t.Name())
+	defer e.Shutdown(ctx)
+	e.SetHost(mux)
+	assert.NoError(e.SetLogger(slog.New(capture)))
+	assert.Must(assert.NoError(e.Startup(t.Context())))
+
+	// A completed flow is the template every forged flow copies its required columns from.
+	key, err := e.Create(ctx, "orphanends.verify:0/solo", nil, nil)
+	if !assert.NoError(err) {
+		return
+	}
+	out, err := e.Await(ctx, key)
+	if !assert.NoError(err) || !assert.Equal(workflow.StatusCompleted, out.Status) {
+		return
+	}
+	shard, _, templateID, _, err := keys.ParseFlowKey(key)
+	if !assert.NoError(err) {
+		return
+	}
+	sh, err := e.db.Shard(shard)
+	if !assert.NoError(err) {
+		return
+	}
+	db := sh.DB()
+
+	// Asleep until tomorrow, or advancing under a lease until tomorrow: nothing dispatches or recovers either while the
+	// janitors are driven by hand.
+	holds := map[string]string{
+		"asleep":    "status='" + workflow.StatusPending + "', not_before=DATE_ADD_MILLIS(NOW_UTC(), 86400000)",
+		"advancing": "advancing=1, lease_expires=DATE_ADD_MILLIS(NOW_UTC(), 86400000)",
+	}
+	type heldFlow struct {
+		name         string
+		flowID, hour int
+	}
+	var flows []heldFlow
+	const history = 32
+	err = db.Transact(ctx, func(tx *sequel.Tx) error {
+		flows = flows[:0]
+		for _, end := range []string{"newest", "oldest"} {
+			for _, hold := range []string{"asleep", "advancing"} {
+				_, err := tx.ExecContext(ctx,
+					"INSERT INTO dwarf_flows (flow_token, workflow_url, workflow_name, graph, graph_hash, status)"+
+						" SELECT flow_token, workflow_url, workflow_name, graph, graph_hash, '"+workflow.StatusRunning+"' FROM dwarf_flows WHERE flow_id=?",
+					templateID)
+				if err != nil {
+					return err
+				}
+				f := heldFlow{name: end + " " + hold}
+				err = tx.QueryRowContext(ctx, "SELECT flow_id, created_hour FROM dwarf_flows ORDER BY flow_id DESC LIMIT_OFFSET(1, 0)").Scan(&f.flowID, &f.hour)
+				if err != nil {
+					return err
+				}
+				for range history {
+					_, err := tx.ExecContext(ctx,
+						"INSERT INTO dwarf_steps (flow_id, step_depth, step_token, task_name, task_url, status, time_budget_ms, flow_created_hour) VALUES (?, 1, 'forged', 'A', 'orphanends.verify:0/a', '"+workflow.StatusCompleted+"', 1000, ?)",
+						f.flowID, f.hour)
+					if err != nil {
+						return err
+					}
+				}
+				var oldest, newest int
+				err = tx.QueryRowContext(ctx, "SELECT MIN(step_id), MAX(step_id) FROM dwarf_steps WHERE flow_id=?", f.flowID).Scan(&oldest, &newest)
+				if err != nil {
+					return err
+				}
+				held := newest
+				if end == "oldest" {
+					held = oldest
+				}
+				_, err = tx.ExecContext(ctx, "UPDATE dwarf_steps SET "+holds[hold]+" WHERE step_id=?", held)
+				if err != nil {
+					return err
+				}
+				flows = append(flows, f)
+			}
+		}
+		return nil
+	})
+	if !assert.NoError(err) {
+		return
+	}
+
+	stranded := func(flowID int) bool {
+		var n int
+		assert.NoError(db.QueryRowContext(ctx, "SELECT COUNT(*) FROM dwarf_flows f WHERE f.flow_id=? AND "+strandedFlowSQL, flowID).Scan(&n))
+		return n == 1
+	}
+	for _, f := range flows {
+		assert.False(stranded(f.flowID), "%s: a flow held open reads as stranded", f.name)
+	}
+	e.alarmStrandedFlows(ctx, db, shard)
+	assert.Len(capture.seen(), 0, "a flow held open was flagged")
+
+	// Each flow's last open step closes, and every step is backdated past the alarm's age guard.
+	pastMs := -(e.orphanFlowThreshold + time.Minute).Milliseconds()
+	var want []string
+	for _, f := range flows {
+		_, err := db.ExecContext(ctx,
+			"UPDATE dwarf_steps SET status='"+workflow.StatusCompleted+"', advancing=0, updated_at=DATE_ADD_MILLIS(NOW_UTC(), ?) WHERE flow_id=?",
+			pastMs, f.flowID)
+		assert.NoError(err)
+		assert.True(stranded(f.flowID), "%s: with every step closed, the flow does not read as stranded", f.name)
+		want = append(want, keys.CorrelationID(shard, f.hour, f.flowID))
+	}
+	e.alarmStrandedFlows(ctx, db, shard)
+	got := capture.seen()
+	slices.Sort(want)
+	slices.Sort(got)
+	assert.Equal(want, got, "the closed flows, and only those, are flagged")
+}

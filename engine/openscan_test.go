@@ -196,15 +196,12 @@ func TestOpenScan_Seed(t *testing.T) {
 }
 
 // openScanSQL returns sweepOpenFlows' chunk statement for the repair (alarm false) or the alarm, over placeholders ph.
-// A copy of the statement in wedge.go: keep the two in step.
+// The repair's test copies wedge.go's lapsed-lease test alone: keep the two in step.
 func openScanSQL(ph string, alarm bool) string {
 	const lostTransition = "EXISTS (SELECT 1 FROM dwarf_steps s WHERE s.flow_id=f.flow_id AND s.status='" + workflow.StatusCompleted + "' AND s.advancing=1 AND s.lease_expires<=NOW_UTC())"
-	const stranded = "(f.status='" + workflow.StatusRunning + "'" +
-		" AND NOT EXISTS (SELECT 1 FROM dwarf_steps s2 WHERE s2.flow_id=f.flow_id AND (s2.status IN ('" + workflow.StatusCreated + "', '" + workflow.StatusPending + "', '" + workflow.StatusRunning + "', '" + workflow.StatusInterrupted + "')" +
-		" OR (s2.status='" + workflow.StatusCompleted + "' AND s2.advancing=1))))"
 	hit := lostTransition
 	if alarm {
-		hit = stranded
+		hit = strandedFlowSQL
 	}
 	return "SELECT f.flow_id, f.created_hour, f.workflow_url FROM dwarf_flows f" +
 		" WHERE f.flow_id IN (" + ph + ") AND f.status IN ('" + workflow.StatusRunning + "', '" + workflow.StatusInterrupted + "') AND " + hit
