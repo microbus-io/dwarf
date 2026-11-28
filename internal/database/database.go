@@ -161,7 +161,16 @@ func (s *ShardSet) Open(ctx context.Context, cfg Config) error {
 	for _, idx := range indices {
 		// Measured now, before anything takes a turn on the shard, so the probes need none.
 		db := dbs[idx]
-		opened[idx] = &Shard{index: idx, db: db, turns: turns, rtt: probeRTT(ctx, db), serverMax: readMaxConnections(ctx, db)}
+		sh := &Shard{index: idx, db: db, turns: turns, rtt: probeRTT(ctx, db), serverMax: readMaxConnections(ctx, db)}
+		var roundTrip time.Duration
+		sh.openedOnServer, sh.openedLocal, roundTrip = readClock(ctx, db)
+		// The engine keeps time on the server's clock, so an offset moves nothing it stores or compares; it skews how
+		// the times the engine reports read against this host's. Measured once, here: a drift since is not seen.
+		if offset := sh.openedOnServer.Sub(sh.openedLocal); !sh.openedOnServer.IsZero() && offset.Abs() > clockOffsetLogged+roundTrip/2 {
+			cfg.Diags.Logger().InfoContext(ctx, "Shard's database clock is offset from this process's clock",
+				"shard", idx, "offset", offset.Round(time.Millisecond).String(), "uncertainty", (roundTrip/2 + time.Millisecond).Round(time.Millisecond).String())
+		}
+		opened[idx] = sh
 	}
 	s.mu.Lock()
 	s.shards = opened

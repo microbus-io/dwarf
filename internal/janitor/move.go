@@ -244,7 +244,7 @@ const archivedStepColumns = "step_id, flow_id, step_depth, step_token, task_name
 	" fairness_weight, interrupt_done, resume_data, resume_data_bytes, subgraph_done, subgraph_result," +
 	" subgraph_result_bytes, subgraph_error, parked, parked_child_flow_id, cancelling, advancing," +
 	" advance_goto, advance_sleep_until, advance_on_error, not_before, lease_expires, lease_seq, engine_id," +
-	" flow_created_hour, created_at, started_at, updated_at"
+	" run_id, flow_created_hour, created_at, started_at, updated_at"
 
 // archivedFlowColumns are the columns of dwarf_flows but archived_at and liveOnlyColumn, in table order. A move names
 // them, so the archive's row takes its archive time in place of the live row's "not archived" value. A column added

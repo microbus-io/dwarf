@@ -15,6 +15,7 @@
 -- DRIVER: mysql mariadb
 CREATE TABLE IF NOT EXISTS dwarf_peers (
     engine_id     BIGINT      NOT NULL,
+    run_id        BIGINT      NOT NULL DEFAULT 0,
     seen_at       DATETIME(3) NOT NULL DEFAULT NOW_UTC(),
     joined_at     DATETIME(3) NOT NULL DEFAULT NOW_UTC(),
     ordering_seq  BIGINT      NOT NULL,
@@ -28,6 +29,7 @@ CREATE TABLE IF NOT EXISTS dwarf_peers (
 -- DRIVER: pgx
 CREATE TABLE IF NOT EXISTS dwarf_peers (
     engine_id     BIGINT      NOT NULL,
+    run_id        BIGINT      NOT NULL DEFAULT 0,
     seen_at       TIMESTAMP(3) NOT NULL DEFAULT NOW_UTC(),
     joined_at     TIMESTAMP(3) NOT NULL DEFAULT NOW_UTC(),
     ordering_seq  BIGINT      NOT NULL,
@@ -41,6 +43,7 @@ CREATE TABLE IF NOT EXISTS dwarf_peers (
 -- DRIVER: mssql
 CREATE TABLE dwarf_peers (
     engine_id     BIGINT       NOT NULL,
+    run_id        BIGINT       NOT NULL DEFAULT 0,
     seen_at       DATETIME2(3) NOT NULL DEFAULT NOW_UTC(),
     joined_at     DATETIME2(3) NOT NULL DEFAULT NOW_UTC(),
     ordering_seq  BIGINT       NOT NULL,
@@ -54,6 +57,7 @@ CREATE TABLE dwarf_peers (
 -- DRIVER: sqlite
 CREATE TABLE IF NOT EXISTS dwarf_peers (
     engine_id     INTEGER  NOT NULL PRIMARY KEY,
+    run_id        INTEGER  NOT NULL DEFAULT 0,
     seen_at       DATETIME NOT NULL DEFAULT NOW_UTC(),
     joined_at     DATETIME NOT NULL DEFAULT NOW_UTC(),
     ordering_seq  INTEGER  NOT NULL,

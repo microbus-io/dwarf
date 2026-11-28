@@ -158,7 +158,7 @@ func (e *Engine) buildSonars(ctx context.Context, actors map[int]*shardActors) {
 			e.diags.Logger().Error("Resolving shard for its peer sonar", "shard", idx, "error", err)
 			continue
 		}
-		s, err := peers.New(e.engineID, sh, e.diags)
+		s, err := peers.New(e.engineID, e.runID, sh, e.diags)
 		if err != nil {
 			e.diags.Logger().Error("Building peer sonar", "shard", idx, "error", err)
 			continue

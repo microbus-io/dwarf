@@ -92,7 +92,7 @@ func TestClaim_NoPartialIndexPlan(t *testing.T) {
 				return err
 			}
 			rows, err := tx.QueryContext(ctx, "EXPLAIN (COSTS OFF) "+stmt,
-				workflow.StatusRunning, 1000, e.engineID, stepID, parkedNone)
+				workflow.StatusRunning, 1000, e.engineID, e.runID, stepID, parkedNone)
 			if err != nil {
 				return err
 			}

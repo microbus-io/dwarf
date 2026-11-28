@@ -37,6 +37,7 @@ import (
 	"github.com/microbus-io/dwarf/internal/diagnostics"
 	"github.com/microbus-io/dwarf/internal/graphcache"
 	"github.com/microbus-io/dwarf/internal/janitor"
+	"github.com/microbus-io/dwarf/internal/peers"
 	"github.com/microbus-io/dwarf/internal/piston"
 	"github.com/microbus-io/dwarf/internal/planner"
 	"github.com/microbus-io/dwarf/internal/staterefs"
@@ -133,8 +134,15 @@ type Engine struct {
 	// engineID is a random positive identifier minted per engine instance (fresh on every restart). It is
 	// this replica's identity in the shared dwarf_peers registry - the primary key its Sonars own a row
 	// under - and it is stamped on every flow/step INSERT (creator) and overwritten by the claim CAS
-	// (claimer) as forensic provenance, deliberately unindexed.
+	// (claimer). Deliberately unindexed: lease recovery reads a claimer to tell a gone owner's steps
+	// (recoverLostOwners) and a previous run's of this id (previousRun), over the running steps it scans anyway.
 	engineID int64
+	// runID names this run - one Startup to its Shutdown - minted by each Startup: positive, and never 0, which a step
+	// no run has claimed holds. The claim stamps it beside engineID, and the Sonar writes it on this replica's registry
+	// row, so a pinned engineID's restart is a new run: a step whose run no fresh row names is a gone owner's
+	// (recoverLostOwners), and one claimed under engineID by another run a previous run's (previousRun). Compared as
+	// an identity, never through a clock.
+	runID int64
 
 	// stateCacheBytes is the SetStateCacheSize override of the budget of the replica's one resolve cache,
 	// which every shard's Linker reads through; 0 derives it from the process's memory limit (stateCacheBudget).
@@ -348,6 +356,8 @@ type Engine struct {
 	recoveryInterval    time.Duration // lease recovery's and orphan repair's interval; the wedge sweep's is wedgeSweepEvery of them; read once at Startup (1m)
 	parkWedgeThreshold  time.Duration // min age before a parked step is treated as wedged (5m)
 	orphanFlowThreshold time.Duration // quiet time before a stranded flow with no step to replay is reported orphaned (5m)
+	peerLossPatience    time.Duration // how long a shard's registry must have been healthy before the recovery passes take back a gone owner's live lease (peers.PruneHealthyFor)
+	peerLossClaimAge    time.Duration // how long ago a gone owner's step must have been written before the recovery passes take it back early (peers.StragglerAge)
 	deletionGrace       time.Duration // DeleteOnCompletion linger window before reap (1m)
 	archiveGrace        time.Duration // how long a closed root stays in the live tables before it is archived (1m)
 	sweepOverdue        time.Duration // how long past due a root waits before a sweep takes it (30s)
@@ -408,6 +418,8 @@ func NewEngine() *Engine {
 	e.recoveryInterval = time.Minute
 	e.parkWedgeThreshold = 5 * time.Minute
 	e.orphanFlowThreshold = 5 * time.Minute
+	e.peerLossPatience = peers.PruneHealthyFor
+	e.peerLossClaimAge = peers.StragglerAge
 	e.deletionGrace = 1 * time.Minute
 	e.archiveGrace = 1 * time.Minute
 	e.sweepOverdue = janitor.DefaultSweepOverdue
@@ -567,7 +579,9 @@ func (e *Engine) SetWorkers(n int) error {
 // stale registry entry behind when a replica crashes: the entry lingers until it ages out, transiently
 // over-counting replicas and, if the crashed replica dispatched a shard, holding its place there. Pinning a value that is STABLE
 // across a replica's restarts (for example, derived from the deployment's own per-instance identity) lets a
-// restarted replica reuse its entry instead, so a crash-restart never inflates the count.
+// restarted replica reuse its entry instead, so a crash-restart never inflates the count. The steps the crashed run
+// still held on a database this replica dispatches are taken back soon after the restart, rather than when their
+// time limits run out.
 //
 // The id must be positive (0 is reserved) and UNIQUE among replicas concurrently sharing the same databases:
 // two live replicas with the same id register as one, under-counting replicas and over-sizing pools. Leave it
@@ -785,6 +799,10 @@ func (e *Engine) Startup(ctx context.Context) error {
 	}
 	if e.host == nil {
 		return errors.New("host is required", http.StatusBadRequest)
+	}
+	e.runID = 0
+	for e.runID == 0 {
+		e.runID = int64(rand.Uint64() >> 1) // positive, 63 bits of entropy
 	}
 	// Per-shard pool sizes: each shard's budget derives from its own spec, distance and server limit
 	// (shardBudget), split across the replicas that DISPATCH that shard, while every other replica holds a small reader pool there. Which

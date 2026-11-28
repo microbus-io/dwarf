@@ -38,10 +38,11 @@ registration repair exists (below) and why it cannot be left to the beat.
 way out — its context is cancelled by then, so the DELETE would fail — and `Run` having returned is itself
 the guarantee that no beat follows.
 
-**The API is nineteen calls, and keeping it that small is a standing constraint.** Four inputs (`New`, which
+**The API is twenty-one calls, and keeping it that small is a standing constraint.** Four inputs (`New`, which
 takes the shard and the owner's `diagnostics.Diags`, `SetProfile`, `SetCut`, `SetEvidence`), five lifecycle calls (`Join`,
-`Run`, `Withdraw`, `Leave`, `SetDraining`), eight published facts (`Replicas`, `Rank`, `Standing`, `InCut`,
-`Draining`, `Partition`, `BlindFor`, `Blind`), one knob (`SetCadence`), and one read for the owner (`StoredOrderingSeq`).
+`Run`, `Withdraw`, `Leave`, `SetDraining`), nine published facts (`Replicas`, `Rank`, `Standing`, `InCut`,
+`Draining`, `Partition`, `BlindFor`, `Blind`, `HealthyFor`), one knob (`SetCadence`), and two reads for the owner
+(`StoredOrderingSeq`, `LiveRuns`).
 `SetCut` earns its place because the cut needs the
 shard's index and the slot rule, which are the owner's, while applying it has to happen here: the hold that
 makes entering the cut wait a reading needs the previous raw reading, which only the Sonar has.
@@ -50,6 +51,16 @@ choice across shards, which only the owner can make, while the row it reads is t
 `Blind` earns its place beside `BlindFor` because an owner that acts on blindness must use this package's grace:
 from `BlindFor` alone it would hold a second copy of the two-cadence rule, free to drift from the one the partition
 applies.
+`HealthyFor` and `LiveRuns` earn theirs for the owner's early take-back of a crashed replica's steps
+(`engine/CLAUDE.md`, "A crashed replica's steps come back"): which runs are live is this package's straggler age - a
+row names the run it speaks for (`run_id`, from `New`), so a replica restarted under its id leaves its old run gone
+while its row stays fresh - and
+when a stale row may be believed is this package's healthy run - the prune's patience, which a gap or a reading with
+the own row stale restarts. The owner waits `PruneHealthyFor` of `HealthyFor`, and holds a gone replica's work to
+`StragglerAge` - constants it can shorten in its own tests; neither is a seam over that logic. `LiveRuns` reads the registry when called, not from the last reading:
+the owner reads its candidate steps first, so an owner that claimed after the registry read was registered before it.
+It trusts the read only when this replica's own row is fresh and names this run: a row still holding the previous
+run's beat says nothing about whether this run's beats land.
 
 The windows and the beat are **constants with plain fields behind them**, not setters, because they are
 this package's policy — derived from which errors are safe in which direction rather than from anything an
@@ -102,7 +113,7 @@ itself. Three rules, each load-bearing:
 Without any evidence func, a Sonar keeps its row alive and never claims to dispatch — exactly right for a
 replica that holds connections but claims no work. **Absence of evidence must never read as evidence.**
 
-## Three consumers of one reading, three postures — matched to reversibility
+## Three consumers of one reading, three postures — matched to reversibility (and the owner's fourth)
 
 This is the core of the design. All three are derived from the same snapshot, and they disagree
 deliberately:
@@ -112,6 +123,7 @@ deliberately:
 | `Replicas` + `InCut` (who dispatches) | under-count / over-promote → over-size pools → collapse a database | **hold, and withhold a fall or an entry into the cut across a gap** |
 | `Partition`, published on the shard (work divisor) | over-count → a residue class nobody selects → stranded work | **fail open** |
 | prune (hygiene) | a wrong delete is the only irreversible act here | **wait 5 minutes** |
+| an owner's early take-back (`HealthyFor`, `LiveRuns`) | a live peer's steps taken back - a duplicate run, fenced | **the prune's patience** |
 
 - **`Replicas` rises instantly, and a fall is withheld on the one reading that ended a blind spell.** A
   rise shrinks pools, which is safe; a fall grows every pool derived from it. The case it exists for is not
@@ -360,6 +372,13 @@ registration that failed on a row the last run left behind leaves that run's val
 writes the profile, nothing else would correct it while the row stays fresh. That shard would rank the replica
 differently from the shards where registration landed. A repair that keeps failing is attempted once per read,
 like the missing-row one. Pinned by `TestPeers_RepairCorrectsAnOrderingRegistrationMissed`.
+
+**And on a row that holds another working flag than the profile's**, for the same reason: a pinned id whose last
+run was await-only leaves `working=0` behind, and that row keeps the replica out of every cut - the shard's only
+replica with workers leaves it with no dispatcher. `Withdraw` clears the profile's `Working` with the row, and the
+profile changes only there after `Join`, so the repair never undoes a drain: a reading taken before a `Withdraw`
+writes only what the `Withdraw` wrote. Pinned by `TestPeers_RepairCorrectsAWorkingFlagRegistrationMissed`. The row's
+`run_id` needs no repair of its own: every beat writes it.
 
 `register` does not trust a zero `RowsAffected` to mean the row is absent. MySQL and MariaDB count rows an
 UPDATE *changed*, not matched, so a row already holding the values written, its `seen_at` stamped in the same

@@ -26,6 +26,8 @@ import "math"
 // that is the same on every shard, because the replica writes it rather than the database.
 type peer struct {
 	engineID int64
+	// runID is the run the row speaks for (Sonar.runID).
+	runID int64
 	// seenAgeMs is how long ago the peer last proved it is alive and holding connections.
 	seenAgeMs float64
 	// dispatchAgeMs is how long ago the peer last proved it is actually serving this shard. A replica that
@@ -74,6 +76,8 @@ type view struct {
 	selfSeen bool
 	// selfSeq is the ordering sequence this replica's own row holds, when selfSeen.
 	selfSeq int64
+	// selfRowWorking is the working flag this replica's own row holds, when selfSeen.
+	selfRowWorking bool
 	// selfFresh reports whether this replica's own row is fresh: whether its beats are landing.
 	selfFresh bool
 	// staleAhead counts the working peers ahead of this replica in the shared order whose rows are stale: rows
@@ -123,6 +127,7 @@ func classify(rows []peer, self int64, selfWorking bool, w windows) view {
 		if p.engineID == self {
 			v.selfSeen = true
 			v.selfSeq = p.orderingSeq
+			v.selfRowWorking = p.working
 			selfFresh = p.seenAgeMs <= w.fresh
 		}
 		if p.seenAgeMs > w.straggler && p.engineID != self {

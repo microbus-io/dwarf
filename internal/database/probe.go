@@ -52,6 +52,40 @@ func probeRTT(ctx context.Context, db *sequel.DB) time.Duration {
 	return best
 }
 
+// clockOffsetLogged is how far the server's clock may read from this process's, beyond the read's own uncertainty,
+// before the open logs it.
+const clockOffsetLogged = time.Second
+
+// readClock returns the server's clock now, to the millisecond, as UTC, and this process's clock at the middle of the
+// read's round trip, within half of which the server read its clock; zero and the time of the failure when the read
+// fails. The server's clock is read as milliseconds since the Unix epoch, which every dialect spells its own way,
+// rather than as a time value, which each driver hands back in its own type and location - SQLite's as text. MySQL's
+// is counted from UTC_TIMESTAMP, never UNIX_TIMESTAMP(NOW()), which reads the session's zone and is an hour off
+// across a daylight-saving fold. Every spelling rounds down, so the server's reading is never later than its clock.
+func readClock(ctx context.Context, db *sequel.DB) (onServer, local time.Time, roundTrip time.Duration) {
+	var stmt string
+	switch db.DriverName() {
+	case "pgx":
+		stmt = "SELECT CAST(FLOOR(EXTRACT(EPOCH FROM NOW()) * 1000) AS BIGINT)"
+	case "mysql", "mariadb":
+		stmt = "SELECT CAST(TIMESTAMPDIFF(MICROSECOND, '1970-01-01 00:00:00', UTC_TIMESTAMP(3)) DIV 1000 AS SIGNED)"
+	case "mssql":
+		stmt = "SELECT DATEDIFF_BIG(MILLISECOND, '1970-01-01', SYSUTCDATETIME())"
+	default:
+		// Use the same millisecond digits as SQLite's NOW_UTC. Converting a Julian day through a float can lose one.
+		stmt = "SELECT CAST(STRFTIME('%s', 'now') AS INTEGER) * 1000 + CAST(SUBSTR(STRFTIME('%f', 'now'), 4) AS INTEGER)"
+	}
+	var ms int64
+	start := time.Now()
+	err := db.QueryRowContext(ctx, stmt).Scan(&ms)
+	roundTrip = time.Since(start)
+	local = start.Add(roundTrip / 2)
+	if err != nil {
+		return time.Time{}, local, roundTrip
+	}
+	return time.UnixMilli(ms).UTC(), local, roundTrip
+}
+
 // readMaxConnections returns the server's connection limit for one shard, or 0 when it cannot say - SQLite has none,
 // and a failed read is treated the same. SQL Server reports 32767 unless "user connections" is configured, and Azure
 // SQL always does. Read once when the shard opens: Postgres and SQL Server change the limit only on a server restart,

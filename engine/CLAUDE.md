@@ -1028,6 +1028,61 @@ lease is extended). It is the janitor's `lease_recovery` job (see "Background Re
 the engine's `TimeBudget`, sized for one surviving sweeper, no crash-detection trigger) are at
 `recoverExpiredLeases` in `wedge.go`.
 
+**A crashed replica's steps come back once its registry row is stale, not when their leases run out.** The margin
+is 10 minutes, so the lease alone would cost a crash 13 at the defaults. So lease recovery and the orphan repair
+also take back a step whose lease is live but whose owner (`dwarf_steps.run_id`, the claiming run, minted fresh at
+each `Startup`) is gone from the shard's registry - no row refreshed within the straggler age (80 s) names it
+(`peers.Sonar.LiveRuns`). About 80 s plus up to a recovery interval. Four rules hold it:
+- **Only behind the registry's health window** (`peerLossSonar`): the Sonar's `HealthyFor` - the registry
+  continuously readable with this replica's own row fresh - must have run `peerLossPatience`, the patience the
+  peers prune waits for (`peers.PruneHealthyFor`, 5 min). Right after a stall every row reads stale, and this
+  replica's own beat can land first; a reader that trusted its own row alone would take back every live peer's
+  steps. Untrusted, both passes run exactly the queries they run without peer loss.
+- **The candidates are read before the registry.** An engine registers before its first claim, so an owner seen in
+  the candidate read was registered when the registry is read after it; read the other way round, a replica that
+  joined in between has its first claim taken for a gone owner's.
+- **Only a step written longer ago than the straggler age** (`peerLossClaimAge`, `peers.StragglerAge`; a running
+  step's `updated_at` is its claim, an advancing one's its completion write). An owner that died stopped claiming when
+  it stopped refreshing its row, so by the time its row is 80 s stale its steps are at least as old, and recovery is no
+  slower. A younger claim under a stale row is a live replica whose beats are failing: left to finish, most of its steps
+  never run twice; one still running past the age is taken back. The cost: a replica that stopped beating before it
+  crashed has its last claims wait a pass longer.
+- **Each reset matches the step at the owner and generation read, and bumps the generation.** The lease is live, so
+  an owner alive after all - its beats starved of a connection - can still write; the bump fences it at its next
+  write. A step re-claimed in between is left alone.
+- **Ordinary expiry is untouched**: it needs neither the registry nor its health. A failed or untrusted registry
+  read costs only the early take-back; the orphan repair still rewinds the expired steps it found.
+- **A restart under a pinned id** (`SetEngineID`) is a new run: its first beat writes the new `run_id` on the id's
+  row, so the old run reads as gone to every trusted dispatcher of the shard, whether or not the restarted replica
+  dispatches it. The restarted replica also takes them back itself as a previous run's (`previousRun`: this engine's
+  id, another run), on every pass, whatever the registry says - lease recovery the running ones, the orphan repair
+  the advancing ones under the flow's lock, since a Terminate may have closed the flow since - so a lone replica does
+  not wait out its own registry's health window. **Previous is an identity, never a clock.** A cutoff on the
+  database's clock releases the current run's claims when the clock steps back past it, and one derived from the time
+  elapsed in this process when a statement is slow to reach the database
+  (`TestPeerLoss_ASlowPassLeavesThisRunsClaimsAlone`, a pass held three seconds behind a full pool). Do not do this at
+  `Startup`: it would hold every start for a scan of the shard's running steps.
+
+The cost: under a trusted registry lease recovery reads every running step of the shard (owner and generation,
+four columns), where it read only the expired ones - the database walks the same index range either way - and the
+orphan repair checks every open flow holding an advancing step, not only one whose lease ran out. Untrusted, lease
+recovery's scan also tests each running step's engine and run for the previous-run release, and the claim writes one
+more `BIGINT`. Accepted: a
+replica alive but starved of connections past the straggler age has its steps taken back under it - a duplicate run,
+its writes fenced. Pinned by `TestPeerLoss_AGoneOwnersRunningStepIsTakenBack`,
+`TestPeerLoss_AGoneOwnersAdvancingStepIsReplayed` (each fails with the take-back off),
+`TestPeerLoss_NothingIsTakenBackBeforeTheRegistryIsTrusted`, `TestPeerLoss_AStepReclaimedAfterTheReadIsLeftAlone`,
+`TestPeerLoss_ARegistryGapAfterSelectionLeavesTheLiveLeaseAlone`,
+`TestPeerLoss_ExpiredAdvancingStepIsRewoundWhenThePeerReadFails`,
+`TestPeerLoss_ARestartUnderAPinnedIDReleasesItsPreviousRunsSteps` (fails with the release off),
+`TestPeerLoss_ARestartUnderAPinnedIDReplaysItsPreviousRunsAdvancingStep` (fails with the rewind off),
+`TestPeerLoss_ASlowPassLeavesThisRunsClaimsAlone` (fails with a cutoff taken from elapsed time),
+`TestPeerLoss_APinnedRestartAsAReaderLeavesItsOldRunGone` (fails with the owner keyed on the engine id),
+`TestPeerLoss_ARecentClaimIsLeftToItsOwner` (a fresh claim left alone, the same claim past the age taken back), and in
+`internal/peers` `TestPeers_HealthyForRunsWithTheHealthyReadings` (the run starts over after a gap and after a
+reading with the own row stale), `TestPeers_LiveRunsReadsTheRowsWithinTheStragglerAge` and
+`TestPeers_TheBeatNamesThisRun` (fails with the beat leaving the run as it is).
+
 ### `processStep` and `dispatch` (`dispatch.go`)
 
 `processStep` is a sequence of stages - `claim`, `load`, `startTask`, `execute`, `outcome`, then one of

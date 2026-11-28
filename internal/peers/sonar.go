@@ -27,7 +27,7 @@ limitations under the License.
 //
 // # Driving one
 //
-//	s, err := peers.New(engineID, shard, diags) // a *database.Shard, a *diagnostics.Diags
+//	s, err := peers.New(engineID, runID, shard, diags) // a *database.Shard, a *diagnostics.Diags
 //	s.SetProfile(peers.Profile{RTT: rtt, Working: true, OrderingSeq: seq}) // optional; what this replica states in its row
 //	s.SetEvidence(dispatcher.Liveness) // optional; without it this replica never claims to dispatch
 //	s.Join(ctx)                        // announce, wait for peers to notice, then read
@@ -127,6 +127,13 @@ const (
 	// stragglerAge is when a row becomes eligible for the hygiene delete - well past the point it stopped
 	// counting toward anything.
 	stragglerAge = 80 * time.Second
+	// StragglerAge is how long since its row was refreshed a replica must be before LiveRuns leaves its run out:
+	// stragglerAge, exported for an owner that also holds a gone replica's work to that age.
+	StragglerAge = stragglerAge
+	// PruneHealthyFor is how long the registry must have been continuously readable, this replica's own row fresh,
+	// before a stale row is taken for a replica that is gone: the patience the prune waits for, exported for an owner
+	// that acts on HealthyFor with the same patience.
+	PruneHealthyFor = pruneHealthyFor
 	// pruneHealthyFor is how long the registry must have been continuously readable before anything is
 	// deleted from it. See prune: the most conservative of the three thresholds, because deleting is the only
 	// irreversible thing here.
@@ -190,9 +197,12 @@ type Sonar struct {
 	// engineID identifies this replica in the registry. Immutable: it is the registry's primary key, and a
 	// replica that changed it mid-life would leave a stale row behind.
 	engineID int64
-	sh       *database.Shard
-	shard    int
-	db       *sequel.DB
+	// runID is the run this replica's row speaks for, written with every beat: a replica restarting under its id writes
+	// a new one, so the rows say which runs are alive (LiveRuns).
+	runID int64
+	sh    *database.Shard
+	shard int
+	db    *sequel.DB
 
 	// Cadences and windows, seeded from the constants above. Immutable once anything is driven, which is what
 	// lets the getters read them without synchronizing; a test assigns them between New and its first call.
@@ -253,7 +263,11 @@ type Sonar struct {
 	// Reset whenever a sustained gap interrupts the run, which is what stops blind time from counting toward
 	// the prune's patience.
 	healthySince time.Time
-	blindLogged  bool
+	// health is what HealthyFor reads, published as one value by each successful reading: when it was read, and when
+	// the healthy run it belongs to began. Two values published apart let a reader pair a reading that ended a gap with
+	// the run from before the gap.
+	health      atomic.Pointer[healthRun]
+	blindLogged bool
 	// beatFailing reports whether the last beat failed, so a run of failures is logged once.
 	beatFailing bool
 	// lastRaw is the standing the previous successful reading computed, before any withholding. A gapped
@@ -280,10 +294,14 @@ type Sonar struct {
 //
 // engineID leads because it is required rather than optional: it is the registry's PRIMARY KEY, so an unset
 // one is not a harmless default - every unconfigured replica in the fleet would collide on id 0 and fight
-// over a single row. A setter would make that state reachable; a constructor argument does not.
-func New(engineID int64, sh *database.Shard, d *diagnostics.Diags) (*Sonar, error) {
+// over a single row. A setter would make that state reachable; a constructor argument does not. runID is the run the
+// replica's row speaks for, fresh at each start, and positive for the same reason.
+func New(engineID, runID int64, sh *database.Shard, d *diagnostics.Diags) (*Sonar, error) {
 	if engineID <= 0 {
 		return nil, errors.New("engine id must be positive, got %d", engineID)
+	}
+	if runID <= 0 {
+		return nil, errors.New("run id must be positive, got %d", runID)
 	}
 	if sh == nil {
 		return nil, errors.New("shard is required")
@@ -296,7 +314,7 @@ func New(engineID int64, sh *database.Shard, d *diagnostics.Diags) (*Sonar, erro
 		return nil, errors.New("db is required")
 	}
 	s := &Sonar{
-		engineID: engineID, sh: sh, shard: shard, db: db, now: time.Now, sleep: sleep,
+		engineID: engineID, runID: runID, sh: sh, shard: shard, db: db, now: time.Now, sleep: sleep,
 		scan: scanInterval, beat: beatInterval, fresh: freshWindow,
 		dispatch: dispatchWindow, straggler: stragglerAge, pruneAfter: pruneHealthyFor,
 	}
@@ -489,6 +507,51 @@ func (s *Sonar) Blind() bool {
 	return s.blind(s.now())
 }
 
+// healthRun is one successful reading's account of the registry's health: when it was read, and since when the
+// readings have been healthy without a break (healthySince).
+type healthRun struct {
+	readAt, since time.Time
+}
+
+// HealthyFor is how long the registry has been continuously readable with this replica's own row fresh: the run the
+// prune waits PruneHealthyFor of before it takes a stale row for a replica that is gone. It is zero while blind and
+// before the first such reading, and it starts over after a gap or a reading with this replica's own row not fresh.
+func (s *Sonar) HealthyFor() time.Duration {
+	now := s.now()
+	h := s.health.Load()
+	if h == nil || now.Sub(h.readAt) > 2*s.scan {
+		return 0
+	}
+	return max(0, now.Sub(h.since))
+}
+
+// LiveRuns reads the registry now and returns the runs whose rows were refreshed within the straggler age - a run
+// missing from them is gone, or has stopped proving it is alive: its replica crashed, or restarted under its id as a
+// new run. Read it only once HealthyFor has run long enough to trust a stale row, and check HealthyFor again after
+// it: the run may have broken during the read. ok is false, and live nil, when this replica's own row is not fresh in
+// the same read, or does not yet name this run - its own beats are not landing, so every other row's age says
+// nothing about its replica. It takes no turn; the caller holds the one it runs under.
+func (s *Sonar) LiveRuns(ctx context.Context) (live map[int64]bool, ok bool, err error) {
+	rows, err := s.read(ctx)
+	if err != nil {
+		return nil, false, errors.Trace(err)
+	}
+	ms := func(d time.Duration) float64 { return float64(d) / float64(time.Millisecond) }
+	live = map[int64]bool{}
+	for _, p := range rows {
+		if p.engineID == s.engineID {
+			ok = p.runID == s.runID && p.seenAgeMs <= ms(s.fresh)
+		}
+		if p.seenAgeMs <= ms(s.straggler) {
+			live[p.runID] = true
+		}
+	}
+	if !ok {
+		return nil, false, nil
+	}
+	return live, true, nil
+}
+
 // Join announces this replica and returns with every getter seeded. It BLOCKS for two scan intervals, and
 // that wait is the point rather than an implementation detail: it is what keeps a join from exceeding the
 // shard's connection budget even momentarily.
@@ -643,11 +706,11 @@ func (s *Sonar) register(ctx context.Context) error {
 	// run's value, which a shard that lost the row and gets an INSERT does not, and two values for one replica
 	// rank it differently on different shards. Keeping a restarted replica's place is the owner's choice of
 	// value (StoredOrderingSeq), not the row's. A zero profile value leaves the row's as it is.
-	update, args := "UPDATE dwarf_peers SET seen_at=NOW_UTC(), working=?, draining=?, rtt_us=? WHERE engine_id=?",
-		[]any{working, draining, prof.RTT.Microseconds(), s.engineID}
+	update, args := "UPDATE dwarf_peers SET seen_at=NOW_UTC(), run_id=?, working=?, draining=?, rtt_us=? WHERE engine_id=?",
+		[]any{s.runID, working, draining, prof.RTT.Microseconds(), s.engineID}
 	if prof.OrderingSeq != 0 {
-		update, args = "UPDATE dwarf_peers SET seen_at=NOW_UTC(), working=?, draining=?, rtt_us=?, ordering_seq=? WHERE engine_id=?",
-			[]any{working, draining, prof.RTT.Microseconds(), prof.OrderingSeq, s.engineID}
+		update, args = "UPDATE dwarf_peers SET seen_at=NOW_UTC(), run_id=?, working=?, draining=?, rtt_us=?, ordering_seq=? WHERE engine_id=?",
+			[]any{s.runID, working, draining, prof.RTT.Microseconds(), prof.OrderingSeq, s.engineID}
 	}
 	res, err := s.db.ExecContext(ctx, update, args...)
 	if err != nil {
@@ -676,8 +739,8 @@ func (s *Sonar) register(ctx context.Context) error {
 		seq = time.Now().UnixMilli()
 	}
 	_, err = s.db.ExecContext(ctx,
-		"INSERT INTO dwarf_peers (engine_id, seen_at, ordering_seq, working, draining, rtt_us) VALUES (?, NOW_UTC(), ?, ?, ?, ?)",
-		s.engineID, seq, working, draining, prof.RTT.Microseconds())
+		"INSERT INTO dwarf_peers (engine_id, run_id, seen_at, ordering_seq, working, draining, rtt_us) VALUES (?, ?, NOW_UTC(), ?, ?, ?, ?)",
+		s.engineID, s.runID, seq, working, draining, prof.RTT.Microseconds())
 	return errors.Trace(err)
 }
 
@@ -762,7 +825,13 @@ func (s *Sonar) publishBeat(ctx context.Context, dispatched, draining bool) bool
 	// The dispatch assignment is composed into the statement rather than bound through a CASE: a conditional
 	// assignment is two plain statement shapes here, where CASE WHEN ? would lean on how each driver binds a
 	// boolean into an expression.
-	set := "seen_at=NOW_UTC()"
+	//
+	// The beat writes the run too. A restart under a pinned id whose registration failed is left with the row its
+	// last run wrote, which the beat keeps fresh: naming the old run, it would read this run's claims as a gone
+	// owner's to every peer. So the first beat that lands names this run, and a replica none of whose beats land goes
+	// stale and reads as gone whatever its row names - before a peer takes back any claim, which waits for the
+	// straggler age.
+	set := "seen_at=NOW_UTC(), run_id=?"
 	if dispatched {
 		set += ", dispatched_at=NOW_UTC()"
 	}
@@ -772,7 +841,7 @@ func (s *Sonar) publishBeat(ctx context.Context, dispatched, draining bool) bool
 		set += ", draining=0"
 	}
 	_, err := s.db.ExecContext(ctx,
-		"UPDATE dwarf_peers SET "+set+" WHERE engine_id=?", s.engineID)
+		"UPDATE dwarf_peers SET "+set+" WHERE engine_id=?", s.runID, s.engineID)
 	// Logged on the edges, as blindness is: a failed beat is retried on every pass, so a line per failure would
 	// be four a second per shard, from every replica, in exactly the incident it reports.
 	if err != nil {
@@ -813,7 +882,7 @@ func (s *Sonar) read(ctx context.Context) ([]peer, error) {
 		return nil, errors.New("injected fault: " + diagnostics.FaultPeerReadErr)
 	}
 	rows, err := s.db.QueryContext(ctx,
-		"SELECT engine_id, DATE_DIFF_MILLIS(NOW_UTC(), seen_at) AS seen_age_ms,"+
+		"SELECT engine_id, run_id, DATE_DIFF_MILLIS(NOW_UTC(), seen_at) AS seen_age_ms,"+
 			" DATE_DIFF_MILLIS(NOW_UTC(), dispatched_at) AS dispatch_age_ms,"+
 			" ordering_seq, working, draining"+
 			" FROM dwarf_peers ORDER BY engine_id")
@@ -825,7 +894,7 @@ func (s *Sonar) read(ctx context.Context) ([]peer, error) {
 	for rows.Next() {
 		var p peer
 		var working, draining int
-		if err := rows.Scan(&p.engineID, &p.seenAgeMs, &p.dispatchAgeMs, &p.orderingSeq, &working, &draining); err != nil {
+		if err := rows.Scan(&p.engineID, &p.runID, &p.seenAgeMs, &p.dispatchAgeMs, &p.orderingSeq, &working, &draining); err != nil {
 			return nil, errors.Trace(err)
 		}
 		p.working = working != 0
@@ -872,6 +941,7 @@ func (s *Sonar) observe(ctx context.Context, rows []peer, err error) {
 	if gapped || !v.selfFresh || s.healthySince.IsZero() {
 		s.healthySince = now
 	}
+	s.health.Store(&healthRun{readAt: readAt, since: s.healthySince})
 	// The dispatch pair is published as observed, with no hysteresis: under-counting only makes replicas
 	// select overlapping candidates, so there is nothing here worth debouncing, and delaying a REMOVAL would
 	// keep a residue class assigned to a replica that has stopped serving it.
@@ -974,6 +1044,18 @@ func (s *Sonar) observe(ctx context.Context, rows []peer, err error) {
 		// shard would rank the replica differently from the shards where registration landed.
 		s.diags.Logger().WarnContext(ctx, "Peer registry row holds another ordering; re-registering", "shard", s.shard,
 			"held", v.selfSeq, "want", seq)
+		if err := s.register(ctx); err != nil && ctx.Err() == nil {
+			s.diags.Logger().ErrorContext(ctx, "Re-registering peer", "shard", s.shard, "error", err)
+		}
+	} else if working := s.profile.Load().Working; v.selfRowWorking != working {
+		// The row says otherwise of whether this replica works: a registration that failed on a row the last run
+		// left behind - an await-only run, under a pinned id. The beat never writes the profile, so nothing else
+		// would correct it, and a row that says it does not work keeps the replica out of every cut: the shard's
+		// only replica with workers would leave it with no dispatcher. Withdraw clears the profile's Working with
+		// the row, so a drain is no difference here, and a reading taken before a Withdraw only writes what the
+		// Withdraw wrote.
+		s.diags.Logger().WarnContext(ctx, "Peer registry row holds another working flag; re-registering", "shard", s.shard,
+			"held", v.selfRowWorking, "want", working)
 		if err := s.register(ctx); err != nil && ctx.Err() == nil {
 			s.diags.Logger().ErrorContext(ctx, "Re-registering peer", "shard", s.shard, "error", err)
 		}

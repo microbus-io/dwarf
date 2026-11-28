@@ -58,8 +58,8 @@ func TestShard_ResidencyFailsOpen(t *testing.T) {
 	}
 }
 
-// TestShard_MeasuresItsServerWhenItOpens pins the two measurements Open takes of each shard's server: its
-// round-trip time and its connection limit, which SQLite does not have.
+// TestShard_MeasuresItsServerWhenItOpens pins the measurements Open takes of each shard's server: its round-trip time,
+// its connection limit, which SQLite does not have, and its clock at the open beside this process's.
 func TestShard_MeasuresItsServerWhenItOpens(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
@@ -74,6 +74,11 @@ func TestShard_MeasuresItsServerWhenItOpens(t *testing.T) {
 	defer set.Close()
 	sh, err := set.Shard(1)
 	assert.Must(assert.NoError(err))
+
+	onServer, local := sh.Opened()
+	assert.False(onServer.IsZero(), "the server's clock is read")
+	assert.Equal(time.UTC, onServer.Location())
+	assert.True(onServer.Sub(local).Abs() < 5*time.Second, "a local server's clock reads near this process's: %v against %v", onServer, local)
 
 	switch sh.DB().DriverName() {
 	case "sqlite":

@@ -190,9 +190,9 @@ func claimEligible(alias string) string {
 // claimSet is the claim's SET clause: take the lease, bump its generation to nextSeq, and stamp started_at unless
 // the dispatch continues an earlier one (a retry, a redelivery, a resumed park, a replay). alias qualifies the step table's columns
 // ("s." or ""), since an assignment's right-hand side may need it. Binds: the running status, the lease margin in
-// ms, the engine ID.
+// ms, the engine ID, the run ID.
 func claimSet(alias, nextSeq string) string {
-	return "status=?, lease_expires=DATE_ADD_MILLIS(NOW_UTC(), " + alias + "time_budget_ms + ?), lease_seq=" + nextSeq + ", engine_id=?, updated_at=NOW_UTC()," +
+	return "status=?, lease_expires=DATE_ADD_MILLIS(NOW_UTC(), " + alias + "time_budget_ms + ?), lease_seq=" + nextSeq + ", engine_id=?, run_id=?, updated_at=NOW_UTC()," +
 		" started_at=CASE WHEN " + alias + "attempt>0 OR " + alias + "redeliveries>0 OR " + alias + "subgraph_done=1 OR " + alias + "interrupt_done=1 OR " + alias + "advancing=1 THEN " + alias + "started_at ELSE NOW_UTC() END"
 }
 

@@ -36,6 +36,9 @@ import (
 // selfID is the replica identity every rig is built with; the registry is keyed on it.
 const selfID = 4242
 
+// selfRunID is the run every rig's Sonar speaks for.
+const selfRunID = 74242
+
 // staleAge is any age old enough that no live beat could have produced it. The dispatch column's default
 // sits decades back, so this separates "never" from "just now" unambiguously.
 const staleAge = 24 * 60 * 60 * 1000.0
@@ -100,7 +103,7 @@ func newRigWith(t *testing.T, d *diagnostics.Diags) *rig {
 	sh, err := set.Shard(1)
 	assert.Must(assert.NoError(err))
 	db := sh.DB()
-	s, err := New(selfID, sh, d)
+	s, err := New(selfID, selfRunID, sh, d)
 	assert.NoError(err)
 	clk := newFakeClock()
 	// Both, together: New seeded lastGood from the real clock, which against the fake one would read as
@@ -111,16 +114,16 @@ func newRigWith(t *testing.T, d *diagnostics.Diags) *rig {
 	return &rig{s: s, db: db, clk: clk}
 }
 
-// addPeer inserts another replica's row with both timestamps placed at a chosen age. Ages are computed in
-// SQL against the database clock - never round-tripped through Go - so "stale" means the same thing here as
-// it does to the Sonar.
+// addPeer inserts another replica's row with both timestamps placed at a chosen age, its run the same number as its
+// id. Ages are computed in SQL against the database clock - never round-tripped through Go - so "stale" means the same
+// thing here as it does to the Sonar.
 func (r *rig) addPeer(t *testing.T, id int64, seenAge, dispatchAge time.Duration) {
 	t.Helper()
 	assert := testarossa.For(t)
 	_, err := r.db.ExecContext(context.Background(),
-		"INSERT INTO dwarf_peers (engine_id, seen_at, dispatched_at, ordering_seq) VALUES (?,"+
+		"INSERT INTO dwarf_peers (engine_id, run_id, seen_at, dispatched_at, ordering_seq) VALUES (?, ?,"+
 			" DATE_ADD_MILLIS(NOW_UTC(), ?), DATE_ADD_MILLIS(NOW_UTC(), ?), ?)",
-		id, -seenAge.Milliseconds(), -dispatchAge.Milliseconds(), time.Now().UnixMilli())
+		id, id, -seenAge.Milliseconds(), -dispatchAge.Milliseconds(), time.Now().UnixMilli())
 	assert.NoError(err)
 }
 
@@ -1090,6 +1093,35 @@ func TestPeers_RepairCorrectsAnOrderingRegistrationMissed(t *testing.T) {
 	assert.Equal(int64(100), r.row(t, selfID).orderingSeq)
 }
 
+// TestPeers_RepairCorrectsAWorkingFlagRegistrationMissed pins that a row holding another working flag than the
+// profile's is re-registered: a pinned id's last run was await-only, and this run's registration failed on its row.
+// The beat never writes the profile, so without the repair the row kept the replica out of every cut for as long as
+// it stayed fresh. A Withdraw clears both, and the repair leaves the drained row as it is.
+func TestPeers_RepairCorrectsAWorkingFlagRegistrationMissed(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx := context.Background()
+	sm := seamster.New(true)
+	r := newRigWith(t, seamsDiags(sm))
+	_, err := r.db.ExecContext(ctx,
+		"INSERT INTO dwarf_peers (engine_id, seen_at, ordering_seq, working) VALUES (?, NOW_UTC(), ?, 0)", selfID, 100)
+	assert.Must(assert.NoError(err))
+
+	// This run has workers; its registration writes nothing (the fault stands in for a failed statement).
+	r.s.SetProfile(Profile{Working: true, OrderingSeq: 100})
+	sm.InjectN(diagnostics.FaultPeerBeatErr, 1)
+	assert.NoError(r.s.register(ctx))
+	assert.False(r.row(t, selfID).working, "the registration was missed")
+
+	r.s.pass(ctx)
+	assert.True(r.row(t, selfID).working, "the next reading re-registers the row")
+
+	assert.NoError(r.s.Withdraw(ctx, false))
+	r.s.pass(ctx)
+	r.s.pass(ctx)
+	assert.False(r.row(t, selfID).working, "the repair undid a Withdraw")
+}
+
 // TestPeers_PruneWaitsForAHealthyRun pins the most conservative of the three thresholds, and why it is the
 // most conservative: every other decision here is reversible - a wrongly dropped peer returns on the next
 // reading - while a deleted row is refreshed by nobody afterward. Waiting costs nothing, because the
@@ -1269,15 +1301,17 @@ func TestPeers_NewRejectsAnUnusableIdentity(t *testing.T) {
 	assert := testarossa.For(t)
 	r := newRig(t)
 
-	_, err := New(0, database.NewShard(1, r.db), nil)
+	_, err := New(0, selfRunID, database.NewShard(1, r.db), nil)
 	assert.Error(err)
-	_, err = New(-1, database.NewShard(1, r.db), nil)
+	_, err = New(-1, selfRunID, database.NewShard(1, r.db), nil)
 	assert.Error(err)
-	_, err = New(selfID, nil, nil)
+	_, err = New(selfID, 0, database.NewShard(1, r.db), nil)
 	assert.Error(err)
-	_, err = New(selfID, database.NewShard(0, r.db), nil)
+	_, err = New(selfID, selfRunID, nil, nil)
 	assert.Error(err)
-	_, err = New(selfID, database.NewShard(1, nil), nil)
+	_, err = New(selfID, selfRunID, database.NewShard(0, r.db), nil)
+	assert.Error(err)
+	_, err = New(selfID, selfRunID, database.NewShard(1, nil), nil)
 	assert.Error(err)
 }
 
@@ -1841,4 +1875,95 @@ func seamsDiags(sm *seamster.Seamster) *diagnostics.Diags {
 	d := diagnostics.New()
 	d.SetSeams(sm)
 	return d
+}
+
+// TestPeers_HealthyForRunsWithTheHealthyReadings pins HealthyFor, which an owner taking back a gone peer's work waits
+// on: it grows with readings that are not gapped and have this replica's own row fresh, starts over after a gap or a
+// reading with the own row stale - the case of a stall that clears with this replica's beat landing first, while every
+// peer still reads stale - and is zero while blind.
+func TestPeers_HealthyForRunsWithTheHealthyReadings(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx := context.Background()
+	r := newRig(t)
+	assert.NoError(r.s.register(ctx))
+	assert.Zero(r.s.HealthyFor(), "no reading yet")
+
+	r.s.pass(ctx)
+	r.clk.advance(200 * time.Millisecond)
+	r.s.pass(ctx)
+	r.clk.advance(200 * time.Millisecond)
+	r.s.pass(ctx)
+	assert.Equal(400*time.Millisecond, r.s.HealthyFor(), "two healthy steps after the first reading")
+
+	r.clk.advance(10 * time.Second)
+	assert.Zero(r.s.HealthyFor(), "blind")
+	r.s.pass(ctx)
+	assert.Zero(r.s.HealthyFor(), "the reading that ends a gap starts the run over")
+	r.clk.advance(200 * time.Millisecond)
+	r.s.pass(ctx)
+	assert.Equal(200*time.Millisecond, r.s.HealthyFor())
+
+	stale := float64(r.s.fresh.Milliseconds() + 1000)
+	r.clk.advance(200 * time.Millisecond)
+	r.s.observe(ctx, []peer{{engineID: selfID, seenAgeMs: stale, dispatchAgeMs: stale, working: true}}, nil)
+	assert.Zero(r.s.HealthyFor(), "a reading with the own row stale starts the run over")
+}
+
+// TestPeers_LiveRunsReadsTheRowsWithinTheStragglerAge pins what the owner takes for live - the run a row names,
+// refreshed within the straggler age - and that a read whose own row is missing, not fresh, or still naming an
+// earlier run judges nothing. A row re-registered under its id names its new run, and the old one reads as gone.
+func TestPeers_LiveRunsReadsTheRowsWithinTheStragglerAge(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx := context.Background()
+	r := newRig(t)
+	r.addPeer(t, 90, time.Second, time.Second)
+	r.addPeer(t, 91, r.s.straggler+time.Minute, r.s.straggler+time.Minute)
+	_, ok, err := r.s.LiveRuns(ctx)
+	assert.Must(assert.NoError(err))
+	assert.False(ok, "no own row: nothing to judge the others by")
+
+	assert.NoError(r.s.register(ctx))
+	live, ok, err := r.s.LiveRuns(ctx)
+	assert.Must(assert.NoError(err))
+	assert.True(ok)
+	assert.Equal(map[int64]bool{90: true, selfRunID: true}, live, "self and the fresh peer, not the stale one")
+
+	_, err = r.db.ExecContext(ctx, "UPDATE dwarf_peers SET run_id=? WHERE engine_id=?", 990, 90)
+	assert.Must(assert.NoError(err))
+	live, ok, err = r.s.LiveRuns(ctx)
+	assert.Must(assert.NoError(err))
+	assert.True(ok)
+	assert.Equal(map[int64]bool{990: true, selfRunID: true}, live, "a peer restarted under its id: its earlier run is gone")
+
+	_, err = r.db.ExecContext(ctx, "UPDATE dwarf_peers SET run_id=? WHERE engine_id=?", selfRunID-1, selfID)
+	assert.Must(assert.NoError(err))
+	_, ok, err = r.s.LiveRuns(ctx)
+	assert.Must(assert.NoError(err))
+	assert.False(ok, "own row naming an earlier run: this run's beats have not landed")
+
+	assert.NoError(r.s.register(ctx))
+	_, err = r.db.ExecContext(ctx, "UPDATE dwarf_peers SET seen_at=DATE_ADD_MILLIS(NOW_UTC(), ?) WHERE engine_id=?", -(r.s.fresh + time.Second).Milliseconds(), selfID)
+	assert.Must(assert.NoError(err))
+	_, ok, err = r.s.LiveRuns(ctx)
+	assert.Must(assert.NoError(err))
+	assert.False(ok, "own row stale: its beats are not landing")
+}
+
+// TestPeers_TheBeatNamesThisRun pins that a beat writes this run on the row: a pinned id's row its last run left
+// behind - registration failed, the row still fresh - names this run after one beat, so a peer reading the registry
+// does not take this run's claims for a gone owner's.
+func TestPeers_TheBeatNamesThisRun(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx := context.Background()
+	r := newRig(t)
+	_, err := r.db.ExecContext(ctx, "INSERT INTO dwarf_peers (engine_id, run_id, seen_at, ordering_seq) VALUES (?, ?, NOW_UTC(), ?)",
+		selfID, selfRunID-1, time.Now().UnixMilli())
+	assert.Must(assert.NoError(err))
+	assert.True(r.s.publishBeat(ctx, false, false))
+	var run int64
+	assert.Must(assert.NoError(r.db.QueryRowContext(ctx, "SELECT run_id FROM dwarf_peers WHERE engine_id=?", selfID).Scan(&run)))
+	assert.Equal(int64(selfRunID), run, "the beat left the last run's id on the row")
 }

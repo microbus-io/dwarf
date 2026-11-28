@@ -52,8 +52,12 @@ separately.
   from 0 to 1 once its piston has proven it serves, read as a new class and started the janitor's fast walks over,
   taking roots behind their positions that are a sweep's (`TestShard_ResidencyFailsOpen`).
 - **The server is measured as each shard opens** (`RTT`, the least of a few `SELECT 1`s with the first discarded;
-  `MaxConnections`, 0 on SQLite or a failed read), before anything takes a turn on it, and held for the
-  run: a latency change or a resized server is measured again at the next `Open`. The sizing policy built on them
+  `MaxConnections`, 0 on SQLite or a failed read; `Opened`, its clock at the open beside this process's, read as
+  epoch milliseconds - each driver hands a time value back in its own type, SQLite's as text - and zero on a failed
+  read), before anything takes a turn on it, and held for the
+  run. An offset between the two clocks past a second, beyond half the read's round trip, is logged at info: the engine
+  keeps time on the server's clock, so it moves nothing stored, but the times the engine reports read skewed against
+  the host's. Read once, so a drift since the open goes unseen: a latency change or a resized server is measured again at the next `Open`. The sizing policy built on them
   - the budget, its clamp, the worker ceiling - is the engine's.
 - `NewShard` makes a `Shard` outside a `ShardSet`, for another package's tests.
 

@@ -377,7 +377,7 @@ func (e *Engine) claim(ctx context.Context, d *dispatch) (done bool, err error) 
 		dbCtx, dbCancel := sh.DeadlineShort(ctx)
 		err = db.QueryRowContext(dbCtx,
 			claimSQLPostgres,
-			workflow.StatusRunning, leaseMarginMs, e.engineID, d.stepID, parkedNone,
+			workflow.StatusRunning, leaseMarginMs, e.engineID, e.runID, d.stepID, parkedNone,
 		).Scan(d.row.dest[:]...)
 		err = database.Deadlined(dbCtx, err)
 		dbCancel()
@@ -395,7 +395,7 @@ func (e *Engine) claim(ctx context.Context, d *dispatch) (done bool, err error) 
 		dbCtx, dbCancel := sh.DeadlineShort(ctx)
 		err = db.QueryRowContext(dbCtx,
 			claimSQL,
-			workflow.StatusRunning, leaseMarginMs, e.engineID, d.stepID, parkedNone,
+			workflow.StatusRunning, leaseMarginMs, e.engineID, e.runID, d.stepID, parkedNone,
 		).Scan(stepDest...)
 		err = database.Deadlined(dbCtx, err)
 		dbCancel()
@@ -418,7 +418,7 @@ func (e *Engine) claim(ctx context.Context, d *dispatch) (done bool, err error) 
 		dbCtx, dbCancel := sh.DeadlineShort(ctx)
 		res, claimErr := db.ExecContext(dbCtx,
 			claimSQLMySQL,
-			workflow.StatusRunning, leaseMarginMs, e.engineID, d.stepID, parkedNone,
+			workflow.StatusRunning, leaseMarginMs, e.engineID, e.runID, d.stepID, parkedNone,
 		)
 		claimErr = database.Deadlined(dbCtx, claimErr)
 		dbCancel()

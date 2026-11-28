@@ -202,6 +202,10 @@ func TestCohortStripe_AQueueOutlastingItsLeasesIsReplayed(t *testing.T) {
 	lapsed := "SELECT COUNT(*) FROM dwarf_steps WHERE flow_id=? AND task_name IN ('B1', 'B2') AND lease_expires < NOW_UTC()"
 	assert.True(enginetest.WaitUntil(t, 10*time.Second, func() bool { return enginetest.CountRows(t, e, shard, lapsed, flowID) == 2 }),
 		"the queued waiters' leases never lapsed")
+	// The replays' claims size their leases from the rows' budgets: a long one keeps them live until the batch lands
+	// them, however slowly the test gets there, while the queued arrivals keep the lapsed leases they claimed with.
+	_, err = db.ExecContext(ctx, "UPDATE dwarf_steps SET time_budget_ms=? WHERE flow_id=? AND task_name IN ('B1', 'B2')", time.Minute.Milliseconds(), flowID)
+	assert.Must(assert.NoError(err))
 	e.recoverOrphanedFlows(ctx, db, shard)
 	waitBatched(t, stripe, shard, spawnID, 4)
 

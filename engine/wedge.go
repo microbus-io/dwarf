@@ -29,6 +29,7 @@ import (
 	"github.com/microbus-io/dwarf/internal/diagnostics"
 	"github.com/microbus-io/dwarf/internal/janitor"
 	"github.com/microbus-io/dwarf/internal/keys"
+	"github.com/microbus-io/dwarf/internal/peers"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/errors"
 	"github.com/microbus-io/sequel"
@@ -121,7 +122,9 @@ func (e *Engine) wedgeSweep(ctx context.Context, db *sequel.DB, shard int) error
 //
 // THE INTERVAL IS PART OF THE COST OF A CRASH: worst case is `budget + leaseMargin + recoveryInterval` - 2m + 10m + 1m at
 // the defaults, and ~1.1x the lease at a 2s budget - plus a pass's own length, since the next begins an interval after the
-// last ended. The path runs when a replica died without draining, and also on a
+// last ended. A crashed replica's steps come back sooner: once the shard's registry has been healthy for
+// peerLossPatience, the pass also takes back a step whose lease is live but whose owner is gone from the registry
+// (recoverLostOwners) - its row stale past peers' straggler age, 80 s, plus up to an interval. The path runs when a replica died without draining, and also on a
 // live one: persist leaves a step for lease recovery when the database is unreachable for both the outcome write
 // and failStep, and a release on drain can fail the same way. A sweep run only at startup, or triggered by a
 // peer's stale registry row, never reaches those. The SELECT walks the selection index's whole `running` range
@@ -155,7 +158,8 @@ func (e *Engine) wedgeSweep(ctx context.Context, db *sequel.DB, shard int) error
 //
 // Do not give this a trigger, an early wake, or a wake sized from a per-sweep `MIN(lease_expires)` query. Do
 // not replace the interval with
-// repairs triggered by a peer's stale registry row either: a stale row is weak evidence of a crash in both
+// repairs triggered by a peer's stale registry row either - a stale row is read on the interval, by recoverLostOwners,
+// only behind the registry's health window. Taken as a trigger it is weak evidence of a crash in both
 // directions (a database outage stales live peers; the replicas taking over a dead dispatcher's slot do not yet
 // know their role), and closing those gaps costs far more than the minute it saves.
 //
@@ -163,31 +167,51 @@ func (e *Engine) wedgeSweep(ctx context.Context, db *sequel.DB, shard int) error
 // a transient DB error costs one deferred pass and needs no retry or backoff of its own.
 func (e *Engine) recoverExpiredLeases(ctx context.Context, db *sequel.DB, shard int) error {
 	const expired = "status='" + workflow.StatusRunning + "' AND parked=0 AND lease_expires<=NOW_UTC()"
-	rows, err := db.QueryContext(ctx, "SELECT step_id, task_name, flow_id, flow_created_hour FROM dwarf_steps WHERE "+expired)
+	// With the shard's registry trusted, every running step is a candidate: one whose lease has not run out is taken
+	// back too once its owner is gone (recoverLostOwners). Untrusted, the pass reads only the expired leases, as it
+	// always has.
+	sonar := e.peerLossSonar(ctx, shard)
+	previousRun, previousArgs := e.previousRun("")
+	candidate, candidateArgs := "lease_expires<=NOW_UTC() OR "+previousRun, previousArgs
+	if sonar != nil {
+		// Only a step claimed longer ago than the straggler age can be a gone owner's: an owner that died stopped
+		// refreshing its row when it stopped claiming, so its steps are that old by the time its row is. A younger
+		// claim under a stale row is a live replica whose beats are failing - left to finish rather than run twice.
+		candidate = "lease_expires<=NOW_UTC() OR updated_at < DATE_ADD_MILLIS(NOW_UTC(), ?) OR " + previousRun
+		candidateArgs = append([]any{-e.peerLossClaimAge.Milliseconds()}, previousArgs...)
+	}
+	rows, err := db.QueryContext(ctx, "SELECT step_id, task_name, flow_id, flow_created_hour, run_id, lease_seq,"+
+		" CASE WHEN lease_expires<=NOW_UTC() THEN 1 ELSE 0 END, CASE WHEN "+previousRun+" THEN 1 ELSE 0 END"+
+		" FROM dwarf_steps WHERE status='"+workflow.StatusRunning+"' AND parked=0 AND ("+candidate+")",
+		append(slices.Clone(previousArgs), candidateArgs...)...)
 	if err != nil {
 		e.logSweepError(ctx, "Lease recovery sweep: selecting expired steps", "shard", shard, "error", err)
 		return errors.Trace(err)
 	}
-	type expiredStep struct {
-		stepID, flowID, flowHour int
-		taskName                 string
-	}
-	var steps []expiredStep
+	var steps, previous, leased []recoveryCandidate
 	for rows.Next() {
-		var s expiredStep
-		if err := rows.Scan(&s.stepID, &s.taskName, &s.flowID, &s.flowHour); err != nil {
+		var s recoveryCandidate
+		var lapsed, earlier int
+		if err := rows.Scan(&s.stepID, &s.taskName, &s.flowID, &s.flowHour, &s.run, &s.leaseSeq, &lapsed, &earlier); err != nil {
 			rows.Close()
 			e.logSweepError(ctx, "Lease recovery sweep: scanning expired step", "shard", shard, "error", err)
 			return errors.Trace(err)
 		}
-		steps = append(steps, s)
+		switch {
+		case lapsed != 0:
+			steps = append(steps, s)
+		case earlier != 0:
+			previous = append(previous, s)
+		default:
+			leased = append(leased, s)
+		}
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		e.logSweepError(ctx, "Lease recovery sweep: iterating expired steps", "shard", shard, "error", err)
 		return errors.Trace(err)
 	}
-	if len(steps) > 0 {
+	if len(steps)+len(previous)+len(leased) > 0 {
 		e.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointLeaseRecoverySelected)
 	}
 	// e.leaseRecoveryBatch caps each UPDATE's bound IN (...) list. One batch covers any realistic pass.
@@ -221,7 +245,124 @@ func (e *Engine) recoverExpiredLeases(ctx context.Context, db *sequel.DB, shard 
 				"flow", keys.CorrelationID(shard, s.flowHour, s.flowID), "step", s.stepID, "task", s.taskName)
 		}
 	}
-	return nil
+	failed := e.takeBack(ctx, db, shard, previous, recoveredPreviousRun,
+		"Lease recovery: a previous run of this engine id held a step, so its task runs again")
+	if len(leased) > 0 {
+		failed = errors.Join(failed, e.recoverLostOwners(ctx, db, shard, sonar, leased))
+	}
+	return failed
+}
+
+// recoveryCandidate is a step a recovery pass read, with the run that claimed it and the generation it was read at.
+type recoveryCandidate struct {
+	stepID, flowID, flowHour int
+	taskName                 string
+	run                      int64
+	leaseSeq                 int
+}
+
+// previousRun is the condition, and its binds, that a step, its columns qualified by alias, was claimed under this
+// engine's id by another run: by a previous run of an id pinned across restarts (SetEngineID), one that crashed, whose
+// leases would otherwise run their course - this run's fresh registry row makes the id read as live. Told by the run
+// id the claim stamped, never by a clock: a cutoff on the database's clock moves into the current run when the clock
+// steps back, and one derived from the time elapsed in this process moves when a statement is slow to reach the
+// database - either way the current run's own claims are released under it. Only a claim writes the run, so a step no
+// run claimed (run_id 0) is never running or advancing.
+func (e *Engine) previousRun(alias string) (cond string, args []any) {
+	return "(" + alias + "engine_id=? AND " + alias + "run_id<>?)", []any{e.engineID, e.runID}
+}
+
+// peerLossSonar is shard's Sonar when its registry can be trusted to say which engines are gone - healthy for
+// peerLossPatience - and nil otherwise, when the recovery passes take back only the leases that ran out. An untrusted
+// registry is logged at debug, the line a test that expected a take-back reads first.
+func (e *Engine) peerLossSonar(ctx context.Context, shard int) *peers.Sonar {
+	a := e.actorsOn(shard)
+	if a == nil || a.sonar == nil {
+		return nil
+	}
+	if h := a.sonar.HealthyFor(); h <= 0 || h < e.peerLossPatience {
+		e.diags.Logger().DebugContext(ctx, "Recovery sweep: the peer registry is not trusted yet; only expired leases are taken back",
+			"shard", shard, "healthyFor", h.String(), "patience", e.peerLossPatience.String())
+		return nil
+	}
+	return a.sonar
+}
+
+// liveRuns reads shard's live runs for a recovery pass, or nil when the read cannot be acted on: it failed, this
+// replica's own row was not fresh in it or did not name this run yet, or the registry's healthy run broke while the pass read its candidates. The
+// read has a short deadline of its own: it is optional, and a registry read that stalls must not hold up the expired
+// rewinds of the pass it serves.
+func (e *Engine) liveRuns(ctx context.Context, shard int, sonar *peers.Sonar) (map[int64]bool, error) {
+	sh, err := e.db.Shard(shard)
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
+	dbCtx, dbCancel := sh.DeadlineShort(ctx)
+	live, ok, err := sonar.LiveRuns(dbCtx)
+	err = database.Deadlined(dbCtx, err)
+	dbCancel()
+	if err != nil {
+		e.logSweepError(ctx, "Recovery sweep: reading the peer registry", "shard", shard, "error", err)
+		return nil, errors.Trace(err)
+	}
+	if !ok {
+		e.diags.Logger().DebugContext(ctx, "Recovery sweep: the peer registry is not trusted - this replica's own row is not fresh in it, or names an earlier run",
+			"shard", shard)
+		return nil, nil
+	}
+	if e.peerLossSonar(ctx, shard) == nil {
+		return nil, nil
+	}
+	return live, nil
+}
+
+// recoverLostOwners takes back the running steps read with a lease that has not run out whose owner is gone from the
+// registry, so a crashed replica's steps run again once its row is stale (peers' straggler age) rather than after
+// the whole margin. Its owner is the run that claimed it (run_id), so a replica restarted under a pinned id - its row
+// fresh again, naming its new run - leaves its old run's steps gone. The registry is read after the steps were: a run
+// registers before its first claim, so an owner seen in that read was registered when this one ran. Each reset matches
+// the step at the run and the generation it was read at, still running, and bumps the generation: the lease has not
+// run out, so an owner that is alive after all - its beats starved, say - is fenced at its next write rather than
+// raced.
+func (e *Engine) recoverLostOwners(ctx context.Context, db *sequel.DB, shard int, sonar *peers.Sonar, leased []recoveryCandidate) error {
+	live, err := e.liveRuns(ctx, shard, sonar)
+	if err != nil || live == nil {
+		return err
+	}
+	gone := leased[:0]
+	for _, s := range leased {
+		if !live[s.run] {
+			gone = append(gone, s)
+		}
+	}
+	return e.takeBack(ctx, db, shard, gone, recoveredPeerLost,
+		"Lease recovery: a step's owner is gone from the registry, so its task runs again")
+}
+
+// takeBack resets running steps whose lease has not run out to pending, each at the run and the generation the pass
+// read it at, and bumps the generation: an owner that is alive after all is fenced at its next write rather than
+// raced, and a step re-claimed since the read is left to its new owner. reason labels dwarf_steps_recovered, and msg
+// is the warning each step taken back logs.
+func (e *Engine) takeBack(ctx context.Context, db *sequel.DB, shard int, steps []recoveryCandidate, reason, msg string) error {
+	var failed error
+	for _, s := range steps {
+		res, err := db.ExecContext(ctx,
+			"UPDATE dwarf_steps SET status=?, lease_seq=lease_seq+1, not_before=NOW_UTC(), lease_expires=NOW_UTC(), updated_at=NOW_UTC()"+
+				" WHERE step_id=? AND run_id=? AND lease_seq=? AND status='"+workflow.StatusRunning+"' AND parked=0",
+			workflow.StatusPending, s.stepID, s.run, s.leaseSeq,
+		)
+		if err != nil {
+			e.logSweepError(ctx, "Lease recovery sweep: taking back a step", "shard", shard, "step", s.stepID, "error", err)
+			failed = errors.Join(failed, err)
+			continue
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			e.metricStepsRecovered(ctx, reason, shard, int(n))
+			e.diags.Logger().WarnContext(ctx, msg,
+				"flow", keys.CorrelationID(shard, s.flowHour, s.flowID), "step", s.stepID, "task", s.taskName, "run", s.run)
+		}
+	}
+	return failed
 }
 
 // wedgedParksSQL selects the parked callers no open child can revive. The literal f.surgraph_step_id>0 lets the
@@ -485,6 +626,12 @@ func (e *Engine) alarmStrandedFlows(ctx context.Context, db *sequel.DB, shard in
 	return e.sweepOpenFlows(ctx, db, shard, true)
 }
 
+// orphanFlow is an open flow the orphan sweep found to check under its lock.
+type orphanFlow struct {
+	flowID, hour int
+	workflowURL  string
+}
+
 // sweepOpenFlows is the scan of shard's open flows that orphan repair and the stranded-flow alarm share: without
 // alarm it rewinds the lost transitions (recoverOrphanedFlows), with alarm it reports the stranded flows
 // (alarmStrandedFlows). It goes on past a chunk or a flow that fails, and returns their errors.
@@ -512,27 +659,31 @@ func (e *Engine) sweepOpenFlows(ctx context.Context, db *sequel.DB, shard int, a
 	// Ascending, so each chunk's primary-key probes stay in one region of the index.
 	slices.Sort(running)
 
-	type orphan struct {
-		flowID, hour int
-		workflowURL  string
-	}
-	// A flow is a hit for the repair when one of its steps lost its transition and its lease has lapsed - whatever its
-	// other steps are doing - and for the alarm when it is running with every step terminal and none flagged.
-	const lostTransition = "EXISTS (SELECT 1 FROM dwarf_steps s WHERE s.flow_id=f.flow_id AND s.status='" + workflow.StatusCompleted + "' AND s.advancing=1 AND s.lease_expires<=NOW_UTC())"
+	// A flow is a hit for the repair when one of its steps lost its transition and its lease has lapsed, or it was
+	// written by a previous run of this engine's id (previousRun) - whatever its other steps are doing - and for the
+	// alarm when it is running with every step terminal and none flagged.
 	const stranded = "(f.status='" + workflow.StatusRunning + "'" +
 		" AND NOT EXISTS (SELECT 1 FROM dwarf_steps s2 WHERE s2.flow_id=f.flow_id AND (s2.status IN ('" + workflow.StatusCreated + "', '" + workflow.StatusPending + "', '" + workflow.StatusRunning + "', '" + workflow.StatusInterrupted + "')" +
 		" OR (s2.status='" + workflow.StatusCompleted + "' AND s2.advancing=1))))"
-	hit := lostTransition
-	if alarm {
-		hit = stranded
+	hit, hitArgs := stranded, []any(nil)
+	var sonar *peers.Sonar
+	if !alarm {
+		// With the shard's registry trusted, the repair also takes back a gone owner's step before its lease runs out
+		// (lostAdvancing), so it looks at every flow holding an advancing step written longer ago than the straggler
+		// age, for the reason recoverExpiredLeases gives.
+		sonar = e.peerLossSonar(ctx, shard)
+		var cond string
+		cond, hitArgs = e.advancingToRewind(sonar, "s.")
+		hit = "EXISTS (SELECT 1 FROM dwarf_steps s WHERE s.flow_id=f.flow_id AND s.status='" + workflow.StatusCompleted + "' AND s.advancing=1 AND (" + cond + "))"
 	}
 	var failed error
-	var hits []orphan
+	var hits []orphanFlow
 	for chunk := range slices.Chunk(running, inListChunk) {
 		if ctx.Err() != nil {
 			return ctx.Err() // abandoned by a pause or a stop; the next pass finds what is left
 		}
 		ph, ids := inList(chunk)
+		ids = append(ids, hitArgs...)
 		rows, err := db.QueryContext(ctx,
 			"SELECT f.flow_id, f.created_hour, f.workflow_url FROM dwarf_flows f"+
 				" WHERE f.flow_id IN ("+ph+") AND f.status IN ('"+workflow.StatusRunning+"', '"+workflow.StatusInterrupted+"') AND "+hit,
@@ -544,7 +695,7 @@ func (e *Engine) sweepOpenFlows(ctx context.Context, db *sequel.DB, shard int, a
 			continue
 		}
 		for rows.Next() {
-			var o orphan
+			var o orphanFlow
 			if err := rows.Scan(&o.flowID, &o.hour, &o.workflowURL); err != nil {
 				e.logSweepError(ctx, "Orphan sweep: scanning stranded flow", "shard", shard, "error", err)
 				failed = errors.Join(failed, err)
@@ -559,6 +710,13 @@ func (e *Engine) sweepOpenFlows(ctx context.Context, db *sequel.DB, shard int, a
 		}
 	}
 
+	var lost, previous map[int][]recoveryCandidate
+	if !alarm && len(hits) > 0 {
+		var err error
+		hits, lost, previous, err = e.lostAdvancing(ctx, db, shard, sonar, hits)
+		failed = errors.Join(failed, err)
+	}
+
 	for _, o := range hits {
 		if ctx.Err() != nil {
 			return ctx.Err() // abandoned by a pause or a stop; the next pass finds what is left
@@ -568,10 +726,10 @@ func (e *Engine) sweepOpenFlows(ctx context.Context, db *sequel.DB, shard int, a
 		// sweep rewound it, or a slow worker's transition committed), or a stranded flow may have moved on. Only a
 		// flow still open with every step terminal and none flagged is an unrepairable orphan - and an interrupted
 		// flow never is, since it holds the interrupted step.
-		var rewound, held int64
+		var rewound, held, lostRewound, previousRewound int64
 		var locked bool
 		err := db.Transact(ctx, func(tx *sequel.Tx) error {
-			rewound, held, locked = 0, 0, false
+			rewound, held, lostRewound, previousRewound, locked = 0, 0, 0, 0, false
 			n, err := lockFlowRows(ctx, tx, "flow_id=? AND status IN ('"+workflow.StatusRunning+"', '"+workflow.StatusInterrupted+"')", o.flowID)
 			if err != nil {
 				return err
@@ -598,7 +756,31 @@ func (e *Engine) sweepOpenFlows(ctx context.Context, db *sequel.DB, shard int, a
 				[]any{workflow.StatusPending}, []any{o.flowID},
 				"status='"+workflow.StatusCompleted+"' AND advancing=1 AND lease_expires<=NOW_UTC()",
 			)
-			return errors.Trace(err)
+			if err != nil {
+				return errors.Trace(err)
+			}
+			// A gone owner's step, and a previous run's, at the run and generation lostAdvancing read it at; one whose
+			// lease ran out since was rewound above, and matches nothing here.
+			rewindAt := func(cs []recoveryCandidate) (rewound int64, err error) {
+				for _, c := range cs {
+					res, err := tx.ExecContext(ctx,
+						"UPDATE dwarf_steps SET status=?, lease_seq=lease_seq+1, not_before=NOW_UTC(), lease_expires=NOW_UTC(), updated_at=NOW_UTC()"+
+							" WHERE step_id=? AND run_id=? AND lease_seq=? AND status='"+workflow.StatusCompleted+"' AND advancing=1",
+						workflow.StatusPending, c.stepID, c.run, c.leaseSeq,
+					)
+					if err != nil {
+						return rewound, errors.Trace(err)
+					}
+					n, _ := res.RowsAffected()
+					rewound += n
+				}
+				return rewound, nil
+			}
+			if lostRewound, err = rewindAt(lost[o.flowID]); err != nil {
+				return err
+			}
+			previousRewound, err = rewindAt(previous[o.flowID])
+			return err
 		})
 		// Token-free correlation id: an operator alarm must not carry the flow key, which is a write capability.
 		switch {
@@ -608,10 +790,20 @@ func (e *Engine) sweepOpenFlows(ctx context.Context, db *sequel.DB, shard int, a
 		case err != nil:
 			e.logSweepError(ctx, "Orphan sweep: rewinding stranded steps", "shard", shard, "flow", keys.CorrelationID(shard, o.hour, o.flowID), "error", err)
 			failed = errors.Join(failed, err)
-		case rewound > 0:
-			e.diags.Logger().WarnContext(ctx, "Orphan sweep: replaying steps whose transition never committed",
-				"flow", keys.CorrelationID(shard, o.hour, o.flowID), "steps", rewound)
-			e.metricStepsRecovered(ctx, janitor.JobOrphanRepair, shard, int(rewound))
+		case rewound+lostRewound+previousRewound > 0:
+			flow := keys.CorrelationID(shard, o.hour, o.flowID)
+			if rewound > 0 {
+				e.diags.Logger().WarnContext(ctx, "Orphan sweep: replaying steps whose transition never committed", "flow", flow, "steps", rewound)
+				e.metricStepsRecovered(ctx, janitor.JobOrphanRepair, shard, int(rewound))
+			}
+			if lostRewound > 0 {
+				e.diags.Logger().WarnContext(ctx, "Orphan sweep: replaying steps whose owner is gone from the registry", "flow", flow, "steps", lostRewound)
+				e.metricStepsRecovered(ctx, recoveredPeerLost, shard, int(lostRewound))
+			}
+			if previousRewound > 0 {
+				e.diags.Logger().WarnContext(ctx, "Orphan sweep: replaying steps a previous run of this engine id held", "flow", flow, "steps", previousRewound)
+				e.metricStepsRecovered(ctx, recoveredPreviousRun, shard, int(previousRewound))
+			}
 		case alarm && locked && held == 0:
 			e.diags.Logger().ErrorContext(ctx, "Orphaned flow: running with all steps terminal and no successor",
 				"flow", keys.CorrelationID(shard, o.hour, o.flowID))
@@ -619,4 +811,95 @@ func (e *Engine) sweepOpenFlows(ctx context.Context, db *sequel.DB, shard int, a
 		}
 	}
 	return failed
+}
+
+// advancingToRewind is the condition, and its binds, under which the orphan repair rewinds a completed step still
+// advancing, its columns qualified by alias: its lease ran out, it was written by a previous run of this engine's id
+// (previousRun), or - with the registry trusted (sonar) - it was written longer ago than the straggler age, when its
+// owner may be gone (lostAdvancing).
+func (e *Engine) advancingToRewind(sonar *peers.Sonar, alias string) (cond string, args []any) {
+	previousRun, args := e.previousRun(alias)
+	cond = alias + "lease_expires<=NOW_UTC() OR " + previousRun
+	if sonar != nil {
+		cond = alias + "lease_expires<=NOW_UTC() OR " + alias + "updated_at < DATE_ADD_MILLIS(NOW_UTC(), ?) OR " + previousRun
+		args = append([]any{-e.peerLossClaimAge.Milliseconds()}, args...)
+	}
+	return cond, args
+}
+
+// lostAdvancing reads the advancing steps of the repair's candidate flows, then the registry, and returns the flows
+// with a step to rewind - one whose lease ran out, a previous run's, or one whose owner is gone from the registry - and,
+// by flow, the gone owners' steps and the previous run's at the run and generation they were read at. The steps are
+// read before the registry for the reason recoverLostOwners gives, which is read only with sonar, the registry
+// trusted. A read that fails, or a registry it cannot act on, costs only those early rewinds: the flows come back with
+// none, and their expired steps are rewound as without them.
+func (e *Engine) lostAdvancing(ctx context.Context, db *sequel.DB, shard int, sonar *peers.Sonar, hits []orphanFlow) (kept []orphanFlow, lost, previous map[int][]recoveryCandidate, err error) {
+	ids := make([]int, len(hits))
+	for i, o := range hits {
+		ids[i] = o.flowID
+	}
+	previousRun, previousArgs := e.previousRun("")
+	cond, condArgs := e.advancingToRewind(sonar, "")
+	lapsed := map[int]bool{}
+	leased := map[int][]recoveryCandidate{}
+	previous = map[int][]recoveryCandidate{}
+	for chunk := range slices.Chunk(ids, inListChunk) {
+		ph, args := inList(chunk)
+		args = append(append(slices.Clone(previousArgs), args...), condArgs...)
+		rows, err := db.QueryContext(ctx,
+			"SELECT step_id, flow_id, run_id, lease_seq, CASE WHEN lease_expires<=NOW_UTC() THEN 1 ELSE 0 END,"+
+				" CASE WHEN "+previousRun+" THEN 1 ELSE 0 END FROM dwarf_steps"+
+				" WHERE flow_id IN ("+ph+") AND status='"+workflow.StatusCompleted+"' AND advancing=1 AND ("+cond+")",
+			args...,
+		)
+		if err != nil {
+			e.logSweepError(ctx, "Orphan sweep: reading advancing steps", "shard", shard, "error", err)
+			return hits, nil, nil, errors.Trace(err)
+		}
+		for rows.Next() {
+			var c recoveryCandidate
+			var expired, earlier int
+			if err := rows.Scan(&c.stepID, &c.flowID, &c.run, &c.leaseSeq, &expired, &earlier); err != nil {
+				rows.Close()
+				e.logSweepError(ctx, "Orphan sweep: scanning advancing step", "shard", shard, "error", err)
+				return hits, nil, nil, errors.Trace(err)
+			}
+			switch {
+			case expired != 0:
+				lapsed[c.flowID] = true
+			case earlier != 0:
+				previous[c.flowID] = append(previous[c.flowID], c)
+			default:
+				leased[c.flowID] = append(leased[c.flowID], c)
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			e.logSweepError(ctx, "Orphan sweep: iterating advancing steps", "shard", shard, "error", err)
+			return hits, nil, nil, errors.Trace(err)
+		}
+	}
+	lost = map[int][]recoveryCandidate{}
+	var failed error
+	if sonar != nil && len(leased) > 0 {
+		live, err := e.liveRuns(ctx, shard, sonar)
+		failed = err
+		for flowID, cs := range leased {
+			if live == nil {
+				break
+			}
+			for _, c := range cs {
+				if !live[c.run] {
+					lost[flowID] = append(lost[flowID], c)
+				}
+			}
+		}
+	}
+	kept = hits[:0]
+	for _, o := range hits {
+		if lapsed[o.flowID] || len(lost[o.flowID]) > 0 || len(previous[o.flowID]) > 0 {
+			kept = append(kept, o)
+		}
+	}
+	return kept, lost, previous, failed
 }

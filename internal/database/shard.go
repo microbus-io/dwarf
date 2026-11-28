@@ -47,6 +47,8 @@ type Shard struct {
 	// rtt and serverMax are measured when the shard opens, and fixed for its life.
 	rtt       time.Duration
 	serverMax int
+	// openedOnServer and openedLocal are when the shard opened, read on its server's clock and on this process's.
+	openedOnServer, openedLocal time.Time
 	// timeouts holds each kind's SetTimeout, zero for its default; deadlines counts the calls that ran past one.
 	timeouts  [numKinds]atomic.Int64
 	deadlines [numKinds]atomic.Int64
@@ -87,6 +89,12 @@ func (s *Shard) RTT() time.Duration {
 // (SQLite) or the read failed.
 func (s *Shard) MaxConnections() int {
 	return s.serverMax
+}
+
+// Opened is when the shard opened: onServer on its server's clock, to the millisecond and zero when the read failed,
+// and local on this process's at the middle of the read.
+func (s *Shard) Opened() (onServer, local time.Time) {
+	return s.openedOnServer, s.openedLocal
 }
 
 // The two bands. Lower is served first, and STRICTLY: a band is exhausted before the next is looked at, so the
