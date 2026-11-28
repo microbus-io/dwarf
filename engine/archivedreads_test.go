@@ -302,15 +302,15 @@ func TestArchivedReads_AwaitParkedAcrossTheMoveGetsTheOutcome(t *testing.T) {
 		err     error
 	}
 	awaited := make(chan result, 1)
+	parked := e.diags.Seams().Waiter(diagnostics.Join(diagnostics.CheckpointAwaitParked, fk)) // armed before the goroutine that trips it
 	go func() {
 		out, err := e.Await(ctx, fk)
 		awaited <- result{out, err}
 	}()
-	for deadline := time.Now().Add(10 * time.Second); e.latchBoard(fk).Waiting(fk) == 0; {
-		if time.Now().After(deadline) {
-			t.Fatal("Await never parked")
-		}
-		time.Sleep(10 * time.Millisecond)
+	select {
+	case <-parked:
+	case <-time.After(10 * time.Second * enginetest.TimeoutScale()):
+		t.Fatal("Await never parked")
 	}
 
 	e.diags.Seams().InjectN(diagnostics.FaultDropSignalStop, 1<<20)
@@ -1207,8 +1207,9 @@ func renameTable(ctx context.Context, db *sequel.DB, from, to string) error {
 // TestArchivedReads_ForkWaitingOnTheMoveForksFromTheArchive pins Fork when its lock on the source root waits for a
 // janitor batch moving that tree: once the move commits, the live tables no longer hold the root, and the Fork must
 // find it in the archive rather than answer that the flow is scheduled for deletion - which a plain read of the root
-// after the wait reported on MySQL, whose transaction kept the snapshot from before the wait. The Fork's wait is not
-// observable, so the test gives it a moment to block; a Fork that had not yet blocked passes either way.
+// after the wait reported on MySQL, whose transaction kept the snapshot from before the wait. The Fork is let go once
+// PostgreSQL shows it waiting on the lock; elsewhere its wait is not observable, so the test gives it a moment to
+// block after it reached its clone, and a Fork that had not yet blocked passes either way.
 func TestArchivedReads_ForkWaitingOnTheMoveForksFromTheArchive(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
@@ -1232,11 +1233,19 @@ func TestArchivedReads_ForkWaitingOnTheMoveForksFromTheArchive(t *testing.T) {
 		err error
 	}
 	forked := make(chan result, 1)
+	cloning := e.diags.Seams().Waiter(diagnostics.CheckpointForkBeforeClone)
 	go func() {
 		fk, err := e.Fork(ctx, history[1].StepKey, nil)
 		forked <- result{fk, err}
 	}()
-	time.Sleep(200 * time.Millisecond) // the Fork's lock waits on the batch's
+	select {
+	case <-cloning:
+	case <-time.After(10 * time.Second * enginetest.TimeoutScale()):
+		t.Fatal("the Fork never reached its clone")
+	}
+	sh, err := e.db.Shard(1)
+	assert.Must(assert.NoError(err))
+	awaitLockWaiter(t, sh.DB(), "%", 200*time.Millisecond, "the Fork's lock never waited on the batch's")
 	e.diags.Seams().Resume(diagnostics.CheckpointReapBatchLocked)
 	<-reaped
 	r := <-forked

@@ -326,8 +326,11 @@ func TestDelete_AnArchivedTreeWaitsForAForkOfIt(t *testing.T) {
 	assert.True(e.diags.Seams().WaitTimeout(ctx, diagnostics.CheckpointForkRootLocked, 10*time.Second))
 	deleted := make(chan error, 1)
 	go func() { deleted <- e.Delete(ctx, rootKey) }()
-	// Long enough for a Delete that is not held off to delete the tree.
-	time.Sleep(500 * time.Millisecond)
+	// On PostgreSQL until the Delete waits on the Fork's lock; elsewhere long enough for a Delete that is not held
+	// off to delete the tree.
+	sh, err := e.db.Shard(1)
+	assert.Must(assert.NoError(err))
+	awaitLockWaiter(t, sh.DB(), "%", 500*time.Millisecond, "the Delete never waited on the Fork's lock")
 	select {
 	case err := <-deleted:
 		t.Errorf("the Delete finished (%v) while Fork held the archived root", err)

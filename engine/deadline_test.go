@@ -361,18 +361,7 @@ func TestDeadline_ACallEndsWithTheLease(t *testing.T) {
 	assert.Must(assert.NoError(err))
 	unblock()
 
-	waiting := func() int {
-		var n int
-		assert.NoError(db.QueryRowContext(ctx, "SELECT COUNT(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock'").Scan(&n))
-		return n
-	}
-	giveUp := time.Now().Add(10 * time.Second * enginetest.TimeoutScale())
-	for waiting() == 0 {
-		if time.Now().After(giveUp) {
-			t.Fatal("the failure write never waited on the flow row")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	awaitLockWaiter(t, db, "%", 0, "the failure write never waited on the flow row")
 	// The dispatch returns only once the write gives up, which it cannot do by finishing while the row is held: the
 	// lease ends it, the 1 s budget plus the 1 s margin from the claim, long before its 5-minute medium deadline.
 	// Do not wait for the session to stop waiting instead: a lock waiter reads as not waiting for a moment when its

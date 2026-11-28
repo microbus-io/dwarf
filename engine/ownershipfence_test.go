@@ -434,13 +434,7 @@ func TestSubgraphRevive_StaleDeliveryWaitingOnTheRowLock(t *testing.T) {
 	go func() {
 		delivered <- e.completeSurgraphFlow(ctx, shard, rootFlowID, callerID, childA, []byte(`{"answer":1}`))
 	}()
-	assert.True(enginetest.WaitUntil(t, 10*time.Second, func() bool {
-		var waiting int
-		assert.NoError(db.QueryRowContext(ctx,
-			"SELECT COUNT(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE '%parked_child_flow_id=0%'",
-		).Scan(&waiting))
-		return waiting == 1
-	}), "the stale delivery never waited on the caller row")
+	awaitLockWaiter(t, db, "%parked_child_flow_id=0%", 0, "the stale delivery never waited on the caller row")
 
 	// Re-park the caller on another child and commit, releasing the stale delivery.
 	_, err = holder.ExecContext(ctx, "UPDATE dwarf_flows SET surgraph_step_id=0 WHERE flow_id=?", childA)

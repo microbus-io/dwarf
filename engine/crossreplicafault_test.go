@@ -127,14 +127,12 @@ func TestCrossReplica_ClaimedStepRecoveredByPeer(t *testing.T) {
 	dsn := fmt.Sprintf("file:%s/db%%d.sqlite?_pragma=busy_timeout(5000)", dir)
 
 	// Replica A: claims and executes the step, but its completion write is fenced (stale lease_seq), so the
-	// step stays `running`. A short budget makes the lease expire quickly for B to recover.
+	// step stays `running`. Its lease is the default, so it lasts until the test expires it.
 	repA := NewEngine()
 	defer repA.Shutdown(ctx)
 	repA.SetHost(buildMux())
 	assert.NoError(repA.SetShard(ShardSpec{Index: 1, DSN: dsn}))
 	assert.NoError(repA.SetWorkers(2))
-	assert.NoError(repA.SetTimeBudget(300 * time.Millisecond))
-	repA.leaseMargin = 100 * time.Millisecond // lease = budget+margin = 400ms
 	assert.Must(assert.NoError(repA.Startup(ctx)))
 
 	repA.diags.Seams().Inject(diagnostics.Join(diagnostics.FaultLeaseStaleWrite, "A"))
@@ -160,18 +158,18 @@ func TestCrossReplica_ClaimedStepRecoveredByPeer(t *testing.T) {
 	assert.NoError(repB.SetWorkers(2))
 	assert.Must(assert.NoError(repB.Startup(ctx)))
 
-	// While A's lease is still valid (just claimed), the flow is stranded `running` - B cannot yet recover a
-	// live lease, so this read is stable.
+	// While A's lease is still valid, the flow is stranded `running` - B cannot recover a live lease, its own lease
+	// recovery job included - so this read is stable.
 	shB, err := repB.db.Shard(1)
-	if assert.NoError(err) {
-		var status string
-		assert.NoError(shB.DB().QueryRowContext(ctx, "SELECT status FROM dwarf_flows").Scan(&status))
-		assert.Equal(workflow.StatusRunning, status)
-	}
+	assert.Must(assert.NoError(err))
+	var status string
+	assert.NoError(shB.DB().QueryRowContext(ctx, "SELECT status FROM dwarf_flows").Scan(&status))
+	assert.Equal(workflow.StatusRunning, status)
 
-	// Wait past A's 400ms lease, then drive B's lease-recovery poll; B resets the expired lease to pending and
-	// re-dispatches the step to completion.
-	time.Sleep(500 * time.Millisecond)
+	// Expire A's lease on the database's clock, then drive B's lease-recovery poll; B resets the expired lease to
+	// pending and re-dispatches the step to completion.
+	_, err = shB.DB().ExecContext(ctx, "UPDATE dwarf_steps SET lease_expires=DATE_ADD_MILLIS(NOW_UTC(), -1000) WHERE status='"+workflow.StatusRunning+"'")
+	assert.NoError(err)
 	repB.recoverLeases(ctx) // B's lease-recovery backstop
 
 	out := enginetest.AwaitAndAssertComplete(t, repB, fk)
