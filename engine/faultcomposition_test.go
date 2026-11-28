@@ -134,7 +134,7 @@ func TestFaultComposition_FanOutBranch(t *testing.T) {
 
 // TestFaultComposition_SubgraphChild pins that a transition-commit fault *inside a subgraph child* recovers
 // without stranding the parent: the child's failed transition is reset and re-dispatched, the child still
-// completes, and completeSurgraphFlow revives the parent caller so the whole tree terminalizes.
+// completes, and its completion revives the parent caller so the whole tree terminalizes.
 func TestFaultComposition_SubgraphChild(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
@@ -296,8 +296,8 @@ func TestFaultComposition_DeepSubgraphReviveLoss(t *testing.T) {
 	reader := withManualReader(e)
 	assert.Must(assert.NoError(e.Startup(t.Context())))
 
-	// The first completeSurgraphFlow to run is the deepest (l3 reviving l2's caller): drop that one revive so
-	// l2's caller wedges running+parkedSubgraph with a terminal child.
+	// The first child to complete is the deepest (l3, reviving l2's caller): drop that one revive so l2's caller
+	// wedges running+parkedSubgraph with a terminal child.
 	e.diags.Seams().Inject(diagnostics.FaultSubgraphReviveLost)
 	// The leaf is the first flow of the tree to stop: every level above it waits on the revive that is lost.
 	stopped := e.diags.Seams().Waiter(diagnostics.CheckpointFlowStopped)

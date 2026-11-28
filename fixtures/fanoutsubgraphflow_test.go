@@ -31,7 +31,7 @@ import (
 // TestFanoutSubgraphflow exercises a static fan-out where ONE sibling is a subgraph caller with a trivial
 // child, all converging at a fan-in - the shape that wedged examples/creditflow's CreditApproval happy path
 // before the subgraph park-before-start fix. The engine must park the caller step BEFORE making the child
-// dispatchable: completeSurgraphFlow revives the caller only WHERE parked=parkedSubgraph (and parkedSubgraph
+// dispatchable: the child's completion revives the caller only WHERE parked=parkedSubgraph (and parkedSubgraph
 // steps are excluded from lease recovery), so if the child completes and runs that revive before a later
 // park lands, the caller is stranded permanently and its fan-in never fires. This is a functional check that
 // the fan-out-sibling subgraph path completes; note it does NOT deterministically reproduce the strand

@@ -768,7 +768,7 @@ func (e *Engine) cloneOneFlow(ctx context.Context, tx *sequel.Tx, cc *forkClone,
 			)
 			cc.newLeafStepID = newRewindID
 		} else {
-			// Ancestor caller: re-park so completeSurgraphFlow revives it when the re-run child completes.
+			// Ancestor caller: re-park so the re-run child's completion revives it.
 			// Its changes are cleared: the revived run re-executes the task from the top, so keeping the
 			// origin's changes as prior changes would fold every post-Subgraph contribution twice.
 			_, err = tx.ExecContext(ctx,

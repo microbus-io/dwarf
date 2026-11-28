@@ -304,9 +304,9 @@ func (e *Engine) recoverStep(ctx context.Context, d *dispatch, err error) {
 		// it pending AND parked, which nothing selects or recovers.
 		resetSQL := "UPDATE dwarf_steps SET status=?, not_before=NOW_UTC(), lease_expires=NOW_UTC(), updated_at=NOW_UTC() WHERE step_id=? AND status='" + fromStatus + "' AND parked=? AND lease_seq=?"
 		if fromStatus == workflow.StatusCompleted {
-			// Only a step still advancing. A cleared flag means its transition or its flow's completion committed,
-			// and a failure after that commit in the same dispatch - the revive of a parent's caller - must not
-			// reopen a closed flow's step; the wedge sweep re-drives that revive.
+			// Only a step still advancing. A cleared flag means its transition or its flow's completion committed -
+			// a commit whose reply was lost, its retries then failing - and the reset must not reopen a closed flow's
+			// step.
 			resetSQL += " AND advancing=1"
 		}
 		resetArgs := []any{workflow.StatusPending, d.stepID, parkedNone, d.row.leaseSeq}
@@ -997,7 +997,7 @@ func (e *Engine) parkSubgraph(ctx context.Context, d *dispatch, subgraphURL stri
 	// Persist the task's changes and park the caller step in the SAME transaction that inserts the child.
 	// Two orderings are load-bearing here:
 	//
-	//   - The park must be visible before the child can complete: completeSurgraphFlow revives this caller
+	//   - The park must be visible before the child can complete: the child's completion revives this caller
 	//     only WHERE parked=parkedSubgraph, and a parkedSubgraph step is excluded from lease recovery, so a
 	//     revive that ran before the park landed would lose the wakeup and strand the caller - its fan-in
 	//     then never fires and the flow hangs. One transaction makes the two visible together.

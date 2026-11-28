@@ -884,9 +884,9 @@ func (e *Engine) terminate(ctx context.Context, flowKey string, reason string) (
 //
 // Parked subgraph callers are marked like any other running step. A caller's cancellation is its own, not
 // its child's to decide: when the child returns, the caller runs once more to see the child's result, and is
-// then redirected by the mark. Excluding parked callers would lose the cancellation outright whenever it lands
-// between the child's completion and the caller's revive - the caller is skipped and the child is already
-// terminal, so nothing is marked at all.
+// then redirected by the mark. Excluding parked callers would lose the caller's cancellation whenever it lands
+// while the child's last step sits between its completion write and the child's completion: that step is
+// terminal, so the mark skips it as it skips the caller, and the completion then revives an unmarked caller.
 //
 // The first write is to the flow rows - the reason, and cancel_watermark - and must come BEFORE the mark.
 // A step claimed between the two reads the reason off its flow row, and the opposite order hands it an empty

@@ -533,9 +533,10 @@ READ_COMMITTED_SNAPSHOT the read waits behind a transaction holding the parent's
   cancellation; running on it would keep a cancelled flow acting on a human response.
 
 *Parked callers are marked like any other running step - a caller's cancellation is its own, not its child's to
-decide.* Excluding them loses the cancellation outright in the window after the child completes but before the
-caller is revived (`completeFlow` and `completeSurgraphFlow` are separate transactions): the caller is skipped and
-the child is terminal, so nothing is marked and the flow runs on as if never cancelled.
+decide.* Excluding them loses the cancellation outright while the child's last step sits between its completion
+write and the child's completion: that step is terminal, so the mark skips it, and the completion then revives a
+caller the mark skipped too, so the caller never receives the cancellation, and a flow whose last step is that
+caller completes as if never cancelled.
 
 *The reason is written before the mark*, so a step that sees the mark finds the reason. A step already running
 when Cancel landed read its flow row at claim time, before the reason existed, so the completion-write path
@@ -633,8 +634,8 @@ are exempt - they are reset/re-parked, so forking *at* an interrupted step is fi
 *Chain rewind.* The leaf fork step is reset (merged overrides, cleared output/park/cohort) and **held `created`
 until the full id mapping is in place, then flipped to `pending`** - so a crash mid-clone leaves an inert flow that
 never dispatches (the clone is also one transaction, so a crash rolls back). Each **ancestor caller** up the
-surgraph chain is **re-parked** (`running`/`parkedSubgraph`, `subgraph_done=0`, `changes='{}'`); when the re-run
-child re-completes, `completeSurgraphFlow` revives the caller and execution bubbles back to the root. **Clear the
+surgraph chain is **re-parked** (`running`/`parkedSubgraph`, `subgraph_done=0`, `changes='{}'`); the re-run
+child's completion revives the caller and execution bubbles back to the root. **Clear the
 caller's `changes`**: the revived run re-executes the task from the top with `changes` as its prior changes, so
 keeping the origin's would fold every post-`Subgraph` contribution twice. The fork's caller is therefore one run,
 not the origin's runs plus one (pinned by `TestForkflow_InsideSubgraphCallerFoldsOnce`). Chain flows are set `running`
@@ -1546,7 +1547,7 @@ rewind is (`status='running' AND lease_seq=?`, a zero-row match a no-op), writin
 stay, which is the whole difference from a Retry. It is the host's alone - its wait for a worker it could not reach -
 and a task that arms one fails through the host's `workflow.ValidateResult` (`workflow/CLAUDE.md`), so the engine
 never sees a task's. Its bound counts `redeliveries`, which the Retry rewind resets, and so does every write that
-resolves a park: Resume's leaf flip, the subgraph revive (`completeSurgraphFlow`), `deliverSubgraphError` and
+resolves a park: Resume's leaf flip, the subgraph revive (`reviveCaller`), `deliverSubgraphError` and
 `resolveFailedSpawn`. So a step's own retries, and waits from before it got its answer, spend none of a host's
 horizon; a Fork's re-parked caller starts over at its revive. Three consequences to hold:
 - **A new park-resolving write sets `redeliveries=0` too**, or a wait before the park spends the horizon after it.
@@ -2310,9 +2311,10 @@ has exactly one fenced write to the dispatched step, and everything after it is 
   to `onError`, and an unfenced slow worker then completed the flow while the handler ran, freezing an outcome the
   handler was still producing. The fence costs no round trip on PostgreSQL (it rides the lock grab's batch) and
   one statement per flow completion elsewhere. Its verdict is read only for a flow open at the lock, so a retry
-  after a commit that reported an error still re-drives the parent revive. Pinned by
+  after a commit that reported an error finds the flow closed and returns, rather than reading as fenced. Pinned by
   `TestCompleteFlow_StaleWorkerIsFenced`.
-  That fence is `completeFlow`'s **only** step write: the gate already completed the step.
+  That fence is `completeFlow`'s **only** write to the completing step (a subgraph child's completion also revives
+  its caller's step): the gate already completed the step.
   **Do not add a trailing `UPDATE dwarf_steps SET status='completed'` there** - it re-writes the same value, costs
   a transaction on every flow completion, is a post-execution step write with neither a status guard nor a fence,
   and bumps the step's `updated_at` to *after* `completeFlow`'s transaction, inflating the recorded task duration
@@ -2443,10 +2445,26 @@ the umbrella term for any child flow and is the name of the typed host client, n
 `createSubgraphFlow` as the child's initial state (nil normalized to `{}`). No merge with parent state. A caller
 wanting the parent's full state passes `flow.Snapshot()` as `in` - explicit opt-in.
 
-**Back to the parent:** `completeSurgraphFlow` writes the child's `final_state` to the surgraph step's
-`subgraph_result` column, sets `subgraph_done=1`, and re-dispatches the parent task. On re-entry `flow.Subgraph`
-unmarshals that `final_state` into the caller's `out` (yield=false), and the task reads the fields it wants. The
-child output is **not** merged into the parent's `changes`.
+**Back to the parent:** the child's completion (`completeFlow`, through `reviveCaller`) writes the child's
+`final_state` to the surgraph step's `subgraph_result` column, sets `subgraph_done=1` and the step `pending`, and
+rings the caller's doorbell after the commit. On re-entry `flow.Subgraph` unmarshals that `final_state` into the
+caller's `out` (yield=false), and the task reads the fields it wants. The child output is **not** merged into the
+parent's `changes`.
+
+**The revive commits in the transaction that completes the child; do not give it a transaction of its own after
+the completion.** A crash between the two leaves the caller parked on a closed child, holding no lease, which only
+the wedge sweep recovers - after `parkWedgeThreshold`, on a pass every `wedgeSweepEvery` recovery intervals, 5 to 10
+minutes at the defaults - and counts in `dwarf_steps_unwedged` as a latent bug. A failed child's delivery to its
+caller (`failFlowTx`) commits with the child's failure the same way. Both take the caller's step lock after the child's flow
+row, and Terminate takes every live step of the tree, the parked caller's included, before the flow rows, so the two
+can deadlock. `Transact` retries whichever the database ends, and either outcome settles: the completion ended, its
+retry finds the child terminated and is a no-op; Terminate ended, the completion commits and Terminate's retry
+terminates the `pending` caller. The cost, only when a Terminate overlaps a child's completion, is a stall until the
+database detects the deadlock: up to `deadlock_timeout` on PostgreSQL (1 s by default), up to the lock monitor's
+interval on SQL Server (5 s by default, shorter while deadlocks are frequent), and none on MySQL and MariaDB with
+InnoDB's deadlock detection on, the default. Pinned by `TestReviveVsTerminate_Overlapping` (both wait orders held on
+PostgreSQL, each requiring the database to see a deadlock), `TestDeadline_ACompletionCutOffAtItsCallerLeavesTheChildOpen`,
+`TestCompleteFlow_TransientReviveErrorIsRetriedNotLost` and the process-kill test's `caller_revived` point.
 
 **Failure back to the parent (a subgraph child fails exactly like a top-level flow, never eagerly).** When a
 task inside a subgraph child errors with no `onError`, the child's failure is surfaced to the parent's
@@ -2487,8 +2505,8 @@ for the other settle path (a completing last-arriver resolving a failed cohort).
 ### Surgraph Step Identification
 
 Each subgraph flow's row stores `surgraph_flow_id` *and* `surgraph_step_id` - the PK of the parked surgraph step
-it belongs to. `completeSurgraphFlow` (and the interrupt/resume chain walks) look the surgraph step up by primary
-key, so they can never match a sibling at the same `(flow_id, step_depth)`. This matters for: (1) a fan-in race
+it belongs to. The revive (`reviveCaller`), the wedge sweep's deliveries and the interrupt/resume chain walks look the
+surgraph step up by primary key, so they can never match a sibling at the same `(flow_id, step_depth)`. This matters for: (1) a fan-in race
 where a non-subgraph sibling at the same depth is momentarily `running`; (2) parallel subgraphs at one depth, each
 parked at `parked=1`. The PK lookup keeps each child flow bound to the step that launched it. **Do not link by the
 caller's step depth**: matching on depth is ambiguous across parallel callers at one depth; `surgraph_step_id` is
@@ -3420,7 +3438,7 @@ the step is held:
   expires. (Also the precondition the claim CAS requires.)
 - `parked=1` (`parkedSubgraph`) - the step called `flow.Subgraph` and is waiting for the child. `status='running'`
   (logically running, blocked on its child) but excluded from selection AND lease-expiry recovery. No
-  lease deadline - the row sits until `completeSurgraphFlow` flips it back to `(pending, parked=0)`. **Do not
+  lease deadline - the row sits until its child's completion or failure flips it back to `(pending, parked=0)`. **Do not
   model a park as a far-future lease** (`lease_expires = NOW + 7 days`): it breaks for any subgraph running longer
   than the lease - the lease lapses, the parent is recovered, the task re-runs, launching a duplicate child.
 
@@ -4266,10 +4284,11 @@ probe proves only the step's own row writable and the write may wait on another 
 child's steps did, behind a lock the probes never met, and the healthy caller was failed
 (`TestPersist_ADeadlineEveryTimeIsLeftForRecovery`). **Never let a handed-back step reopen a closed flow:**
 `recoverStep`, and `releaseLease` on a drain, reset a `completed` step only while it is still advancing, since a cleared
-flag means its transition or its flow's completion committed, and a later failure in the same dispatch - the revive of a
-parent's caller after the child closed - would otherwise send a closed flow's step back to `pending`; the wedge sweep
-re-drives that revive (`TestDeadline_AReviveCutOffLeavesTheClosedChildClosed`,
-`TestPersist_ReleaseKeepsAClosedStepClosed`). A ref resolution's read fails the step only for a ref the stored rows
+flag means its transition or its flow's completion committed, and a later failure in the same dispatch - a commit whose
+reply was lost, its retries then failing - would otherwise send a closed flow's step back to `pending`
+(`TestDeadline_ALostCompletionReplyLeavesTheClosedStepClosed` for `recoverStep`, `TestPersist_ReleaseKeepsAClosedStepClosed`
+for `releaseLease`). A child's completion cut off at its caller's row commits nothing, so its
+step is handed back still advancing and replayed (`TestDeadline_ACompletionCutOffAtItsCallerLeavesTheChildOpen`). A ref resolution's read fails the step only for a ref the stored rows
 cannot satisfy (`TestDeadline_AStateRefsDeadlineSendsTheStepBack`). The cost accepted: a payload too large to send
 within its deadline is handed back and run again each time, which `dwarf_db_deadlines_exceeded` shows. A scan that keeps
 running past its deadline is not transient either: it has outgrown the database, and is split into batches rather than
@@ -4436,7 +4455,7 @@ held without a timer. Every other `Transact` in the engine already opens with a 
 that reads first needs the same. Fork reads its origin only under that lock, so a Delete that stamped the
 origin after Fork was called is a 409, and an origin the janitor removed is a 404 (`TestFork_DeletedBeforeItsLock`).
 
-**The two disciplines still cross in one place on row-locking engines, and that is tolerated, not eliminated.**
+**The two disciplines still cross on row-locking engines, and each cross is tolerated, not eliminated.**
 On MySQL `REPEATABLE READ` and SQL Server without RCSI, a flow-row-first transaction and a steps-first one can
 acquire the same flow and step rows in opposite orders and form a genuine lock cycle - the surviving case is
 `Terminate` (steps + gap locks, then the flow row) vs the transition tx (flow row, then step insert/`successor_id`)
@@ -4469,6 +4488,11 @@ re-runs after the late writer committed, or finds the tree closed. On PostgreSQL
 (1s by default) before either side moves. **Do not move the bump before the flow-row locks**: it would then cycle
 with every ordinary transition (flow row, then its own row), the hot path, instead of these two.
 
+**A subgraph child's completion crosses `Terminate`'s first step pass, on every row-locking engine at any
+isolation.** `completeFlow` revives the parked caller after it locks the child's flow row, and `failFlowTx` delivers a
+failed child's error to it in the same place, while `Terminate` locks the caller's step before the tree's flow rows.
+Tolerated, and retried by `db.Transact`; the outcomes, the cost and the pinning tests are under "Back to the parent".
+
 **Do not make `handleInterrupt` flow-first.** A flow-first `handleInterrupt` against steps-first `Resume` on a
 shared interrupt chain is the more dangerous cross, because it locks *two* overlapping resources (chain flow rows
 **and** chain step rows) in opposite order. With `handleInterrupt`, `Resume`, and `Terminate` all acquiring that
@@ -4476,8 +4500,8 @@ chain's existing steps before its flows, none can cycle against another over the
 above, reaches only steps created after its first). Steps-first is safe for `handleInterrupt`
 precisely because interrupt is non-terminating (no orphan-strand obligation), and it shares only the *single* flow
 row with the flow-first cluster (whose step writes - its own row, new successors, a cohort's spawn and exit rows -
-land on completed or new steps, never on the running leaf and parked callers `handleInterrupt` locks), which cannot
-form a cycle - the same reason steps-first `Resume` already coexisted with them.
+land on completed or new steps, and a child's completion's revive on a caller no interrupt chain holds then, since
+nothing below a caller whose child is completing is interrupted), which cannot form a cycle - the same reason steps-first `Resume` already coexisted with them.
 
 Orthogonal to that tolerated cross (the deadlock stays retry-recovered; the lock order is **unchanged** - the
 transition tx still takes the flow row write-first), the transition must not *extend* a flow `Terminate` already
@@ -4622,9 +4646,8 @@ sized in the claim CAS - see "Time Budgets") lapses, and `recoverExpiredLeases` 
    `parkedSubgraph` park, whose releasing condition could in principle never fire (a parked step is invisible to
    selection, and `parkedSubgraph` is invisible to lease recovery too). A pass every `wedgeSweepEvery` recovery
    intervals, 5m; it stops with the janitors, before the pistons, since a recovered park can re-offer a step. The
-   detector carries a `parkWedgeThreshold` (5m) age guard so steady-state operation
-   never trips a
-   false positive (the guard sits comfortably beyond normal subgraph-completion latency). Like the orphan-flow repair,
+   detector carries a `parkWedgeThreshold` (5m) age guard so steady-state operation never trips a false positive.
+   Like the orphan-flow repair,
    this auto-recovers because each recovery re-invokes a *normal, status-guarded* mechanism (the
    `parkedSubgraph` revive CAS, or a subtree `Terminate` guarded by `status NOT IN (terminal)`) rather than duplicating
    transition logic, so it is idempotent and harmless under a concurrent resolution, a false positive, or a peer
@@ -4632,14 +4655,15 @@ sized in the claim CAS - see "Time Budgets") lapses, and `recoverExpiredLeases` 
    orphaned child (caller/parent gone):
    - **`parkedSubgraph`** (`recoverWedgedSubgraphParks`): a caller step `running`+`parkedSubgraph` with **no
      non-terminal child** (`surgraph_step_id = step_id`, status created/running/interrupted) is wedged - the child
-     reached terminal but the revive was lost, or the child was deleted. The sweep re-drives the release on the
-     child the caller's `parked_child_flow_id` names: `completeSurgraphFlow` for a completed child, `deliverSubgraphError` for a
-     failed/terminated/cancelled/absent one. `deliverSubgraphError` only re-arms the caller with the error, and
-     its one statement is that write, so it is write-first. It is never handed an open child: the sweep skips a
-     latest child that is non-terminal again (a spawn that landed after its scan), so there is no child to
-     terminalize. **The absent-child case** cannot be reached by a crash - the park and the child's insert commit
-     in one transaction - so it is defense against a bug or a hand-deleted row; a parked caller carries no lease,
-     so nothing else would recover it, and the recovery IS failing the caller. Pinned by
+     closed without settling it, or the child was deleted. The sweep re-drives the release on the child the
+     caller's `parked_child_flow_id` names: `completeSurgraphFlow` for a completed child, `deliverSubgraphError`
+     for a failed/terminated/cancelled/absent one. `deliverSubgraphError` only re-arms the caller with the error,
+     and its one statement is that write, so it is write-first. It is never handed an open child: the sweep skips
+     a latest child that is non-terminal again (a spawn that landed after its scan), so there is no child to
+     terminalize. **Neither case can be reached by a crash** - the park and the child's insert commit in one
+     transaction, and so do a child's close and its caller's settling ("Back to the parent") - so the detector is
+     defense against a bug or a hand-deleted row; a parked caller carries no lease, so nothing else would recover
+     it. In the absent-child case the recovery IS failing the caller. Pinned by
      `TestWedgeSweep_SubgraphCallerWithNoChildFails`. (A fan-out has several caller steps, each its own `surgraph_step_id`, checked
      independently; `flow.Retry` leaves older terminal children whose latest sibling is still active - handled by
      the `NOT EXISTS` + latest-child logic.)
@@ -4777,12 +4801,15 @@ engine's own, an operator session, a host query or a replication slot can each s
 - **processStep - Flow Completion (no next steps)** - step -> `completed` (the completion write, which sets
   `advancing=1`), then `completeFlow`'s transaction sets the flow `completed`. A crash between leaves a completed,
   flagged step on a `running` flow; the orphan sweep (#3) rewinds it and the replay completes the flow. Self-healing.
+  For a subgraph child the same transaction revives the parked caller, then the caller's doorbell rings: a crash
+  before the commit rolls both back and is replayed as above, and a crash after it leaves a due `pending` caller for
+  the next piston cycle. Self-healing.
 
 **Pinned with a real process death by `processkill_test.go`.** The test re-runs its own binary as a child
 (`TestProcessKill_Child`) on a database the parent made - a SQLite file, or a PostgreSQL database of its own,
 outside test mode, which salts each process's database name - holds it at a durable boundary and kills it with
 SIGKILL: a task running (the claim), a completion written before its transition, an arrival committed, inside a
-spawn's transaction, a child's completion committed before its caller's revive. Its siblings rest asleep, backing off
+spawn's transaction, a child's completion committed with its caller's revive, before the caller's doorbell. Its siblings rest asleep, backing off
 a retry, interrupted and parked on a running child. A replacement engine on the database finishes the flow with its
 own recovery jobs, and the test requires every branch to arrive once, no waiting step to run before its deadline,
 the interrupted step not to run before its Resume, one child, every outcome at the kill unchanged and the

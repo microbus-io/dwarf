@@ -457,17 +457,13 @@ func TestFault_SubgraphReviveLost(t *testing.T) {
 	e.SetHost(mux)
 	assert.Must(assert.NoError(e.Startup(t.Context())))
 
-	// The child's revive of the parked caller is lost: the caller wedges running+parkedSubgraph with a
+	// The child completes without reviving the parked caller: the caller wedges running+parkedSubgraph with a
 	// terminal child. The wedge sweep must re-drive the release. Arm, create, wait for the wedge, then
 	// invoke the sweep with minAge 0 (bypassing the steady-state age guard) and the parent completes.
 	//
-	// Armed with a COUNT and withdrawn below, rather than Inject's single fire, because the rendezvous
-	// below lands one statement too early to order the two consults. completeFlow fires the stop
-	// checkpoint and only THEN calls completeSurgraphFlow, so waitChild returns before the worker has
-	// consulted the fault - and a single fire would then be consumed by whichever of the worker and the
-	// sweep got there first. If the sweep won, ITS revive would be the one dropped, the worker would
-	// perform the real one, and this test would pass while proving nothing about the sweep.
-	e.diags.Seams().InjectN(diagnostics.FaultSubgraphReviveLost, 1<<20)
+	// The child's completion consults the fault inside its transaction, before the commit and so before the stop
+	// waitChild waits on: its one fire is spent by then, and the sweep's revive is not the one dropped.
+	e.diags.Seams().Inject(diagnostics.FaultSubgraphReviveLost)
 	waitChild := awaitNextStop(t, e) // rendezvous on the child's completion (the first stop; parent is parked)
 	fk, err := e.Create(ctx, "fsub/parent", nil, nil)
 	assert.NoError(err)
@@ -479,8 +475,7 @@ func TestFault_SubgraphReviveLost(t *testing.T) {
 
 	// The child has now gone terminal; its revive is (faultily) lost, so the caller is wedged.
 	waitChild()
-	// Disarm before the sweep, so the re-drive below is the one revive that is allowed to land.
-	e.diags.Seams().Withdraw(diagnostics.FaultSubgraphReviveLost)
+	assertFired(t, e, diagnostics.FaultSubgraphReviveLost)
 	// Rendezvous on the parent's completion after the sweep re-drives the release (armed before the sweep).
 	waitParent := awaitNextStop(t, e)
 	e.recoverWedgedSubgraphParks(ctx, db, shard, 0) // the sweep, no age guard

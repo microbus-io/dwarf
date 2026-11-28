@@ -90,8 +90,8 @@ const (
 	FaultSubgraphSpawnErr        = "subgraphSpawnErr"        // by the child's workflow URL: the spawn errors before its transaction, with the caller step not yet parked
 	FaultSubgraphSpawnCommitLost = "subgraphSpawnCommitLost" // by the child's workflow URL: the spawn commits but reports an error, as if its acknowledgement were lost
 	FaultSpawnResolveContention  = "spawnResolveContention"  // by task, per attempt: the write delivering a failed spawn to its caller returns a lock-contention error
-	FaultCompleteSurgraphErr     = "completeSurgraphErr"     // per attempt: the subgraph-completion write returns a non-contention database error
-	FaultSubgraphReviveLost      = "subgraphReviveLost"      // the subgraph-completion path skips reviving the parked caller
+	FaultCompleteSurgraphErr     = "completeSurgraphErr"     // per attempt: the write reviving a completed child's parked caller returns a non-contention database error
+	FaultSubgraphReviveLost      = "subgraphReviveLost"      // a child's completion commits without reviving its parked caller
 	FaultDeliverFailureErr       = "deliverFailureErr"       // bare and by the parked caller's task, for per-level control: deliverFlowFailureToParent drops the caller's re-dispatch (lost delivery)
 
 	// Cancel, Terminate, Resume and Fork:
@@ -110,7 +110,7 @@ const (
 	FaultFanInDirectCommitLost  = "fanInDirectCommitLost"  // by task, per attempt: a fan-out source's straight route to its own fan-in
 	FaultCompleteFlowCommitLost = "completeFlowCommitLost" // by flow id, per attempt: the flow-completion transaction
 	FaultFailStepCommitLost     = "failStepCommitLost"     // by task: failStep's transaction (the step, its flow or cohort, a failure delivered to a parked caller)
-	FaultReviveCommitLost       = "reviveCommitLost"       // by the child's flow id: the delivery of a completed child's result to its parked caller
+	FaultReviveCommitLost       = "reviveCommitLost"       // by the child's flow id: the wedge sweep's delivery of a completed child's result to its parked caller
 	FaultDeliverErrorCommitLost = "deliverErrorCommitLost" // by the child's flow id: the wedge sweep's delivery of a closed child's error to its parked caller
 	FaultCreateCommitLost       = "createCommitLost"       // by workflow URL: the transaction inserting a flow and its entry step (Create, Run, a subgraph spawn)
 	FaultResumeCommitLost       = "resumeCommitLost"       // by flow id: the Resume transaction
@@ -217,7 +217,8 @@ const (
 	CheckpointSubgraphSpawnParked    = "subgraphSpawnParked"    // inside the spawn's transaction, after the caller is parked and before the child is inserted
 	CheckpointSubgraphSpawnAbandoned = "subgraphSpawnAbandoned" // a spawn rolled back because its caller step is no longer running
 	CheckpointBeforeSpawnResolve     = "beforeSpawnResolve"     // before a failed spawn is delivered to its caller
-	CheckpointBeforeReviveWrite      = "beforeReviveWrite"      // the subgraph-completion path, just before its transaction's caller-revive write
+	CheckpointBeforeCallerRevive     = "beforeCallerRevive"     // inside a child's completion transaction, the child's flow row written, before its caller's revive
+	CheckpointCallerRevived          = "callerRevived"          // a child's completion committed with its caller's revive, before the caller's doorbell
 
 	// Resume, Cancel, Terminate, Fork, Continue and Delete:
 	CheckpointResumeLeafSelected        = "resumeLeafSelected"        // Resume, after it selected the leaf interrupt and before it reads the leaf's park record

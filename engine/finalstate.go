@@ -34,7 +34,7 @@ import (
 
 // completeFlowSequential marks a flow completed when no successor exists.
 //
-// Its only step write is completeFlow's lease fence. Both call sites are downstream of processStep's fenced
+// Its only write to the completing step is completeFlow's lease fence. Both call sites are downstream of processStep's fenced
 // completion UPDATE, which already set status='completed' (and bailed on a zero-row fence match), so the step is
 // terminal before this runs. Do not add a trailing "UPDATE dwarf_steps SET status=completed" here: it re-writes
 // that same value at the cost of a BEGIN/UPDATE/COMMIT on every flow completion, and its only real effect is to
@@ -622,8 +622,9 @@ func stripForEachBookkeeping(state workflow.State, graph *workflow.Graph, spawnT
 	return names
 }
 
-// completeFlow transitions a flow to completed and propagates to surgraph. stepID is the step that completed it,
-// recorded as the step the flow stopped at, and leaseSeq the generation of the dispatch that completed it.
+// completeFlow transitions a flow to completed and, for a subgraph child, revives its parked caller in the same
+// transaction. stepID is the step that completed it, recorded as the step the flow stopped at, and leaseSeq the
+// generation of the dispatch that completed it.
 func (e *Engine) completeFlow(ctx context.Context, shardNum int, flowID int, stepID int, leaseSeq int, flowHour int, flowToken string) (bool, error) {
 	sh, err := e.db.Shard(shardNum)
 	if err != nil {
@@ -634,7 +635,10 @@ func (e *Engine) completeFlow(ctx context.Context, shardNum int, flowID int, ste
 	var finalStateJSON []byte
 	var surgraphFlowID, surgraphStepID, priority int
 	var deleteOnCompletion bool
-	completed := false
+	completed, revived := false, false
+	// diagnostics.FaultSubgraphReviveLost is consulted once per call, not per attempt of the transaction, so a single
+	// fire is not spent by an attempt a lock-contention retry discards.
+	reviveLostRead, reviveLost := false, false
 	// Test checkpoint: a breakpoint here freezes completion just before its transaction (holding no lock, so a
 	// racing Terminate can commit), letting a test drive the completeFlow-vs-Terminate race in either order.
 	// Placed before the transaction, not inside, for the same SQLite-deadlock reason as
@@ -643,7 +647,7 @@ func (e *Engine) completeFlow(ctx context.Context, shardNum int, flowID int, ste
 	// Medium: the final state merges the flow's tails and resolves their refs.
 	dbCtx, dbCancel := e.deadlineMedium(ctx, shardNum)
 	err = db.Transact(dbCtx, func(tx *sequel.Tx) error {
-		completed = false
+		completed, revived = false, false
 		// diagnostics.FaultCompleteFlowCommit fails the flow-completion transaction after processStep has already
 		// marked the terminal step completed, so the test proves the write-first ordering + recovery defer
 		// keep the flow from stranding `running` with every step terminal. Non-retryable (a plain error).
@@ -657,9 +661,10 @@ func (e *Engine) completeFlow(ctx context.Context, shardNum int, flowID int, ste
 		// which moves only on the status transition below, so idx_dwarf_flows_status is not churned twice.
 		//
 		// The lock grab also reads back the surgraph linkage, the disposable flag and the priority - needed for
-		// the post-tx surgraph revival, the atomic disposable delete below and the ended counter - and it goes out in one statement batch with
+		// the caller's revive, the atomic disposable delete below and the ended counter - and it goes out in one statement batch with
 		// the read of the flow's completed tails, which the final state is merged from. It stays unguarded on
-		// status: the status gate is the later UPDATE, and the status read here drives the revive re-drive.
+		// status: the status gate is the later UPDATE, and the status read here tells a fenced step on an open flow
+		// from a retry that finds the flow already closed.
 		const lockedCols = "surgraph_flow_id, surgraph_step_id, delete_on_completion, status, priority"
 		const lockGrab = "UPDATE dwarf_flows SET touch=1-touch"
 		const lockWhere = " WHERE flow_id=?"
@@ -688,7 +693,7 @@ func (e *Engine) completeFlow(ctx context.Context, shardNum int, flowID int, ste
 		// stale worker completing the flow here would freeze an outcome the replay is still producing. It is
 		// queued after the lock grab so the step is written under the flow-row lock, and read only for a flow
 		// still open: a flow this transaction already completed (a retry after a commit that reported an error)
-		// has cleared the flag, and must still re-drive its revive below.
+		// has cleared the flag, and the retry is a no-op.
 		var fenced bool
 		batch.queue(func(res *sequel.BatchResults) error {
 			fence, err := res.Exec()
@@ -729,10 +734,30 @@ func (e *Engine) completeFlow(ctx context.Context, shardNum int, flowID int, ste
 		if err != nil {
 			return errors.Trace(err)
 		}
-		if n, _ := res.RowsAffected(); n > 0 {
-			completed = true
+		if n, _ := res.RowsAffected(); n == 0 {
+			// Already closed at the lock: by this transaction's own earlier commit, whose reply was lost, or by a
+			// Terminate. Whichever closed it settled its caller in the same transaction.
+			return nil
 		}
-		return nil
+		completed = true
+		if surgraphFlowID == 0 {
+			return nil
+		}
+		// The caller's revive commits with its child's completion, never after it. Its lock comes after the child's
+		// flow row, the order Terminate crosses; Transact retries the deadlock (TestReviveVsTerminate_Overlapping).
+		if !reviveLostRead {
+			reviveLostRead = true
+			reviveLost = e.diags.Seams().IsFault(diagnostics.FaultSubgraphReviveLost)
+		}
+		if reviveLost {
+			return nil // the child completes without reviving its caller, the shape the wedge sweep repairs
+		}
+		// Test checkpoint: a breakpoint here holds the child's flow row with the caller not yet locked, so a test can
+		// have a Terminate wait on the row before the revive waits on the Terminate. On SQLite a hold here holds the
+		// database's write lock, so a test holding it makes no database call until it lets go.
+		e.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointBeforeCallerRevive)
+		revived, err = e.reviveCaller(dbCtx, tx, surgraphStepID, flowID, finalStateJSON)
+		return err
 	})
 	err = database.Deadlined(dbCtx, err)
 	dbCancel()
@@ -743,22 +768,6 @@ func (e *Engine) completeFlow(ctx context.Context, shardNum int, flowID int, ste
 		return false, errors.Trace(err)
 	}
 	if !completed {
-		// Our status UPDATE matched no row, so the flow was already terminal at the lock. If it is `completed`
-		// with a surgraph parent, the revive still owes a re-drive - the revive-lost-on-retry case: on
-		// the FIRST attempt this transaction committed the completion and the post-tx completeSurgraphFlow then
-		// hit a transient DB error, so persist re-ran this idempotent closure; on this retry the status UPDATE
-		// no-ops (already completed) and, without re-driving the revive here, persist would read the nil below as
-		// "the write landed" and the parent's caller step would strand running+parkedSubgraph until the ~10m
-		// parked-step wedge sweep (raising a false wedge alarm). completeSurgraphFlow is CAS-guarded on
-		// running+parkedSubgraph, so re-driving is idempotent (a peer that already revived, or that raced us to
-		// complete, makes this a harmless no-op). signalStop/metrics are deliberately NOT repeated - they fired
-		// on the attempt that transitioned the flow. A failed/terminated/cancelled flow (status != completed)
-		// gets no revive here; its parent is handled by failure delivery / the Terminate cascade.
-		if currentStatus == workflow.StatusCompleted && surgraphFlowID != 0 {
-			if rerr := e.completeSurgraphFlow(ctx, shardNum, surgraphFlowID, surgraphStepID, flowID, finalStateJSON); rerr != nil {
-				return false, errors.Trace(rerr)
-			}
-		}
 		return false, nil
 	}
 
@@ -768,11 +777,12 @@ func (e *Engine) completeFlow(ctx context.Context, shardNum int, flowID int, ste
 
 	e.signalStop(ctx, compositeID, workflow.StatusCompleted)
 
-	if surgraphFlowID != 0 {
-		err := e.completeSurgraphFlow(ctx, shardNum, surgraphFlowID, surgraphStepID, flowID, finalStateJSON)
-		if err != nil {
-			return true, errors.Trace(err)
-		}
+	if revived {
+		// A revived caller is pending and due, so its shard's next cycle finds it if the doorbell never rings.
+		e.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointCallerRevived)
+		e.diags.Logger().DebugContext(ctx, "Resuming surgraph task after subgraph flow completion",
+			"surgraphFlow", surgraphFlowID, "surgraphStep", surgraphStepID)
+		e.enqueueStep(ctx, shardNum, surgraphStepID)
 	}
 
 	return true, nil

@@ -449,8 +449,9 @@ func lostCommitParent(mux *hosts.Mux, prefix string, hold *gate, childErr error)
 }
 
 // TestLostCommit_FlowCompletion loses the acknowledgement of a flow's completion: the flow is completed and its final
-// state frozen. Persist retries the transaction, which must find the flow already completed - and for a subgraph
-// child, still revive its caller once, which the lost reply skipped.
+// state frozen. Persist retries the transaction, which must find the flow already completed. A subgraph child's caller
+// was revived in the transaction that committed, so the lost reply skips only its doorbell: the shard's next cycle
+// must find the caller, and the retry must not revive it again.
 func TestLostCommit_FlowCompletion(t *testing.T) {
 	t.Parallel()
 
@@ -578,33 +579,46 @@ func TestLostCommit_FailStep(t *testing.T) {
 	})
 }
 
-// TestLostCommit_Revive loses the acknowledgement of the delivery reviving a completed child's parked caller: the
-// caller is pending with the child's result. Its doorbell is skipped, so the shard's next cycle must find it, and the
-// retry of the child's completion must not revive it a second time.
+// TestLostCommit_Revive loses the acknowledgement of the wedge sweep's revive of a completed child's parked caller,
+// whose child completed without reviving it. The caller is pending with the child's result and its doorbell is
+// skipped, so the shard's next cycle must find it; the recovery detectors run after it must change no outcome, and
+// the caller takes its child's result once.
 func TestLostCommit_Revive(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
 	ctx := context.Background()
 	mux := hosts.NewMux()
-	hold := newGate()
-	defer hold.open()
-	calls, xs := lostCommitParent(mux, "lcrevive", hold, nil)
-	e, reader := newLostCommitEngine(t, mux)
+	calls, xs := lostCommitParent(mux, "lcrevive", nil, nil)
+	e, _ := newLostCommitEngine(t, mux)
 
+	e.diags.Seams().Inject(diagnostics.FaultSubgraphReviveLost)
 	fk, err := e.Create(ctx, "lcrevive/parent", nil, nil)
 	assert.Must(assert.NoError(err))
+	shard, _, _, _, err := keys.ParseFlowKey(fk)
+	assert.NoError(err)
 	childID := awaitChildFlow(t, e, fk)
-	shard, _, _, _, _ := keys.ParseFlowKey(fk)
+	assert.True(enginetest.WaitUntil(t, 10*time.Second, func() bool {
+		return enginetest.CountRows(t, e, shard, "SELECT COUNT(*) FROM dwarf_flows WHERE flow_id=? AND status='"+workflow.StatusCompleted+"'", childID) == 1
+	}), "the child never completed")
+	assertFired(t, e, diagnostics.FaultSubgraphReviveLost)
+
+	sh, err := e.db.Shard(shard)
+	assert.Must(assert.NoError(err))
+	db := sh.DB()
 	l := armLostReply(t, e, diagnostics.FaultReviveCommitLost, strconv.Itoa(childID))
-	hold.open()
+	swept := make(chan struct{})
+	go func() {
+		defer close(swept)
+		e.recoverWedgedSubgraphParks(ctx, db, shard, 0)
+	}()
 	committed := l.committed()
 	l.release()
-	awaitDispatched(t, e, shard, stepIDOf(t, e, shard, childID, "X"))
+	<-swept
 	out := awaitBounded(t, e, fk)
 	assert.Equal(workflow.StatusCompleted, out.Status)
-	assert.Equal(int32(2), calls.Load(), "the caller ran other than to spawn and to take its child's result")
 	assert.Equal(int32(1), xs.Load())
-	assertSettledClean(t, e, reader, committed)
+	assert.Equal(int32(2), calls.Load(), "the caller ran other than to spawn and to take its child's result")
+	assertSettledClean(t, e, nil, committed)
 }
 
 // TestLostCommit_DeliverError loses the acknowledgement of the wedge sweep's delivery of a failed child's error to its

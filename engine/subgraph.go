@@ -340,54 +340,46 @@ func (e *Engine) terminateSubtree(ctx context.Context, shardNum, flowID, flowHou
 // rechecks the row against but does not refresh. A delivery that consumes the park clears the owner.
 const parkOwnerGuard = " AND parked_child_flow_id=?"
 
-// completeSurgraphFlow re-dispatches a parked surgraph step after its child, childFlowID, completes.
-func (e *Engine) completeSurgraphFlow(ctx context.Context, shardNum int, surgraphFlowID int, surgraphStepID int, childFlowID int, subgraphFinalStateJSON []byte) error {
-	// diagnostics.FaultSubgraphReviveLost simulates the revive being lost after the child went terminal (the wedge the
-	// parked-step sweep exists to catch): the caller step stays running+parkedSubgraph with no open child,
-	// so the test proves recoverWedgedSubgraphParks re-drives the release. Returns nil so the caller path
-	// believes it succeeded, exactly as a lost revive would look.
-	if e.diags.Seams().IsFault(diagnostics.FaultSubgraphReviveLost) {
-		return nil
-	}
-	// diagnostics.FaultCompleteSurgraphErr makes the revive fail with a synthetic non-contention error (consumed per attempt),
-	// so a test can prove persist re-drives it on retry rather than losing it - the whole point of the re-drive.
+// reviveCaller hands a completed child's final state to its parked caller step and sets the caller pending, in tx.
+// It reports whether the caller was revived. The guard is the exact park - running, parkedSubgraph, and owned by
+// childFlowID (parkOwnerGuard) - so a caller a Terminate closed is not resurrected, a caller re-parked on a newer
+// child is left to that child, and a revive already done matches no row.
+func (e *Engine) reviveCaller(ctx context.Context, tx sequel.Executor, surgraphStepID int, childFlowID int, subgraphFinalStateJSON []byte) (revived bool, err error) {
+	// diagnostics.FaultCompleteSurgraphErr fails the revive with a non-contention error, consumed per attempt, so a
+	// test can prove the transaction around it rolls back and its retry lands the revive.
 	if e.diags.Seams().IsFault(diagnostics.FaultCompleteSurgraphErr) {
-		return errors.New("injected fault: " + diagnostics.FaultCompleteSurgraphErr)
+		return false, errors.New("injected fault: " + diagnostics.FaultCompleteSurgraphErr)
 	}
+	resultJSON := subgraphFinalStateJSON
+	if len(bytes.TrimSpace(resultJSON)) == 0 {
+		resultJSON = []byte("{}")
+	}
+	res, err := tx.ExecContext(ctx,
+		"UPDATE dwarf_steps SET status=?, parked=?, parked_child_flow_id=0, redeliveries=0, subgraph_done=1, subgraph_result=?, subgraph_result_bytes=?, not_before=NOW_UTC(), lease_expires=NOW_UTC(), updated_at=NOW_UTC() WHERE step_id=? AND status='"+workflow.StatusRunning+"' AND parked=?"+parkOwnerGuard,
+		workflow.StatusPending, parkedNone, resultJSON, len(resultJSON), surgraphStepID, parkedSubgraph, childFlowID,
+	)
+	if err != nil {
+		return false, errors.Trace(err)
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// completeSurgraphFlow revives the caller step parked on childFlowID, a completed child, in a transaction of its own:
+// the wedge sweep's delivery to a caller whose child closed without settling it. A child's own completion revives its
+// caller inside completeFlow's transaction instead.
+func (e *Engine) completeSurgraphFlow(ctx context.Context, shardNum int, surgraphFlowID int, surgraphStepID int, childFlowID int, subgraphFinalStateJSON []byte) error {
 	sh, err := e.db.Shard(shardNum)
 	if err != nil {
 		return errors.Trace(err)
 	}
 	db := sh.DB()
-	resultJSON := subgraphFinalStateJSON
-	if len(bytes.TrimSpace(resultJSON)) == 0 {
-		resultJSON = []byte("{}")
-	}
-	// Test checkpoint: a breakpoint here freezes the worker after the child completed but before the caller
-	// revive, so a test can Terminate the caller in exactly the window the revive's running+parkedSubgraph guard
-	// exists to survive (the revive must not resurrect the just-terminated caller).
-	e.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointBeforeReviveWrite)
-	reDispatch := false
+	revived := false
 	dbCtx, dbCancel := e.deadlineShort(ctx, shardNum)
 	err = db.Transact(dbCtx, func(tx *sequel.Tx) error {
-		reDispatch = false
-		// Guard the revive on the exact park state (running + parkedSubgraph), mirroring
-		// deliverSubgraphError. Without it, a Terminate that cascaded to this caller step (between the child's
-		// completion and this revive) would be resurrected to pending: keying on step_id alone overwrites
-		// the just-terminated row. The guard also subsumes the "step still live" check — a step that is no
-		// longer running/parked matches no row — and the rows-affected gate keeps Enqueue off a no-op.
-		// parkOwnerGuard confines it to the park this child owns.
-		res, err := tx.ExecContext(dbCtx,
-			"UPDATE dwarf_steps SET status=?, parked=?, parked_child_flow_id=0, redeliveries=0, subgraph_done=1, subgraph_result=?, subgraph_result_bytes=?, not_before=NOW_UTC(), lease_expires=NOW_UTC(), updated_at=NOW_UTC() WHERE step_id=? AND status='"+workflow.StatusRunning+"' AND parked=?"+parkOwnerGuard,
-			workflow.StatusPending, parkedNone, resultJSON, len(resultJSON), surgraphStepID, parkedSubgraph, childFlowID,
-		)
-		if err != nil {
-			return errors.Trace(err)
-		}
-		if n, _ := res.RowsAffected(); n > 0 {
-			reDispatch = true
-		}
-		return nil
+		var err error
+		revived, err = e.reviveCaller(dbCtx, tx, surgraphStepID, childFlowID, subgraphFinalStateJSON)
+		return err
 	})
 	err = database.Deadlined(dbCtx, err)
 	dbCancel()
@@ -397,7 +389,7 @@ func (e *Engine) completeSurgraphFlow(ctx context.Context, shardNum int, surgrap
 	if err != nil {
 		return errors.Trace(err)
 	}
-	if reDispatch {
+	if revived {
 		e.diags.Logger().DebugContext(ctx, "Resuming surgraph task after subgraph flow completion",
 			"surgraphFlow", surgraphFlowID, "surgraphStep", surgraphStepID)
 		e.enqueueStep(ctx, shardNum, surgraphStepID)

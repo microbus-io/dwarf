@@ -367,13 +367,12 @@ const wedgedParksSQL = "SELECT s.step_id, s.flow_id, s.flow_created_hour, s.park
 	" AND f.status IN ('" + workflow.StatusCreated + "', '" + workflow.StatusRunning + "', '" + workflow.StatusInterrupted + "'))"
 
 // recoverWedgedSubgraphParks finds parkedSubgraph caller steps whose child flow can no longer revive them -
-// the child reached terminal but completeSurgraphFlow's revive was lost, or the child was deleted - and
-// re-drives the release. A healthy caller step has one non-terminal child (created/running/interrupted)
-// bound to it by surgraph_step_id and named by its parked_child_flow_id; a fan-out has several such caller steps,
-// each checked independently here. The release is fenced on the owner the scan read, so a caller re-parked on a
-// newer child since the scan is left alone. completeSurgraphFlow
-// runs within milliseconds of child completion in steady state, so a step older than parkWedgeThreshold with
-// no non-terminal child is genuinely wedged.
+// the child closed without settling its caller, or the child was deleted - and re-drives the release. A healthy
+// caller step has one non-terminal child (created/running/interrupted) bound to it by surgraph_step_id and named by
+// its parked_child_flow_id; a fan-out has several such caller steps, each checked independently here. The release is
+// fenced on the owner the scan read, so a caller re-parked on a newer child since the scan is left alone. A child's
+// completion and its failure each settle its caller in the transaction that closes the child, so a step older than
+// parkWedgeThreshold with no non-terminal child is genuinely wedged.
 //
 // The age comparison is `<=`, not `<`, so that minAge=0 means "no age guard" - which is exactly what every
 // caller passing it reads it as. NOW_UTC() is millisecond-precision, so a strict `<` silently excludes a

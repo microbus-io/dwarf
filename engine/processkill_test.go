@@ -57,7 +57,7 @@ const (
 	killBeforeTransition = "before_transition" // the victim's completion is written, its transition not begun
 	killAfterCommit      = "after_commit"      // the victim's arrival has committed; everything after it dies with the process
 	killSpawnParked      = "spawn_parked"      // inside the caller's spawn transaction: the caller parked, no child inserted
-	killBeforeRevive     = "before_revive"     // the child flow's completion has committed, its caller not revived
+	killCallerRevived    = "caller_revived"    // the child's completion and its caller's revive have committed, the caller's doorbell not rung
 )
 
 const (
@@ -172,11 +172,15 @@ func newKillHost(child bool, point, runLog string) *killHost {
 	mux.HandleTask("kill/work", func(ctx context.Context, f *workflow.Flow) error {
 		k.log("Work", f, "run", 0)
 		if k.child {
-			if k.point != killBeforeRevive {
+			if k.point != killCallerRevived {
 				k.holdForever("Work") // the caller stays parked on a running child
 			}
 			k.waitAtGate("Work")
-			k.e.diags.Seams().Break(diagnostics.CheckpointBeforeReviveWrite)
+			// The revived caller is due, and this process must not dispatch it before the kill. The doorbell is held at
+			// the checkpoint, and the closed cache takes no refill, not even one whose fetch is already running, and
+			// hands no worker a candidate. This worker's own dispatch, which completes the child, needs neither.
+			k.e.cache.Close()
+			k.e.diags.Seams().Break(diagnostics.CheckpointCallerRevived)
 		}
 		return f.Set("worked", true)
 	})
@@ -370,7 +374,7 @@ func TestProcessKill_Child(t *testing.T) {
 	// Settled: Napper asleep, Retrier backing off, Asker interrupted, Caller parked on a running child (unless the
 	// caller is the victim), and the victim at the gate.
 	gated := map[string]string{killExecuting: "Victim", killBeforeTransition: "Victim", killAfterCommit: "Victim",
-		killSpawnParked: "Caller", killBeforeRevive: "Work"}[point]
+		killSpawnParked: "Caller", killCallerRevived: "Work"}[point]
 	atGate, held := map[string]bool{}, map[string]bool{}
 	deadline := time.Now().Add(30 * time.Second)
 	for {
@@ -392,7 +396,7 @@ func TestProcessKill_Child(t *testing.T) {
 		if point != killSpawnParked {
 			settled = settled && rows["Caller"].parked == 1
 		}
-		if point != killSpawnParked && point != killBeforeRevive {
+		if point != killSpawnParked && point != killCallerRevived {
 			settled = settled && held["Work"]
 		}
 		if settled {
@@ -419,7 +423,7 @@ func TestProcessKill_Child(t *testing.T) {
 			killBeforeTransition: diagnostics.CheckpointBeforeTransitionTx,
 			killAfterCommit:      diagnostics.CheckpointClaimedDispatchDone,
 			killSpawnParked:      diagnostics.CheckpointSubgraphSpawnParked,
-			killBeforeRevive:     diagnostics.CheckpointBeforeReviveWrite,
+			killCallerRevived:    diagnostics.CheckpointCallerRevived,
 		}[point]
 		if !e.diags.Seams().WaitTimeout(ctx, cp, 30*time.Second) {
 			t.Fatalf("the victim never reached %s", cp)
@@ -473,7 +477,8 @@ func killRows(t *testing.T, db *sequel.DB, rootID int) map[string]killRow {
 // same database finish its work, with no repair but the engine's own. The process runs a flow whose branches rest
 // in different states at the kill - asleep, backing off a retry, interrupted, parked on a running child - beside the
 // victim, held at the kill point: its task running, its completion written before its transition, its arrival
-// committed, inside its spawn's transaction, or its child completed before the delivery. It is killed with SIGKILL.
+// committed, inside its spawn's transaction, or its child's completion and its own revive committed before the
+// caller's doorbell. It is killed with SIGKILL.
 //
 // The replacement must bring every obligation home once its lease and recovery conditions are met: each branch
 // arrives once (a duplicate durable contribution would fold its name twice), the sleeping and retrying steps run no
@@ -482,7 +487,7 @@ func killRows(t *testing.T, db *sequel.DB, rootID int) map[string]killRow {
 // execution is at-least-once.
 func TestProcessKill_DurableBoundaries(t *testing.T) {
 	t.Parallel()
-	for _, point := range []string{killExecuting, killBeforeTransition, killAfterCommit, killSpawnParked, killBeforeRevive} {
+	for _, point := range []string{killExecuting, killBeforeTransition, killAfterCommit, killSpawnParked, killCallerRevived} {
 		t.Run(point, func(t *testing.T) {
 			t.Parallel()
 			killAndRecover(t, point)
@@ -528,22 +533,29 @@ func killAndRecover(t *testing.T, point string) {
 		assert.Equal(workflow.StatusRunning, rows["Caller"].status)
 		assert.Equal(0, rows["Caller"].parked, "the spawn's transaction rolled back with the process")
 		assert.Zero(children())
-	case killBeforeRevive:
+	case killCallerRevived:
 		assert.Equal(workflow.StatusCompleted, rows["Work"].status)
-		assert.Equal(1, rows["Caller"].parked, "the caller is not revived")
+		assert.Equal(0, rows["Work"].advance, "the child's completion has committed")
+		var childStatus string
+		assert.NoError(observer.QueryRowContext(ctx, "SELECT status FROM dwarf_flows WHERE surgraph_flow_id=?", rootID).Scan(&childStatus))
+		assert.Equal(workflow.StatusCompleted, childStatus)
+		assert.Equal(workflow.StatusPending, rows["Caller"].status, "the caller's revive committed with its child's completion")
+		assert.Equal(0, rows["Caller"].parked)
 	}
 	if point != killSpawnParked {
-		assert.Equal(1, rows["Caller"].parked)
+		if point != killCallerRevived {
+			assert.Equal(1, rows["Caller"].parked)
+		}
 		assert.Equal(1, children())
 	}
 	atKill := enginetest.CaptureOutcomesIn(t, map[int]*sequel.DB{1: observer})
 
 	// The replacement: a fresh engine on the database, its recovery jobs running in the background on a short interval,
-	// and a grace that keeps the closed tree live until the test has read it.
+	// and a grace that keeps the closed tree live until the test has read it. The wedge sweep keeps its production age
+	// guard, so no park is repaired within the test's waits: a caller revived before the kill is dispatched as it is.
 	k := newKillHost(false, point, runLog)
 	e := killEngine(t, dsn, k)
 	e.recoveryInterval = 200 * time.Millisecond
-	e.parkWedgeThreshold = time.Second
 	e.archiveGrace = time.Hour
 	assert.Must(assert.NoError(e.Startup(ctx)))
 	defer e.Shutdown(ctx)

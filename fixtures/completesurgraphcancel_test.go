@@ -33,19 +33,18 @@ import (
 
 // TestCompleteSurgraph_vs_TerminateRoot_BothOrders is the subgraph-child variant of
 // TestCompleteFlowVsTerminate_BothOrders (which raced a top-level completeFlow against Terminate). Here the flow
-// completing at diagnostics.CheckpointBeforeCompleteFlowWrite is a subgraph CHILD, so its completion additionally drives
-// completeSurgraphFlow's revive of the parked caller - and the racing Terminate is a whole-tree teardown from the
-// root. The window: the child's terminal step is already marked completed and completeFlow is about to flip the
-// child flow to completed (which would then revive the caller) when a Terminate(root) arrives.
+// completing at diagnostics.CheckpointBeforeCompleteFlowWrite is a subgraph CHILD, so its completion's transaction
+// also revives the parked caller - and the racing Terminate is a whole-tree teardown from the root. The window: the
+// child's terminal step is already marked completed and completeFlow is about to flip the child flow to completed
+// (reviving the caller with it) when a Terminate(root) arrives.
 //
-//   - completion_first: the child completes, completeSurgraphFlow revives the (running+parkedSubgraph) caller to
-//     pending and it re-dispatches; the later Terminate then tears the now-running caller down cleanly.
+//   - completion_first: the child completes and revives the (running+parkedSubgraph) caller to pending in one
+//     transaction, and the caller re-dispatches; the later Terminate then tears the now-running caller down cleanly.
 //   - terminate_first: Terminate terminalizes the whole tree (caller + still-running child) first; on release the
 //     child's completeFlow status-gate matches zero rows (child already terminated), so it no-ops - it does NOT
-//     complete the child and never reaches completeSurgraphFlow, so the terminated caller is not resurrected.
+//     complete the child and never reaches the revive, so the terminated caller is not resurrected.
 //
-// This composes the checkpoint seam with the revive guard TestReviveVsTerminate_Deterministic pins, but across the
-// child's completion boundary and in both orders.
+// Each order runs one transaction after the other; TestReviveVsTerminate_Overlapping holds the two overlapped.
 func TestCompleteSurgraph_vs_TerminateRoot_BothOrders(t *testing.T) {
 	t.Parallel()
 	// newEngine builds Parent(Call -> subgraph Child(X)). On the caller's post-subgraph re-dispatch the Call task
@@ -121,8 +120,8 @@ func TestCompleteSurgraph_vs_TerminateRoot_BothOrders(t *testing.T) {
 		assert.NoError(err)
 		assert.True(accessors.Seams(e).WaitTimeout(ctx, diagnostics.CheckpointBeforeCompleteFlowWrite, 10*time.Second), "engine never reached checkpoint diagnostics.CheckpointBeforeCompleteFlowWrite")
 
-		// Release completion FIRST: the child completes and completeSurgraphFlow revives the caller, which
-		// re-dispatches and blocks (running).
+		// Release completion FIRST: the child completes and revives the caller, which re-dispatches and blocks
+		// (running).
 		accessors.Seams(e).Resume(diagnostics.CheckpointBeforeCompleteFlowWrite)
 		select {
 		case <-callResumed:
@@ -161,8 +160,8 @@ func TestCompleteSurgraph_vs_TerminateRoot_BothOrders(t *testing.T) {
 		assert.Equal(workflow.StatusTerminated, callStatus(t, e, fk)) // caller terminated, not parked/revived
 
 		// Release completion: the child's status-gate (status NOT IN terminal) matches zero rows - a clean no-op.
-		// completeFlow returns completed=false, so completeSurgraphFlow never runs and the terminated caller is not
-		// resurrected to pending.
+		// completeFlow returns completed=false before the revive, so the terminated caller is not resurrected to
+		// pending.
 		accessors.Seams(e).Resume(diagnostics.CheckpointBeforeCompleteFlowWrite)
 
 		// Confirm nothing revived the caller: the flow stays terminated, the caller stays terminated, and no
