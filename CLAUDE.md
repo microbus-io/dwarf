@@ -87,7 +87,7 @@ Further guidance within each:
 
 ## Where the design docs live
 
-This root file is always loaded and holds only the conventions, core vocabulary, orientation and release steps below. The design
+This root file is always loaded and holds only the conventions, core vocabulary, orientation, worktree rule and release steps below. The design
 rationale lives in package `CLAUDE.md` files that load automatically when you read a file in that package - **read the
 matching one before working there:**
 
@@ -309,6 +309,14 @@ Recovery/exploration: Fork clones a closed flow up to a chosen step into a NEW f
    (such a flow rests as `interrupted`, not `created`).
 5. A closed flow is never re-run in place. To re-run from a chosen step (optionally with state overrides),
    `Fork` clones it into a new flow. A task can re-run *itself* in place via `flow.Retry` while still running.
+
+## Worktrees
+
+Work goes in a git worktree under `.claude/worktrees/`, since other agents edit the main tree at the same time.
+**Once a worktree's commits are on `main`, remove it and its branch:** `git worktree remove <path>`, then
+`git branch -d <branch>`, which refuses a branch that is not merged. A worktree holding uncommitted changes, or
+commits not on `main`, stays until they land or are given up. Its ignored files go with it, so first move any run
+artifact worth keeping (under its `tmp/` or `bench/results/`) into the main tree's.
 
 ## Preparing a release
 
