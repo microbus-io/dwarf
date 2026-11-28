@@ -46,7 +46,7 @@ limitations under the License.
 // across the few engine replicas that dispatch each database, which the replicas agree on through a shared
 // peer registry they heartbeat into, while every other replica holds two connections there - no replica
 // count is ever declared, and nothing is sent between replicas to establish it. The worker maximum is derived
-// from the crash-recovery lease margin and the measured round-trip time, so it holds for any task duration;
+// from how fast a burst of completions must drain and the measured round-trip time, so it holds for any task duration;
 // the worker pool grows into it only on demand, so short-task deployments never pay for the headroom. The
 // SetWorkers override exists for tests, benchmarks, and memory-bounded hosts.
 //

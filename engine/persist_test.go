@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/microbus-io/dwarf/hosts"
+	"github.com/microbus-io/dwarf/internal/database"
 	"github.com/microbus-io/dwarf/internal/diagnostics"
 	"github.com/microbus-io/dwarf/internal/enginetest"
 	"github.com/microbus-io/dwarf/internal/keys"
@@ -38,6 +39,12 @@ import (
 // shortPersistBackoff is the retry schedule tests use so they do not sit out the production 1+2+4 seconds.
 // Set on the engine (e.persistBackoff = shortPersistBackoff) before Startup - it is a read-only value, not
 // a mutable global, so parallel tests each shorten their own engine without racing.
+// firstShard is the engine's shard 1, where these tests write their rows.
+func firstShard(e *Engine) *database.Shard {
+	sh, _ := e.db.Shard(1)
+	return sh
+}
+
 var shortPersistBackoff = []time.Duration{5 * time.Millisecond, 10 * time.Millisecond, 20 * time.Millisecond}
 
 // TestPersist_TransientWriteErrorIsAbsorbedWithoutReExecution is the payoff of retrying the WRITE rather than
@@ -201,17 +208,14 @@ func countingEngine(t *testing.T, prefix string, runs *atomic.Int32) (*Engine, s
 	return e, reader
 }
 
-// TestPersist_LeaseExtensionStatusGuard pins that persist's lease-extension UPDATE is guarded on
-// `status IN ('running','completed')` - the two states a worker legitimately holds a step in - so it extends
-// the lease of a step we still own but NEVER stamps a future lease_expires onto one that lease recovery has
-// already reset to `pending`. Recovery resets an expired step running->pending WITHOUT bumping lease_seq, so
-// the generation fence alone still matches it; a `pending` row with a future lease_expires is un-claimable
-// (every claim and selection predicate needs lease_expires<=NOW) and cannot be rescued by lease recovery (which resets only
-// `running` rows), so such a step would sit `pending` and invisible until its future lease lapsed.
+// TestPersist_ProbeStatusGuard pins that persist's payload-free probe (probeLease) is guarded on
+// `status IN ('running','completed')` - the two states a worker legitimately holds a step in - and that persist moves
+// no lease. Recovery resets an expired step running->pending WITHOUT bumping lease_seq, so the generation fence alone
+// still matches it; the guard is what reads such a step as no longer ours.
 //
 // Both directions are pinned, because the guard must be neither too wide (fence the pending reset) nor too
 // narrow (running-only would wrongly fence the transition retry, which runs while the step is `completed`).
-func TestPersist_LeaseExtensionStatusGuard(t *testing.T) {
+func TestPersist_ProbeStatusGuard(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 
@@ -247,8 +251,15 @@ func TestPersist_LeaseExtensionStatusGuard(t *testing.T) {
 		return ms
 	}
 
-	// A step recovery reset to `pending` (same generation) is no longer ours: the extension must match zero rows,
-	// persist must return errPersistFenced without starting the retry loop, and lease_expires must be untouched.
+	failingWrite := func(calls *int) func() error {
+		return func() error {
+			*calls++
+			return errors.New("injected non-contention write error")
+		}
+	}
+
+	// A step recovery reset to `pending` (same generation) is no longer ours: once the ladder is spent the probe
+	// matches no row, persist returns errPersistFenced without retrying again, and lease_expires is untouched.
 	t.Run("pending_is_fenced_and_lease_untouched", func(t *testing.T) {
 		assert := testarossa.For(t)
 		e, db := setup(t, workflow.StatusPending)
@@ -256,48 +267,30 @@ func TestPersist_LeaseExtensionStatusGuard(t *testing.T) {
 
 		before := leaseMsOut(t, db)
 		assert.True(before > 100000)
-
 		var writeCalls int
-		err := e.persist(ctx, db, 1, 1, 5, func() error {
-			writeCalls++
-			return errors.New("injected non-contention write error")
-		}, nil)
-		assert.True(errors.Is(err, errPersistFenced), "a recovery-reset pending step must fence the extension, got: %v", err)
-		assert.Equal(1, writeCalls, "the write runs once; the retry loop must not start after the fence")
+		err := e.persist(ctx, firstShard(e), 1, 5, failingWrite(&writeCalls), nil)
+		assert.True(errors.Is(err, errPersistFenced), "a recovery-reset pending step must fence the probe, got: %v", err)
+		assert.Equal(1+len(shortPersistBackoff), writeCalls, "the probe fences before the write runs again")
 		assert.True(leaseMsOut(t, db) > 100000, "lease_expires must be untouched on the reclaimed pending step (was %.0fms out)", before)
 	})
 
 	// A `completed` step whose transition write is retrying IS still ours (that is the second persist site): the
-	// extension must land, the retry loop must run, and a lease shorter than the extension must move out to
-	// ~persistLeaseExtension. A lease already longer is kept, not cut back - and the step is still not fenced,
-	// though the extension then changes nothing.
-	t.Run("completed_is_extended_not_fenced", func(t *testing.T) {
+	// probe must not fence it, the write runs again after it, and no lease moves - neither a short one nor a long one.
+	t.Run("completed_is_not_fenced_and_lease_untouched", func(t *testing.T) {
 		assert := testarossa.For(t)
 		e, db := setup(t, workflow.StatusCompleted)
 		defer e.Shutdown(ctx)
-		failingWrite := func(calls *int) func() error {
-			return func() error {
-				*calls++
-				return errors.New("injected non-contention write error")
-			}
+
+		for _, leaseMs := range []int{1000, 999000} {
+			_, err := db.ExecContext(ctx, "UPDATE dwarf_steps SET lease_expires=DATE_ADD_MILLIS(NOW_UTC(), ?) WHERE step_id=1", leaseMs)
+			assert.NoError(err)
+			before := leaseMsOut(t, db)
+			var writeCalls int
+			err = e.persist(ctx, firstShard(e), 1, 5, failingWrite(&writeCalls), nil)
+			assert.False(errors.Is(err, errPersistFenced), "a completed step we own (transition retry) must NOT be fenced")
+			assert.True(writeCalls > 1+len(shortPersistBackoff), "the write must run again after the probe, got %d write(s)", writeCalls)
+			assert.True(leaseMsOut(t, db) <= before, "persist moved the lease (%.0fms out, was %.0fms)", leaseMsOut(t, db), before)
 		}
-
-		_, err := db.ExecContext(ctx, "UPDATE dwarf_steps SET lease_expires=DATE_ADD_MILLIS(NOW_UTC(), 1000) WHERE step_id=1")
-		assert.NoError(err)
-		var writeCalls int
-		err = e.persist(ctx, db, 1, 1, 5, failingWrite(&writeCalls), nil)
-		assert.False(errors.Is(err, errPersistFenced), "a completed step we own (transition retry) must NOT be fenced")
-		assert.True(writeCalls > 1, "the retry loop must run for a step we still own, got %d write(s)", writeCalls)
-		after := leaseMsOut(t, db)
-		assert.True(after > 50000 && after < 90000, "a short lease must be extended to ~persistLeaseExtension (60s), got %.0fms", after)
-
-		_, err = db.ExecContext(ctx, "UPDATE dwarf_steps SET lease_expires=DATE_ADD_MILLIS(NOW_UTC(), 999000) WHERE step_id=1")
-		assert.NoError(err)
-		writeCalls = 0
-		err = e.persist(ctx, db, 1, 1, 5, failingWrite(&writeCalls), nil)
-		assert.False(errors.Is(err, errPersistFenced), "a long lease needing no extension must not read as fenced")
-		assert.True(writeCalls > 1, "the retry loop must run for a step we still own, got %d write(s)", writeCalls)
-		assert.True(leaseMsOut(t, db) > 900000, "a long lease must be kept, not cut back to the extension")
 	})
 }
 
@@ -318,7 +311,7 @@ func TestPersist_PermanentErrorOnARetryStopsTheLadder(t *testing.T) {
 	assert.Must(assert.NoError(err))
 	db := sh.DB()
 	// A running step this worker holds under generation 5, out of the engine's own reach (see
-	// TestPersist_LeaseExtensionStatusGuard), so the lease extension finds it ours and the ladder starts.
+	// TestPersist_ProbeStatusGuard).
 	_, err = db.ExecContext(ctx,
 		"INSERT INTO dwarf_flows (flow_token, workflow_url, workflow_name, graph, graph_hash, status, root_flow_id, time_budget_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
 		"ftok", "u", "W", []byte("{}"), "", workflow.StatusRunning, 1, 1000,
@@ -332,7 +325,7 @@ func TestPersist_PermanentErrorOnARetryStopsTheLadder(t *testing.T) {
 	assert.NoError(err)
 
 	var writeCalls int
-	err = e.persist(ctx, db, 1, 1, 5, func() error {
+	err = e.persist(ctx, sh, 1, 5, func() error {
 		writeCalls++
 		if writeCalls == 1 {
 			return errors.New("injected transient write error")
@@ -543,33 +536,6 @@ func TestPersist_DrainReleasesTheLeaseInsteadOfSleepingItOut(t *testing.T) {
 		"a worker asleep in a persistence backoff must wake on the drain, not sleep it out (Shutdown took %v)", time.Since(start))
 }
 
-// TestPersist_FailedRenewalStillRetries pins the outage case: the database refuses the write and the lease renewal
-// alike, as during a failover. The retry still runs, on the lease already held, the write lands, and the task runs
-// once. Breaking to the classifier on a failed renewal instead would cost exactly this blip a re-execution.
-func TestPersist_FailedRenewalStillRetries(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	assert := testarossa.For(t)
-
-	var runs atomic.Int32
-	e, reader := countingEngine(t, "p/renewout", &runs)
-	defer e.Shutdown(ctx)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
-	e.diags.Seams().InjectN(diagnostics.FaultExtendLeaseErr, 1000)
-	e.diags.Seams().InjectN(diagnostics.Join(diagnostics.FaultPersistErr, "A"), 1)
-
-	_, outcome, err := e.Run(ctx, "p/renewout/wf", nil, nil)
-	if !assert.NoError(err) || !assert.NotNil(outcome) {
-		return
-	}
-	assert.Equal(workflow.StatusCompleted, outcome.Status)
-	assert.Equal(int32(1), runs.Load(), "the WRITE is retried, never the task")
-	var rm metricdata.ResourceMetrics
-	assert.NoError(reader.Collect(ctx, &rm))
-	retried, _ := sumCounter(rm, "dwarf_steps_write_retried", "", "")
-	assert.Equal(int64(1), retried)
-}
-
 // TestPersist_LandedWriteReportingAnErrorIsNotFailed pins that failStep, after a failed persist, matches only the
 // state the failed write started from. The completion write lands on every attempt but reports an error, as when
 // a commit's acknowledgement is lost, until the ladder is spent. The step is `completed` by then, so failStep
@@ -583,8 +549,7 @@ func TestPersist_LandedWriteReportingAnErrorIsNotFailed(t *testing.T) {
 	var runs atomic.Int32
 	e, _ := countingEngine(t, "p/landed", &runs)
 	defer e.Shutdown(ctx)
-	// The lease the sweep waits out is the longest of the claim's (budget + margin) and the renewals'.
-	e.persistLeaseExtension = 200 * time.Millisecond
+	// The lease the sweep waits out is the claim's: budget + margin.
 	e.leaseMargin = 200 * time.Millisecond
 	assert.Must(assert.NoError(e.Startup(t.Context())))
 	e.diags.Seams().InjectN(diagnostics.Join(diagnostics.FaultPersistLandedErr, "A"), 1+len(shortPersistBackoff))
@@ -602,7 +567,7 @@ func TestPersist_LandedWriteReportingAnErrorIsNotFailed(t *testing.T) {
 // ladder lands the write rather than failing the step. Every write of the ladder fails, as through a failover, and
 // the database is fine from then on. Classified straight off the ladder, failStep landed a moment later and failed
 // a healthy flow as a payload fault - a successful later write proves only that the database is up now. persist
-// instead renews the lease (payload-free) and retries the write once more before anything is classified.
+// instead probes the step (a payload-free write) and retries the write once more before anything is classified.
 func TestPersist_RecoveryAfterTheLadderLandsTheWrite(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -628,7 +593,7 @@ func TestPersist_RecoveryAfterTheLadderLandsTheWrite(t *testing.T) {
 }
 
 // TestPersist_UnreachableAfterTheLadderIsNotClassified pins the other half of the bracket: when the database still
-// refuses the payload-free renewal after the ladder, nothing is classified, even though failStep itself would land.
+// refuses the payload-free probe after the ladder, nothing is classified, even though failStep itself would land.
 // The step stays running under its lease, for lease recovery, and no write is counted as failed.
 func TestPersist_UnreachableAfterTheLadderIsNotClassified(t *testing.T) {
 	t.Parallel()
@@ -639,7 +604,7 @@ func TestPersist_UnreachableAfterTheLadderIsNotClassified(t *testing.T) {
 	e, reader := countingEngine(t, "p/unreachable", &runs)
 	defer e.Shutdown(ctx)
 	assert.Must(assert.NoError(e.Startup(t.Context())))
-	e.diags.Seams().InjectN(diagnostics.FaultExtendLeaseErr, 1000)
+	e.diags.Seams().InjectN(diagnostics.FaultProbeLeaseErr, 1000)
 	e.diags.Seams().InjectN(diagnostics.Join(diagnostics.FaultPersistErr, "A"), 1000)
 
 	fk, err := e.Create(ctx, "p/unreachable/wf", nil, nil)
@@ -652,7 +617,7 @@ func TestPersist_UnreachableAfterTheLadderIsNotClassified(t *testing.T) {
 
 	held := enginetest.CountRows(t, e, shard, "SELECT COUNT(*) FROM dwarf_steps WHERE step_id=? AND status='"+
 		workflow.StatusRunning+"' AND lease_expires>NOW_UTC()", stepID)
-	assert.Equal(1, held, "a step whose database refused the renewal must stay running for lease recovery")
+	assert.Equal(1, held, "a step whose database refused the probe must stay running for lease recovery")
 	assert.Equal(1, enginetest.CountRows(t, e, shard, "SELECT COUNT(*) FROM dwarf_flows WHERE status='"+workflow.StatusRunning+"'"))
 	assert.Equal(int32(1), runs.Load())
 	var rm metricdata.ResourceMetrics
@@ -664,7 +629,7 @@ func TestPersist_UnreachableAfterTheLadderIsNotClassified(t *testing.T) {
 // TestPersist_LostConnectionInTheBracketRunsItAgain pins that a write failing on a lost connection between two
 // writes the database accepted is not taken for the payload's fault. Every write of the ladder fails, and so does
 // the first bracketed write, on a severed connection (an error sequel.IsConnectionError recognizes), as when a
-// failover kills the connection that write went out on while the renewal took a fresh one. Classified at once,
+// failover kills the connection that write went out on while the probe took a fresh one. Classified at once,
 // failStep landed and failed a healthy flow; the bracket runs again instead, and the write lands.
 func TestPersist_LostConnectionInTheBracketRunsItAgain(t *testing.T) {
 	t.Parallel()
@@ -691,7 +656,7 @@ func TestPersist_LostConnectionInTheBracketRunsItAgain(t *testing.T) {
 
 // TestPersist_ConnectionLostEveryTimeIsClassified pins the bracket's bound. A payload can end its own connection
 // (MySQL closes it on a packet over max_allowed_packet), so a write that loses its connection on every attempt
-// while the database answers the renewals must still fail the step, the task run once, rather than loop.
+// while the database answers the probes must still fail the step, the task run once, rather than loop.
 func TestPersist_ConnectionLostEveryTimeIsClassified(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -720,4 +685,130 @@ func TestPersist_ConnectionLostEveryTimeIsClassified(t *testing.T) {
 	assert.NoError(reader.Collect(ctx, &rm))
 	failed, _ := sumCounter(rm, "dwarf_steps_write_failed", "", "")
 	assert.Equal(int64(1), failed)
+}
+
+// TestPersist_ADeadlineInTheBracketRunsItAgain pins that a write cut off by its deadline is retried as a lost
+// connection is - through the ladder, then in the bracket while the probes land - so a write that waited on a lock
+// lands instead of being taken for its payload's fault. A write cut off every time is returned once the bracket's
+// attempts are spent, rather than looping, and settlePersist then hands its step back.
+func TestPersist_ADeadlineInTheBracketRunsItAgain(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	assert := testarossa.For(t)
+
+	e := NewEngineUnderTest(t.Name())
+	defer e.Shutdown(ctx)
+	e.SetHost(hosts.NewMux())
+	e.persistBackoff = shortPersistBackoff
+	assert.Must(assert.NoError(e.Startup(t.Context())))
+	sh, err := e.db.Shard(1)
+	assert.Must(assert.NoError(err))
+	db := sh.DB()
+	// A running step this worker holds under generation 5, so the probes find it ours.
+	_, err = db.ExecContext(ctx,
+		"INSERT INTO dwarf_flows (flow_token, workflow_url, workflow_name, graph, graph_hash, status, root_flow_id, time_budget_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+		"ftok", "u", "W", []byte("{}"), "", workflow.StatusRunning, 1, 1000,
+	)
+	assert.NoError(err)
+	_, err = db.ExecContext(ctx,
+		"INSERT INTO dwarf_steps (flow_created_hour, flow_id, step_depth, step_token, task_name, task_url, status, time_budget_ms, lease_seq, not_before, lease_expires)"+
+			" VALUES ((SELECT created_hour FROM dwarf_flows WHERE flow_id=?), ?, ?, ?, ?, ?, ?, ?, ?, DATE_ADD_MILLIS(NOW_UTC(), 999000), DATE_ADD_MILLIS(NOW_UTC(), 999000))",
+		1, 1, 1, "stok", "T", "u", workflow.StatusRunning, 1000, 5,
+	)
+	assert.NoError(err)
+
+	// Cut off on the first try, every rung of the ladder and the bracket's first run: the second run lands.
+	cutOff := 1 + len(shortPersistBackoff) + 1
+	var writeCalls int
+	err = e.persist(ctx, sh, 1, 5, func() error {
+		writeCalls++
+		if writeCalls <= cutOff {
+			return errors.Trace(context.DeadlineExceeded)
+		}
+		return nil
+	}, nil)
+	assert.NoError(err)
+	assert.Equal(cutOff+1, writeCalls)
+
+	// Cut off every time: the bracket's attempts are spent and the deadline is returned, for settlePersist.
+	writeCalls = 0
+	err = e.persist(ctx, sh, 1, 5, func() error {
+		writeCalls++
+		return errors.Trace(context.DeadlineExceeded)
+	}, nil)
+	assert.True(errors.Is(err, context.DeadlineExceeded), "got: %v", err)
+	assert.Equal(1+len(shortPersistBackoff)+persistConfirmAttempts, writeCalls)
+}
+
+// TestPersist_ADeadlineEveryTimeIsLeftForRecovery pins that a deadline never fails a step. A write cut off on every
+// attempt, the probes landing between them, is not taken for its payload's fault - a probe proves only the step's
+// own row writable, and the write may wait on another - so the step goes back for another dispatch, which runs the
+// task again and lands its write.
+func TestPersist_ADeadlineEveryTimeIsLeftForRecovery(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	assert := testarossa.For(t)
+
+	var runs atomic.Int32
+	e, reader := countingEngine(t, "p/deadline", &runs)
+	defer e.Shutdown(ctx)
+	assert.Must(assert.NoError(e.Startup(t.Context())))
+	// Cut off on the first try, every rung of the ladder and every run of the bracket.
+	e.diags.Seams().InjectN(diagnostics.Join(diagnostics.FaultPersistDeadline, "A"), 1+len(shortPersistBackoff)+persistConfirmAttempts)
+
+	_, outcome, err := e.Run(ctx, "p/deadline/wf", nil, nil)
+	if !assert.NoError(err) || !assert.NotNil(outcome) {
+		return
+	}
+	assert.Equal(workflow.StatusCompleted, outcome.Status, outcome.Error)
+	assert.Equal(int32(2), runs.Load(), "the step went back and its task ran again")
+	var rm metricdata.ResourceMetrics
+	assert.NoError(reader.Collect(ctx, &rm))
+	failed, _ := sumCounter(rm, "dwarf_steps_write_failed", "", "")
+	assert.Zero(failed, "a deadline is no payload fault")
+}
+
+// TestPersist_ReleaseKeepsAClosedStepClosed pins the drain's hand-back: releaseLease sends a running step, and a
+// completed one still advancing, back to pending, but never a completed step whose transition or flow completion
+// committed - that would reopen a closed flow's step.
+func TestPersist_ReleaseKeepsAClosedStepClosed(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	assert := testarossa.For(t)
+
+	e := NewEngineUnderTest(t.Name())
+	defer e.Shutdown(ctx)
+	e.SetHost(hosts.NewMux())
+	assert.Must(assert.NoError(e.Startup(t.Context())))
+	sh, err := e.db.Shard(1)
+	assert.Must(assert.NoError(err))
+	db := sh.DB()
+	_, err = db.ExecContext(ctx,
+		"INSERT INTO dwarf_flows (flow_token, workflow_url, workflow_name, graph, graph_hash, status, root_flow_id, time_budget_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+		"ftok", "u", "W", []byte("{}"), "", workflow.StatusRunning, 1, 1000,
+	)
+	assert.NoError(err)
+	steps := []struct {
+		status    string
+		advancing int
+		want      string
+	}{
+		{workflow.StatusRunning, 0, workflow.StatusPending},
+		{workflow.StatusCompleted, 1, workflow.StatusPending},
+		{workflow.StatusCompleted, 0, workflow.StatusCompleted},
+	}
+	for i, s := range steps {
+		_, err = db.ExecContext(ctx,
+			"INSERT INTO dwarf_steps (flow_created_hour, flow_id, step_depth, step_token, task_name, task_url, status, advancing, time_budget_ms, lease_seq, not_before, lease_expires)"+
+				" VALUES ((SELECT created_hour FROM dwarf_flows WHERE flow_id=?), ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW_UTC(), DATE_ADD_MILLIS(NOW_UTC(), 999000))",
+			1, 1, 1, "stok"+strconv.Itoa(i), "T", "u", s.status, s.advancing, 1000, 5,
+		)
+		assert.NoError(err)
+	}
+	for i, s := range steps {
+		e.releaseLease(ctx, sh, i+1, 5)
+		var status string
+		assert.NoError(db.QueryRowContext(ctx, "SELECT status FROM dwarf_steps WHERE step_id=?", i+1).Scan(&status))
+		assert.Equal(s.want, status, "a %s step with advancing=%d", s.status, s.advancing)
+	}
 }

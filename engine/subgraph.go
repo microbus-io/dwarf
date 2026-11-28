@@ -42,7 +42,7 @@ const maxDepth = 64
 // caller step's step_depth, so the child's entry step (and thus its whole subtree) is numbered as a
 // continuation of the caller (callerStepDepth+1). parkCaller runs first in the child's insert transaction, so
 // the caller is parked and its child created atomically; see processStep for why.
-func (e *Engine) createSubgraphFlow(ctx context.Context, shardNum int, surgraphFlowID int, callerStepDepth int, surgraphStepID int, subgraphWorkflowURL string, subgraphGraph *workflow.Graph, childState workflow.State, baggageJSON []byte, callerTraceParent string, parkCaller func(tx *sequel.Tx, seed *flowSeed) error) (string, error) {
+func (e *Engine) createSubgraphFlow(ctx context.Context, shardNum int, surgraphFlowID int, callerStepDepth int, surgraphStepID int, subgraphWorkflowURL string, subgraphGraph *workflow.Graph, childState workflow.State, baggageJSON []byte, callerTraceParent string, parkCaller func(ctx context.Context, tx *sequel.Tx, seed *flowSeed) error) (string, error) {
 	// diagnostics.FaultSubgraphSpawnErr simulates the spawn failing before its transaction: the caller is not
 	// parked and no child is inserted, so the caller must be failed cleanly (failAndReturn). Scoped by the
 	// child workflow URL.
@@ -59,10 +59,13 @@ func (e *Engine) createSubgraphFlow(ctx context.Context, shardNum int, surgraphF
 	// the child is fully formed (surgraph-linked + baggage) in one transaction.
 	var inherited workflow.FlowOptions
 	var inheritedBudgetMs, rootFlowID, parentDepth int
-	err = db.QueryRowContext(ctx,
+	dbCtx, dbCancel := e.deadlineShort(ctx, shardNum)
+	err = db.QueryRowContext(dbCtx,
 		"SELECT priority, fairness_key, fairness_weight, time_budget_ms, root_flow_id, depth FROM dwarf_flows WHERE flow_id=?",
 		surgraphFlowID,
 	).Scan(&inherited.Priority, &inherited.FairnessKey, &inherited.FairnessWeight, &inheritedBudgetMs, &rootFlowID, &parentDepth)
+	err = database.Deadlined(dbCtx, err)
+	dbCancel()
 	if err != nil {
 		return "", errors.Trace(err)
 	}
@@ -365,7 +368,8 @@ func (e *Engine) completeSurgraphFlow(ctx context.Context, shardNum int, surgrap
 	// exists to survive (the revive must not resurrect the just-terminated caller).
 	e.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointBeforeReviveWrite)
 	reDispatch := false
-	err = db.Transact(ctx, func(tx *sequel.Tx) error {
+	dbCtx, dbCancel := e.deadlineShort(ctx, shardNum)
+	err = db.Transact(dbCtx, func(tx *sequel.Tx) error {
 		reDispatch = false
 		// Guard the revive on the exact park state (running + parkedSubgraph), mirroring
 		// deliverSubgraphError. Without it, a Terminate that cascaded to this caller step (between the child's
@@ -373,7 +377,7 @@ func (e *Engine) completeSurgraphFlow(ctx context.Context, shardNum int, surgrap
 		// the just-terminated row. The guard also subsumes the "step still live" check — a step that is no
 		// longer running/parked matches no row — and the rows-affected gate keeps Enqueue off a no-op.
 		// parkOwnerGuard confines it to the park this child owns.
-		res, err := tx.ExecContext(ctx,
+		res, err := tx.ExecContext(dbCtx,
 			"UPDATE dwarf_steps SET status=?, parked=?, parked_child_flow_id=0, redeliveries=0, subgraph_done=1, subgraph_result=?, subgraph_result_bytes=?, not_before=NOW_UTC(), lease_expires=NOW_UTC(), updated_at=NOW_UTC() WHERE step_id=? AND status='"+workflow.StatusRunning+"' AND parked=?"+parkOwnerGuard,
 			workflow.StatusPending, parkedNone, resultJSON, len(resultJSON), surgraphStepID, parkedSubgraph, childFlowID,
 		)
@@ -385,6 +389,8 @@ func (e *Engine) completeSurgraphFlow(ctx context.Context, shardNum int, surgrap
 		}
 		return nil
 	})
+	err = database.Deadlined(dbCtx, err)
+	dbCancel()
 	if err == nil && e.diags.Seams().Enabled() && e.diags.Seams().IsFault(diagnostics.Join(diagnostics.FaultReviveCommitLost, strconv.Itoa(childFlowID))) {
 		err = e.commitLostErr(ctx, diagnostics.FaultReviveCommitLost, strconv.Itoa(childFlowID))
 	}
@@ -436,13 +442,16 @@ func (e *Engine) deliverSubgraphError(ctx context.Context, shardNum int, parentS
 	}
 	db := sh.DB()
 	reDispatchParent := false
-	err = db.Transact(ctx, func(tx *sequel.Tx) error {
+	dbCtx, dbCancel := e.deadlineShort(ctx, shardNum)
+	err = db.Transact(dbCtx, func(tx *sequel.Tx) error {
 		// The parent re-arm is the transaction's first statement and is itself a write (the parked caller
 		// step), so it is write-first.
 		var derr error
-		reDispatchParent, derr = e.deliverFlowFailureToParent(ctx, tx, parentStepID, childFlowID, taskErr)
+		reDispatchParent, derr = e.deliverFlowFailureToParent(dbCtx, tx, parentStepID, childFlowID, taskErr)
 		return errors.Trace(derr)
 	})
+	err = database.Deadlined(dbCtx, err)
+	dbCancel()
 	if err == nil && e.diags.Seams().Enabled() && e.diags.Seams().IsFault(diagnostics.Join(diagnostics.FaultDeliverErrorCommitLost, strconv.Itoa(childFlowID))) {
 		err = e.commitLostErr(ctx, diagnostics.FaultDeliverErrorCommitLost, strconv.Itoa(childFlowID))
 	}

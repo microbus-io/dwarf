@@ -98,10 +98,13 @@ func (e *Engine) deferNewerPayload(ctx context.Context, d *dispatch) error {
 	pass := database.WaitTurn(ctx)
 	// Fenced and guarded like the retry rewind: a zero-row match means a peer holds the lease or a Terminate
 	// terminalized the step, and either way the row is no longer this dispatch's to write.
-	_, err := db.ExecContext(ctx,
+	dbCtx, dbCancel := d.sh.DeadlineShort(ctx)
+	_, err := db.ExecContext(dbCtx,
 		"UPDATE dwarf_steps SET status=?, payload_deferrals=payload_deferrals+1, not_before=DATE_ADD_MILLIS(NOW_UTC(), ?), lease_expires=NOW_UTC(), updated_at=NOW_UTC() WHERE step_id=? AND status='"+workflow.StatusRunning+"' AND lease_seq=?",
 		workflow.StatusPending, backoff.Milliseconds(), stepID, leaseSeq,
 	)
+	err = database.Deadlined(dbCtx, err)
+	dbCancel()
 	pass.Return()
 	if err != nil {
 		return errors.Trace(err)

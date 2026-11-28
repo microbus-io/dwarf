@@ -158,7 +158,7 @@ type Engine struct {
 	// truth, so the count and the fan-in trigger are unchanged. A fixed striped array, never resized - see
 	// cohortLockStripe. Only the DIRECT (bottom) cohort level is taken here; propagateCohortFailure's ancestor
 	// bumps walk UP and stay DB-serialized, which is why one leaf-level stripe per worker cannot form a cycle.
-	// Each stripe is a FIFO lock whose waiters keep their leases alive while queued - see cohortStripe.
+	// Each stripe is a FIFO lock whose waiters wait no longer than their leases - see cohortStripe.
 	cohortLocks [cohortLockStripes]cohortStripe
 	// fanInHoldAt is how many of this replica's workers may wait at one cohort's fan-in before the cache holds the
 	// cohort's lineage (enterFanIn): half the cache's capacity, re-set wherever the cache is sized. Zero holds
@@ -232,7 +232,7 @@ type Engine struct {
 	// started.Load()==true, so the atomic started flag is the happens-before barrier.
 	testHashedID string
 
-	// Candidate cache and worker pool. `workers` is the pool's MAXIMUM (the lease-margin ceiling, or an
+	// Candidate cache and worker pool. `workers` is the pool's MAXIMUM (the completion-storm ceiling, or an
 	// explicit SetWorkers); the pool is grow-on-demand: initRuntime spawns `workersResident` (2 x conns,
 	// floored at 64), and a worker that takes a candidate and leaves nobody idle spawns one more, up to the
 	// max. The candidate cache and its refill scan are sized from `workersDispatch` (8 x conns), never from
@@ -342,7 +342,7 @@ type Engine struct {
 	// Recovery/await/reap timing. Effectively constants in production (defaulted in NewEngine, then
 	// read-only); a white-box test shortens one directly, before Startup for the one read once at Startup
 	// (recoveryInterval), so an otherwise minutes-long path is observable.
-	leaseMargin         time.Duration // added to a step's budget when sizing the crash-recovery lease (30s)
+	leaseMargin         time.Duration // added to a step's budget when sizing the crash-recovery lease (defaultLeaseMargin)
 	latchSweepInterval  time.Duration // Await latch detector cadence - the bound on cross-replica wake (50ms)
 	awaitDefaultBudget  time.Duration // how long Await blocks when the caller's ctx carries no deadline (15m)
 	recoveryInterval    time.Duration // lease recovery's and orphan repair's interval; the wedge sweep's is wedgeSweepEvery of them; read once at Startup (1m)
@@ -370,15 +370,6 @@ type Engine struct {
 	// longer ladder would be slow to report a permanent failure. A per-engine field (not a package var) so a test
 	// shortens it on its own engine without racing a parallel peer.
 	persistBackoff []time.Duration
-	// persistLeaseExtension is how far past its backoff sleep persist renews a step's lease before each retry (60s):
-	// the first half covers the retry's write, the second leaves failOnPersistError room to fail the step. A write that
-	// takes longer than that outlives the lease, and lease recovery runs the task again. Without it a task that
-	// consumed most of its time budget has only `leaseMargin` left, so the backoff would put us PAST the lease: a peer
-	// re-claims the step, re-executes the task, and our late write is fenced and discarded - precisely the re-execution
-	// persist exists to prevent. A crash mid-ladder strands the step for up to this long plus the backoff - or for what
-	// remained of its original lease, if that was longer, since a renewal never shortens a lease - before lease
-	// recovery can take it.
-	persistLeaseExtension time.Duration
 }
 
 // defaultTestConnCap seeds every engine's test-mode per-shard connection cap (see the testConnCap field).
@@ -403,7 +394,7 @@ func NewEngine() *Engine {
 	e.heldDivisors = map[int]int{}
 	e.ingress = map[uint64]context.CancelCauseFunc{}
 	e.ingressDrained.L = &e.ingressMu
-	e.leaseMargin = 30 * time.Second
+	e.leaseMargin = defaultLeaseMargin
 	// The detector's cost scales with concurrent AWAITERS, not with step throughput - one small indexed
 	// IN-lookup per shard holding one, and nothing at all when nobody is waiting - so the cadence is picked
 	// from what a synchronous caller wants rather than from what the engine can afford. 50ms puts a
@@ -414,7 +405,6 @@ func NewEngine() *Engine {
 	// is cutting short a wait somebody legitimately asked for.
 	e.awaitDefaultBudget = 15 * time.Minute
 	e.persistBackoff = []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second, 32 * time.Second}
-	e.persistLeaseExtension = 60 * time.Second
 	e.recoveryInterval = time.Minute
 	e.parkWedgeThreshold = 5 * time.Minute
 	e.orphanFlowThreshold = 5 * time.Minute
@@ -540,9 +530,9 @@ func (e *Engine) SetShard(spec ShardSpec) error {
 }
 
 // SetWorkers is an expert override that pins the maximum number of worker goroutines, replacing the
-// derived default. The default is the lease-margin ceiling: the largest pool that keeps a synchronized
-// completion storm (every in-flight task released at once by a recovering downstream) draining inside
-// the crash-recovery lease margin, derived at Startup from each shard's connection budget and its
+// derived default. The default is the completion-storm ceiling: the largest pool that keeps a synchronized
+// completion storm (every in-flight task released at once by a recovering downstream) draining within
+// 30 seconds, derived at Startup from each shard's connection budget and its
 // measured round-trip time. It contains no assumption about task duration, so it is correct for any
 // workload; the pool grows into it only on demand, so a short-task deployment never pays for the
 // headroom.
@@ -646,8 +636,15 @@ func (e *Engine) SetTimeBudget(d time.Duration) error {
 // maxTimeBudget is the longest time budget a flow can carry. time_budget_ms is a 32-bit column, and the claim
 // adds the lease margin to it in SQL (time_budget_ms + ?), which Postgres computes as a 32-bit integer: a budget
 // within the margin of 2^31-1 ms is stored and then fails every claim with "integer out of range", the step
-// retried forever. A minute of headroom covers the 30s margin.
-const maxTimeBudget = time.Duration(math.MaxInt32)*time.Millisecond - time.Minute
+// retried forever. The headroom is the margin and a minute more.
+const maxTimeBudget = time.Duration(math.MaxInt32)*time.Millisecond - defaultLeaseMargin - time.Minute
+
+// defaultLeaseMargin is what a step's lease adds to its time budget: the time the step's database work after the task
+// - its completion, its transition, a failure's final state - has before lease recovery or the orphan repair takes the
+// step back. It bounds every database call of a dispatch (leaseCtx in processStep), so it is long enough for the
+// slowest of them: a medium call before the task and another after it. It is also what a crash costs: a step whose
+// worker died is taken back at most this long after its budget ran out.
+const defaultLeaseMargin = 10 * time.Minute
 
 // maxPriorityCeiling is the largest maximum SetMaxPriority accepts. Every band up to the maximum costs the
 // selection scan an index probe on every cycle, whether or not anything uses it.
@@ -959,7 +956,7 @@ func (e *Engine) initRuntime() error {
 	// How many workers to spawn eagerly. An explicit SetWorkers is a request for exactly that many, so it
 	// is honored in full: the operator's number is the pool, not a ceiling the pool might never reach
 	// (no-op tasks never park, so growth would never take it there). The DERIVED maximum is the
-	// lease-margin ceiling - tens of thousands - and is emphatically not spawned up front; there the
+	// completion-storm ceiling - tens of thousands - and is emphatically not spawned up front; there the
 	// resident set is the connection-derived floor and growth fills the rest on demand.
 	maxWorkers := int(e.workers.Load())
 	resident := maxWorkers

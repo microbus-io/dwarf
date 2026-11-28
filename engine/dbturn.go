@@ -30,7 +30,7 @@ import (
 //	defer done()
 //
 // Take it at the OUTERMOST database operation of a call path, never inside a shared helper - except one that has
-// first handed back the turn its caller held, as lockCohortStripe's lease tick does: a turn taken while one is held
+// first handed back the turn its caller held: a turn taken while one is held
 // deadlocks against the other holders. Do not hold it across a wait that is not the database (a host call, the latch
 // board, a sleep); hand it back first. The claim's age is the context's first stamp and is never re-stamped, so a
 // cross-shard caller presents one age at every shard. Nothing that takes a connection is exempt: the piston and
@@ -46,6 +46,27 @@ func (e *Engine) dbTurn(ctx context.Context, shardNum int) (context.Context, fun
 	// The release is a CLOSURE over the variable, not a bound method value: yieldHeldTurn replaces the pass
 	// in place, and a bound pass.Return would hand back the one that existed when this returned.
 	return withHeldTurn(ctx, &pass), func() { pass.Return() }
+}
+
+// deadlineShort bounds one short call on a shard's database - a fixed amount of work, a statement until its rows close
+// or a transaction until it returns (database.Shard.DeadlineShort). Call the cancel as soon as the call is done. Every
+// statement of a transaction runs on the returned context.
+func (e *Engine) deadlineShort(ctx context.Context, shardNum int) (context.Context, context.CancelFunc) {
+	sh, err := e.db.Shard(shardNum)
+	if err != nil { // before Startup, and in the operations' own not-started guard paths
+		return ctx, func() {}
+	}
+	return sh.DeadlineShort(ctx)
+}
+
+// deadlineMedium is deadlineShort for work that grows with one flow - a fan-out's width, a subgraph chain's depth, a
+// list's length (database.Shard.DeadlineMedium).
+func (e *Engine) deadlineMedium(ctx context.Context, shardNum int) (context.Context, context.CancelFunc) {
+	sh, err := e.db.Shard(shardNum)
+	if err != nil {
+		return ctx, func() {}
+	}
+	return sh.DeadlineMedium(ctx)
 }
 
 // opTurn is dbTurn for an API operation's entry point. Its release also records how long the operation held

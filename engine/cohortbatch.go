@@ -49,12 +49,15 @@ const (
 	arrivalLanded
 	// arrivalFenced: the member's step was no longer its worker's; nothing of it was written.
 	arrivalFenced
+	// arrivalLapsed: the member's lease ran out before the batch landed it; nothing of it was written, and its step is
+	// the orphan repair's to replay.
+	arrivalLapsed
 )
 
 // arrivalBatch is the pure arrivals of one cohort queued on its stripe behind whoever holds it. The first to queue
-// leads: it waits its turn on the stripe and then lands every member's arrival in one transaction. The others wait on
-// done and never touch the database meanwhile but to keep their leases. A member's dispatch is the leader's to read
-// and write until done closes; outcomes is written before it closes.
+// leads: it waits its turn on the stripe and then lands every live member's arrival in one transaction. The others
+// wait on done and make no database call meanwhile. A member's dispatch is the leader's to read and write until done
+// closes; outcomes is written before it closes.
 type arrivalBatch struct {
 	key      arrivalKey
 	members  []*dispatch // members[0] leads
@@ -66,14 +69,14 @@ type arrivalBatch struct {
 // happened to it. arrivalSolo means it must run its own transaction; holdsStripe then says whether it already holds
 // the stripe, which it does when it found the stripe free and so had nothing to join.
 //
-// Its wait holds no turn, as a stripe waiter's does; it keeps its lease alive on the same schedule
-// (extendWaitingLease) and never abandons, because the leader may be using its dispatch. A member whose lease was taken
-// back meanwhile is fenced by the batch's own write.
+// Its wait holds no turn, as a stripe waiter's does, and never abandons, because the leader may be using its dispatch -
+// not even once its lease has run out. The leader leaves a lapsed member's arrival for the orphan repair
+// (arrivalLapsed), and a member the repair took back meanwhile is fenced by the batch's own write.
 //
 // A member returns holding a turn only when it landed into a flow it lost by resolving its cohort, whose tail can
 // re-offer a parked caller with a read. A member handed back (arrivalSolo) does not hold the stripe, so the caller
 // queues for it with the turn handed back and takes one after; a landed member has only metrics and the doorbell
-// left, and a fenced one nothing. The re-take is not deferred as yieldTurn's is: after a panic in the wait nothing
+// left, and a fenced or lapsed one nothing. The re-take is not deferred as yieldTurn's is: after a panic in the wait nothing
 // touches the database (recoverStep does nothing on one).
 func (e *Engine) arriveInBatch(ctx context.Context, stripe *cohortStripe, d *dispatch) (outcome arrivalOutcome, holdsStripe bool) {
 	b, idx := stripe.join(arrivalKey{shard: d.shard, spawn: d.cohortSpawnID}, d)
@@ -82,7 +85,7 @@ func (e *Engine) arriveInBatch(ctx context.Context, stripe *cohortStripe, d *dis
 	}
 	if idx > 0 {
 		d.pass.Return()
-		e.awaitBatch(ctx, b, d)
+		<-b.done
 		outcome = b.outcomes[idx]
 		if outcome == arrivalLanded && d.loss.status != "" {
 			d.pass = database.WaitTurn(ctx)
@@ -93,48 +96,21 @@ func (e *Engine) arriveInBatch(ctx context.Context, stripe *cohortStripe, d *dis
 	return b.outcomes[0], false
 }
 
-// awaitBatch waits for a member's batch to finish, keeping the member's lease alive meanwhile.
-func (e *Engine) awaitBatch(ctx context.Context, b *arrivalBatch, d *dispatch) {
-	lead := e.leaseLead()
-	timer := time.NewTimer(time.Until(e.leaseDeadline(d)) - lead)
-	defer timer.Stop()
-	for {
-		select {
-		case <-b.done:
-			return
-		case <-timer.C:
-			// A lease that is gone ticks no more: the batch fences the member.
-			if next, held := e.extendWaitingLease(ctx, d, lead); held {
-				timer.Reset(next)
-			}
-		}
-	}
-}
-
-// awaitStripeToLead waits for the stripe on behalf of a batch, keeping the leader's lease alive meanwhile. It never
-// abandons: the members wait on the leader, and a leader whose own lease is gone still lands theirs.
-func (e *Engine) awaitStripeToLead(ctx context.Context, stripe *cohortStripe, d *dispatch) {
-	lead := e.leaseLead()
-	lost := false
-	stripe.lock(time.Until(e.leaseDeadline(d))-lead, func() (time.Duration, bool) {
-		if !lost {
-			next, held := e.extendWaitingLease(ctx, d, lead)
-			if held {
-				return next, true
-			}
-			lost = true
-		}
-		return time.Hour, true
-	})
-}
-
 // leadBatch waits for the stripe on behalf of a batch and lands its arrivals while its leader d holds the stripe and
 // its turn, then releases the stripe and the members. The batch is sealed once served, so an arrival queuing after
 // that starts the next one.
 //
-// Its cleanup covers the wait as well as the work: a leader that panics anywhere - in a lease tick while it waits, in
-// the transaction - still seals the batch, so no arrival joins it after, and wakes every member it had not landed to
-// run its own transaction (arrivalSolo), and hands on the stripe if it held it.
+// Leading and arriving are decided apart. The leader waits for the stripe holding no turn and with no deadline, even
+// once its own lease has run out: the members wait on it. But a member arrives only inside its own lease. Past it the
+// step is the orphan repair's (arrivalLapsed), and the batch's fence cannot be what leaves it out: the row still
+// matches its generation until the repair bumps it. So once the leader holds the stripe it seals the batch and sets
+// the lapsed members aside before it waits for anything; with none live it waits for no turn and hands the stripe on
+// at once. The turn is taken on the live members' leases - a wait that outlasts them all has nothing left to land -
+// and each transaction runs on the leases of the arrivals it lands, ending with the first of them.
+//
+// Its cleanup covers the wait as well as the work: a leader that panics anywhere still seals the batch, so no arrival
+// joins it after, and wakes every member it had not landed to run its own transaction (arrivalSolo), and hands on the
+// stripe if it held it.
 //
 // The transition's test seams are consulted once per member before anything is written, as each member's own
 // transaction would; a member whose fault fires leaves the batch and runs its own, which returns the fault first
@@ -152,15 +128,27 @@ func (e *Engine) leadBatch(ctx context.Context, stripe *cohortStripe, b *arrival
 		}
 		close(b.done)
 	}()
-	yieldTurn(ctx, &d.pass, func() {
-		e.awaitStripeToLead(ctx, stripe, d)
-		held = true
-	})
+	d.pass.Return()
+	d.pass = database.Pass{}
+	held = stripe.lock(time.Time{})
+	if e.diags.Seams().Enabled() && e.diags.Seams().IsFault(diagnostics.FaultPanicBatchLeader) {
+		panic("injected fault: " + diagnostics.FaultPanicBatchLeader)
+	}
 	members := stripe.seal(b)
 	b.outcomes = make([]arrivalOutcome, len(members))
+	latest := e.setLapsedAside(b, members)
+	if latest.IsZero() {
+		return
+	}
+	turnCtx, cancelTurn := context.WithDeadlineCause(context.WithoutCancel(ctx), latest, errLeaseLapsed)
+	defer cancelTurn()
+	d.pass = database.WaitTurn(turnCtx)
 	leader := members[0]
 	batched := make([]int, 0, len(members))
 	for i, m := range members {
+		if b.outcomes[i] == arrivalLapsed {
+			continue
+		}
 		if err := e.transitionFault(m.row.taskName); err != nil {
 			m.firedFault = err
 			continue
@@ -168,16 +156,36 @@ func (e *Engine) leadBatch(ctx context.Context, stripe *cohortStripe, b *arrival
 		batched = append(batched, i)
 	}
 	group := make([]*dispatch, 0, min(len(batched), arrivalBatchMax))
+	landing := make([]int, 0, cap(group))
 	fenced := make([]bool, 0, cap(group))
 	for chunk := range slices.Chunk(batched, arrivalBatchMax) {
-		group = group[:0]
+		// A member whose lease ran out while the turn or an earlier chunk was waited for is set aside here.
+		group, landing = group[:0], landing[:0]
+		var first time.Time
 		for _, i := range chunk {
+			lease := e.leaseDeadline(members[i])
+			if !time.Now().Before(lease) {
+				b.outcomes[i] = arrivalLapsed
+				continue
+			}
+			if first.IsZero() || lease.Before(first) {
+				first = lease
+			}
 			group = append(group, members[i])
+			landing = append(landing, i)
+		}
+		if len(group) == 0 {
+			continue
 		}
 		fenced = fenced[:len(group)]
-		err := leader.db.Transact(ctx, func(tx *sequel.Tx) error {
-			return e.arrivalBatchTx(ctx, tx, group, fenced)
+		txCtx, cancelTx := context.WithDeadlineCause(context.WithoutCancel(ctx), first, errLeaseLapsed)
+		dbCtx, dbCancel := leader.sh.DeadlineMedium(txCtx)
+		err := leader.db.Transact(dbCtx, func(tx *sequel.Tx) error {
+			return e.arrivalBatchTx(dbCtx, tx, group, fenced)
 		})
+		err = database.Deadlined(dbCtx, err)
+		dbCancel()
+		cancelTx()
 		if err == nil && e.diags.Seams().Enabled() && e.diags.Seams().IsFault(diagnostics.Join(diagnostics.FaultArrivalBatchCommitLost, leader.row.taskName)) {
 			err = e.commitLostErr(ctx, diagnostics.FaultArrivalBatchCommitLost, leader.row.taskName)
 		}
@@ -186,7 +194,7 @@ func (e *Engine) leadBatch(ctx context.Context, stripe *cohortStripe, b *arrival
 				"spawnStep", b.key.spawn, "members", len(group), "error", err)
 			return
 		}
-		for j, i := range chunk {
+		for j, i := range landing {
 			if fenced[j] {
 				b.outcomes[i] = arrivalFenced
 			} else {
@@ -194,6 +202,23 @@ func (e *Engine) leadBatch(ctx context.Context, stripe *cohortStripe, b *arrival
 			}
 		}
 	}
+}
+
+// setLapsedAside marks every member of a sealed batch whose lease has run out arrivalLapsed, and returns the latest
+// lease among the others - zero when none is left.
+func (e *Engine) setLapsedAside(b *arrivalBatch, members []*dispatch) (latest time.Time) {
+	now := time.Now()
+	for i, m := range members {
+		lease := e.leaseDeadline(m)
+		if !now.Before(lease) {
+			b.outcomes[i] = arrivalLapsed
+			continue
+		}
+		if lease.After(latest) {
+			latest = lease
+		}
+	}
+	return latest
 }
 
 // arrivalBatchTx lands the arrivals of members, all pure arrivals at one cohort, in one transaction: the spawn's

@@ -640,7 +640,9 @@ func (e *Engine) completeFlow(ctx context.Context, shardNum int, flowID int, ste
 	// Placed before the transaction, not inside, for the same SQLite-deadlock reason as
 	// diagnostics.CheckpointResumeBeforeFlowWrite.
 	e.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointBeforeCompleteFlowWrite)
-	err = db.Transact(ctx, func(tx *sequel.Tx) error {
+	// Medium: the final state merges the flow's tails and resolves their refs.
+	dbCtx, dbCancel := e.deadlineMedium(ctx, shardNum)
+	err = db.Transact(dbCtx, func(tx *sequel.Tx) error {
 		completed = false
 		// diagnostics.FaultCompleteFlowCommit fails the flow-completion transaction after processStep has already
 		// marked the terminal step completed, so the test proves the write-first ordering + recovery defer
@@ -661,7 +663,7 @@ func (e *Engine) completeFlow(ctx context.Context, shardNum int, flowID int, ste
 		const lockedCols = "surgraph_flow_id, surgraph_step_id, delete_on_completion, status, priority"
 		const lockGrab = "UPDATE dwarf_flows SET touch=1-touch"
 		const lockWhere = " WHERE flow_id=?"
-		batch := newTxBatch(ctx, tx)
+		batch := newTxBatch(dbCtx, tx)
 		readLocked := func(res *sequel.BatchResults) error {
 			// A pipelined batch scans with the PostgreSQL driver's own conversions, which do not turn a SMALLINT
 			// into a bool, so the flag is scanned as the integer it is stored as.
@@ -705,7 +707,7 @@ func (e *Engine) completeFlow(ctx context.Context, shardNum int, flowID int, ste
 		if fenced && !workflow.IsTerminalStatus(currentStatus) {
 			return errLeaseFenced
 		}
-		fs, wf, err := e.computeFinalStateFrom(ctx, tx, shardNum, flowID, flowToken, &tails)
+		fs, wf, err := e.computeFinalStateFrom(dbCtx, tx, shardNum, flowID, flowToken, &tails)
 		if err != nil {
 			return errors.Trace(err)
 		}
@@ -720,7 +722,7 @@ func (e *Engine) completeFlow(ctx context.Context, shardNum int, flowID int, ste
 		if deleteOnCompletion && surgraphFlowID == 0 {
 			deleteAfterMs = int(e.deletionGrace.Milliseconds())
 		}
-		res, err := tx.ExecContext(ctx,
+		res, err := tx.ExecContext(dbCtx,
 			"UPDATE dwarf_flows SET status=?, final_state=?, final_state_bytes=?, delete_after_ms=?, stopped_step_id=?, updated_at=NOW_UTC(), touch=1-touch WHERE flow_id=? AND status NOT IN ("+database.TerminalStatusesSQL+")",
 			workflow.StatusCompleted, finalStateJSON, len(finalStateJSON), deleteAfterMs, stepID, flowID,
 		)
@@ -732,6 +734,8 @@ func (e *Engine) completeFlow(ctx context.Context, shardNum int, flowID int, ste
 		}
 		return nil
 	})
+	err = database.Deadlined(dbCtx, err)
+	dbCancel()
 	if err == nil && e.diags.Seams().Enabled() && e.diags.Seams().IsFault(diagnostics.Join(diagnostics.FaultCompleteFlowCommitLost, strconv.Itoa(flowID))) {
 		err = e.commitLostErr(ctx, diagnostics.FaultCompleteFlowCommitLost, strconv.Itoa(flowID))
 	}

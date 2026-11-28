@@ -164,7 +164,7 @@ stop signal, a parent's revive - so each post-commit action needs a backstop, na
 | Redeliver rewind (`redeliverStep`, one statement) | step `running`, this `lease_seq` | the step row | `status='running' AND lease_seq=?`: fenced | none | none yet |
 | Interrupt (`handleInterrupt`) | leaf `running`, this `lease_seq` | the chain's step rows | the leaf must move to `interrupted` under its generation: roll back | stop signal | none yet |
 | Cancel's watermark (`cancel`) | an open tree | the tree's flow rows | `cancel_watermark=0`: already cancelled, re-apply the mark | the step marks, in chunks | none yet |
-| Recovery reset (`recoverStep`) | step `running` (contention) or `completed` (a transition that did not commit) | the step row | `status=<from> AND parked=0 AND lease_seq=?`: no-op | re-poll | none yet |
+| Recovery reset (`recoverStep`) | step `running` (contention or a database deadline) or `completed` and still advancing (a transition or flow completion that did not commit) | the step row | `status=<from> AND parked=0 AND lease_seq=?`, and `advancing=1` from `completed`: no-op | re-poll; the wedge sweep re-drives a revive that failed after its flow closed | `TestDeadline_AReviveCutOffLeavesTheClosedChildClosed` |
 | Lease recovery (`recoverExpiredLeases`) | step `running`, lease expired | by id | the predicate repeated: no-op | the piston | none yet |
 | Orphan repair (`recoverOrphanedFlows`) | step `completed`, `advancing=1`, lease expired, flow open | flow row, guarded `running`/`interrupted` | the step predicate repeated; the rewind bumps `lease_seq` | the piston | none yet |
 

@@ -21,6 +21,7 @@ import (
 	"database/sql"
 	"maps"
 
+	"github.com/microbus-io/dwarf/internal/database"
 	"github.com/microbus-io/dwarf/internal/diagnostics"
 	"github.com/microbus-io/dwarf/internal/keys"
 	"github.com/microbus-io/dwarf/internal/staterefs"
@@ -118,14 +119,16 @@ func (e *Engine) fireFanInDirect(ctx context.Context, d *dispatch, fanInTarget s
 	fanInURL := dispatchURLOf(graph, fanInTarget)
 	var fanInStepID int64
 	var txBytes stateByteCount
-	err := db.Transact(ctx, func(tx *sequel.Tx) error {
+	// Medium: a reduced field carried by a list ref resolves every anchor of the list.
+	dbCtx, dbCancel := d.sh.DeadlineMedium(ctx)
+	err := db.Transact(dbCtx, func(tx *sequel.Tx) error {
 		fanInStepID = 0
 		txBytes = stateByteCount{}
 		// Write-first, guarded on non-terminal status - the same lock-grab the transition tx uses. If a
 		// concurrent Terminate/failStep terminalized this flow, the guard yields zero rows and this becomes a
 		// clean no-op; without it we would insert a pending fan-in step and link the spawn to it on a terminal
 		// flow (orphan work reaped only later by the claim-time terminal-flow guard).
-		locked, flowErr := lockFlowRows(ctx, tx, liveFlowWhere, flowID)
+		locked, flowErr := lockFlowRows(dbCtx, tx, liveFlowWhere, flowID)
 		if flowErr != nil {
 			return flowErr
 		}
@@ -134,7 +137,7 @@ func (e *Engine) fireFanInDirect(ctx context.Context, d *dispatch, fanInTarget s
 		}
 
 		var ourStateJSON, ourChangesJSON, ourRefsJSON []byte
-		if rerr := tx.QueryRowContext(ctx, "SELECT state, changes, state_refs FROM dwarf_steps WHERE step_id=?", stepID).Scan(&ourStateJSON, &ourChangesJSON, &ourRefsJSON); rerr != nil {
+		if rerr := tx.QueryRowContext(dbCtx, "SELECT state, changes, state_refs FROM dwarf_steps WHERE step_id=?", stepID).Scan(&ourStateJSON, &ourChangesJSON, &ourRefsJSON); rerr != nil {
 			return errors.Trace(rerr)
 		}
 		txBytes.stateRead = len(ourStateJSON)
@@ -158,7 +161,7 @@ func (e *Engine) fireFanInDirect(ctx context.Context, d *dispatch, fanInTarget s
 		reducers := graph.Reducers()
 		dropIdentityNulls(ourChanges, reducers)
 		folded := foldedFields(ourChanges, reducers)
-		if err := e.resolveReducedRefs(ctx, tx, shardNum, flowToken, ourState, ourRefs, onlyFields(reducers, folded), workflowURL); err != nil {
+		if err := e.resolveReducedRefs(dbCtx, tx, shardNum, flowToken, ourState, ourRefs, onlyFields(reducers, folded), workflowURL); err != nil {
 			return errors.Trace(err)
 		}
 		mergedState := ourState.Clone()
@@ -179,7 +182,7 @@ func (e *Engine) fireFanInDirect(ctx context.Context, d *dispatch, fanInTarget s
 		nextStepDepth := stepDepth + 1
 		sleepMs := sleepDur.Milliseconds()
 		var err error
-		fanInStepID, err = tx.InsertReturnID(ctx, "step_id", successorInsertSQL,
+		fanInStepID, err = tx.InsertReturnID(dbCtx, "step_id", successorInsertSQL,
 			flowID, nextStepDepth, keys.RandomIdentifier(16), fanInTarget, fanInURL, mergedJSON, len(mergedJSON), refsJSON, emptyJSON, workflow.StatusPending, parkedNone, timeBudgetMs, lineageID, fanOutOrdinal, stepID, sleepMs, priority, fairnessKey, fairnessWeight, e.engineID, flowHour,
 			inheritCancel, stepID, flowID,
 		)
@@ -189,7 +192,7 @@ func (e *Engine) fireFanInDirect(ctx context.Context, d *dispatch, fanInTarget s
 		// The dispatched row's own write - its successor link, its (empty) cohort size and the advancing clear - is
 		// ONE statement fenced exactly as in the transition transaction, and like it, it follows the INSERT: a
 		// fenced attempt returns errLeaseFenced and the rollback takes the INSERT with it.
-		stepRes, stepErr := tx.ExecContext(ctx, "UPDATE dwarf_steps SET successor_id=?, cohort_size=0, advancing=0 WHERE step_id=? AND lease_seq=? AND advancing=1", int(fanInStepID), stepID, leaseSeq)
+		stepRes, stepErr := tx.ExecContext(dbCtx, "UPDATE dwarf_steps SET successor_id=?, cohort_size=0, advancing=0 WHERE step_id=? AND lease_seq=? AND advancing=1", int(fanInStepID), stepID, leaseSeq)
 		if stepErr != nil {
 			return errors.Trace(stepErr)
 		}
@@ -198,6 +201,8 @@ func (e *Engine) fireFanInDirect(ctx context.Context, d *dispatch, fanInTarget s
 		}
 		return nil
 	})
+	err = database.Deadlined(dbCtx, err)
+	dbCancel()
 	if err == nil && e.diags.Seams().Enabled() && e.diags.Seams().IsFault(diagnostics.Join(diagnostics.FaultFanInDirectCommitLost, d.row.taskName)) {
 		err = e.commitLostErr(ctx, diagnostics.FaultFanInDirectCommitLost, d.row.taskName)
 	}

@@ -98,9 +98,9 @@ func run() error {
 		taskJitter   = flag.Duration("task-jitter", 0, "additional uniform random [0,d) per-task sleep - de-synchronizes fan-out siblings so a cohort's branches do not all complete at once")
 		taskDist     = flag.String("task-delay-dist", "", "per-task sleep drawn per invocation from weighted classes, e.g. '0.80:5ms,0.15:200ms,0.05:8s' (weights sum to 1): several task durations on one crew. Replaces -task-delay; -task-jitter still adds on top")
 		// 0 on either override means "let the engine derive it" - the self-tuned path a production host
-		// takes, and the only way to measure the derivation itself (workers from the lease margin, the
+		// takes, and the only way to measure the derivation itself (workers from the completion-storm drain, the
 		// pool from the shard's budget). A sweep pins them; a validation run must not.
-		workers  = flag.Int("workers", 0, "engine worker goroutines (0 = derived from the lease-margin ceiling)")
+		workers  = flag.Int("workers", 0, "engine worker goroutines (0 = derived from the completion-storm ceiling)")
 		maxConns = flag.Int("max-connections", 0, "ShardSpec.MaxConnections for every shard: the fleet-wide budget the dispatching replicas divide (0 = derived from the RTT and the server's max_connections)")
 		// Placement is even by default, so one slow shard holds a multi-shard saturated run to N x its own rate:
 		// its flows stay in flight longest and fill the shared -max-outstanding cap. Weighting it down, from the

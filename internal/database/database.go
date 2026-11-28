@@ -15,8 +15,8 @@ limitations under the License.
 */
 
 // Package database owns the engine's sharded SQL connections: it opens and migrates every shard, routes by
-// 1-based shard index, orders access to each shard's connections by turns, fans an operation out over all shards,
-// and closes them. It is DB-lifecycle-complete (open → migrate → size → fan-out → close) and speaks only in
+// 1-based shard index, orders access to each shard's connections by turns, bounds each call by its class's deadline,
+// fans an operation out over all shards, and closes them. It is DB-lifecycle-complete (open → migrate → size → fan-out → close) and speaks only in
 // resolved connection-pool sizes - the sizing *policy* (how many connections a worker count implies) stays with the
 // caller, which hands ShardSet the computed integers via Config and SetShardPool.
 //

@@ -40,7 +40,7 @@ ownership*.
   above. Caught by `TestLeaseFence_CompletionNoDuplicateSuccessor`, whose blocked first dispatch is
   exactly that shape.
 
-So the window sits **above the cycle interval and far below `leaseMargin` (30s)**, and that upper bound
+So the window sits **above the cycle interval and far below `leaseMargin` (10 min)**, and that upper bound
 is the safety argument: a reservation can only ever DELAY this replica's dispatch of a step by a bounded
 window, never prevent it, and it can never be why a lease-recovered step fails to re-dispatch.
 
@@ -79,7 +79,7 @@ this replica never reserved is a harmless no-op, which is why the guard belongs 
 rather than at each caller.
 
 **Lease recovery and the orphan repair do not relinquish, and need not:** a lease lapses at least the lease
-margin (30s) after its claim, long after the entry expired. A test that skips that time - a backdated lease, or a
+margin (10 min) after its claim, long after the entry expired. A test that skips that time - a backdated lease, or a
 lost reply that skips the re-offer - skips the window too, so it turns the tracker off (`SetEnabled`, the engine's
 `setClaimsTrackerEnabled`); left on, such a test waits up to 4s per re-dispatch. Only such a test: the rest keep the
 tracker as production runs it.

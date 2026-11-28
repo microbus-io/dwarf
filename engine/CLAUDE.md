@@ -1022,8 +1022,8 @@ O(due rows)) starts its successor at once; `MinGap` bounds the quiet time from E
 
 **Lease recovery is the ONLY thing that recovers a crashed worker**, because a piston never touches a
 `running` row, and it is the backstop for nothing else: a missed doorbell leaves a `pending` row the next cycle
-selects, and a `pending` step with a future `lease_expires` is invisible to both (the lease-extension guard in
-`persist.go`). It is the janitor's `lease_recovery` job (see "Background Recovery"); its worst case is
+selects, and a `pending` step with a future `lease_expires` would be invisible to both (nothing writes one: no
+lease is extended). It is the janitor's `lease_recovery` job (see "Background Recovery"); its worst case is
 `budget + leaseMargin + recoveryInterval` plus a pass, and the constraints on shortening the interval (never from
 the engine's `TimeBudget`, sized for one surviving sweeper, no crash-detection trigger) are at
 `recoverExpiredLeases` in `wedge.go`.
@@ -1061,8 +1061,8 @@ the engine's `TimeBudget`, sized for one surviving sweeper, no crash-detection t
   `TestDropPayload_AQueuedArrivalHoldsNoPayload`.
 - The persist/fail family (`failStep`, `failAndReturn`, `failOnPersistError`, `settlePersist`, `persistStep`,
   `persistYielding`, `persistStepYielding`) and `deferNewerPayload`, `handleInterrupt` and `fireFanInDirect` take
-  `*dispatch` too: every caller is a dispatch. The primitives under them (`persist`, `extendLease`, `releaseLease`)
-  take `(db, stepID, leaseSeq)`; `extendLease` also serves the cohort stripe's keepalive (`lockCohortStripe`).
+  `*dispatch` too: every caller is a dispatch. The primitives under them (`persist`, `probeLease`, `releaseLease`)
+  take `(shard, stepID, leaseSeq)`.
 
 ### Round-trip minimization in `processStep`
 
@@ -1517,49 +1517,34 @@ ceiling fix: at width 256 the binding wait is relation extension from the succes
 - **Released before `processStep`'s post-commit switch.** A non-contention persist error routes to
   `failOnPersistError` -> `failStep`, which re-locks the SAME stripe, and the stripe is not reentrant - so the
   normal release is explicit there; the deferred unlock is only the panic backstop.
-- **A waiter keeps its lease alive, so each stripe is a FIFO lock with an explicit queue (`cohortStripe`), not a
-  `sync.Mutex`.** A parked arrival's step is already `completed` and flagged `advancing`, so a queue that outlasts
-  its lease lets the orphan sweep take it back: correct (the waiter's transition is fenced, the step replayed) but
-  the queue's work is done twice. So a waiter extends its lease (`extendLease`, on a turn of its own) when the lease
-  has a LEAD left - `min(leaseMargin, extension)/2`, 15s - abandoning as fenced if the extension finds the step taken
-  back. The first tick is timed from the lease the claim set (`leaseDeadline`: the local time before the claim was
-  sent, plus the step's budget and the margin, a lower bound since the database stamps it later), and each later one
-  comes `extension - lead` (45s) after the previous tick began.
-  - *Do not tick on a fixed interval from parking.* Every extension is an UPDATE - a dead tuple and its WAL, on
-    the database the queued arrivals are waiting for - and a fast task parks with nearly its whole budget left
-    (2m30s by default), so a fixed 15s tick extends a lease that did not need it. The waiter at place i waits about
-    i arrival transactions, so a fixed tick's extensions grow with the SQUARE of the cohort's width; measured on
-    PostgreSQL 16 with one 150,000-branch `forEach`: 340,758 extensions on the fixed tick, 0 timed from the claim.
-  - *Why not the obvious locks.* A `sync.Mutex` has no timed acquire. A one-slot channel has one, but a waiter that
-    leaves its send queue to extend rejoins at the BACK, so with a queue longer than one interval the oldest
-    waiters are pushed back forever. And the extension cannot run on a helper goroutine while the waiter stays
-    blocked, since `processStep` spawns none. The explicit queue lets a waiter tick without giving up its entry,
-    and unlock HANDS the stripe to the head, so service order is arrival order.
-  - *A panic in a tick withdraws the waiter before propagating.* Left queued, its channel would be handed the
-    stripe by the next unlock with nobody to take it, and every later arrival would wait - and keep extending its
-    lease - forever, beyond even the sweep's reach.
-  - *`extendLease` only moves a lease forward.* A step claimed with a long budget that finishes early keeps it;
-    resetting to `NOW + extension` would cut it short. Its UPDATE matches only a lease that needs extending (so the
-    value always changes and MySQL's `RowsAffected` stays honest), and only a zero-row match pays a read to tell
-    "taken back" from "already long enough".
-  - *A waiter that parks with less than the lead left ticks at once* - a task that overran its budget, or a persist
-    that retried. Only those pay an UPDATE on parking; an arrival with time left pays none. A tick that errors keeps
-    the lease it has and tries again a lead later, so a database outage costs each waiter one attempt per lead, never
-    a loop. A tick held longer than the lead (a turn wait) can still let the lease lapse; the orphan sweep then takes
-    the step back and it is replayed - correct, the waiter's own transition fenced and redone once.
+- **A waiter waits no longer than its lease, so each stripe is a FIFO lock with a deadline (`cohortStripe`), not a
+  `sync.Mutex`.** `lockCohortStripe` waits until the stripe is handed over or the lease the claim set runs out
+  (`leaseDeadline`: the local time before the claim was sent, plus the step's budget and the margin, a lower bound
+  since the database stamps it later). Past that every call the waiter would make ends with the lease anyway, so it
+  leaves the line and abandons as a fenced worker does, and its step is taken back - a completed arrival by the orphan
+  repair, replayed without its task; a failure not yet written by lease recovery.
+  - *Do not keep a waiter's lease alive with extensions.* Under the lease context an extension buys the waiter no time:
+    it moves `lease_expires` but not the context, so it only holds recovery off. It is also an UPDATE - a dead tuple
+    and its WAL, on the database the queued arrivals are waiting for; ticked on a fixed interval from parking, a
+    150,000-branch `forEach` on PostgreSQL 16 made 340,758 of them. The 10-minute margin is what covers a long queue:
+    the widest measured (150,000 branches) drains in under a minute.
+  - *Why not the obvious locks.* A `sync.Mutex` has no timed acquire. The explicit queue gives one, and unlock HANDS
+    the stripe to the head, so service order is arrival order; a waiter whose deadline fires as the stripe is handed
+    to it passes it on (`abandon`).
   - *Cost.* The uncontended path allocates nothing; a waiter allocates a channel and a timer. A handoff admits no
     barging, but `sync.Mutex` hands off too once a waiter has blocked past 1ms (starvation mode), which millisecond
     transaction holds reach routinely - so the width measurements above, taken with `sync.Mutex`, were very likely
     already in handoff mode. This lock has not been benchmarked at width. 8192 stripes are ~320KB per engine.
-  Pinned by `TestCohortStripe_FIFOAcrossTicks`, `TestCohortStripe_Abandon`, `TestCohortStripe_TickPanic` and
-  `TestCohortStripe_QueuedArrivalsKeepTheirLeases` (fails with the extension removed).
+  Pinned by `TestCohortStripe_FIFO`, `TestCohortStripe_Abandon` and
+  `TestCohortStripe_AQueueOutlastingItsLeasesIsReplayed` (a queue held past its leases: the orphan repair takes the
+  arrivals back, their replays land, the join runs once and no task runs again).
 - **The pure arrivals queued on a stripe land in ONE transaction (`arrivalBatch`, `cohortbatch.go`).** Serialized on
   the spawn row, arrivals commit one after another and cannot group their commits, so one cohort absorbs at most one
   arrival per transaction - measured on PostgreSQL 16 at width 150,000: ~2,700 arrivals/s alone, ~8,200 batched, the
   fan-in 33 s after the last branch alone and 2.3 s batched. A pure arrival (`advance`: no successor, not a fan-out
   source) that finds the stripe held joins its cohort's open batch; the first to join leads it, queuing on the stripe
   like any waiter, and seals it when served, so later arrivals open the next. The others wait on the batch, holding no
-  turn, keeping their leases on the stripe's schedule.
+  turn and extending nothing.
   - *A member takes a turn back only when it landed into a flow it lost by resolving its cohort*, whose tail can
     re-offer a parked caller with a read. A member handed back (`arrivalSolo`) does not hold the stripe, so `advance`
     queues it there with the turn handed back and takes one after. **Do not re-take unconditionally** (`yieldTurn`'s
@@ -1585,17 +1570,27 @@ ceiling fix: at width 256 the binding wait is relation extension from the succes
     replay too, and the cohort would stall until another lease lapsed. Pinned by
     `TestCohortBatch_AReplayBesideItsStaleMemberLands` (fails with an arm per member).
   - *A member never abandons the batch*, not even when its lease is taken back, because the leader may be using its
-    dispatch; the batch's own fence leaves it out. The leader leads even with its own lease gone. Pinned by
-    `TestCohortBatch_FencedMemberIsLeftOut` (the leader fenced; fails with the take-back removed).
+    dispatch; the batch's own fence leaves it out. Pinned by `TestCohortBatch_FencedMemberIsLeftOut` (the leader
+    fenced; fails with the take-back removed).
+  - *Leading and arriving are decided apart.* The leader leads even with its own lease gone, so it waits for the
+    stripe holding no turn and with no deadline. But a member arrives only inside its own lease, and the fence cannot
+    enforce that: a lapsed member's row still matches its generation until the orphan repair bumps it, so a batch
+    bounded by its latest lease counted a lapsed leader's arrival and cleared its flag. So once the leader holds the
+    stripe it seals the batch and sets the lapsed members aside (`arrivalLapsed`, the orphan repair's to replay)
+    before it waits for anything; with none live it takes no turn and hands the stripe on at once - waiting, it held
+    the stripe and every arrival behind it until a turn came free. The turn is taken on the live members' leases, and
+    each transaction runs until the first lease among the arrivals it lands. Pinned by
+    `TestCohortBatch_ALapsedMemberIsLeftForTheRepair`, `TestCohortBatch_ALapsedBatchWaitsForNoTurn` (each fails with
+    the lapse checks removed) and `TestCohortStripe_AQueueOutlastingItsLeasesIsReplayed` (the leader's lease lapsed,
+    its replay's not).
   - *A batch that will not commit hands its members back* (`arrivalSolo`, the zero value, also what a panicking leader
     leaves): each then runs its own transaction, which retries and classifies the failure as an arrival that never
     batched does. Do not classify for the batch: one member's permanent error (a reducer that cannot fold, at the
     resolving arrival) would fail every member's step.
-  - *The leader's cleanup covers its wait for the stripe, not only its work* (`leadBatch`): a lease tick that panics
-    while it waits must still seal the batch and close `done`, or the members wait forever and later arrivals join a
-    batch nobody leads (`TestCohortBatch_LeaderPanicReleasesTheBatch`, through `FaultPanicLeaseTick`). A MEMBER that
-    panics while it waits leaves its dispatch in the batch, which may still land it: `recoverStep` does nothing on a
-    panic, so its step stays completed and flagged, and is either landed or replayed by the orphan repair.
+  - *The leader's cleanup covers its wait for the stripe, not only its work* (`leadBatch`): a leader that panics
+    must still seal the batch and close `done`, or the members wait forever and later arrivals join a batch nobody
+    leads (`TestCohortBatch_LeaderPanicReleasesTheBatch`, through `FaultPanicBatchLeader`). `recoverStep` does nothing
+    on a panic, so the leader's step stays completed and flagged, and the orphan repair replays it.
   - *The transition's test seams are consulted once per member* before the batch writes, and a member whose fault
     fires leaves the batch and meets it first in its own transaction (`dispatch.firedFault`), so an armed fault means
     what it means for a lone arrival (`TestCohortBatch_FiredFaultLeavesTheBatch`).
@@ -2037,7 +2032,7 @@ wanting an SLA cap rejects an over-limit budget before `Create`, and a caller se
 consequences below. The only bound is storage: `maxTimeBudget`, just under 2^31-1 ms, because the claim's
 `time_budget_ms + ?` is computed as a 32-bit integer on Postgres.
 
-The worker lease is sized from the **step's own `time_budget_ms`** + `leaseMargin` (30s), written self-referentially
+The worker lease is sized from the **step's own `time_budget_ms`** + `leaseMargin` (10 min), written self-referentially
 in the claim CAS (`lease_expires = DATE_ADD_MILLIS(NOW_UTC(), time_budget_ms + ?)`, only the margin a bind param), so
 the lease always outlasts the budget that bounds the `ExecuteTask` call - even for a flow that overrode its budget
 above the engine default. Sizing from the row (not in-memory config) is what keeps lease and budget from diverging;
@@ -2068,17 +2063,15 @@ the completion write.
 - **In-place retry, holding the lease:** an exponential ladder (1s doubling to 32s, a minute in all), because the
   errors it exists for clear in seconds to tens of seconds (`persist.go`'s header). A longer one is slow to report a
   permanent failure.
-- **The lease is renewed before each retry**, to the backoff plus `persistLeaseExtension` (60s): half for the write,
-  half for `failOnPersistError`, whose `failStep` reads the final state. Without it, a task that consumed most of its
-  budget has only `leaseMargin` left, so sleeping through the backoff would put the worker *past* its lease: a peer
-  re-claims, **re-executes the task**, and the late write is fenced away - exactly the re-execution this prevents.
-  The renewal is itself a fenced, payload-free write, so a **zero-row** match means the step is no longer ours and we
-  abandon silently. Renew per retry, not once: a single renewal cannot cover a minute-long ladder of slow attempts.
-  **A renewal that errors does not end the ladder** - a failover fails the renewal too, and breaking to the
-  classifier would cost every blip a re-execution (`TestPersist_FailedRenewalStillRetries`).
-- **What the ladder does not cover: a write that takes longer than ~30s every time** (measured: 300 MB rows rejected
-  after ~25-70s). It outlives the lease, lease recovery re-runs the task, the classifier's `failStep` is fenced into a
-  silent no-op, and the next run repeats it. That is a payload far past any sensible size on a link too slow for it;
+- **Nothing renews the lease before a retry.** The ladder - about a minute of backoff - runs inside the step's
+  lease, which the 10-minute margin sizes to hold it with `failOnPersistError` after it, and on the lease context, so
+  nothing this worker writes lands after the lease ends: a backoff the lease ends hands the step back
+  (`database.Deadlined`). A zero-row match on a retry is the write's own fence. **Do not renew per retry:** under the
+  lease context a renewal moves `lease_expires` but not the context, so it only holds recovery off - and every
+  renewal is a dead tuple on the database the ladder is waiting for.
+- **What the ladder does not cover: a write that takes longer than its deadline every time** (measured: 300 MB rows
+  rejected after ~25-70s, against the completion write's 30 s). It is cut off on every attempt and handed back (a
+  deadline is never classified), its task runs again, and the next run repeats it. That is a payload far past any sensible size on a link too slow for it;
   it shows as `dwarf_steps_recovered` climbing and a `logLostLease` warning (a warning, because a write that landed
   with its acknowledgement lost, or a racing Terminate, also loses the step and nothing runs again). Do not predict a
   retry's duration to stop the ladder early instead: it fails a step that a later retry would have landed, and it
@@ -2089,19 +2082,22 @@ the completion write.
   at-least-once contract, and it is what lease expiry would have done anyway, only sooner.
 
 **The classifier: ask the database, do not read the error code.** When the retries are exhausted, `persist` first
-**brackets one more attempt**: it renews the lease (a payload-free write, no backoff) and, if that lands, retries the
-real write at once. A renewal that errors means the database is still away, so nothing is classified
+**brackets one more attempt**: it probes the step (`probeLease`: a payload-free write, fenced on the step's
+generation, that moves nothing; no backoff) and, if that lands, retries the real write at once. A read cannot stand
+in for the probe: a server that answers reads may refuse writes. A probe that errors means the database is still
+away, so nothing is classified
 (`persistUnreachableError`; `settlePersist` leaves the step for lease recovery). **Do not classify straight off the
-ladder:** its last write follows a backoff, so a failover that ends during it leaves `failStep` landing a moment
-later and failing a healthy step - a successful later write proves only that the database is up *now*
+ladder:** its last write follows a backoff, so a failover that ends during it leaves `failStep` landing a moment later
+and failing a healthy step - a successful later write proves only that the database is up *now*
 (`TestPersist_RecoveryAfterTheLadderLandsTheWrite`). A bracketed write that fails on a lost connection
-(`sequel.IsConnectionError`) went out on a connection the outage severed while the renewal took a fresh one, so the
-bracket runs again, up to `persistConfirmAttempts` (3) times (`TestPersist_LostConnectionInTheBracketRunsItAgain`).
-**Keep that bounded:** a payload can end its own connection - MySQL closes it on a packet over
-`max_allowed_packet` - and an unbounded re-run would spin on it forever, renewing the lease each pass
-(`TestPersist_ConnectionLostEveryTimeIsClassified`). Only a write that fails between that renewal and the
-**clean** terminal write (`failStep` - a status and an error message, none of the payload) is classified, by
-`failOnPersistError`:
+(`sequel.IsConnectionError`) went out on a connection the outage severed while the probe took a fresh one, so the
+bracket runs again, up to `persistConfirmAttempts` (3) times (`TestPersist_LostConnectionInTheBracketRunsItAgain`), and
+so does one its deadline cut off (`database.IsDeadline`) (`TestPersist_ADeadlineInTheBracketRunsItAgain`) - which, once
+the bracket is spent, is handed back and never classified ("Worker context"). **Keep that bounded:** a payload can end
+its own connection - MySQL closes it on a packet over `max_allowed_packet` - and an unbounded re-run would spin on it
+forever, probing each pass (`TestPersist_ConnectionLostEveryTimeIsClassified`). Only a write that fails
+between that probe and the **clean** terminal write (`failStep` - a status and an error message, none of the payload)
+is classified, by `failOnPersistError`:
 
 - it **lands** ⇒ the database is reachable, so the database is not the problem: the **payload** is. The failure is
   permanent, re-running the task would only reproduce it, and the step **fails** naming the driver's actual error.
@@ -2165,7 +2161,7 @@ is a task contract violation:
 - The **DB wall clock steps forward** past `lease_expires` (NTP correction, VM migration) while the worker's
   own **monotonic** ctx timer — unaffected by the DB clock — has not fired. No ctx discipline can close this.
 
-The lease is `budget + leaseMargin` (30s) while the ctx deadline is `budget`, so a *cooperative* task always
+The lease is `budget + leaseMargin` (10 min) while the ctx deadline is `budget`, so a *cooperative* task always
 returns and writes inside the margin, before its lease can expire — the common case never enters the window.
 
 **The fence.** `dwarf_steps.lease_seq` is the lease **generation**, `lease_seq = lease_seq + 1` in the claim
@@ -2190,7 +2186,7 @@ run anything touching these writes against a MySQL-family server (`fixtures/CLAU
 worker it takes the step from is already past its completion gate, so without a new generation nothing would
 stop a slow worker's transition committing beside the re-dispatch's. Terminate's bump (`terminateSubtree`, on the
 tree's `completed` steps still `advancing`) is for the writes such a worker still makes: the Cancel-covered reroute,
-the cohort bump, `extendLease`, and after a failed transition failStep, the recovery reset and `releaseLease`. Each
+the cohort bump, and after a failed transition failStep, the recovery reset and `releaseLease`. Each
 matches only `lease_seq` and a status the row still has, so without the bump it rewrites a step of a closed tree -
 `failed` or `cancelled` with an error, `pending` and then reaped as `terminated`, `onErr` added to its changes - or
 counts a late arrival into its cohort. With it each abandons quietly, and the step stays `completed` and
@@ -3078,8 +3074,7 @@ most of the `R` idle, instead of `max(budget, 2R)` active.
   shard whose window lies after it (and a join does too once the fleet is small enough for the windows to wrap,
   `C < S*X`), and the replacement - or the same replica back under a pinned `SetEngineID` - displaces whoever took its
   place. Shrunk straight to the reader pool, the in-flight completions queue on two
-  connections: about 12,000 of them at ~5 ms each fill the 30 s lease margin, stalling every flow behind
-  them and letting leases lapse into re-execution if the recovery sweep lands in the window.
+  connections: about 12,000 of them at ~5 ms each take 30 s, stalling every flow behind them.
   - It stops claiming at once (`applyRole(false)`), but its pool and turnstile are sized at the held
     divisor (`roleReading.held`, remembered per shard in `heldDivisors`) - the dispatcher count plus every
     draining replica, itself included - and it states
@@ -3116,7 +3111,7 @@ most of the `R` idle, instead of `max(budget, 2R)` active.
   `internal/peers/CLAUDE.md`), so a zone loss or a kill-style roll that leaves k stale rows makes each handoff
   take about k beats until the prune removes them - up to about five minutes.
 
-### Worker sizing: the lease-margin ceiling, with a grow-on-demand crew (`poolsize.go`, `engine.go`)
+### Worker sizing: the completion-storm ceiling, with a grow-on-demand crew (`poolsize.go`, `engine.go`)
 
 The worker count is split into two numbers, because they answer different questions:
 
@@ -3152,11 +3147,12 @@ The worker count is split into two numbers, because they answer different questi
     against a shrink in flight; `recomputePools` re-derives the cache and the ceiling, which do NOT self-correct.
     The floor stays at its Startup value (derived at R=1), so a large-R fleet keeps an over-provisioned floor - the
     safe direction: surplus workers queue on the pool and the shrink rule collects them.
-- **`workers` (the MAXIMUM the crew may grow to)** = `workerCeiling` = `M x margin / txTime x safety`,
-  the largest pool that keeps a **synchronized completion storm** inside the crash-recovery lease margin: every
-  in-flight task released at once (a downstream outage ending), N completions draining through M connections,
-  and any that out-waits its margin re-executes after a peer re-claims - duplicating the most expensive work at
-  the worst moment. `txTime` is counted from `completionRoundTrips` (a subset of the ceiling equation's `k`;
+- **`workers` (the MAXIMUM the crew may grow to)** = `workerCeiling` = `M x stormDrain / txTime x safety`,
+  the largest pool whose **synchronized completion storm** drains within `stormDrain` (30 s): every in-flight
+  task released at once (a downstream outage ending), N completions draining through M connections, and any that
+  out-waits its lease re-executes after a peer re-claims - duplicating the most expensive work at the worst
+  moment. **Do not size it from `leaseMargin`:** the margin (10 min) is for a dispatch's slowest database calls,
+  and a crew twenty times larger costs its stacks' GC scan every cycle (`residentWorkersPerConn`). `txTime` is counted from `completionRoundTrips` (a subset of the ceiling equation's `k`;
   recount it when the post-task phase changes) times the RTT probed at Startup; the fleet takes the worst
   shard's number. The derivation and per-driver counts are at `workerCeiling`/`completionRoundTrips` in
   `poolsize.go`. Every input is engine-visible - **no task duration T anywhere**, which is exactly what makes
@@ -3189,7 +3185,7 @@ wrong axis all over again (see "Backpressure is the task's or host's job"). Per-
 belongs in the host's `ExecuteTask` (a semaphore keyed on the real provider/account): the host redelivers with
 `flow.Redeliver` when its own semaphore refuses before the task runs, and a task the downstream refuses retries with
 `flow.Retry`. The engine sizes workers for throughput, bounded only by what it can see:
-the lease margin.
+how fast its completions drain.
 
 ### Turn-taking on the database (`internal/database`, `internal/turnstile`) — order the wait, do not remove it
 
@@ -3314,7 +3310,7 @@ them by a scalar subquery on `dwarf_flows` per inserted row** - that is 3N PK lo
 - **Priority is a property of the flow, not the task or workflow type.** Step order *within* a flow is dictated by the
   graph, not urgency; priority only arbitrates *between* flows competing for workers, so it is resolved once at
   `Create` and immutable (`workflow.FlowOptions` is flow-level for the same reason).
-- **Workers default to the lease-margin ceiling with a grow-on-demand crew** (see "Worker sizing"); an
+- **Workers default to the completion-storm ceiling with a grow-on-demand crew** (see "Worker sizing"); an
   explicit `SetWorkers` pins the maximum. A worker blocked on an `ExecuteTask` call is just a goroutine
   stack plus a socket, so the derivation errs generous - and the crew only grows into it when work is
   actually parked.
@@ -4128,11 +4124,14 @@ outcomes (no `onError` → flow `failed`; with `onError` → routed to the handl
 
 ### Worker context (the engine lifetime)
 
-The engine's lifetime context (`e.lifetimeCtx`) is created at Startup and cancelled only after `Shutdown` has
-drained everything. The workers run on a non-cancelable copy of it, so a step's writes are never interrupted by
-ctx cancellation. The backlog refresh, the archive loop, the janitors, the latch detector, the
-pistons and the Sonars each run on a child of it that the drain cancels when it stops that goroutine (see "Shutdown ordering"). The only *cancellable*, time-bounded ctx on a
-worker is the `ExecuteTask` call: `executeTask` derives it from the worker's ctx with the step's `time_budget_ms`.
+The engine's lifetime context (`e.lifetimeCtx`) is created at Startup and cancelled only after `Shutdown` has drained
+everything. The workers run on a non-cancelable copy of it, so shutdown never interrupts a step's writes; only their own
+deadlines can. The backlog refresh, the archive loop, the janitors, the latch detector, the pistons and the Sonars each
+run on a child of it that the drain cancels when it stops that goroutine (see "Shutdown ordering"). The cancellable,
+time-bounded contexts on a worker are the `ExecuteTask` call's - `executeTask` derives it from the worker's ctx with the
+step's `time_budget_ms` - and each database call's own deadline (`internal/database/CLAUDE.md`, "A database call's
+deadline"), each derived from the worker's ctx for that one call, so none is shared and none registers on anything
+shared.
 
 **The crew runs on `context.WithoutCancel(e.lifetimeCtx)`, and it must stay non-cancelable.** Since no worker
 can observe the lifetime ctx's cancellation, cancelability buys the crew nothing - and it costs per QUERY: pgx
@@ -4146,6 +4145,49 @@ goroutine. On a c4a-48 at 4 shards this lock was ~10% of CPU and 74% of mutex ti
 against a ~1.5M/s ceiling - inside the connection hold, since pgx watches during the query. **Do not give the
 crew a cancelable ctx (per-worker children included) to "let shutdown reach the workers"**: the drain's stop
 signals are the cache, the gate and `drainStop`, and a per-step deadline belongs on a per-step ctx.
+
+**Every database call runs under its own deadline, and a deadline firing is transient by assumption: it never fails a
+step or a flow.** The call is one of a shard's three kinds - `Shard.DeadlineShort` (30 s) for a fixed amount of database
+work, `Shard.DeadlineMedium` (5 min) for work that grows with one flow, `Shard.DeadlineLong` (10 min) for work that
+spans flows - made from the caller's own context just before the call and cancelled as soon as it returns, the call's
+error passed through `database.Deadlined` (`internal/database/CLAUDE.md`, "A database call's deadline", for the
+mechanics and the cost). **The kind follows the whole transaction's work, and naming one flow by its key bounds
+nothing:** a flow can be any width, depth or length. On the dispatch path the medium calls are a transition that arrives
+at a fan-in (it may resolve the cohort and fold every member) or spawns a forEach (a row a branch), the arrival batch,
+the direct fan-in of an empty forEach (a reduced field's list ref resolves every anchor), Retry's delete of the step's
+child tree, every `failStep` (a failed flow's final state can fold a cohort or materialize a list with an anchor a
+step), flow completion's final-state merge, and a ref load past one chunk of ids; classed short, each would run past
+30 s at some size and be handed back forever. The interrupt chain is short: nesting is bounded, so a chain is at most 65
+flows. **Every call after the claim also runs on the step's lease** (`processStep`'s lease context, its deadline
+`leaseDeadline`, the cause `errLeaseLapsed`), so none outlives it: past the lease the step is lease recovery's or the
+orphan repair's, and every write to it is fenced anyway. A call the lease ends is not counted as a deadline - its cause
+is the lease's - and the step goes back to recovery. **The margin (`defaultLeaseMargin`, 10 min) is sized so the lease
+does not depend on which calls are fixed work:** a medium call before the task (a ref load) and another after it fit
+inside it, so no call renews the lease to cover itself. Do not add a renewal sized to a call's deadline: it stretched a
+300 ms test lease to ten minutes and a dead worker's step waited it out (`TestFault_InterruptStaleWriteRollback`).
+The cost is a crash's: a dead worker's step waits out the margin before lease recovery takes it back. Pinned by
+`TestDeadline_ACallEndsWithTheLease`. A deadline means a lock
+held too long, a slow or hung server, or a severed connection, all of which pass, so every path that can meet one
+retries: `recoverStep` hands a running step back on a deadline as on lock contention, so a claim or a read before the
+host call is offered again at the next refill (a claim cut off before it returned its generation waits out its lease
+instead); a step's write goes through `persist`, which retries it in place and in the bracket, and hands the step back
+once those are spent; a failure the worker has decided is written again in place (`failStepRetrying`) until the lease
+runs out, so its task does not run again before the failure is stored
+(`TestDeadline_AFailureWriteCutOffIsWrittenAgain`); a background job
+meets it again at its next round, and an API call returns it to its caller. **Never let a deadline reach the failure
+classifier:** a write that keeps hitting its deadline while the probes land is not its payload's fault, since a
+probe proves only the step's own row writable and the write may wait on another - a Retry's delete of a completed
+child's steps did, behind a lock the probes never met, and the healthy caller was failed
+(`TestPersist_ADeadlineEveryTimeIsLeftForRecovery`). **Never let a handed-back step reopen a closed flow:**
+`recoverStep`, and `releaseLease` on a drain, reset a `completed` step only while it is still advancing, since a cleared
+flag means its transition or its flow's completion committed, and a later failure in the same dispatch - the revive of a
+parent's caller after the child closed - would otherwise send a closed flow's step back to `pending`; the wedge sweep
+re-drives that revive (`TestDeadline_AReviveCutOffLeavesTheClosedChildClosed`,
+`TestPersist_ReleaseKeepsAClosedStepClosed`). A ref resolution's read fails the step only for a ref the stored rows
+cannot satisfy (`TestDeadline_AStateRefsDeadlineSendsTheStepBack`). The cost accepted: a payload too large to send
+within its deadline is handed back and run again each time, which `dwarf_db_deadlines_exceeded` shows. A scan that keeps
+running past its deadline is not transient either: it has outgrown the database, and is split into batches rather than
+given longer.
 
 ### Shutdown ordering: the calls in flight, then janitors, then workers, then archive/latch, then the pistons, then the Sonars
 

@@ -439,7 +439,7 @@ func TestPoolSizing_PeerExpiry(t *testing.T) {
 // TestPoolSizing_PoolGrowsForLongTasks pins the grow-on-demand pool: with every worker parked in a
 // slow ExecuteTask and more work waiting, the pool spawns beyond its resident set (up to the ceiling),
 // so long tasks are not capped by the connection-derived dispatch count. This is the whole point of
-// deriving the worker maximum from the lease margin rather than from the connection budget.
+// deriving the worker maximum from the completion-storm drain rather than from the connection budget.
 func TestPoolSizing_PoolGrowsForLongTasks(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
@@ -764,7 +764,7 @@ func TestPoolSizing_NoOpenShardsIs503(t *testing.T) {
 	is503("ShardInfo", err)
 }
 
-// TestPoolSizing_WorkerCeiling pins the lease-margin ceiling: N_max = M x margin / txTime x safety,
+// TestPoolSizing_WorkerCeiling pins the completion-storm ceiling: N_max = M x margin / txTime x safety,
 // with txTime = k x RTT + 3ms, where k is the driver's completion round trips (4 on PostgreSQL, 6 on SQLite, 7
 // on MySQL and SQL Server).
 // Every input is engine-visible (the pool, the engine's own 30s margin, the driver, and the RTT probed at
@@ -792,7 +792,7 @@ func TestPoolSizing_WorkerCeiling(t *testing.T) {
 	assert.True(workerCeiling(1, 0, "pgx") >= 1)
 }
 
-// TestPoolSizing_DerivedWorkers pins the derived worker default (the lease-margin ceiling, so it holds
+// TestPoolSizing_DerivedWorkers pins the derived worker default (the completion-storm ceiling, so it holds
 // for any task duration) and the resident/dispatch split: the eagerly-spawned floor (2x conns) and the
 // candidate cache (2 x 8x conns) are both sized by the connection budget (floor 64), because a worker parked
 // in a long ExecuteTask holds no connection and must not inflate the refill scan.
@@ -815,7 +815,7 @@ func TestPoolSizing_DerivedWorkers(t *testing.T) {
 	// a test about wiring on an environment measurement. The formula itself is pinned separately by
 	// TestPoolSizing_WorkerCeiling; what this pins is that the derived max follows it and is not the
 	// dispatch count.
-	assert.Equal(workerCeiling(zeroConfig, probedRTT(e, 1), e.shardDriver(1)), int(e.workers.Load()), "the worker max is the lease-margin ceiling")
+	assert.Equal(workerCeiling(zeroConfig, probedRTT(e, 1), e.shardDriver(1)), int(e.workers.Load()), "the worker max is the completion-storm ceiling")
 	assert.True(int(e.workers.Load()) > e.workersDispatch, "the max is the ceiling, not the dispatch count")
 	assert.Equal(int32(max(64, residentWorkersPerConn*zeroConfig)), int32(e.crew.Resident()), "only the resident floor is spawned eagerly")
 
@@ -837,7 +837,7 @@ func TestPoolSizing_DerivedWorkers(t *testing.T) {
 
 	// An explicit SetWorkers is spawned IN FULL, even above the connection-derived dispatch count: the
 	// operator asked for that many workers, and no-op tasks never park, so growth would never take the
-	// pool there on its own. (The derived maximum - the lease-margin ceiling - is the opposite: never
+	// pool there on its own. (The derived maximum - the completion-storm ceiling - is the opposite: never
 	// spawned up front, filled on demand.)
 	eBig := newSolo(t, "eBig")
 	defer eBig.Shutdown(t.Context())

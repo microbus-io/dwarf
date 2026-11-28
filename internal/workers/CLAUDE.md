@@ -289,7 +289,7 @@ before any goroutine exists and only read by `spawn` thereafter.
 
 **Sizing.** Both numbers are the caller's: the resident set (what it wants running unconditionally, which
 is also `Min`) and `Max` (the ceiling growth may reach). In the engine those are `workersResident` (a
-per-connection multiple, floored) and the lease-margin ceiling; `SetMax` is live because the engine
+per-connection multiple, floored) and the completion-storm ceiling; `SetMax` is live because the engine
 re-derives its ceiling on every fleet change, while `Min` is fixed at `Start` — the engine does not re-push a resident count, because
 the shrink rule already brings the crew down to what a smaller budget can use.
 

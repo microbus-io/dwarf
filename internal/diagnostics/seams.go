@@ -55,13 +55,15 @@ const (
 	FaultDropDoorbell        = "dropDoorbell"        // the local work doorbell is dropped, so the step waits for a refiller scan
 	FaultClaimReadContention = "claimReadContention" // per attempt: the MySQL/MariaDB post-claim read returns lock contention before scanning a row
 	FaultCancelReasonReadErr = "cancelReasonReadErr" // per attempt: a Cancel-preempted step's re-read of the cancel reason returns a non-contention database error
-	FaultExtendLeaseErr      = "extendLeaseErr"      // per attempt: persist's lease renewal returns a database error, as during an outage
-	FaultPanicLeaseTick      = "panicLeaseTick"      // a waiting arrival's lease extension panics, as a bug in it would
+	FaultStateRefsDeadline   = "stateRefsDeadline"   // per attempt: a dispatch's resolve of its state refs runs past its database deadline
+	FaultProbeLeaseErr       = "probeLeaseErr"       // per attempt: persist's payload-free probe write returns a database error, as during an outage
+	FaultPanicBatchLeader    = "panicBatchLeader"    // an arrival batch's leader panics once it holds the stripe, as a bug in its work would
 	FaultRecoveryResetErr    = "recoveryResetErr"    // the post-execution recovery reset write errors
 
 	// The step-completion write:
 	FaultPersistErr           = "persistErr"           // by task, per attempt: the write returns a non-contention database error
 	FaultPersistConnErr       = "persistConnErr"       // by task, per attempt: the write fails on a lost connection, an error sequel.IsConnectionError recognizes
+	FaultPersistDeadline      = "persistDeadline"      // by task, per attempt: the write runs past its database deadline, an error database.IsDeadline recognizes
 	FaultPersistLandedErr     = "persistLandedErr"     // by task, per attempt: the write lands, then returns a non-contention database error, as when a commit's acknowledgement is lost
 	FaultCompletionContention = "completionContention" // by task, per attempt: the write returns a lock-contention error
 	FaultLeaseStaleWrite      = "leaseStaleWrite"      // by task: the write carries a stale lease_seq (zombie)

@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"strings"
 
+	"github.com/microbus-io/dwarf/internal/database"
 	"github.com/microbus-io/dwarf/internal/diagnostics"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/errors"
@@ -78,6 +79,9 @@ func readCancelReason(ctx context.Context, db sequel.Executor, flowID int) (stri
 	return reason, errors.Trace(err)
 }
 
+// errLeaseLapsed is the cause of a dispatch's context once the step's lease has run out (processStep).
+var errLeaseLapsed = errors.New("step lease ran out")
+
 // errLeaseFenced is an in-transaction sentinel: a post-execution write found the dispatch's lease had
 // been re-granted to a peer, so the transaction must roll back and the worker must abandon quietly. It is
 // never surfaced - callers detect it via a captured `fenced` bool, or persist maps it to errPersistFenced,
@@ -93,14 +97,19 @@ var errTransitionFlowTerminal = errors.New("flow terminal at transition")
 func (e *Engine) handleInterrupt(ctx context.Context, d *dispatch, interruptPayload workflow.State) error {
 	shardNum, db, stepID, leaseSeq, changesJSON := d.shard, d.db, d.stepID, d.row.leaseSeq, d.changesJSON
 	flowID, flowHour, flowToken, workflowURL := d.row.flowID, d.row.createdHour, d.row.flowToken, d.row.workflowURL
-	chainFlowIDs, chainStepIDs, chainCompositeIDs, err := e.surgraphChain(ctx, shardNum, flowID, flowHour, flowToken)
+	// Short: a chain is at most maxDepth+1 flows, read a query per level and written a statement per kind of row.
+	dbCtx, dbCancel := e.deadlineShort(ctx, shardNum)
+	chainFlowIDs, chainStepIDs, chainCompositeIDs, err := e.surgraphChain(dbCtx, shardNum, flowID, flowHour, flowToken)
+	err = database.Deadlined(dbCtx, err)
+	dbCancel()
 	if err != nil {
 		return errors.Trace(err)
 	}
 
 	payloadLen := 0
 	e.diags.CheckpointBy(ctx, diagnostics.CheckpointBeforeInterruptTx, shardNum, stepID)
-	err = db.Transact(ctx, func(tx *sequel.Tx) error {
+	dbCtx, dbCancel = d.sh.DeadlineShort(ctx)
+	err = db.Transact(dbCtx, func(tx *sequel.Tx) error {
 		payloadLen = 0
 		// Steps-first-then-flow lock ordering, matching resume and Terminate (which walk this same surgraph
 		// chain). Interrupt is non-terminating, so it carries no write-first orphan obligation; the only
@@ -118,10 +127,10 @@ func (e *Engine) handleInterrupt(ctx context.Context, d *dispatch, interruptPayl
 		// diagnostics.FaultInterruptChainWrite reproduces a deadlock victim dialect-independently: the statement errors and
 		// applies NOTHING, so the leaf stays `running` - the shape that must not read back as a genuine fence.
 		if e.diags.Seams().IsFault(diagnostics.FaultInterruptChainWrite) {
-			tx.ExecContext(ctx, "UPDATE dwarf_steps SET no_such_column=1 WHERE step_id=?", stepID)
+			tx.ExecContext(dbCtx, "UPDATE dwarf_steps SET no_such_column=1 WHERE step_id=?", stepID)
 		} else {
 			ph, ids := inList(allStepIDs)
-			tx.ExecContext(ctx,
+			tx.ExecContext(dbCtx,
 				"UPDATE dwarf_steps SET changes=CASE WHEN step_id=? THEN ? ELSE changes END, changes_bytes=CASE WHEN step_id=? THEN ? ELSE changes_bytes END, interrupt_done=CASE WHEN step_id=? THEN 1 ELSE interrupt_done END, status=?, parked=?, lease_expires=NOW_UTC(), updated_at=NOW_UTC()"+
 					" SEEK_FROM(dwarf_steps, 1(step_id)) WHERE step_id IN ("+ph+") AND status IN ('"+workflow.StatusRunning+"', '"+workflow.StatusInterrupted+"')",
 				append([]any{stepID, changesJSON, stepID, len(changesJSON), stepID, workflow.StatusInterrupted, parkedNone}, ids...)...,
@@ -158,7 +167,7 @@ func (e *Engine) handleInterrupt(ctx context.Context, d *dispatch, interruptPayl
 		// of it.
 		var curLeaseSeq int
 		var curStatus string
-		if serr := tx.QueryRowContext(ctx, "SELECT lease_seq, status FROM dwarf_steps WHERE step_id=?", stepID).Scan(&curLeaseSeq, &curStatus); serr != nil {
+		if serr := tx.QueryRowContext(dbCtx, "SELECT lease_seq, status FROM dwarf_steps WHERE step_id=?", stepID).Scan(&curLeaseSeq, &curStatus); serr != nil {
 			return errors.Trace(serr)
 		}
 		// diagnostics.FaultInterruptStaleWrite forces the generation to look re-granted (as a real zombie would, after a peer
@@ -199,7 +208,7 @@ func (e *Engine) handleInterrupt(ctx context.Context, d *dispatch, interruptPayl
 				emptyGuard = "CAST(interrupt_payload AS TEXT)='{}'"
 			}
 			ph, ids := inList(allStepIDs)
-			tx.ExecContext(ctx,
+			tx.ExecContext(dbCtx,
 				"UPDATE dwarf_steps SET interrupt_payload=?, interrupt_payload_bytes=? SEEK_FROM(dwarf_steps, 1(step_id)) WHERE step_id IN ("+ph+") AND "+emptyGuard,
 				append([]any{payloadJSON, len(payloadJSON)}, ids...)...,
 			)
@@ -233,6 +242,8 @@ func (e *Engine) handleInterrupt(ctx context.Context, d *dispatch, interruptPayl
 		)
 		return nil
 	})
+	err = database.Deadlined(dbCtx, err)
+	dbCancel()
 	if err != nil {
 		// A fence (errLeaseFenced) included: the peer that owns the step re-runs the interrupt, and persist
 		// abandons this one quietly, so the caller neither counts nor signals an interrupt that did not land.

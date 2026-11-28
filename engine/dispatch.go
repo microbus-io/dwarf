@@ -47,10 +47,11 @@ import (
 // let go (dropInput, dropPayload). It lives for one call and is never reused: the step's next claim takes a new lease
 // generation.
 type dispatch struct {
-	// Set by processStep, before the claim. db is set by claim.
+	// Set by processStep, before the claim. db and sh are set by claim.
 	shard           int
 	stepID          int
 	db              *sequel.DB
+	sh              *database.Shard
 	returnGateTurn  func()
 	closeEntryPhase func() // idempotent; execute closes the entry phase at the host call
 
@@ -63,6 +64,8 @@ type dispatch struct {
 	// its own NOW plus the step's budget and the lease margin, so leaseFrom plus the same is a lower bound on when
 	// the lease runs out (leaseDeadline). Nothing between the claim and the transition shortens a lease.
 	leaseFrom time.Time
+	// cancelLease ends the context every call after the claim runs on, which processStep bounds by the lease.
+	cancelLease context.CancelFunc
 
 	// Set by load: the step's graph, its resolved input, and the carrier the task runs on.
 	graph         *workflow.Graph
@@ -173,6 +176,12 @@ func (e *Engine) processStep(ctx context.Context, shardNum int, stepID int, retu
 			}
 		}()
 	}
+	// Registered before the recovery's defer so it runs after it: the recovery's writes run on the lease too.
+	defer func() {
+		if d.cancelLease != nil {
+			d.cancelLease()
+		}
+	}()
 	// Through a closure, so the recovery reads the ctx this function holds at the end: by then it carries the
 	// host call's duration and the persist turn.
 	defer func() { e.recoverStep(ctx, d, err) }()
@@ -180,6 +189,9 @@ func (e *Engine) processStep(ctx context.Context, shardNum int, stepID int, retu
 	if done, err := e.claim(ctx, d); done || err != nil {
 		return err
 	}
+	// Every database call from here on derives its deadline from the step's lease, so none runs past it: past it the
+	// step is lease recovery's or the orphan repair's, and every write to it is fenced. The task's budget is shorter.
+	ctx, d.cancelLease = context.WithDeadlineCause(ctx, e.leaseDeadline(d), errLeaseLapsed)
 	if done, err := e.load(ctx, d); done || err != nil {
 		return err
 	}
@@ -255,10 +267,11 @@ func (e *Engine) processStep(ctx context.Context, shardNum int, stepID int, retu
 // a non-pending state so recovery can re-dispatch it, then re-polls. Two mutually-exclusive cases per step, selected
 // by from-status:
 //
-//	running→pending    a lock-contention error left the step leased mid-processStep.
+//	running→pending    a lock-contention error or a database deadline left the step leased mid-processStep;
+//	                    both are transient, so the step goes back now rather than at its lease's expiry.
 //	completed→pending  the step was marked `completed` but the follow-up transaction that
 //	                    inserts successors / bumps cohort_arrivals / completes the flow failed
-//	                    to commit. Re-dispatch replays the step (advancing=1: the task does not run
+//	                    to commit, so it is still advancing. Re-dispatch replays the step (advancing=1: the task does not run
 //	                    again) and re-evaluates its transitions.
 //
 // Both are guarded on the from-status for idempotency and retried via Transact since this
@@ -272,7 +285,9 @@ func (e *Engine) recoverStep(ctx context.Context, d *dispatch, err error) {
 	fromStatus := ""
 	if d.markedComplete {
 		fromStatus = workflow.StatusCompleted
-	} else if sequel.IsLockContentionError(err) {
+	} else if sequel.IsLockContentionError(err) || database.IsDeadline(err) {
+		// IsDeadline also matches a task's own budget timeout, which failAndReturn returns once the step is failed;
+		// the reset then matches nothing - a turn and an UPDATE, accepted.
 		fromStatus = workflow.StatusRunning
 	}
 	if fromStatus == "" {
@@ -288,12 +303,19 @@ func (e *Engine) recoverStep(ctx context.Context, d *dispatch, err error) {
 		// A parked step is not this worker's to rewind: it is waiting on its child, and a rewind would leave
 		// it pending AND parked, which nothing selects or recovers.
 		resetSQL := "UPDATE dwarf_steps SET status=?, not_before=NOW_UTC(), lease_expires=NOW_UTC(), updated_at=NOW_UTC() WHERE step_id=? AND status='" + fromStatus + "' AND parked=? AND lease_seq=?"
+		if fromStatus == workflow.StatusCompleted {
+			// Only a step still advancing. A cleared flag means its transition or its flow's completion committed,
+			// and a failure after that commit in the same dispatch - the revive of a parent's caller - must not
+			// reopen a closed flow's step; the wedge sweep re-drives that revive.
+			resetSQL += " AND advancing=1"
+		}
 		resetArgs := []any{workflow.StatusPending, d.stepID, parkedNone, d.row.leaseSeq}
 		// Test checkpoint: a breakpoint here freezes a zombie between capturing its (stale) reset and
 		// running it, so a test can let a peer re-claim+bump the step first and prove the lease_seq fence
 		// makes the zombie's reset a zero-row no-op (never rewinding the peer's freshly-claimed step).
 		e.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointBeforeRecoveryReset)
-		db.Transact(ctx, func(tx *sequel.Tx) error {
+		dbCtx, dbCancel := sh.DeadlineShort(ctx)
+		db.Transact(dbCtx, func(tx *sequel.Tx) error {
 			// diagnostics.FaultRecoveryResetErr makes this last-resort reset itself fail (a non-retryable error, as if
 			// it lost to a contention storm), so the step stays `completed` and the flow strands `running`
 			// with every step terminal until recoverOrphanedFlows rewinds the step.
@@ -301,9 +323,10 @@ func (e *Engine) recoverStep(ctx context.Context, d *dispatch, err error) {
 			if e.diags.Seams().IsFault(diagnostics.FaultRecoveryResetErr) {
 				return errors.New("injected fault: " + diagnostics.FaultRecoveryResetErr)
 			}
-			_, terr := tx.ExecContext(ctx, resetSQL, resetArgs...)
+			_, terr := tx.ExecContext(dbCtx, resetSQL, resetArgs...)
 			return terr
 		})
+		dbCancel()
 	}
 	// This step is being deliberately re-offered to the same replica, so drop its in-flight reservation
 	// rather than let it linger the full window - otherwise the immediate re-poll below re-selects the
@@ -322,6 +345,7 @@ func (e *Engine) claim(ctx context.Context, d *dispatch) (done bool, err error) 
 	}
 	db := sh.DB()
 	d.db = db
+	d.sh = sh
 	// Lease = the step's own time_budget_ms (added in the claim UPDATE below) + a fixed margin, so it always
 	// outlasts the ExecuteTask deadline. Only the margin is bound; the per-step budget comes from the column.
 	leaseMarginMs := int(e.leaseMargin.Milliseconds())
@@ -350,10 +374,13 @@ func (e *Engine) claim(ctx context.Context, d *dispatch) (done bool, err error) 
 		// there the join takes a shared lock on the flow row while holding the step row - the reverse order.
 		// Every claim-side column is qualified, because dwarf_flows shares several names with dwarf_steps
 		// (status, created_at, updated_at, time_budget_ms).
-		err = db.QueryRowContext(ctx,
+		dbCtx, dbCancel := sh.DeadlineShort(ctx)
+		err = db.QueryRowContext(dbCtx,
 			claimSQLPostgres,
 			workflow.StatusRunning, leaseMarginMs, e.engineID, d.stepID, parkedNone,
 		).Scan(d.row.dest[:]...)
+		err = database.Deadlined(dbCtx, err)
+		dbCancel()
 		if err == sql.ErrNoRows {
 			n, err = 0, nil
 		} else if err == nil {
@@ -365,10 +392,13 @@ func (e *Engine) claim(ctx context.Context, d *dispatch) (done bool, err error) 
 		if db.DriverName() == "mssql" {
 			claimSQL = claimSQLMSSQL
 		}
-		err = db.QueryRowContext(ctx,
+		dbCtx, dbCancel := sh.DeadlineShort(ctx)
+		err = db.QueryRowContext(dbCtx,
 			claimSQL,
 			workflow.StatusRunning, leaseMarginMs, e.engineID, d.stepID, parkedNone,
 		).Scan(stepDest...)
+		err = database.Deadlined(dbCtx, err)
+		dbCancel()
 		if err == sql.ErrNoRows {
 			n, err = 0, nil
 		} else if err == nil {
@@ -385,10 +415,13 @@ func (e *Engine) claim(ctx context.Context, d *dispatch) (done bool, err error) 
 		// thus after the pending-setter's commit). A lost claim skips the read entirely (n==0 returns below).
 		// The read is fenced on the generation this claim took, so a later claim that slipped in between
 		// leaves it no row and this dispatch abandons (flowID stays 0).
-		res, claimErr := db.ExecContext(ctx,
+		dbCtx, dbCancel := sh.DeadlineShort(ctx)
+		res, claimErr := db.ExecContext(dbCtx,
 			claimSQLMySQL,
 			workflow.StatusRunning, leaseMarginMs, e.engineID, d.stepID, parkedNone,
 		)
+		claimErr = database.Deadlined(dbCtx, claimErr)
+		dbCancel()
 		if claimErr != nil {
 			err = claimErr
 			break
@@ -413,10 +446,13 @@ func (e *Engine) claim(ctx context.Context, d *dispatch) (done bool, err error) 
 			if e.diags.Seams().IsFault(diagnostics.FaultClaimReadContention) {
 				readErr = errors.New("database is locked (injected fault: " + diagnostics.FaultClaimReadContention + ")")
 			} else {
-				readErr = db.QueryRowContext(ctx,
+				dbCtx, dbCancel := sh.DeadlineShort(ctx)
+				readErr = db.QueryRowContext(dbCtx,
 					claimReadMySQL,
 					d.stepID, leaseSeq,
 				).Scan(stepDest...)
+				readErr = database.Deadlined(dbCtx, readErr)
+				dbCancel()
 			}
 			if readErr != nil && readErr != sql.ErrNoRows {
 				err = readErr
@@ -453,7 +489,7 @@ func (e *Engine) claim(ctx context.Context, d *dispatch) (done bool, err error) 
 	d.claimed = true
 
 	if flowRead {
-		err = readFlowRow(ctx, d, "flow_token, status, workflow_url, baggage, trace_parent, created_at, updated_at, priority, fairness_key, fairness_weight, time_budget_ms, cancel_reason, graph_hash, payload_ver, depth", flowDest...)
+		err = e.readFlowRow(ctx, d, "flow_token, status, workflow_url, baggage, trace_parent, created_at, updated_at, priority, fairness_key, fairness_weight, time_budget_ms, cancel_reason, graph_hash, payload_ver, depth", flowDest...)
 		if err != nil {
 			return true, errors.Trace(err)
 		}
@@ -470,10 +506,13 @@ func (e *Engine) claim(ctx context.Context, d *dispatch) (done bool, err error) 
 
 	if workflow.IsTerminalStatus(d.row.flowStatus) {
 		reapPass := database.WaitTurn(ctx)
-		_, err = db.ExecContext(ctx,
+		dbCtx, dbCancel := sh.DeadlineShort(ctx)
+		_, err = db.ExecContext(dbCtx,
 			"UPDATE dwarf_steps SET status=?, parked=?, lease_expires=NOW_UTC(), updated_at=NOW_UTC() WHERE step_id=?",
 			d.row.flowStatus, parkedNone, d.stepID,
 		)
+		err = database.Deadlined(dbCtx, err)
+		dbCancel()
 		reapPass.Return()
 		return true, errors.Trace(err)
 	}
@@ -488,10 +527,12 @@ func (e *Engine) claim(ctx context.Context, d *dispatch) (done bool, err error) 
 }
 
 // readFlowRow reads columns of the dispatch's flow row, on a turn of its own.
-func readFlowRow(ctx context.Context, d *dispatch, cols string, dest ...any) error {
+func (e *Engine) readFlowRow(ctx context.Context, d *dispatch, cols string, dest ...any) error {
 	flowPass := database.WaitTurn(ctx)
 	defer flowPass.Return()
-	return d.db.QueryRowContext(ctx, "SELECT "+cols+" FROM dwarf_flows WHERE flow_id=?", d.row.flowID).Scan(dest...)
+	dbCtx, dbCancel := d.sh.DeadlineShort(ctx)
+	defer dbCancel()
+	return database.Deadlined(dbCtx, d.db.QueryRowContext(dbCtx, "SELECT "+cols+" FROM dwarf_flows WHERE flow_id=?", d.row.flowID).Scan(dest...))
 }
 
 // failEntry fails the step from the entry phase, on a turn of its own: the persist turn that covers every LATER
@@ -518,7 +559,7 @@ func (e *Engine) load(ctx context.Context, d *dispatch) (done bool, err error) {
 	}
 	if !cached {
 		var graphJSON []byte
-		err = readFlowRow(ctx, d, "graph", &graphJSON)
+		err = e.readFlowRow(ctx, d, "graph", &graphJSON)
 		if err != nil {
 			return true, errors.Trace(err)
 		}
@@ -555,7 +596,16 @@ func (e *Engine) load(ctx context.Context, d *dispatch) (done bool, err error) {
 	if err == nil {
 		// No turn here: the resolve takes one only around an anchor read, so a step with no refs, a cache hit
 		// and a wait on another dispatch's read touch no connection and queue for nothing.
-		refBytes, err = e.resolveDispatchRefs(ctx, d.db, d.shard, d.row.flowToken, d.state, d.inheritedRefs, d.row.workflowURL)
+		if e.diags.Seams().Enabled() && e.diags.Seams().IsFault(diagnostics.FaultStateRefsDeadline) {
+			err = errors.Join(errors.New("injected fault: "+diagnostics.FaultStateRefsDeadline), context.DeadlineExceeded)
+		} else {
+			refBytes, err = e.resolveDispatchRefs(ctx, d.db, d.shard, d.row.flowToken, d.state, d.inheritedRefs, d.row.workflowURL)
+		}
+		// A read that failed is the database's trouble, not the step's: the step goes back for another dispatch
+		// (recoverStep) before its task has run. Only a ref the stored rows cannot satisfy is the step's.
+		if err != nil && !isPermanentError(err) {
+			return true, errors.Trace(err)
+		}
 	}
 	// Unreadable prior changes fail the step too: running the task without its earlier runs' writes would
 	// lose them silently.
@@ -714,7 +764,10 @@ func (e *Engine) execute(ctx context.Context, d *dispatch) (execErr error, hostC
 		// Cancel writes the reason before the mark, so a read after the claim finds it. A rare path.
 		reasonPass := database.WaitTurn(ctx)
 		var rerr error
-		d.row.flowCancelReason, rerr = readCancelReason(ctx, d.db, d.row.flowID)
+		dbCtx, dbCancel := d.sh.DeadlineShort(ctx)
+		d.row.flowCancelReason, rerr = readCancelReason(dbCtx, d.db, d.row.flowID)
+		rerr = database.Deadlined(dbCtx, rerr)
+		dbCancel()
 		if e.diags.Seams().IsFault(diagnostics.FaultCancelReasonReadErr) {
 			rerr = errors.New("injected fault: " + diagnostics.FaultCancelReasonReadErr)
 		}
@@ -955,7 +1008,7 @@ func (e *Engine) parkSubgraph(ctx context.Context, d *dispatch, subgraphURL stri
 	//
 	// The park is guarded on status=running and the lease, so a terminated or re-claimed caller rolls the
 	// spawn back too, and this worker returns quietly.
-	parkCaller := func(tx *sequel.Tx, seed *flowSeed) error {
+	parkCaller := func(ctx context.Context, tx *sequel.Tx, seed *flowSeed) error {
 		var watermark int
 		var reason string
 		batch := newTxBatch(ctx, tx)
@@ -1063,10 +1116,13 @@ func (e *Engine) resolveFailedSpawn(ctx context.Context, d *dispatch, subgraphUR
 			if e.diags.Seams().Enabled() && e.diags.Seams().IsFault(diagnostics.Join(diagnostics.FaultSpawnResolveContention, taskName)) {
 				return errors.New("database is locked (injected fault: " + diagnostics.FaultSpawnResolveContention + " " + taskName + ")")
 			}
-			res, err := d.db.ExecContext(ctx,
+			dbCtx, dbCancel := d.sh.DeadlineShort(ctx)
+			res, err := d.db.ExecContext(dbCtx,
 				"UPDATE dwarf_steps SET status=?, changes=?, changes_bytes=?, redeliveries=0, subgraph_done=1, subgraph_result=?, subgraph_result_bytes=?, subgraph_error=?, not_before=NOW_UTC(), lease_expires=NOW_UTC(), updated_at=NOW_UTC() WHERE step_id=? AND status='"+workflow.StatusRunning+"' AND parked=? AND lease_seq=?",
 				workflow.StatusPending, d.changesJSON, len(d.changesJSON), emptyJSON, len(emptyJSON), encoded, d.stepID, parkedNone, d.row.leaseSeq,
 			)
+			err = database.Deadlined(dbCtx, err)
+			dbCancel()
 			if err != nil {
 				return errors.Trace(err)
 			}
@@ -1124,9 +1180,12 @@ func (e *Engine) retry(ctx context.Context, d *dispatch) error {
 		if e.diags.Seams().Enabled() && e.diags.Seams().IsFault(diagnostics.Join(diagnostics.FaultRetryRewindErr, taskName)) {
 			return errors.New("injected fault: " + diagnostics.FaultRetryRewindErr + " " + taskName)
 		}
-		return d.db.Transact(ctx, func(tx *sequel.Tx) error {
+		// Medium: the rewind deletes the step's child tree, whatever its size.
+		dbCtx, dbCancel := d.sh.DeadlineMedium(ctx)
+		defer dbCancel()
+		err := d.db.Transact(dbCtx, func(tx *sequel.Tx) error {
 			rewound = false
-			res, execErr := tx.ExecContext(ctx,
+			res, execErr := tx.ExecContext(dbCtx,
 				"UPDATE dwarf_steps SET status=?, changes=?, changes_bytes=?, attempt=?, redeliveries=0, not_before=DATE_ADD_MILLIS(NOW_UTC(), ?), lease_expires=NOW_UTC(), updated_at=NOW_UTC(), interrupt_done=0, resume_data=?, resume_data_bytes=?, subgraph_done=0, subgraph_result=?, subgraph_result_bytes=?, subgraph_error=?, parked_child_flow_id=0 WHERE step_id=? AND status='"+workflow.StatusRunning+"' AND lease_seq=?",
 				workflow.StatusPending, d.changesJSON, len(d.changesJSON), d.row.attempt+1, retrySleepMs, emptyJSON, len(emptyJSON), emptyJSON, len(emptyJSON), emptyJSON, d.stepID, d.row.leaseSeq,
 			)
@@ -1137,8 +1196,9 @@ func (e *Engine) retry(ctx context.Context, d *dispatch) error {
 				return nil
 			}
 			rewound = true
-			return errors.Trace(e.deleteSubgraphFlowsRootedAt(ctx, tx, d.stepID))
+			return errors.Trace(e.deleteSubgraphFlowsRootedAt(dbCtx, tx, d.stepID))
 		})
+		return database.Deadlined(dbCtx, err)
 	}), heldRunning)
 	if !landed || !rewound {
 		return err
@@ -1176,10 +1236,13 @@ func (e *Engine) redeliverStep(ctx context.Context, d *dispatch) error {
 		// Not a transaction, so it retries its own contention, as resolveFailedSpawn does.
 		return retryContention(ctx, func() error {
 			redelivered = false
-			res, err := d.db.ExecContext(ctx,
+			dbCtx, dbCancel := d.sh.DeadlineShort(ctx)
+			res, err := d.db.ExecContext(dbCtx,
 				"UPDATE dwarf_steps SET status=?, changes=?, changes_bytes=?, redeliveries=?, not_before=DATE_ADD_MILLIS(NOW_UTC(), ?), lease_expires=NOW_UTC(), updated_at=NOW_UTC() WHERE step_id=? AND status='"+workflow.StatusRunning+"' AND lease_seq=?",
 				workflow.StatusPending, d.changesJSON, len(d.changesJSON), d.row.redeliveries+1, redeliverSleepMs, d.stepID, d.row.leaseSeq,
 			)
+			err = database.Deadlined(dbCtx, err)
+			dbCancel()
 			if err != nil {
 				return errors.Trace(err)
 			}
@@ -1268,6 +1331,9 @@ func (e *Engine) complete(ctx context.Context, d *dispatch) (done bool, err erro
 			if e.diags.Seams().Enabled() && e.diags.Seams().IsFault(diagnostics.Join(diagnostics.FaultPersistConnErr, taskName)) {
 				return errors.Join(errors.New("injected fault: "+diagnostics.FaultPersistConnErr+" "+taskName), driver.ErrBadConn)
 			}
+			if e.diags.Seams().Enabled() && e.diags.Seams().IsFault(diagnostics.Join(diagnostics.FaultPersistDeadline, taskName)) {
+				return errors.Join(errors.New("injected fault: "+diagnostics.FaultPersistDeadline+" "+taskName), context.DeadlineExceeded)
+			}
 			const where = " WHERE step_id=? AND status NOT IN ('" + workflow.StatusTerminated + "', '" + workflow.StatusCancelled + "') AND lease_seq=?"
 			const update = "UPDATE dwarf_steps SET status=?, changes=?, changes_bytes=?, " + advanceSet + ", updated_at=NOW_UTC()"
 			switch db.DriverName() {
@@ -1277,10 +1343,13 @@ func (e *Engine) complete(ctx context.Context, d *dispatch) (done bool, err erro
 				if db.DriverName() == "mssql" {
 					completeSQL = update + " OUTPUT INSERTED.cancelling" + where
 				}
-				werr := db.QueryRowContext(ctx,
+				dbCtx, dbCancel := d.sh.DeadlineShort(ctx)
+				werr := db.QueryRowContext(dbCtx,
 					completeSQL,
 					workflow.StatusCompleted, d.changesJSON, len(d.changesJSON), advanceGoto, advanceSleepMs, advanceOnError, d.stepID, writeSeq,
 				).Scan(&d.completedCancelling)
+				werr = database.Deadlined(dbCtx, werr)
+				dbCancel()
 				if werr == sql.ErrNoRows {
 					return nil
 				}
@@ -1289,16 +1358,23 @@ func (e *Engine) complete(ctx context.Context, d *dispatch) (done bool, err erro
 				}
 				stepRowsAffected = 1
 			default:
-				res, werr := db.ExecContext(ctx,
+				dbCtx, dbCancel := d.sh.DeadlineShort(ctx)
+				res, werr := db.ExecContext(dbCtx,
 					update+where,
 					workflow.StatusCompleted, d.changesJSON, len(d.changesJSON), advanceGoto, advanceSleepMs, advanceOnError, d.stepID, writeSeq,
 				)
+				werr = database.Deadlined(dbCtx, werr)
+				dbCancel()
 				if werr != nil {
 					return errors.Trace(werr)
 				}
 				stepRowsAffected, _ = res.RowsAffected()
 				if stepRowsAffected > 0 {
-					if rerr := db.QueryRowContext(ctx, "SELECT cancelling FROM dwarf_steps WHERE step_id=?", d.stepID).Scan(&d.completedCancelling); rerr != nil {
+					dbCtx, dbCancel := d.sh.DeadlineShort(ctx)
+					rerr := db.QueryRowContext(dbCtx, "SELECT cancelling FROM dwarf_steps WHERE step_id=?", d.stepID).Scan(&d.completedCancelling)
+					rerr = database.Deadlined(dbCtx, rerr)
+					dbCancel()
+					if rerr != nil {
 						return errors.Trace(rerr)
 					}
 				}
@@ -1331,7 +1407,11 @@ func (e *Engine) complete(ctx context.Context, d *dispatch) (done bool, err erro
 		// the reason. Cancel writes the reason before the mark, so a step that sees the mark finds the reason
 		// on a fresh read; this path is rare, so the extra round trip is too.
 		var rerr error
-		if d.row.flowCancelReason, rerr = readCancelReason(ctx, db, d.row.flowID); rerr != nil {
+		dbCtx, dbCancel := d.sh.DeadlineShort(ctx)
+		d.row.flowCancelReason, rerr = readCancelReason(dbCtx, db, d.row.flowID)
+		rerr = database.Deadlined(dbCtx, rerr)
+		dbCancel()
+		if rerr != nil {
 			return true, errors.Trace(rerr)
 		}
 		tr, ok := d.graph.ErrorTransition(taskName)
@@ -1373,10 +1453,13 @@ func (e *Engine) complete(ctx context.Context, d *dispatch) (done bool, err erro
 				if e.diags.Seams().Enabled() && e.diags.Seams().IsFault(diagnostics.Join(diagnostics.FaultRerouteStaleWrite, taskName)) {
 					writeSeq = d.row.leaseSeq - 1
 				}
-				res, uerr := db.ExecContext(ctx,
+				dbCtx, dbCancel := d.sh.DeadlineShort(ctx)
+				res, uerr := db.ExecContext(dbCtx,
 					"UPDATE dwarf_steps SET changes=?, changes_bytes=?, advance_sleep_until=NOW_UTC(), advance_on_error=1 WHERE step_id=? AND lease_seq=?",
 					d.changesJSON, len(d.changesJSON), d.stepID, writeSeq,
 				)
+				uerr = database.Deadlined(dbCtx, uerr)
+				dbCancel()
 				if uerr != nil {
 					return errors.Trace(uerr)
 				}
@@ -1634,6 +1717,8 @@ func (e *Engine) advance(ctx context.Context, d *dispatch) error {
 				return e.advanced(ctx, d)
 			case arrivalFenced:
 				return nil // the step was taken back while it waited; its new owner replays it
+			case arrivalLapsed:
+				return nil // its lease ran out while it waited; the orphan repair replays it
 			}
 			if holds {
 				cohortMu = stripe
@@ -1646,10 +1731,10 @@ func (e *Engine) advance(ctx context.Context, d *dispatch) error {
 			// out of. Yielding restores the property the stripe is for.
 			held := false
 			yieldTurn(ctx, &d.pass, func() {
-				held = e.lockCohortStripe(ctx, stripe, d)
+				held = e.lockCohortStripe(stripe, d)
 			})
 			if !held {
-				return nil // the step was taken back while it waited; its new owner replays it
+				return nil // its lease ran out while it waited; the orphan repair replays it
 			}
 			cohortMu = stripe
 		}
@@ -1660,9 +1745,18 @@ func (e *Engine) advance(ctx context.Context, d *dispatch) error {
 		}()
 	}
 	err := e.persistYielding(ctx, d, func() error {
-		err := d.db.Transact(ctx, func(tx *sequel.Tx) error {
-			return e.transitionTx(ctx, d, tx)
+		// A fan-in arrival can resolve its cohort and fold every member, and a forEach spawn inserts a row a branch:
+		// both grow with the fan-out's width, so they take the medium deadline. Any other transition is short.
+		dbCtx, dbCancel := d.sh.DeadlineShort(ctx)
+		if d.fanInArrivals > 0 || d.isPushTransition {
+			dbCancel()
+			dbCtx, dbCancel = d.sh.DeadlineMedium(ctx)
+		}
+		err := d.db.Transact(dbCtx, func(tx *sequel.Tx) error {
+			return e.transitionTx(dbCtx, d, tx)
 		})
+		err = database.Deadlined(dbCtx, err)
+		dbCancel()
 		if err == nil && e.diags.Seams().Enabled() && e.diags.Seams().IsFault(diagnostics.Join(diagnostics.FaultAdvanceCommitLost, d.row.taskName)) {
 			err = e.commitLostErr(ctx, diagnostics.FaultAdvanceCommitLost, d.row.taskName)
 		}

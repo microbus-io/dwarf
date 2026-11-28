@@ -263,8 +263,8 @@ type loggedRecord struct {
 }
 
 func (l *warnLog) Enabled(_ context.Context, level slog.Level) bool { return level >= slog.LevelWarn }
-func (l *warnLog) WithAttrs([]slog.Attr) slog.Handler                { return l }
-func (l *warnLog) WithGroup(string) slog.Handler                     { return l }
+func (l *warnLog) WithAttrs([]slog.Attr) slog.Handler               { return l }
+func (l *warnLog) WithGroup(string) slog.Handler                    { return l }
 func (l *warnLog) Handle(_ context.Context, r slog.Record) error {
 	rec := loggedRecord{msg: r.Message, attrs: map[string]string{}}
 	r.Attrs(func(a slog.Attr) bool {

@@ -95,7 +95,7 @@ func TestFanInHold_AQueuedFanInStopsTheCrew(t *testing.T) {
 		if !finished && held == nil {
 			key = arrivalKey{shard: shard, spawn: stepID}
 			held = &e.cohortLocks[cohortLockStripe(shard, stepID)]
-			held.lock(time.Hour, func() (time.Duration, bool) { return time.Hour, true })
+			held.lock(time.Time{})
 		}
 		stripeMu.Unlock()
 		items := make([]int, width.Load())

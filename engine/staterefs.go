@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"slices"
 
+	"github.com/microbus-io/dwarf/internal/database"
 	"github.com/microbus-io/dwarf/internal/memlimit"
 	"github.com/microbus-io/dwarf/internal/staterefs"
 	"github.com/microbus-io/dwarf/workflow"
@@ -214,7 +215,15 @@ func (e *Engine) resolveDispatchRefs(ctx context.Context, db sequel.Executor, sh
 	materialized, err := e.linkerFor(shardNum).ResolveShared(ctx, flowToken, state, refs, func(ctx context.Context, reads []staterefs.Read) (map[int]staterefs.Anchor, error) {
 		ctx, doneTurn := e.dbTurn(ctx, shardNum)
 		defer doneTurn()
-		return load(ctx, reads)
+		// Short within one chunk of ids - a statement or two by primary key; medium past it, as a list ref's anchors are.
+		deadline := e.deadlineShort
+		if len(reads) > inListChunk {
+			deadline = e.deadlineMedium
+		}
+		ctx, dbCancel := deadline(ctx, shardNum)
+		defer dbCancel()
+		fetched, err := load(ctx, reads)
+		return fetched, database.Deadlined(ctx, err)
 	})
 	if readBytes > 0 {
 		e.metricStateReadBytes(ctx, workflowURL, "state_ref", readBytes)

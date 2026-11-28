@@ -105,12 +105,11 @@ matching one before working there:**
   `AssertOutcomesKept` for closed outcomes that must not move), generated operation histories against a reference
   model, and the mutation inventory: each engine transaction's starting state, guard, post-commit backstop and
   lost-reply test. A new transaction or state transition updates it.
-- **`internal/database/CLAUDE.md`** - the sharded SQL connections (`ShardSet`) and the `Shard` handle every actor on
-  a shard is given (its database, turns, residue class and server measurements): SQL-dialect guidance, SQL Server's
-  seeking writes (`SEEK_FROM`), shard-count
-  sizing + shard-per-server topology, the connection lifecycle, and the sharding *mechanics* (1-indexed routing,
-  parallel `OnEach` fan-out, DSN/test-mode resolution). The pool-sizing *formula* and sharding *semantics* stay in
-  `engine/CLAUDE.md`.
+- **`internal/database/CLAUDE.md`** - the sharded SQL connections (`ShardSet`) and the `Shard` handle every actor on a
+  shard is given (its database, turns, residue class, server measurements and its calls' deadlines): SQL-dialect
+  guidance, SQL Server's seeking writes (`SEEK_FROM`), shard-count sizing + shard-per-server topology, the connection
+  lifecycle, and the sharding *mechanics* (1-indexed routing, parallel `OnEach` fan-out, DSN/test-mode resolution). The
+  pool-sizing *formula* and sharding *semantics* stay in `engine/CLAUDE.md`.
 - **`internal/keys/CLAUDE.md`** - the flow/step key *formats* (`{shard}-{hour}-{flowID}-{token}`, `{shard}-{hour}-{flowID}-{stepID}-{token}`), token entropy (why 64-bit),
   and the token-free `CorrelationID` derivation. (The engine-side enforcement/posture stays in `engine/CLAUDE.md`.)
 - **`internal/workers/CLAUDE.md`** - the demand side: the grow-on-demand goroutine `Crew` (not "pool" -
@@ -205,6 +204,14 @@ matching one before working there:**
   generation returned by the claim CAS) and treat a zero-row match as a benign no-op (`return nil`, never an
   error) - otherwise a slow or DB-clock-skewed "zombie" worker corrupts or terminalizes a peer's healthy
   re-execution. Execution is at-least-once; the fence protects *state*, not side effects. (`engine/CLAUDE.md`)
+- **Every database call has a deadline:** `dbCtx, cancel := sh.DeadlineShort(ctx)` just before the call, and `cancel()`
+  as soon as it returns; every statement of a transaction runs on `dbCtx`, and the call's error passes through
+  `database.Deadlined(dbCtx, err)`. The kind is what the whole call's work grows with: **short** (30 s) a fixed amount
+  of database work, **medium** (5 min) work that grows with one flow - a fan-out, a subgraph chain, a list - though it
+  names the flow by its key, **long** (10 min) work that spans flows. Never derive one from a cancellable context many
+  callers share. A deadline firing is transient: the call is retried or its step handed back, and a deadline never fails
+  a step or a flow, nor reaches the failure classifier (`internal/database/CLAUDE.md`; the retry paths in
+  `engine/CLAUDE.md`, "Worker context").
 - **Ids are bound, never written into SQL:** every distinct statement text is prepared and cached per connection,
   so an id in the text grows every connection's cache without bound (measured ~3 MB of PostgreSQL backend memory per
   cached statement carrying 8,192 ids). Bind ids; bind a list with `database.IDList` (padded to one of five lengths,

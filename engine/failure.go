@@ -40,7 +40,7 @@ import (
 // returned so processStep abandons quietly - the peer owns the step and will settle it. All failStep call
 // sites in processStep go through this so the defer covers every fail path uniformly.
 func (e *Engine) failAndReturn(ctx context.Context, d *dispatch, taskErr error) error {
-	fenced, ferr := e.failStep(ctx, d, taskErr, heldEither)
+	fenced, ferr := e.failStepRetrying(ctx, d, taskErr, heldEither)
 	if ferr != nil {
 		return errors.Trace(ferr)
 	}
@@ -48,6 +48,19 @@ func (e *Engine) failAndReturn(ctx context.Context, d *dispatch, taskErr error) 
 		return nil
 	}
 	return errors.Trace(taskErr)
+}
+
+// failStepRetrying is failStep for a failure the worker has decided, written again when a database deadline cuts it
+// off, up to persistConfirmAttempts times. A deadline is transient, and handing the step back instead would run its
+// task again before its failure is stored. It stops once the step's lease has run out (processStep's lease context):
+// the step is then lease recovery's. The classifier's own failStep is not retried: its failing is the signal.
+func (e *Engine) failStepRetrying(ctx context.Context, d *dispatch, taskErr error, held stepHeld) (fenced bool, err error) {
+	for attempt := 1; ; attempt++ {
+		fenced, err = e.failStep(ctx, d, taskErr, held)
+		if err == nil || !database.IsDeadline(err) || attempt == persistConfirmAttempts || ctx.Err() != nil {
+			return fenced, err
+		}
+	}
 }
 
 // stepHeld is the state a worker holds its dispatched step in, as the predicate failStep fences on. A persist site
@@ -97,16 +110,22 @@ func (e *Engine) failStep(ctx context.Context, d *dispatch, taskErr error, held 
 	// while a sibling branch is still live would strand that sibling and any subgraph descendants it parked
 	// on: the interrupt/resume/terminate tree walks all skip a closed flow, so nothing could ever release
 	// them. parentStepID>0 iff this flow is a subgraph child.
-	parentStepID, lostLabel, err := e.dynamicSubgraphParent(ctx, db, flowID)
+	dbCtx, dbCancel := sh.DeadlineShort(ctx)
+	parentStepID, lostLabel, err := e.dynamicSubgraphParent(dbCtx, db, flowID)
+	err = database.Deadlined(dbCtx, err)
+	dbCancel()
 	if err != nil {
 		return false, errors.Trace(err)
 	}
 
 	var stepLineageID int
-	err = db.QueryRowContext(ctx,
+	dbCtx, dbCancel = sh.DeadlineShort(ctx)
+	err = db.QueryRowContext(dbCtx,
 		"SELECT lineage_id FROM dwarf_steps WHERE step_id=?",
 		stepID,
 	).Scan(&stepLineageID)
+	err = database.Deadlined(dbCtx, err)
+	dbCancel()
 	if err != nil {
 		return false, errors.Trace(err)
 	}
@@ -132,8 +151,8 @@ func (e *Engine) failStep(ctx context.Context, d *dispatch, taskErr error, held 
 	// A simple defer suffices here: nothing in this transaction or its post-commit tail re-locks the stripe.
 	//
 	// Parked on holding NO TURN, the same as the success path: every caller of this reaches it holding one,
-	// and a turn held across a lock is the occupancy the stripe exists to remove, one level up. The wait keeps
-	// the step's lease alive; if it finds the step taken back, this worker no longer owns it - fenced.
+	// and a turn held across a lock is the occupancy the stripe exists to remove, one level up. The wait ends
+	// with the step's lease; past it, this worker no longer owns the step - fenced.
 	if stepLineageID != 0 {
 		stripe := &e.cohortLocks[cohortLockStripe(shardNum, stepLineageID)]
 		if e.enterFanIn(stripe, shardNum, stepLineageID, d) {
@@ -141,14 +160,17 @@ func (e *Engine) failStep(ctx context.Context, d *dispatch, taskErr error, held 
 		}
 		held := false
 		yieldHeldTurn(ctx, func() {
-			held = e.lockCohortStripe(ctx, stripe, d)
+			held = e.lockCohortStripe(stripe, d)
 		})
 		if !held {
 			return true, nil
 		}
 		defer stripe.unlock()
 	}
-	err = db.Transact(ctx, func(tx *sequel.Tx) error {
+	// Medium: the failed flow's final state can fold a whole cohort, or materialize a list ref with an anchor a step,
+	// so its work grows with the flow, however the step sits in it.
+	dbCtx, dbCancel = sh.DeadlineMedium(ctx)
+	err = db.Transact(dbCtx, func(tx *sequel.Tx) error {
 		fenced = false
 		// A trunk step (lineage_id==0) has no concurrent sibling, so its failure fails the flow at once.
 		// A fan-out branch (lineage_id!=0) instead defers to cohort accounting below: siblings run to
@@ -168,7 +190,7 @@ func (e *Engine) failStep(ctx context.Context, d *dispatch, taskErr error, held 
 		// out from under the peer re-claiming it. This is the first write in the transaction, so a zero-row match means
 		// nothing was written - commit the empty tx and report fenced so the caller abandons without failing a flow
 		// that is terminated or that a peer is re-running.
-		res, uerr := tx.ExecContext(ctx,
+		res, uerr := tx.ExecContext(dbCtx,
 			"UPDATE dwarf_steps SET status=?, parked=?, error=?, updated_at=NOW_UTC() WHERE step_id=? AND "+string(held)+" AND lease_seq=?",
 			stepStatus, parkedNone, errMsg, stepID, leaseSeq,
 		)
@@ -181,20 +203,22 @@ func (e *Engine) failStep(ctx context.Context, d *dispatch, taskErr error, held 
 		}
 		if !failFlow {
 			var err error
-			failFlow, flowCancelled, err = e.propagateCohortFailure(ctx, tx, stepLineageID, stepCancelled)
+			failFlow, flowCancelled, err = e.propagateCohortFailure(dbCtx, tx, stepLineageID, stepCancelled)
 			if err != nil {
 				return errors.Trace(err)
 			}
 		}
 		if failFlow {
 			var err error
-			loss, err = e.failFlowTx(ctx, tx, shardNum, flowID, flowHour, flowToken, flowCancelled, taskErr, parentStepID, stepID)
+			loss, err = e.failFlowTx(dbCtx, tx, shardNum, flowID, flowHour, flowToken, flowCancelled, taskErr, parentStepID, stepID)
 			if err != nil {
 				return errors.Trace(err)
 			}
 		}
 		return nil
 	})
+	err = database.Deadlined(dbCtx, err)
+	dbCancel()
 	if err == nil && e.diags.Seams().Enabled() && e.diags.Seams().IsFault(diagnostics.Join(diagnostics.FaultFailStepCommitLost, taskName)) {
 		err = e.commitLostErr(ctx, diagnostics.FaultFailStepCommitLost, taskName)
 	}

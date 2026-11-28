@@ -57,6 +57,58 @@ separately.
   - the budget, its clamp, the worker ceiling - is the engine's.
 - `NewShard` makes a `Shard` outside a `ShardSet`, for another package's tests.
 
+## A database call's deadline (`deadline.go`)
+
+`Shard.DeadlineShort(ctx)`, `Shard.DeadlineMedium(ctx)` and `Shard.DeadlineLong(ctx)` bound one call - a statement until
+its rows close, a transaction until `Transact` returns - by its kind's timeout, and count the calls that ran past it
+(`Deadlines`, read by the engine as `dwarf_db_deadlines_exceeded`). The kind is what the call's whole work grows with -
+a transaction or a traversal, not its first statement: **short** (30 s) for a fixed amount of database work, reads and
+writes alike, a bounded chain's walk among it; **medium** (5 min) for work that grows with one flow - a fan-out's
+width, a list's length - though it names that flow by its key; **long** (10 min) for work that spans flows. The values are this
+package's constants (`ShortTimeout`, `MediumTimeout`, `LongTimeout`); `SetTimeoutShort`/`Medium`/`Long` change a
+shard's, for a test, and `Timeouts` reads them. The names say the duration, the one thing the kinds do differently;
+names for the work ("keyed", "scan") read as the access pattern, and a call that names one flow by its key was
+misclassed by them as fixed work.
+
+- **Medium is its own kind because its calls hold workers.** Every medium call on the dispatch path runs on the worker
+  crew, so during a hung shard its deadline is how long the hang holds a worker; the long calls run on their own
+  goroutines. 5 min is not measured: it must outlast the widest flow's spawn, fan-in and final-state merge the engine
+  supports, or such a flow is handed back forever, and it is to be set from that measurement.
+
+- **The cost is the context's cancellability, not its timer.** `database/sql` reads no deadline; it and pgx check
+  only whether a context can be cancelled. On one that can, every query registers a pgx watch
+  (`context.AfterFunc`) and gets a `database/sql` `WithCancel` and `awaitDone` goroutine, which a non-cancellable
+  context skips. A deadline therefore costs those registrations on every call it bounds, about 50 objects and
+  3.7 KB a linear step on PostgreSQL across its five bounded calls. **Do not replace the timer with a timer wheel
+  to make it cheaper**: the wheel's contexts are cancellable too, so it saves only the timer, the smallest part, and a
+  one-lock wheel measured slower than the runtime's per-P timers from 4 cores up.
+- **Never derive a deadline from a cancellable context many callers share.** Every registration takes the shared
+  parent's lock, and that serialized the whole crew (`engine/CLAUDE.md`, "Worker context", has the measurement).
+  A deadline from the crew's non-cancellable context, or from one context per caller, registers on nothing shared.
+- **A call that keeps running past its deadline is split, not given longer.** A timeout that grows after each
+  expiry (20 min, 40 min) only postpones the next; the fix is a scan bounded by a batch, as the janitor's are.
+- **Counted at the cancel, by the cause.** The context is cancelled with an unexported cause, and the returned
+  cancel counts the call when that cause is what ended it. A caller's own sooner deadline ends the context with
+  the caller's cause, so it is not counted; a call that returned just as the deadline passed is, which only
+  overcounts a call that nearly ran out. Pinned by `TestDeadline_OnlyADeadlinePassingIsCounted`.
+- **`IsDeadline` matches any deadline passing**, this package's or the caller's (`context.DeadlineExceeded` in the
+  chain): either way the call was cut short, not refused, and a caller classifying the error treats both alike.
+- **Every statement of a transaction runs on the deadline's context, not the caller's.** `database/sql` rolls a
+  transaction back when its context ends, but only once the statement in flight returns, and a statement on a
+  context with no deadline never does.
+- **Every call's error goes through `Deadlined`,** because a deadline does not always surface as one. A deadline that
+  passes after a transaction's last statement lets `database/sql` roll it back first, and `Commit` then reports
+  `sql.ErrTxDone`; SQL Server's driver can report a `StreamError` when the cancel's acknowledgement never comes, which
+  does not unwrap to the deadline. Unmarked, either reads as some other failure, and a lost connection's path ends in
+  the failure classifier. A `sql.ErrNoRows` is left as it is: it is the database's answer, and callers compare it with
+  `==`. Pinned by `TestDeadline_DeadlinedMarksWhatThePassedDeadlineEnded`.
+- **On MySQL, MariaDB and SQL Server the deadline does not bound everything.** go-sql-driver stops watching the context
+  once `BeginTx` returns and finishes the transaction without one, so a server that stops answering at `COMMIT` or
+  `ROLLBACK` holds the caller and its turn until the connection fails. go-mssqldb, with its default connection timeout
+  of 0, can block writing to the socket after the deadline passes - a statement, a `COMMIT` or a `ROLLBACK`. pgx
+  finishes on the transaction's context (its stdlib `wrapTx`), so on PostgreSQL the deadline covers the whole
+  transaction. Nothing backstops the other two yet: a socket deadline from their DSN parameters would.
+
 ## Choosing a SQL engine
 
 The engine speaks four SQL dialects via `sequel`: SQLite, MySQL/MariaDB, PostgreSQL, SQL Server. They behave very

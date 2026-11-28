@@ -48,8 +48,8 @@ type batchedCohort struct {
 const batchedWidth = 4
 
 // newBatchedCohort starts the flow and returns with all its arrivals batched behind the test's hold on the stripe.
-// A budget above zero is the flow's time budget, with the lease margin shortened to 200ms, so a waiter's first lease
-// tick comes about the budget after its claim.
+// A budget above zero is the flow's time budget, with the lease margin shortened to 200ms, so the waiters' leases run out
+// about the budget after their claims.
 func newBatchedCohort(t *testing.T, budget time.Duration) *batchedCohort {
 	t.Helper()
 	assert := testarossa.For(t)
@@ -105,7 +105,7 @@ func newBatchedCohort(t *testing.T, budget time.Duration) *batchedCohort {
 	assert.NoError(c.db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE flow_id=? AND task_name='Seed'", flowID).Scan(&c.spawnID))
 
 	c.stripe = &c.e.cohortLocks[cohortLockStripe(c.shard, c.spawnID)]
-	assert.True(c.stripe.lock(time.Hour, nil))
+	assert.True(c.stripe.lock(time.Time{}))
 	close(release)
 	waitQueued(t, c.stripe, 1) // the leader
 	waitBatched(t, c.stripe, c.shard, c.spawnID, batchedWidth)
@@ -256,25 +256,25 @@ func TestCohortBatch_LostCommitAcknowledgement(t *testing.T) {
 	assertSettledClean(t, c.e, nil, committed)
 }
 
-// TestCohortBatch_LeaderPanicReleasesTheBatch pins the leader's cleanup over its WAIT, not only its work: a lease tick
-// that panics while the leader waits for the stripe must still seal the batch and wake its members, or they wait
-// forever and later arrivals join a batch nobody leads. Every waiter's first tick panics here; the steps are then
-// replayed by the orphan repair once their leases lapse, and the flow completes with nothing counted twice.
+// TestCohortBatch_LeaderPanicReleasesTheBatch pins the leader's cleanup: a leader that panics once it holds the stripe
+// must still seal the batch, wake its members and hand the stripe on, or they wait forever and later arrivals join a
+// batch nobody leads. The leader's step is then replayed by the orphan repair once its lease lapses, and the flow
+// completes with nothing counted twice.
 func TestCohortBatch_LeaderPanicReleasesTheBatch(t *testing.T) {
 	assert := testarossa.For(t)
 	ctx := context.Background()
 	c := newBatchedCohort(t, time.Second)
 	c.e.setClaimsTrackerEnabled(false)
 	b := c.batch()
-	c.e.diags.Seams().InjectN(diagnostics.FaultPanicLeaseTick, batchedWidth)
+	c.e.diags.Seams().InjectN(diagnostics.FaultPanicBatchLeader, 1)
+	c.stripe.unlock() // the leader takes the stripe, and panics
 	select {
 	case <-b.done:
 	case <-time.After(10 * time.Second * enginetest.TimeoutScale()):
-		t.Fatal("a leader that panicked while waiting never released its batch")
+		t.Fatal("a leader that panicked never released its batch")
 	}
 	assert.Nil(c.batch(), "the abandoned batch is still open to new arrivals")
 	assert.Equal(make([]arrivalOutcome, batchedWidth), b.outcomes, "a member was landed by a leader that never led")
-	c.stripe.unlock()
 
 	// A woken member that finds the stripe free lands on its own; every one still flagged has panicked, and the
 	// orphan repair replays it once its lease lapses.
@@ -283,6 +283,71 @@ func TestCohortBatch_LeaderPanicReleasesTheBatch(t *testing.T) {
 		"the panicked arrivals' leases never lapsed")
 	c.e.recoverOrphanedFlows(ctx, c.db, c.shard)
 	c.await(t)
+}
+
+// TestCohortBatch_ALapsedMemberIsLeftForTheRepair pins that the batch lands a member only inside its own lease. The
+// leader's lease has run out, the orphan repair has not taken its step back, and the other members' leases are live:
+// the leader still leads and lands the others, but its own arrival is left for the repair - its row matched the batch's
+// fence until the repair bumps its generation, so the fence alone would have counted it.
+func TestCohortBatch_ALapsedMemberIsLeftForTheRepair(t *testing.T) {
+	assert := testarossa.For(t)
+	ctx := context.Background()
+	c := newBatchedCohort(t, 0)
+	c.e.setClaimsTrackerEnabled(false)
+	b := c.batch()
+	leader := b.members[0]
+	leader.leaseFrom = time.Now().Add(-c.e.leaseMargin - time.Duration(leader.row.timeBudgetMs)*time.Millisecond - time.Second)
+	_, err := c.db.ExecContext(ctx, "UPDATE dwarf_steps SET lease_expires=DATE_ADD_MILLIS(NOW_UTC(), -1000) WHERE step_id=?", leader.stepID)
+	assert.NoError(err)
+	c.stripe.unlock()
+	select {
+	case <-b.done:
+	case <-time.After(10 * time.Second * enginetest.TimeoutScale()):
+		t.Fatal("the batch never finished")
+	}
+	assert.Equal(arrivalLapsed, b.outcomes[0], "the lapsed leader's arrival was not set aside")
+	var advancing, arrived int
+	assert.NoError(c.db.QueryRowContext(ctx, "SELECT advancing FROM dwarf_steps WHERE step_id=?", leader.stepID).Scan(&advancing))
+	assert.NoError(c.db.QueryRowContext(ctx, "SELECT cohort_arrivals FROM dwarf_steps WHERE step_id=?", c.spawnID).Scan(&arrived))
+	assert.Equal(1, advancing, "the lapsed leader's step must stay for the orphan repair")
+	assert.Equal(batchedWidth-1, arrived, "the batch counted the lapsed leader's arrival, or not the others'")
+
+	c.e.recoverOrphanedFlows(ctx, c.db, c.shard)
+	c.await(t)
+}
+
+// TestCohortBatch_ALapsedBatchWaitsForNoTurn pins that a batch whose every lease has run out hands the stripe on without
+// waiting for a database turn: it has nothing left to land, and holding the stripe while it waits would block every
+// arrival behind it. The test holds the shard's only turn.
+func TestCohortBatch_ALapsedBatchWaitsForNoTurn(t *testing.T) {
+	assert := testarossa.For(t)
+	ctx := context.Background()
+	c := newBatchedCohort(t, 0)
+	sh, err := c.e.db.Shard(c.shard)
+	assert.Must(assert.NoError(err))
+	sh.SetTurnLimit(1)
+	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second*enginetest.TimeoutScale())
+	defer cancel()
+	_, hold := sh.WaitTurn(waitCtx)
+	defer hold.Return()
+	assert.Must(assert.NoError(waitCtx.Err()))
+	free, _ := sh.Turns()
+	assert.Must(assert.Zero(free, "a turn is still free"))
+
+	b := c.batch()
+	for _, m := range b.members {
+		m.leaseFrom = time.Now().Add(-c.e.leaseMargin - time.Duration(m.row.timeBudgetMs)*time.Millisecond - time.Second)
+	}
+	c.stripe.unlock()
+	select {
+	case <-b.done:
+	case <-time.After(time.Second * enginetest.TimeoutScale()):
+		t.Error("the lapsed batch held the stripe waiting for a database turn")
+	}
+	for i, o := range b.outcomes {
+		assert.Equal(arrivalLapsed, o, "member %d", i)
+	}
+	hold.Return()
 }
 
 // TestCohortBatch_ALandedMemberTakesNoTurn pins the pass held after each batch outcome:
@@ -305,12 +370,12 @@ func TestCohortBatch_ALandedMemberTakesNoTurn(t *testing.T) {
 			assert := testarossa.For(t)
 			sh := database.NewShard(1, nil)
 			sh.SetTurnLimit(1)
-			e := &Engine{leaseMargin: time.Hour, persistLeaseExtension: time.Hour} // no lease tick during the test
+			e := &Engine{leaseMargin: time.Hour}
 			var stripe cohortStripe
-			assert.True(stripe.lock(time.Hour, nil)) // held, so the arrival joins a batch
-			b, _ := stripe.join(arrivalKey{shard: 1, spawn: 7}, &dispatch{shard: 1, cohortSpawnID: 7})
+			assert.True(stripe.lock(time.Time{})) // held, so the arrival joins a batch
+			b, _ := stripe.join(arrivalKey{shard: 1, spawn: 7}, &dispatch{shard: 1, sh: sh, cohortSpawnID: 7})
 			ctx, pass := sh.WaitTurn(context.Background())
-			d := &dispatch{shard: 1, cohortSpawnID: 7, pass: pass, leaseFrom: time.Now()}
+			d := &dispatch{shard: 1, sh: sh, cohortSpawnID: 7, pass: pass, leaseFrom: time.Now()}
 			got := make(chan arrivalOutcome, 1)
 			go func() {
 				outcome, _ := e.arriveInBatch(ctx, &stripe, d)

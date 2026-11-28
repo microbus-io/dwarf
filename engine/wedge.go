@@ -119,8 +119,8 @@ func (e *Engine) wedgeSweep(ctx context.Context, db *sequel.DB, shard int) error
 // shard's next piston cycle (~67ms at the derived interval) selects it like any other, and the only
 // latency this cadence governs is how long an abandoned step waits past its own lease.
 //
-// THE INTERVAL IS THE COST OF A CRASH: worst case is `budget + leaseMargin + recoveryInterval` - 2m + 30s + 1m at the
-// defaults, and ~3x the lease at a 2s budget - plus a pass's own length, since the next begins an interval after the
+// THE INTERVAL IS PART OF THE COST OF A CRASH: worst case is `budget + leaseMargin + recoveryInterval` - 2m + 10m + 1m at
+// the defaults, and ~1.1x the lease at a 2s budget - plus a pass's own length, since the next begins an interval after the
 // last ended. The path runs when a replica died without draining, and also on a
 // live one: persist leaves a step for lease recovery when the database is unreachable for both the outcome write
 // and failStep, and a release on drain can fail the same way. A sweep run only at startup, or triggered by a
@@ -144,10 +144,10 @@ func (e *Engine) wedgeSweep(ctx context.Context, db *sequel.DB, shard int) error
 // carries no LIMIT: SQL Server's LIMIT_OFFSET needs an ORDER BY, which on step_id invites a primary-key walk
 // over every step ever written; the expired set is bounded by the in-flight count anyway.
 // If the interval must be shortened, three constraints hold:
-//   - Derive it from leaseMargin, never from the engine's TimeBudget. FlowOptions.TimeBudget is per flow and each
-//     lease comes from its own step row, so an engine-wide budget bounds nothing - a 2s flow on a 2m-default engine
-//     waits the interval regardless. leaseMargin is the term every lease shares: a leaseMargin/2 interval bounds
-//     recovery at lease + 15s, at most 1.5x the lease, for every budget.
+//   - Hold it to a fraction of leaseMargin, never derive it from the engine's TimeBudget. FlowOptions.TimeBudget is
+//     per flow and each lease comes from its own step row, so an engine-wide budget bounds nothing - a 2s flow on a
+//     2m-default engine waits the interval regardless. leaseMargin is the term every lease shares, so an interval of
+//     a tenth of it bounds recovery at 1.1x the lease for every budget.
 //   - Size the bound for ONE surviving sweeper. Several dispatchers sweeping a shard lower the expected wait to
 //     about interval/(dispatchers+1), but the crash being recovered removed one, and the floor is two. Do not stagger
 //     or coordinate sweepers to win that average back: that is a peer signal.
@@ -446,7 +446,7 @@ func (e *Engine) terminateOrphanedSubtree(ctx context.Context, shard int, childF
 // transition stalled past the leaseMargin, or the database clock jumping forward by more than the leaseMargin: the
 // completion write leaves the lease as the claim set it, so a task that returns within its budget reaches its
 // transition with leaseMargin left, and the two waits that can outlast that - persist's retry backoff and the cohort
-// stripe - extend the lease first. The rewind runs behind a write-first lock on the flow row, guarded on the flow
+// stripe - end with the lease, leaving the step here. The rewind runs behind a write-first lock on the flow row, guarded on the flow
 // being open, so a Terminate landing between the scan and the rewind wins and the closed flow is left as it is.
 //
 // A flow stranded some other way, with no step flagged, is not repaired: alarmStrandedFlows reports it.

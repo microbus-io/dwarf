@@ -194,7 +194,7 @@ func TestInterruptFence_LeafResetToPendingDoesNotCommitChainInterrupt(t *testing
 		e, db := setup(t, workflow.StatusPending)
 		defer e.Shutdown(ctx)
 
-		err := e.handleInterrupt(ctx, &dispatch{shard: 1, db: db, stepID: 2, changesJSON: []byte(`{"answer":"x"}`), row: claimRow{leaseSeq: 7, flowID: 2, createdHour: createdHourOf(t, e, 2), flowToken: "ctok", workflowURL: "u"}}, mustState(map[string]any{"ask": "approve?"}))
+		err := e.handleInterrupt(ctx, &dispatch{shard: 1, db: db, sh: firstShard(e), stepID: 2, changesJSON: []byte(`{"answer":"x"}`), row: claimRow{leaseSeq: 7, flowID: 2, createdHour: createdHourOf(t, e, 2), flowToken: "ctok", workflowURL: "u"}}, mustState(map[string]any{"ask": "approve?"}))
 		assert.True(errors.Is(err, errLeaseFenced), "fenced -> persist abandons quietly, got %v", err)
 
 		leafStatus, _ := stepState(t, db, 2)
@@ -228,7 +228,7 @@ func TestInterruptFence_LeafResetToPendingDoesNotCommitChainInterrupt(t *testing
 		e.diags.Seams().Inject(diagnostics.FaultInterruptChainWrite)
 		defer e.diags.Seams().Withdraw(diagnostics.FaultInterruptChainWrite)
 
-		err := e.handleInterrupt(ctx, &dispatch{shard: 1, db: db, stepID: 2, changesJSON: []byte(`{"answer":"x"}`), row: claimRow{leaseSeq: 7, flowID: 2, createdHour: createdHourOf(t, e, 2), flowToken: "ctok", workflowURL: "u"}}, mustState(map[string]any{"ask": "approve?"}))
+		err := e.handleInterrupt(ctx, &dispatch{shard: 1, db: db, sh: firstShard(e), stepID: 2, changesJSON: []byte(`{"answer":"x"}`), row: claimRow{leaseSeq: 7, flowID: 2, createdHour: createdHourOf(t, e, 2), flowToken: "ctok", workflowURL: "u"}}, mustState(map[string]any{"ask": "approve?"}))
 		assert.Error(err, "a failed chain UPDATE must surface as an error so Transact retries it, NOT be swallowed as a fence")
 		assert.False(errors.Is(err, errLeaseFenced), "a failed chain UPDATE must not read as a fence")
 
@@ -249,7 +249,7 @@ func TestInterruptFence_LeafResetToPendingDoesNotCommitChainInterrupt(t *testing
 		e, db := setup(t, workflow.StatusRunning)
 		defer e.Shutdown(ctx)
 
-		err := e.handleInterrupt(ctx, &dispatch{shard: 1, db: db, stepID: 2, changesJSON: []byte(`{"answer":"x"}`), row: claimRow{leaseSeq: 7, flowID: 2, createdHour: createdHourOf(t, e, 2), flowToken: "ctok", workflowURL: "u"}}, mustState(map[string]any{"ask": "approve?"}))
+		err := e.handleInterrupt(ctx, &dispatch{shard: 1, db: db, sh: firstShard(e), stepID: 2, changesJSON: []byte(`{"answer":"x"}`), row: claimRow{leaseSeq: 7, flowID: 2, createdHour: createdHourOf(t, e, 2), flowToken: "ctok", workflowURL: "u"}}, mustState(map[string]any{"ask": "approve?"}))
 		assert.NoError(err)
 
 		leafStatus, _ := stepState(t, db, 2)

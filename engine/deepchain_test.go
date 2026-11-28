@@ -100,7 +100,7 @@ func TestInterruptResume_FullDepthChain(t *testing.T) {
 
 	var leafHour int
 	assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT created_hour FROM dwarf_flows WHERE flow_id=?", leafFlow).Scan(&leafHour)))
-	d := &dispatch{shard: 1, db: db, stepID: leafStep, changesJSON: []byte(`{"asked":true}`),
+	d := &dispatch{shard: 1, db: db, sh: firstShard(e), stepID: leafStep, changesJSON: []byte(`{"asked":true}`),
 		row: claimRow{leaseSeq: 1, flowID: leafFlow, createdHour: leafHour, flowToken: token, workflowURL: "deepchain/g"}}
 	payload, err := workflow.NewState(map[string]any{"question": "go on?"})
 	assert.Must(assert.NoError(err))

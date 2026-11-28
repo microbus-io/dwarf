@@ -23,6 +23,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/microbus-io/dwarf/internal/database"
 	"github.com/microbus-io/dwarf/internal/diagnostics"
 	"github.com/microbus-io/dwarf/internal/staterefs"
 	"github.com/microbus-io/dwarf/workflow"
@@ -53,8 +54,8 @@ const (
 	// contentionMaxAttempts matches Transact's retry depth, so a statement run on its own survives the same
 	// contention a transaction does.
 	contentionMaxAttempts = 8
-	// persistConfirmAttempts bounds how many times persist re-runs its bracket (a payload-free renewal, then the
-	// write) for a write that keeps failing on a lost connection while the database answers the renewal.
+	// persistConfirmAttempts bounds how many times persist re-runs its bracket (a payload-free probe, then the
+	// write) for a write that keeps failing on a lost connection while the database answers the probe.
 	persistConfirmAttempts = 3
 )
 
@@ -95,11 +96,11 @@ func retryContention(ctx context.Context, stmt func() error) error {
 // transaction, both of which re-derive their own state), and must not re-execute the task.
 //
 // Returns nil when the write landed. errPersistFenced / errPersistDrained are terminal, benign, and the caller
-// simply returns. Any other error means the write kept failing and the caller must classify it - see
-// failOnPersistError.
+// simply returns. Any other error means the write kept failing and the caller settles it (settlePersist): a
+// deadline hands the step back, anything else is classified - see failOnPersistError.
 // yield hands back whatever the caller is holding for the duration of a wait that is not the database -
 // see the backoff below. Nil means the caller holds nothing.
-func (e *Engine) persist(ctx context.Context, db *sequel.DB, shardNum, stepID, leaseSeq int, write func() error, yield func(func())) error {
+func (e *Engine) persist(ctx context.Context, sh *database.Shard, stepID, leaseSeq int, write func() error, yield func(func())) error {
 	err := write()
 	if err == nil {
 		return nil
@@ -117,37 +118,9 @@ func (e *Engine) persist(ctx context.Context, db *sequel.DB, shardNum, stepID, l
 	}
 
 	for _, backoff := range e.persistBackoff {
-		// Renew the lease BEFORE each sleep, so the retry cannot outlive our ownership of the step: the renewal covers
-		// the sleep, then persistLeaseExtension - its first half for the write, its second for failOnPersistError to
-		// fail the step. Renewing per retry rather than once keeps the whole ladder, which sleeps a minute in all, on a
-		// lease we hold. This write carries no payload, so it is not subject to whatever is killing the real one.
-		//
-		// The status guard is load-bearing, not decoration. It matches the two states a worker legitimately HOLDS a
-		// step in - `running` (its outcome has not landed) and `completed` (it landed, but the follow-up transition
-		// has not) - exactly as releaseLease does, because persist sites of both kinds reach here: the completion
-		// write, a Retry rewind, a subgraph spawn and an interrupt retry while the step is `running`, the transition
-		// writes while it is `completed`. Restricting to `running` alone would wrongly fence the transition retry.
-		// A write that already landed moves the step out of both (a rewind to `pending`, an interrupt to
-		// `interrupted`, a spawn to parked), so a retry after an ambiguous commit finds the step not ours and stops.
-		//
-		// What the guard excludes: lease recovery resets an expired step to `pending` WITHOUT
-		// bumping `lease_seq` (only a claim grants a new generation), so the generation fence alone still matches a
-		// step recovery has already taken back. Stamping a FUTURE `lease_expires` onto that pending row would strand
-		// it OUTRIGHT: every claim and selection predicate requires `lease_expires<=NOW` on a pending step, so no piston cycle would ever
-		// select it, and lease recovery could not rescue it either - that sweep only resets `running` rows. The step
-		// would simply sit `pending` and invisible until its future lease lapsed on its own.
-		//
-		// A zero-row match (the query SUCCEEDED but matched nothing) therefore means we no longer own the step - a peer
-		// re-claimed it (lease_seq bumped), recovery reset it to `pending`, or a racing Terminate terminalized it. Abandon
-		// silently: retrying would be a zombie's write, and the fence would reject it anyway. An ERROR here means the
-		// database is unreachable, which is exactly the case the retry loop is for - so fall through and try on whatever
-		// lease we still hold. Do not break to the classifier on a renewal error instead: a failover fails the renewal
-		// too, and a blip would then cost a re-execution.
-		held, xerr := e.extendLease(ctx, db, stepID, leaseSeq, backoff+e.persistLeaseExtension)
-		if xerr == nil && !held {
-			e.logLostLease(ctx, stepID, err)
-			return errPersistFenced
-		}
+		// No renewal before the sleep: the ladder runs on the step's lease (processStep's lease context), which the
+		// margin sizes to hold it, and nothing this worker writes can land after the lease ends. A zero-row match on a
+		// retry is the write's own fence.
 		// The sleep is not database work, so whatever admission the caller is holding goes back for its
 		// duration - about a minute across the whole ladder. Holding it would park a turn on a timer, which is
 		// the one thing the admission rule forbids, and it would do so during a database blip: exactly when
@@ -157,6 +130,7 @@ func (e *Engine) persist(ctx context.Context, db *sequel.DB, shardNum, stepID, l
 			select {
 			case <-e.drainStop:
 				drained = true
+			case <-ctx.Done():
 			case <-time.After(backoff):
 			}
 		}
@@ -165,18 +139,22 @@ func (e *Engine) persist(ctx context.Context, db *sequel.DB, shardNum, stepID, l
 		} else {
 			waited()
 		}
+		if ctx.Err() != nil {
+			// The lease ran out during the backoff: the step is lease recovery's or the orphan repair's now.
+			return database.Deadlined(ctx, err)
+		}
 		if drained {
 			// Shutting down. drainStop is the ONLY signal available here: the lifetime ctx is deliberately
 			// left live until every worker has drained, so that in-flight database work always commits, which
 			// means a worker asleep in this backoff has nothing else to watch.
 			//
-			// Hand the step back NOW rather than making a peer wait out the lease we just extended. This DOES
+			// Hand the step back NOW rather than making a peer wait out the lease. This DOES
 			// re-execute the task on the peer - it is the at-least-once contract, and it is what would have
 			// happened at lease expiry anyway, only sooner.
-			e.releaseLease(ctx, db, stepID, leaseSeq)
+			e.releaseLease(ctx, sh, stepID, leaseSeq)
 			return errPersistDrained
 		}
-		e.metricStepWriteRetried(ctx, shardNum)
+		e.metricStepWriteRetried(ctx, sh.Index())
 		err = write()
 		if err == nil {
 			return nil
@@ -193,17 +171,21 @@ func (e *Engine) persist(ctx context.Context, db *sequel.DB, shardNum, stepID, l
 	}
 
 	// The ladder is spent. Before the failure is classified, demonstrate the database is reachable NOW with a
-	// payload-free write, then retry the real one at once: a failover that ended during the last backoff lands the
-	// write here instead of failing a healthy step. Only a write that fails between two writes the database accepted
-	// - this renewal and failOnPersistError's failStep - is taken as the payload's fault. A renewal that errors means
-	// the database is still away, and nothing is classified; the step stays for lease recovery.
+	// payload-free write (probeLease, which proves the step still ours and moves nothing), then retry the real one at
+	// once: a failover that ended during the last backoff lands the write here instead of failing a healthy step. Only
+	// a write that fails between two writes the database accepted - this probe and failOnPersistError's failStep - is
+	// taken as the payload's fault. A probe that errors means the database is still away, and nothing is classified;
+	// the step stays for lease recovery.
 	//
 	// A write that fails on a lost connection between two accepted writes met a connection the failover severed,
 	// not a bad payload, so the bracket runs again on the fresh connection the pool hands out next. It is bounded
 	// because a payload can end its own connection (MySQL closes it on a packet over max_allowed_packet): one that
-	// loses the connection every time, with the database answering on either side, is the payload's fault.
+	// loses the connection every time, with the database answering on either side, is the payload's fault. A write
+	// cut off by its deadline runs again the same way, but is never the payload's fault: the probe proves only the
+	// step's own row writable, and the write may wait on another (a child's steps a Retry deletes, a flow row), so
+	// settlePersist hands the step back once the bracket is spent.
 	for confirm := 1; ; confirm++ {
-		held, xerr := e.extendLease(ctx, db, stepID, leaseSeq, e.persistLeaseExtension)
+		held, xerr := e.probeLease(ctx, sh, stepID, leaseSeq)
 		if xerr != nil {
 			return &persistUnreachableError{writeErr: err, probeErr: xerr}
 		}
@@ -211,7 +193,7 @@ func (e *Engine) persist(ctx context.Context, db *sequel.DB, shardNum, stepID, l
 			e.logLostLease(ctx, stepID, err)
 			return errPersistFenced
 		}
-		e.metricStepWriteRetried(ctx, shardNum)
+		e.metricStepWriteRetried(ctx, sh.Index())
 		err = write()
 		if err == nil {
 			return nil
@@ -219,7 +201,7 @@ func (e *Engine) persist(ctx context.Context, db *sequel.DB, shardNum, stepID, l
 		if errors.Is(err, errLeaseFenced) {
 			return errPersistFenced
 		}
-		if confirm == persistConfirmAttempts || !sequel.IsConnectionError(err) {
+		if confirm == persistConfirmAttempts || !(sequel.IsConnectionError(err) || database.IsDeadline(err)) {
 			return errors.Trace(err)
 		}
 	}
@@ -242,25 +224,19 @@ func (e *Engine) logLostLease(ctx context.Context, stepID int, writeErr error) {
 		"step", stepID, "error", writeErr)
 }
 
-// extendLease ensures a step's lease runs at least d into the future, fenced on the lease
-// generation and on the two states a worker holds a step in (see persist for why the status guard is load-bearing),
-// unparked: a parked caller waits on its child and belongs to no worker, so a persist that finds its own write
-// parked the step has landed it and must stop.
-// It never shortens a lease: a step claimed with a long budget keeps it. It reports whether the step is still this
-// worker's: false, with no error, means it was re-claimed, rewound or terminalized.
-//
-// The UPDATE matches only a lease that needs extending, so its new expiry always differs from the old and
-// RowsAffected is honest on MySQL. A zero-row match is therefore ambiguous - taken back, or already long enough -
-// and only then a read settles which.
-func (e *Engine) extendLease(ctx context.Context, db *sequel.DB, stepID, leaseSeq int, d time.Duration) (bool, error) {
-	if e.diags.Seams().Enabled() && e.diags.Seams().IsFault(diagnostics.FaultExtendLeaseErr) {
-		return false, errors.New("injected fault: " + diagnostics.FaultExtendLeaseErr)
+// probeLease is a payload-free write to the dispatched step, fenced on its lease generation, that moves nothing: it
+// reports whether the step is still this worker's, and its success that the database accepts writes. A read cannot
+// stand in for it - a server that answers reads may refuse writes. The UPDATE assigns lease_expires its own value, so
+// MySQL counts no row changed; a zero-row match pays a read to tell "not ours" from "unchanged".
+func (e *Engine) probeLease(ctx context.Context, sh *database.Shard, stepID, leaseSeq int) (bool, error) {
+	if e.diags.Seams().Enabled() && e.diags.Seams().IsFault(diagnostics.FaultProbeLeaseErr) {
+		return false, errors.New("injected fault: " + diagnostics.FaultProbeLeaseErr)
 	}
 	const owned = " WHERE step_id=? AND lease_seq=? AND parked=? AND status IN ('" + workflow.StatusRunning + "', '" + workflow.StatusCompleted + "')"
-	res, err := db.ExecContext(ctx,
-		"UPDATE dwarf_steps SET lease_expires=DATE_ADD_MILLIS(NOW_UTC(), ?)"+owned+" AND lease_expires < DATE_ADD_MILLIS(NOW_UTC(), ?)",
-		d.Milliseconds(), stepID, leaseSeq, parkedNone, d.Milliseconds(),
-	)
+	dbCtx, dbCancel := sh.DeadlineShort(ctx)
+	res, err := sh.DB().ExecContext(dbCtx, "UPDATE dwarf_steps SET lease_expires=lease_expires"+owned, stepID, leaseSeq, parkedNone)
+	err = database.Deadlined(dbCtx, err)
+	dbCancel()
 	if err != nil {
 		return false, errors.Trace(err)
 	}
@@ -268,23 +244,31 @@ func (e *Engine) extendLease(ctx context.Context, db *sequel.DB, stepID, leaseSe
 		return true, nil
 	}
 	var held int
-	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM dwarf_steps"+owned, stepID, leaseSeq, parkedNone).Scan(&held); err != nil {
+	dbCtx, dbCancel = sh.DeadlineShort(ctx)
+	err = sh.DB().QueryRowContext(dbCtx, "SELECT COUNT(*) FROM dwarf_steps"+owned, stepID, leaseSeq, parkedNone).Scan(&held)
+	err = database.Deadlined(dbCtx, err)
+	dbCancel()
+	if err != nil {
 		return false, errors.Trace(err)
 	}
 	return held > 0, nil
 }
 
 // releaseLease hands a step back for immediate re-dispatch, fenced on our lease generation. It resets from
-// `running` (the task ran but its outcome never landed) or `completed` (the outcome landed but the transition
-// did not) - the two states a worker can be holding a step in. A terminal step (terminated by a racing
-// Terminate) is deliberately not matched: it is immutable. Nor is a parked one, which waits on its child: reset to
-// pending while parked, nothing would select or recover it.
-func (e *Engine) releaseLease(ctx context.Context, db *sequel.DB, stepID, leaseSeq int) {
-	_, err := db.ExecContext(ctx,
+// `running` (the task ran but its outcome never landed) or `completed` and still advancing (the outcome landed but
+// the transition did not) - the two states a worker can be holding a step in. A completed step no longer advancing
+// is not matched: its transition or its flow's completion committed, and resetting it would reopen a closed flow's
+// step. Nor is a terminal step (terminated by a racing Terminate): it is immutable. Nor is a parked one, which waits
+// on its child: reset to pending while parked, nothing would select or recover it.
+func (e *Engine) releaseLease(ctx context.Context, sh *database.Shard, stepID, leaseSeq int) {
+	dbCtx, dbCancel := sh.DeadlineShort(ctx)
+	_, err := sh.DB().ExecContext(dbCtx,
 		"UPDATE dwarf_steps SET status=?, not_before=NOW_UTC(), lease_expires=NOW_UTC(), updated_at=NOW_UTC()"+
-			" WHERE step_id=? AND lease_seq=? AND parked=? AND status IN ('"+workflow.StatusRunning+"', '"+workflow.StatusCompleted+"')",
+			" WHERE step_id=? AND lease_seq=? AND parked=? AND (status='"+workflow.StatusRunning+"' OR (status='"+workflow.StatusCompleted+"' AND advancing=1))",
 		workflow.StatusPending, stepID, leaseSeq, parkedNone,
 	)
+	err = database.Deadlined(dbCtx, err)
+	dbCancel()
 	if err != nil {
 		// Best-effort: if we cannot even release it, the lease will lapse and recovery takes it. No worse than
 		// not trying.
@@ -306,7 +290,7 @@ func (e *Engine) releaseLease(ctx context.Context, db *sequel.DB, stepID, leaseS
 //     (`dwarf_steps_recovered` counts that). Re-execution here is unavoidable AND correct - from the database's
 //     point of view the step never ran.
 //
-// persist's last attempt follows a payload-free lease renewal that landed, so the failed write sits between two
+// persist's last attempt follows a payload-free probe that landed, so the failed write sits between two
 // writes the database accepted, milliseconds apart, and differs from them only in what it carries - which is what
 // makes the classification sound. Guessing the other way - terminalizing on any unknown error - would kill open
 // flows on every routine failover, and a closed flow is immutable (recovery is a human running Fork).
@@ -368,10 +352,11 @@ func sanitizeErrorMessage(msg string) string {
 
 // persistStep is persist plus the disposition every caller in processStep shares: a lost lease or a drain is a
 // benign no-op, lock contention goes to the recovery defer (never the classifier - terminalizing a flow because the
-// database was busy is exactly backwards), and anything else that would not land is classified. held is the state
+// database was busy is exactly backwards), so does a database deadline, and anything else that would not land is
+// classified. held is the state
 // the write starts from (see stepHeld).
 func (e *Engine) persistStep(ctx context.Context, d *dispatch, held stepHeld, write func() error, yield func(func())) error {
-	_, err := e.settlePersist(ctx, d, e.persist(ctx, d.db, d.shard, d.stepID, d.row.leaseSeq, write, yield), held)
+	_, err := e.settlePersist(ctx, d, e.persist(ctx, d.sh, d.stepID, d.row.leaseSeq, write, yield), held)
 	return err
 }
 
@@ -416,12 +401,18 @@ func (e *Engine) settlePersist(ctx context.Context, d *dispatch, err error, held
 		return false, errors.Trace(err)
 	case isPermanentError(err):
 		// Not a storage fault: the step fails with it, without the write alarm.
-		_, ferr := e.failStep(ctx, d, err, held)
+		_, ferr := e.failStepRetrying(ctx, d, err, held)
 		return false, errors.Trace(ferr)
 	case errors.As(err, &unreachable):
-		e.diags.Logger().ErrorContext(ctx, "Persisting step outcome failed and the database refused a payload-free write too; leaving it for lease recovery",
+		e.diags.Logger().ErrorContext(ctx, "Persisting step outcome failed and the database refused a payload-free write too; leaving it to recovery",
 			"step", d.stepID, "task", d.row.taskName, "writeError", unreachable.writeErr, "probeError", unreachable.probeErr)
 		return false, errors.Trace(unreachable.writeErr)
+	case database.IsDeadline(err):
+		// Transient by assumption: a deadline never fails a step. recoverStep hands the step back for another
+		// dispatch, which runs the task again or replays a completed step.
+		e.diags.Logger().ErrorContext(ctx, "Persisting step outcome kept running past its database deadline; handing the step back",
+			"step", d.stepID, "task", d.row.taskName, "writeError", err)
+		return false, errors.Trace(err)
 	default:
 		return false, errors.Trace(e.failOnPersistError(ctx, d, err, held))
 	}
@@ -430,7 +421,7 @@ func (e *Engine) settlePersist(ctx context.Context, d *dispatch, err error, held
 // persistYielding is persist for a dispatch holding its turn (d.pass): it hands the turn back across the retry
 // backoff, which is a sleep rather than database work, and takes a fresh one before the next attempt.
 func (e *Engine) persistYielding(ctx context.Context, d *dispatch, write func() error) error {
-	return e.persist(ctx, d.db, d.shard, d.stepID, d.row.leaseSeq, write, func(wait func()) {
+	return e.persist(ctx, d.sh, d.stepID, d.row.leaseSeq, write, func(wait func()) {
 		yieldTurn(ctx, &d.pass, wait)
 	})
 }

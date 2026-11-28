@@ -17,17 +17,14 @@ limitations under the License.
 package engine
 
 import (
-	"context"
 	"slices"
 	"sync"
 	"time"
-
-	"github.com/microbus-io/dwarf/internal/diagnostics"
 )
 
-// cohortStripe is one stripe of e.cohortLocks: a FIFO lock whose waiters can run a callback periodically while they
-// wait without losing their place in line, and whose unlock hands the stripe to the longest waiter. The zero value
-// is an unlocked stripe. The uncontended path allocates nothing; a waiter allocates a channel and a timer.
+// cohortStripe is one stripe of e.cohortLocks: a FIFO lock whose waiters can give up at a deadline without
+// disturbing the line, and whose unlock hands the stripe to the longest waiter. The zero value is an unlocked stripe.
+// The uncontended path allocates nothing; a waiter allocates a channel and a timer.
 type cohortStripe struct {
 	mu    sync.Mutex
 	held  bool
@@ -76,11 +73,9 @@ func (s *cohortStripe) seal(b *arrivalBatch) []*dispatch {
 	return b.members
 }
 
-// lock acquires the stripe. While it waits it calls tick, first after the delay first and then after whatever delay
-// the previous tick returned, keeping its place in line; tick returning false abandons the wait, and lock then
-// returns false without the stripe. A delay at or below zero ticks at once. A panic in tick withdraws the waiter
-// before it propagates, so the stripe is never handed to a goroutine that is gone.
-func (s *cohortStripe) lock(first time.Duration, tick func() (next time.Duration, ok bool)) bool {
+// lock acquires the stripe, waiting in line until it is handed over or the deadline passes, and reports whether it
+// holds it. A zero deadline waits for as long as it takes.
+func (s *cohortStripe) lock(deadline time.Time) bool {
 	s.mu.Lock()
 	if !s.held {
 		s.held = true
@@ -91,36 +86,23 @@ func (s *cohortStripe) lock(first time.Duration, tick func() (next time.Duration
 	s.queue = append(s.queue, turn)
 	s.mu.Unlock()
 
-	timer := time.NewTimer(first)
+	if deadline.IsZero() {
+		<-turn
+		return true
+	}
+	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
-	for {
-		select {
-		case <-turn:
-			return true
-		case <-timer.C:
-			next, ok := s.tick(turn, tick)
-			if !ok {
-				s.abandon(turn)
-				return false
-			}
-			timer.Reset(next)
-		}
+	select {
+	case <-turn:
+		return true
+	case <-timer.C:
+		s.abandon(turn)
+		return false
 	}
 }
 
-// tick runs one tick for the waiter holding turn, withdrawing it if the callback panics.
-func (s *cohortStripe) tick(turn chan struct{}, tick func() (time.Duration, bool)) (time.Duration, bool) {
-	defer func() {
-		if r := recover(); r != nil {
-			s.abandon(turn)
-			panic(r)
-		}
-	}()
-	return tick()
-}
-
-// abandon withdraws a waiter. If the stripe was handed to it while it was out ticking, it now holds the stripe, and
-// passes it on.
+// abandon withdraws a waiter. If the stripe was handed to it as its wait ended, it now holds the stripe, and passes it
+// on.
 func (s *cohortStripe) abandon(turn chan struct{}) {
 	s.mu.Lock()
 	if i := slices.Index(s.queue, turn); i >= 0 {
@@ -211,44 +193,15 @@ func (e *Engine) settleFanInHold(key arrivalKey, c *fanInCount) {
 	c.held = hold
 }
 
-// lockCohortStripe parks a step's worker on its cohort's stripe, keeping the step's lease alive while it waits. It
-// ticks when the lease has `lead` left - half of leaseMargin or of the extension, whichever is shorter - and each tick
-// extends it to a full extension on a turn of its own. The first tick is timed from the lease the claim set
-// (leaseDeadline), so a waiter served before then extends nothing; after a tick the next is one extension minus the
-// lead later, measured from when the tick began, which the extension cannot predate. It returns false if an extension
-// found the step taken back - re-claimed, rewound or terminalized - in which case the worker no longer owns it and must
-// abandon. A database error on an extension keeps waiting on the lease already held and tries again a lead later; the
-// fence still protects the step if that lapses.
+// lockCohortStripe parks a step's worker on its cohort's stripe until the step's lease runs out (leaseDeadline), and
+// reports whether it got the stripe. A waiter whose lease ran out has nothing left to do here: every call it would make
+// ends with the lease, and the step is the orphan repair's (a completed arrival, replayed without its task) or lease
+// recovery's (a failure not yet written). So it leaves the line and abandons, as a fenced worker does.
 //
 // The caller parks holding NO turn: the stripe exists so a losing sibling waits without occupying a connection, and
 // a turn is that occupancy one level up.
-func (e *Engine) lockCohortStripe(ctx context.Context, stripe *cohortStripe, d *dispatch) bool {
-	lead := e.leaseLead()
-	return stripe.lock(time.Until(e.leaseDeadline(d))-lead, func() (time.Duration, bool) {
-		return e.extendWaitingLease(ctx, d, lead)
-	})
-}
-
-// leaseLead is how much lease a waiter keeps ahead of it: it extends when this much is left.
-func (e *Engine) leaseLead() time.Duration {
-	return min(e.leaseMargin, e.persistLeaseExtension) / 2
-}
-
-// extendWaitingLease extends a waiting step's lease to a full extension, on a turn of its own, and returns how long
-// until the next extension is due - measured from before the turn, which the extension cannot predate - and whether
-// the step is still this worker's. A database error keeps the lease it has and is due again a lead later.
-func (e *Engine) extendWaitingLease(ctx context.Context, d *dispatch, lead time.Duration) (next time.Duration, held bool) {
-	if e.diags.Seams().Enabled() && e.diags.Seams().IsFault(diagnostics.FaultPanicLeaseTick) {
-		panic("injected fault: " + diagnostics.FaultPanicLeaseTick)
-	}
-	start := time.Now()
-	tctx, doneTurn := e.dbTurn(ctx, d.shard)
-	defer doneTurn()
-	held, err := e.extendLease(tctx, d.db, d.stepID, d.row.leaseSeq, e.persistLeaseExtension)
-	if err != nil {
-		return lead, true
-	}
-	return time.Until(start.Add(e.persistLeaseExtension)) - lead, held
+func (e *Engine) lockCohortStripe(stripe *cohortStripe, d *dispatch) bool {
+	return stripe.lock(e.leaseDeadline(d))
 }
 
 // leaseDeadline is a lower bound on when the lease the dispatch's claim set runs out: the claim's own NOW plus the

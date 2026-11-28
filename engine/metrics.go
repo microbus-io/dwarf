@@ -317,7 +317,7 @@ func (e *Engine) initMetrics() error {
 	// startup, and a WINDOWED peak - which is the one an operator actually wants - is max_over_time on this
 	// gauge, computed by the metrics backend for free. An instrument cannot do that better than the query can.
 	dbPhaseWorkers := gauge("dwarf_db_phase_workers", "Per-replica, BY ROLE (enter/exit): worker goroutines inside a metered database phase right now. This is the quantity that sets connection-pool pressure, and nothing else reports it - dwarf_workers_resident is the whole crew, and a worker parked in the host call still holds its candidate, so the crew's idle count cannot be differenced to get it. Read against dwarf_turnstile_available: a phase count far above the turns a shard has means most of those workers are queued rather than working. For the pressure a phase actually reached rather than what the collection tick caught, take max_over_time of this - the two roles peak at different moments, so do not sum them.", "")
-	workersResident := gauge("dwarf_workers_resident", "Per-replica: worker goroutines that exist. It grows on demand up to the lease-margin ceiling and falls again as workers measure themselves surplus and retire, never below the connection-derived floor. Read against dwarf_turnstile_available to tell the two long-task regimes apart: a crew far above the turn count with turns free is serving long tasks correctly, while a crew pinned at the ceiling is the one to alarm on. Rising under load and settling back afterwards is the shrink rule working; wide oscillation at steady load is not. Sum across replicas.", "")
+	workersResident := gauge("dwarf_workers_resident", "Per-replica: worker goroutines that exist. It grows on demand up to the completion-storm ceiling and falls again as workers measure themselves surplus and retire, never below the connection-derived floor. Read against dwarf_turnstile_available to tell the two long-task regimes apart: a crew far above the turn count with turns free is serving long tasks correctly, while a crew pinned at the ceiling is the one to alarm on. Rising under load and settling back afterwards is the shrink rule working; wide oscillation at steady load is not. Sum across replicas.", "")
 	peerBlind := gauge("dwarf_peer_blind_seconds", "Per-replica, per-shard: how long since that shard's registry was last read successfully. Zero on a healthy Sonar. Past two read cadences the replica is BLIND there - it holds its last known fleet (the safe direction for pools) and stops partitioning that shard's candidates (the safe direction for work), so a nonzero value explains both at once and is the first thing to check when a shard's counts look frozen.", "s")
 	// The two in-flight state gauges are ONE reading and are near-useless apart: the quotient is the mean
 	// state a task carries, and that is what says which of the two multipliers is loading this replica -
@@ -331,6 +331,13 @@ func (e *Engine) initMetrics() error {
 	// attempt, sweep and archive deletion gauges are the janitor's jobs' own (internal/janitor).
 	janitorProgress := gaugeF("dwarf_janitor_progress_age_seconds", "Per shard and job: how long since the job last made progress - work done that moved it forward - or since its janitor started, on each replica dispatching the shard. A job with work makes progress batch after batch, so this stays near zero while there is work and grows while there is none; growing while the job's work waits means the job is blocked or failing, and the logs say why. A recovery job (lease_recovery, orphan_repair, wedge_sweep) makes progress with every pass that runs to its end, so it stays under the job's interval - a minute, five for wedge_sweep - plus the length of a pass while the job is well. Aggregate with max.", "s")
 	archiveOldest := gaugeF("dwarf_archive_oldest_day_age_seconds", "Per-shard: how long ago the oldest archive day on that shard began, by each replica's last reading of the days. About the retention plus a day once maintenance keeps up, and up to two hours more, since days drop on hourly passes; beyond that, expired days are not being dropped. Aggregate with max.", "s")
+
+	// A counter, but observed: the shard counts the deadlines its calls ran past (internal/database), and this reads
+	// the count, as the peer gauges read the Sonars.
+	dbDeadlines, err := meter.Int64ObservableCounter("dwarf_db_deadlines_exceeded", metric.WithDescription("Per-replica, per-shard: database calls this replica gave up on because they ran past their deadline, by kind: short for a call with a fixed amount of database work (a claim, a step's own writes), medium for one whose work grows with one flow (a fan-in, a failed flow's final state, a subgraph chain), long for one that spans flows. Zero on a healthy shard. A steady rise on one shard means its database is hung or stuck on a lock - the calls return to their callers instead of holding their workers - and the logs name the calls. Sum across replicas."))
+	if err != nil {
+		errs = append(errs, errors.Trace(err))
+	}
 
 	stateCacheBytes := gauge("dwarf_state_cache_bytes", "Per-replica: memory the state cache is charged for right now - the large state fields this replica keeps for the steps that read them next, each counted at its size plus a per-entry overhead of a few hundred bytes. It is bounded by SetStateCacheSize (a tenth of the memory limit by default) and by 1,048,576 fields, so the cache is full - evicting its least recently used fields - when this is pinned at that size, OR below it once 1,048,576 small fields are held. A field unread for 5 minutes expires, but it is counted until a later store or a lookup of it removes it, so on a replica that has gone quiet the reading holds at its last level rather than falling with the working set. Sum across replicas.", "By")
 
@@ -354,12 +361,13 @@ func (e *Engine) initMetrics() error {
 				stateCacheBytes:  stateCacheBytes,
 				archiveOldest:    archiveOldest,
 				janitorProgress:  janitorProgress,
+				dbDeadlines:      dbDeadlines,
 			})
 		},
 		queueDepth, stepsPending, oldestAge, dispatchLag, peerReplicas, shardDispatching, peerBlind, tallyAge,
 		turnstileAvail, turnstileWaiting, workersResident, inFlightBytes, inFlightSteps, stateCacheBytes,
 		dbPhaseWorkers, archiveOldest,
-		janitorProgress,
+		janitorProgress, dbDeadlines,
 	)
 	if err != nil {
 		errs = append(errs, errors.Trace(err))
@@ -401,6 +409,7 @@ type observableGauges struct {
 	stateCacheBytes metric.Int64ObservableGauge
 	archiveOldest   metric.Float64ObservableGauge
 	janitorProgress metric.Float64ObservableGauge
+	dbDeadlines     metric.Int64ObservableCounter
 }
 
 // observeGauges is the observable-gauge callback. Every reading is from memory: it makes no query, so a
@@ -460,6 +469,12 @@ func (e *Engine) observeGauges(ctx context.Context, o metric.Observer, g observa
 						metric.WithAttributes(shardAttr(idx), attribute.String("job", job)))
 				}
 			}
+		}
+		if sh, err := e.db.Shard(idx); err == nil {
+			shortCalls, mediumCalls, longCalls := sh.Deadlines()
+			o.ObserveInt64(g.dbDeadlines, shortCalls, metric.WithAttributes(shardAttr(idx), attribute.String("kind", "short")))
+			o.ObserveInt64(g.dbDeadlines, mediumCalls, metric.WithAttributes(shardAttr(idx), attribute.String("kind", "medium")))
+			o.ObserveInt64(g.dbDeadlines, longCalls, metric.WithAttributes(shardAttr(idx), attribute.String("kind", "long")))
 		}
 		actors := e.actorsOn(idx)
 		if actors != nil {

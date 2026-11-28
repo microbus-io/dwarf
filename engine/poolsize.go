@@ -171,19 +171,25 @@ func completionRoundTrips(driver string) int {
 	return 6
 }
 
-// workerCeiling is the largest worker count that keeps a synchronized completion storm inside the
-// crash-recovery lease margin, derived per shard and taken at its worst.
+// stormDrain is how long a synchronized completion storm may take to drain (workerCeiling).
+const stormDrain = 30 * time.Second
+
+// workerCeiling is the largest worker count whose synchronized completion storm drains within stormDrain,
+// derived per shard and taken at its worst.
 //
 // The scenario it bounds: every in-flight task blocks on one downstream (an LLM provider outage) and
 // is released at once, so N finished tasks contend for the shard's M connections to write their
 // completion transactions. They drain at ~M/txTime, and a completion that out-waits its remaining
-// margin is fenced after a peer re-claims the step - correct, but the task RE-EXECUTES, duplicating
-// the most expensive work at the worst possible moment. Solving `N x txTime / M <= margin` for N:
+// lease is fenced after a peer re-claims the step - correct, but the task RE-EXECUTES, duplicating
+// the most expensive work at the worst possible moment. The lease leaves leaseMargin for that, and the ceiling
+// holds the drain to stormDrain, well inside it: a crew sized to the whole margin would be twenty times this
+// one, and its stacks cost a GC scan each cycle (residentWorkersPerConn). Solving `N x txTime / M <= stormDrain`
+// for N:
 //
-//	N_max = M x margin / txTime x safety      per shard; the fleet takes the minimum
+//	N_max = M x stormDrain / txTime x safety      per shard; the fleet takes the minimum
 //	txTime = completionRoundTrips(driver) x RTT + completionServerMs
 //
-// Every input is engine-visible: M is the derived pool, the margin is the engine's own constant, and
+// Every input is engine-visible: M is the derived pool, stormDrain is the engine's own constant, and
 // RTT is measured when the shard opens (database.Shard.RTT). Nothing here needs the task duration T, which is exactly why
 // this - and not `M x T/db` - is the number the engine can derive for itself.
 func workerCeiling(open int, rttMs float64, driver string) int {
@@ -191,8 +197,8 @@ func workerCeiling(open int, rttMs float64, driver string) int {
 	if txTimeMs <= 0 {
 		txTimeMs = completionServerMs
 	}
-	marginMs := float64(30 * time.Second / time.Millisecond)
-	return max(1, int(float64(open)*marginMs/txTimeMs*workerSafetyFactor))
+	drainMs := float64(stormDrain / time.Millisecond)
+	return max(1, int(float64(open)*drainMs/txTimeMs*workerSafetyFactor))
 }
 
 // shardSizing is one shard's connection budgets for a run. Every input - the spec, the RTT and the server's
@@ -654,14 +660,14 @@ func (e *Engine) recomputeWorkerCeilingWith(ctx context.Context, sizing map[int]
 		// so a short-task deployment never pays for the headroom.
 		e.workers.Store(int32(ceiling))
 		// The crew's ceiling must follow: it is read on every spawn decision, so a stale one would keep
-		// letting the crew grow past what the current connection budget can drain inside the lease margin.
+		// letting the crew grow past what the current connection budget can drain within stormDrain.
 		if e.crew != nil {
 			e.crew.SetMax(ceiling)
 		}
 		return
 	}
 	if n := int(e.workers.Load()); n > ceiling {
-		e.diags.Logger().WarnContext(ctx, "Worker count exceeds the lease-margin ceiling: a synchronized completion storm may re-execute tasks",
+		e.diags.Logger().WarnContext(ctx, "Worker count exceeds the completion-storm ceiling: a synchronized completion storm may re-execute tasks",
 			"workers", n, "ceiling", ceiling)
 	}
 }

@@ -312,7 +312,7 @@ func selfFlowFixupArgs(flowID int64, selfColumns int) []any {
 // is created at callerStepDepth+1, so a subgraph's depths continue from the caller (informational only). depth is
 // the new flow's own: 0 for a top-level flow, its parent's plus one for a subgraph child.
 // beforeInsert, when not nil, runs first in the insert's transaction; an error from it rolls the insert back.
-func (e *Engine) createWithGraph(ctx context.Context, shardNum int, workflowURL string, graph *workflow.Graph, initialState workflow.State, parentTraceParent string, opts *workflow.FlowOptions, surgraphFlowID, callerStepDepth, surgraphStepID, rootFlowID, depth int, beforeInsert func(tx *sequel.Tx, seed *flowSeed) error) (flowKey string, err error) {
+func (e *Engine) createWithGraph(ctx context.Context, shardNum int, workflowURL string, graph *workflow.Graph, initialState workflow.State, parentTraceParent string, opts *workflow.FlowOptions, surgraphFlowID, callerStepDepth, surgraphStepID, rootFlowID, depth int, beforeInsert func(ctx context.Context, tx *sequel.Tx, seed *flowSeed) error) (flowKey string, err error) {
 	entryPoint := graph.EntryPoint()
 	if entryPoint == "" {
 		return "", errors.New("workflow has no entry point", http.StatusBadRequest)
@@ -395,19 +395,22 @@ func (e *Engine) createWithGraph(ctx context.Context, shardNum int, workflowURL 
 
 	var newFlowID, newStepID int64
 	var newFlowHour int
-	err = db.Transact(ctx, func(tx *sequel.Tx) error {
+	dbCtx, dbCancel := e.deadlineShort(ctx, shardNum)
+	err = db.Transact(dbCtx, func(tx *sequel.Tx) error {
 		// The hook adjusts a copy, so a retried transaction starts from the seed as built.
 		attempt := seed
 		if beforeInsert != nil {
-			if err := beforeInsert(tx, &attempt); err != nil {
+			if err := beforeInsert(dbCtx, tx, &attempt); err != nil {
 				return err
 			}
-			e.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointSubgraphSpawnParked)
+			e.diags.Seams().Checkpoint(dbCtx, diagnostics.CheckpointSubgraphSpawnParked)
 		}
 		var err error
-		newFlowID, newStepID, newFlowHour, err = e.insertFlowTx(ctx, tx, attempt)
+		newFlowID, newStepID, newFlowHour, err = e.insertFlowTx(dbCtx, tx, attempt)
 		return err
 	})
+	err = database.Deadlined(dbCtx, err)
+	dbCancel()
 	if err == nil && e.diags.Seams().Enabled() && e.diags.Seams().IsFault(diagnostics.Join(diagnostics.FaultCreateCommitLost, workflowURL)) {
 		err = e.commitLostErr(ctx, diagnostics.FaultCreateCommitLost, workflowURL)
 	}
@@ -754,10 +757,12 @@ func (e *Engine) enqueueStep(ctx context.Context, shard, stepID int) {
 	var notBeforeDelayMs sql.NullFloat64
 	sh, err := e.db.Shard(shard)
 	if err == nil {
-		sh.DB().QueryRowContext(ctx,
+		dbCtx, dbCancel := sh.DeadlineShort(ctx)
+		sh.DB().QueryRowContext(dbCtx,
 			"SELECT priority, lineage_id, DATE_DIFF_MILLIS(not_before, NOW_UTC()) FROM dwarf_steps WHERE step_id=?",
 			stepID,
 		).Scan(&priority, &lineageID, &notBeforeDelayMs)
+		dbCancel()
 	}
 	if notBeforeDelayMs.Valid && notBeforeDelayMs.Float64 > 0 {
 		// Not due yet: nothing to preempt, so leave the cache untouched. Nothing is scheduled either - the

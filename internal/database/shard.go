@@ -47,6 +47,9 @@ type Shard struct {
 	// rtt and serverMax are measured when the shard opens, and fixed for its life.
 	rtt       time.Duration
 	serverMax int
+	// timeouts holds each kind's SetTimeout, zero for its default; deadlines counts the calls that ran past one.
+	timeouts  [numKinds]atomic.Int64
+	deadlines [numKinds]atomic.Int64
 }
 
 // residency is the residue class Residency reports, published as one value so a reader never sees an ordinal

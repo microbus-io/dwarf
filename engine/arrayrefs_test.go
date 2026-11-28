@@ -762,4 +762,3 @@ func TestArrayRefs_ListAtTrunkFanInAfterInnerCohort(t *testing.T) {
 		assert.True(r.state.Has("inner"), "the field the inner fan-ins' parts carry stays inline")
 	}
 }
-
