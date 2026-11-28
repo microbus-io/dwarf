@@ -20,6 +20,7 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/microbus-io/testarossa"
@@ -101,49 +102,52 @@ func TestSet_ContextKeepsTheJobsAgeAcrossShards(t *testing.T) {
 // long enough wait, ahead of everyone, which is a strict band in all but name.
 func TestAway_CountsOnlyTimeAtTheResource(t *testing.T) {
 	t.Parallel()
-	assert := testarossa.For(t)
+	// In a bubble, time is the test's own: a claim's age is what the test slept, never what the scheduler added.
+	synctest.Test(t, func(t *testing.T) {
+		assert := testarossa.For(t)
 
-	s := NewSet()
-	s.Resize(1, 1)
+		s := NewSet()
+		s.Resize(1, 1)
 
-	returning := s.ContextWithPriority(context.Background(), 1, 7)
-	before, _ := ClaimFrom(returning)
-	time.Sleep(5 * time.Millisecond)                            // the job's time at the resource
-	longer := s.ContextWithPriority(context.Background(), 1, 7) // arrived after the job began, waits longer than it worked
-	// The job is away. Crediting half of it leaves ~150ms of slack on each side, so a slow scheduler cannot
-	// reorder the three.
-	time.Sleep(300 * time.Millisecond)
-	away := 150 * time.Millisecond
-	shorter := s.ContextWithPriority(context.Background(), 1, 7) // arrived just now
+		returning := s.ContextWithPriority(context.Background(), 1, 7)
+		before, _ := ClaimFrom(returning)
+		time.Sleep(5 * time.Millisecond)                            // the job's time at the resource
+		longer := s.ContextWithPriority(context.Background(), 1, 7) // arrived after the job began, waits longer than it worked
+		// The job is away. Crediting half of it puts it between the two, and the bubble's clock moves only as the
+		// test sleeps, so no stall of the machine's can reorder them.
+		time.Sleep(300 * time.Millisecond)
+		away := 150 * time.Millisecond
+		shorter := s.ContextWithPriority(context.Background(), 1, 7) // arrived just now
 
-	held := WaitTurn(s.ContextWithPriority(context.Background(), 1, 7))
-	order := make(chan string, 3)
-	wait := func(name string, ctx context.Context, n int) {
-		go func() {
-			p := WaitTurn(ctx)
-			order <- name
-			p.Return()
-		}()
-		assert.True(queued(s.Turnstile(1), n), name+" is in line")
-	}
-	wait("shorter", shorter, 1)
-	wait("longer", longer, 2)
+		held := WaitTurn(s.ContextWithPriority(context.Background(), 1, 7))
+		order := make(chan string, 3)
+		wait := func(name string, ctx context.Context, n int) {
+			go func() {
+				p := WaitTurn(ctx)
+				order <- name
+				p.Return()
+			}()
+			assert.True(queued(s.Turnstile(1), n), name+" is in line")
+		}
+		wait("shorter", shorter, 1)
+		wait("longer", longer, 2)
 
-	returning = Away(returning, away)
-	after, ok := ClaimFrom(returning)
-	assert.True(ok)
-	assert.True(after.Since.Equal(before.Since.Add(away)), "the time away is taken off the job's age")
-	assert.Equal(before.Seq, after.Seq, "it is the same job")
-	assert.Equal(7, after.Priority, "in the same band")
-	wait("returning", returning, 3)
+		returning = Away(returning, away)
+		after, ok := ClaimFrom(returning)
+		assert.True(ok)
+		assert.True(after.Since.Equal(before.Since.Add(away)), "the time away is taken off the job's age")
+		assert.Equal(before.Seq, after.Seq, "it is the same job")
+		assert.Equal(7, after.Priority, "in the same band")
+		wait("returning", returning, 3)
 
-	held.Return()
-	assert.Equal("longer", <-order, "a caller that has waited longer than the job worked goes first")
-	assert.Equal("returning", <-order, "then the job, ahead of a caller that has waited less")
-	assert.Equal("shorter", <-order)
+		held.Return()
+		assert.Equal("longer", <-order, "a caller that has waited longer than the job worked goes first")
+		assert.Equal("returning", <-order, "then the job, ahead of a caller that has waited less")
+		assert.Equal("shorter", <-order)
 
-	assert.Equal(context.Background(), Away(context.Background(), away), "an unprioritized context passes through")
-	s.Close()
+		assert.Equal(context.Background(), Away(context.Background(), away), "an unprioritized context passes through")
+		s.Close()
+	})
 }
 
 // TestSet_JobSeqOrdersClaimsTheClockCannotSeparate pins what the job number is for. A clock coarser than

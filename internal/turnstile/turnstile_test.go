@@ -27,9 +27,10 @@ import (
 	"github.com/microbus-io/testarossa"
 )
 
-// eventually waits briefly for cond, so a test never depends on goroutine scheduling order.
+// eventually waits for cond, so a test never depends on goroutine scheduling order. The bound is a ceiling on a
+// hang, stretched under -race.
 func eventually(cond func() bool) bool {
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(5 * time.Second * timeoutScale)
 	for time.Now().Before(deadline) {
 		if cond() {
 			return true
