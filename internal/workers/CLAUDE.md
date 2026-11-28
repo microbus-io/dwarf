@@ -244,13 +244,20 @@ the coin's whole purpose and is unobservable against a real RNG.
 
 - **A worker inside the busy bracket when the clock jumps banks the WHOLE jump as busy time**, reads a
   fraction of 1, and silently skips its verdict — surfacing much later as a count short by one. So `round`
-  stops the supply, waits for the crew to quiesce, and only then moves time. (`TestCrew_LongTasksDoNotRetire`
-  is the one place that advances without quiescing — there, banking the jump *is* the reading under test.)
+  stops the supply, empties the cache and takes every permit of the gate before it moves time: a worker holds
+  its permit from before its pop until its callback begins, so with every permit the test's, no worker is about
+  to enter the bracket or can, and once every worker reads idle none is inside it. **Do not quiesce on idle
+  readings alone**, however many in a row: a worker that popped just before them enters the bracket after.
+  (`TestCrew_LongTasksDoNotRetire` is the one place that advances without quiescing — there, banking the jump
+  *is* the reading under test.)
 - **A broken build descends PAST the right answer.** Drop the `Min` guard and the crew slides through it to
   zero; stop resetting a worker's window and every pass becomes a fresh verdict, so the crew slides to `Min`.
-  Both *visit* the correct count in transit, so `eventually(Resident() == n)` passes against either.
-  Assertions therefore use `settles`, which waits for the size to stop
-  moving and returns where it came to **rest**. Do not weaken one back to a transient observation.
+  Both *visit* the correct count in transit, so `eventually(Resident() == n)` alone passes against either.
+  A shrink is therefore asserted with `rests`, on the coin's draws and the size together: every worker draws
+  once a round, so the round is over once the draws reach the workers it began with and the crew is down to
+  the count, and a correct crew draws no more after it. **Do not assert a shrink on a size that has stopped
+  moving for a while** (`settles`): a pause mid-shrink reads as the rest, which fails a correct crew on a
+  loaded machine. `settles` is only for a crew a correct build holds still.
 
 ## Shutdown: the CACHE **and the GATE** are the stop signals, not `ctx`
 
