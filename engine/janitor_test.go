@@ -98,12 +98,13 @@ func TestJanitor_FollowsTheDispatchRole(t *testing.T) {
 	awaitGone(t, e, closedRoots(t, e, 1)[0])
 
 	setRole(e, 1, false)
-	time.Sleep(100 * time.Millisecond) // a round already under way finishes
 	sh, err := e.db.Shard(1)
 	assert.Must(assert.NoError(err))
 	db := sh.DB()
 	root := seedTrees(t, db, 1, callShape)[0] // seeded closed: this replica no longer runs flows on the shard
-	time.Sleep(500 * time.Millisecond)
+	// A drain runs the jobs of an active janitor, so one the role left active would archive the root here. A round
+	// already under way at the pause scanned before the root existed, and its later statements are cancelled.
+	e.reapDueFlows(t.Context())
 	assert.True(live(t, e, root), "a paused janitor archives nothing")
 
 	setRole(e, 1, true)
@@ -131,11 +132,7 @@ func TestJanitor_APauseOrShutdownCancelsABatchInFlight(t *testing.T) {
 	start := time.Now()
 	setRole(e, 1, true) // waits for the paused jobs to be gone
 	assert.True(time.Since(start) < 10*time.Second*enginetest.TimeoutScale(), "resumed after %v", time.Since(start))
-	deadline := time.Now().Add(10 * time.Second * enginetest.TimeoutScale())
-	for e.diags.Seams().Visits(diagnostics.CheckpointJanitorBatchTurn) <= held && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	assert.True(e.diags.Seams().Visits(diagnostics.CheckpointJanitorBatchTurn) > held, "the resumed jobs run again")
+	enginetest.AwaitVisitCount(t, e.diags.Seams(), held+1, 10*time.Second, diagnostics.CheckpointJanitorBatchTurn) // the resumed jobs run again
 
 	start = time.Now()
 	assert.NoError(e.Shutdown(context.Background()))
@@ -249,6 +246,7 @@ func TestJanitor_TheProgressGauge(t *testing.T) {
 	assert.NoError(e.SetHost(noopHost{}))
 	reader := sdkmetric.NewManualReader()
 	assert.NoError(e.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))))
+	started := time.Now()
 	assert.Must(assert.NoError(e.Startup(t.Context())))
 
 	ages := func() map[string]float64 {
@@ -273,12 +271,12 @@ func TestJanitor_TheProgressGauge(t *testing.T) {
 	sh, err := e.db.Shard(1)
 	assert.Must(assert.NoError(err))
 	driver := sh.DB().DriverName()
-	time.Sleep(100 * time.Millisecond)
 	got := ages()
+	elapsed := time.Since(started).Seconds()
 	assert.Len(got, 6+2*fastJobs(fastArchivingJobs, driver)+fastJobs(largeArchivingJobs, driver)+2*fastJobs(fastDeletionJobs, driver),
 		"fast and sweep archiving, large-tree archiving, fast and sweep deletion, live retention, the archive deletion sweep, archive retention and the three recovery jobs are reported")
 	first := janitor.ShareName(janitor.JobFastArchiving, 1)
-	assert.True(got[first] >= 0.1 && got[first] < 10, "age %v", got)
+	assert.True(got[first] > 0 && got[first] <= elapsed, "age %v, %vs since the janitor could resume", got, elapsed)
 
 	setRole(e, 1, false)
 	assert.Len(ages(), 0, "a shard no longer dispatched is not reported")
