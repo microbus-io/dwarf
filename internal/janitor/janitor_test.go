@@ -81,9 +81,9 @@ func testJob(name string, round func(ctx context.Context, batch batchFunc) bool)
 	return &funcJob{name: name, idle: time.Second, roundFn: round}
 }
 
-// recorder returns a job's round that records when each of its first n rounds began, on the channel it returns, and
-// reports progress as told. Once it has recorded n, a round waits for its cancellation, so the job neither spins nor
-// runs on unrecorded.
+// recorder returns a job's round that records when each round began, on the channel it returns, and reports progress
+// as told. Once n records wait unread, a round waits for its cancellation instead, so the job neither spins nor runs on
+// unrecorded.
 func recorder(n int, progress bool) (round func(ctx context.Context, _ batchFunc) bool, at chan time.Time) {
 	at = make(chan time.Time, n)
 	return func(ctx context.Context, _ batchFunc) bool {
@@ -136,8 +136,8 @@ func blockingSQL(driver string, label string) string {
 	}
 }
 
-// awaitRunning waits until the server runs statement, read from its own view of its sessions: a positive reading,
-// which only a statement already begun can give. Only PostgreSQL's view is read here; on the other dialects it waits
+// awaitRunning waits until the server runs statement in the rig's database, asleep inside it, read from its own view
+// of its sessions: a positive reading, which only a statement already begun can give. Only PostgreSQL's view is read here; on the other dialects it waits
 // a fixed moment, and a statement not begun by then is cancelled before it starts, which passes a test of its
 // cancellation without its subject.
 func awaitRunning(t *testing.T, db *sequel.DB, statement string) {
@@ -149,7 +149,9 @@ func awaitRunning(t *testing.T, db *sequel.DB, statement string) {
 	deadline := time.Now().Add(10 * time.Second * timeoutScale)
 	for {
 		var n int
-		err := db.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM pg_stat_activity WHERE state='active' AND query=?", statement).Scan(&n)
+		err := db.QueryRowContext(t.Context(),
+			"SELECT COUNT(*) FROM pg_stat_activity WHERE datname=current_database() AND state='active' AND wait_event='PgSleep' AND query=?", statement,
+		).Scan(&n)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -168,6 +170,8 @@ func TestJanitor_EachJobRunsOnItsOwnGoroutine(t *testing.T) {
 	t.Parallel()
 	blocked := make(chan struct{}, 1)
 	otherRound, otherAt := recorder(10, false)
+	other := testJob("other", otherRound)
+	other.idle = time.Hour // so only SetIdle's millisecond lets it run ten rounds
 	testJanitor(t, nil, nil, func(j *Janitor) { j.SetIdle(time.Millisecond) },
 		testJob("blocked", func(ctx context.Context, _ batchFunc) bool {
 			select {
@@ -177,7 +181,7 @@ func TestJanitor_EachJobRunsOnItsOwnGoroutine(t *testing.T) {
 			<-ctx.Done()
 			return false
 		}),
-		testJob("other", otherRound),
+		other,
 	)
 	<-blocked
 	collect(t, otherAt, 10, "a blocked job held back another")
@@ -193,7 +197,9 @@ func TestJanitor_ARoundWithoutProgressWaits(t *testing.T) {
 	const idle = 100 * time.Millisecond
 	idleRound, idleAt := recorder(4, false)
 	busyRound, busyAt := recorder(20, true)
-	testJanitor(t, nil, nil, func(j *Janitor) { j.SetIdle(idle) }, testJob("idle", idleRound), testJob("busy", busyRound))
+	idleJob, busyJob := testJob("idle", idleRound), testJob("busy", busyRound)
+	idleJob.idle, busyJob.idle = time.Hour, time.Hour // SetIdle's wait, not the jobs' own, is the one measured
+	testJanitor(t, nil, nil, func(j *Janitor) { j.SetIdle(idle) }, idleJob, busyJob)
 	for _, gap := range gaps(collect(t, idleAt, 4, "rounds without progress")) {
 		assert.True(gap >= idle, "a round %v after one without progress, at %v idle", gap, idle)
 	}
