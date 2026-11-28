@@ -309,9 +309,7 @@ func TestResume_ConcurrentResumesOfOneLeaf(t *testing.T) {
 	results := make(chan error, 2)
 	go func() { results <- e.Resume(ctx, fk, map[string]any{"v": 1}) }()
 	go func() { results <- e.Resume(ctx, fk, map[string]any{"v": 2}) }()
-	assert.True(enginetest.WaitUntil(t, 10*time.Second, func() bool {
-		return e.diags.Seams().Visits(diagnostics.CheckpointResumeBeforeFlowWrite) >= base+2
-	}), "both Resumes never reached the checkpoint")
+	enginetest.AwaitVisitCount(t, e.diags.Seams(), base+2, 10*time.Second, diagnostics.CheckpointResumeBeforeFlowWrite) // both Resumes reached it
 	e.diags.Seams().Resume(diagnostics.CheckpointResumeBeforeFlowWrite)
 
 	var succeeded, conflicted int
