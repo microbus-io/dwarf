@@ -878,19 +878,6 @@ func (s shardFlags) redacted() map[string]string {
 	return out
 }
 
-// redactDSN strips the password from URL-style DSNs so credentials never land in an artifact.
-func redactDSN(dsn string) string {
-	at := strings.Index(dsn, "@")
-	scheme := strings.Index(dsn, "://")
-	if at > 0 && scheme > 0 && at > scheme {
-		userinfo := dsn[scheme+3 : at]
-		if colon := strings.Index(userinfo, ":"); colon >= 0 {
-			return dsn[:scheme+3] + userinfo[:colon] + ":REDACTED" + dsn[at:]
-		}
-	}
-	return dsn
-}
-
 // parseConcurrency parses the comma-separated -concurrency list. 0 is legal and meaningful only in soak
 // mode (drain/observe: engines run, no submitters - the post-crash verification shape).
 func parseConcurrency(s string) ([]int, error) {
