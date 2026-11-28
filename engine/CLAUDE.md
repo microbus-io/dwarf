@@ -4074,7 +4074,8 @@ Each shard keeps a pair of archive tables per UTC day (the mechanism and its tra
   date from its Startup.
 - **A drain can wait up to 15 seconds for a day being made.** sequel's `Migrate` stops on its context, but marking a
   file complete and giving up its lock are not stopped by it, so a `Shutdown` landing in archive retention's `ensure`
-  waits that long at most. The wait falls in the janitors' stop, before the workers drain, so the workers keep
+  waits that long, plus whatever the driver takes to give up the statement in flight (on MySQL and SQL Server it need
+  not stop at once, `internal/database/CLAUDE.md`). The wait falls in the janitors' stop, before the workers drain, so the workers keep
   dispatching through it. Accepted: a day is made once a day per shard, in milliseconds. The cancel stops the pass
   between statements everywhere else. The `Shutdown` godoc says so; do not wrap the migration in a goroutine to escape
   the wait, since the abandoned migration would then run against a pool the drain is closing.

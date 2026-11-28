@@ -80,7 +80,8 @@ func TestArchiveRetention_KeepsTheDays(t *testing.T) {
 }
 
 // TestArchiveRetention_AFailedPassIsCountedAndAStopIsNot pins dwarf_archive_maintain_failed: a pass that fails counts
-// and logs once, and a pass cut short by a stop does neither.
+// and logs once, a pass cut short by a stop does neither, and one its batch's deadline ended counts as a failure (it
+// fails with the guard reading the batch context's error).
 func TestArchiveRetention_AFailedPassIsCountedAndAStopIsNot(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
@@ -105,6 +106,14 @@ func TestArchiveRetention_AFailedPassIsCountedAndAStopIsNot(t *testing.T) {
 	assert.Equal(int64(1), failed(), "a stop is no failure")
 	assert.Equal(1, r.logs.count(logged), "a stop is not logged")
 	assert.Equal(1, r.seams.Visits(diagnostics.CheckpointJanitorFailed), "a stop is not reported")
+
+	// The batch's deadline ending the pass is a failure: a day that cannot be made in time must show.
+	r.shard.SetTimeoutLong(time.Nanosecond)
+	round(ctx)
+	r.shard.SetTimeoutLong(0)
+	assert.Equal(int64(2), failed(), "a pass its deadline ended is a failure")
+	assert.Equal(2, r.logs.count(logged), "and is logged")
+	assert.Equal(2, r.seams.Visits(diagnostics.CheckpointJanitorFailed), "and reported")
 }
 
 // TestArchiveRetention_WaitsForATurn pins that a pass runs under a turn on the shard: with the shard's one turn held,

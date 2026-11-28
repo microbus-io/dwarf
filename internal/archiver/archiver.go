@@ -169,8 +169,7 @@ func (a *Archive) ensure(ctx context.Context, day int) error {
 	if err != nil {
 		return errors.Trace(err)
 	}
-	// Bounded by its caller's context: Startup's, the host's, since today's tables can hold rows a new migration
-	// changes; then archive retention's batch, which makes the days ahead, empty.
+	// Bounded by its caller's context alone: Startup's at Startup, archive retention's batch after it.
 	err = a.db.Migrate(ctx, migrations.SequenceName(day), dayFS)
 	if err != nil {
 		return errors.Trace(err)

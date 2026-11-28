@@ -789,6 +789,10 @@ func (e *Engine) SetDebugLogger() error {
 // engine's workers and background loops; every other operation returns 503 until it has returned nil. On PostgreSQL it
 // fails unless it connects as the role that owns the dwarf tables. Calling it on a started engine is a 409.
 //
+// ctx bounds the schema migrations Startup applies, the archive tables' among them: a migration that ctx ends fails
+// Startup, as any failed migration does, and runs again at the next. Give Startup a context with no deadline, or one
+// that outlasts the longest migration a release brings to your data.
+//
 // Startup and Shutdown do not overlap: a call to either while the other, or another Startup, is under way waits for
 // that one to finish first.
 func (e *Engine) Startup(ctx context.Context) error {
@@ -955,7 +959,7 @@ func (e *Engine) Startup(ctx context.Context) error {
 // time budget), and a deadline or cancellation on ctx does not make it return sooner. Background maintenance
 // in progress - crash recovery, removing deleted flows, dropping expired archive days - is abandoned rather than
 // waited for, and is completed by another replica or the next start. Making an archive day's tables is stopped too,
-// but can hold Shutdown for up to 15 seconds while it gives up its migration lock.
+// but can hold Shutdown for about 15 seconds more as it unwinds.
 func (e *Engine) Shutdown(ctx context.Context) error {
 	e.lifecycleMu.Lock()
 	defer e.lifecycleMu.Unlock()

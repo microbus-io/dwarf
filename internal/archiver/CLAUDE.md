@@ -100,8 +100,8 @@ or whose renewal fails, leaves the migration to a peer that runs it again over w
 **Each `Migrate` runs on its caller's context**, so a stop ends a migration in flight, not only the walk between
 days - though sequel's marking a file complete and giving up its lock are not stopped, and can hold the call up to 15
 seconds past it. **At `Startup` both `EnsureToday` and `MigrateDays` take no deadline of a kind**, the host's `Startup`
-context only: a new archive migration changes today's tables, which hold the rows archived so far, as it does every
-retained day's, and its cost grows with those rows - one past a deadline would fail every `Startup`. **After it,
+context only, as the schema migration does (`internal/database/CLAUDE.md`): a new archive migration changes today's
+tables, which hold the rows archived so far, as it does every retained day's. **After it,
 archive retention's batch bounds `Maintain` with its Long deadline**: it makes the days ahead, empty, and meets a
 populated today only in a rolling upgrade's window, when a new-build dispatcher ensures a day an old build made - one
 more reason an archive migration must stay cheap on a full table.

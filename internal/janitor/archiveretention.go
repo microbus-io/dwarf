@@ -98,7 +98,7 @@ func (a *ArchiveRetention) round(ctx context.Context, batch batchFunc) (progress
 		if err == nil && a.j.diags.Seams().IsFault(diagnostics.FaultArchiveMaintainErr) {
 			err = errors.New("injected fault: " + diagnostics.FaultArchiveMaintainErr)
 		}
-		if err != nil && ctx.Err() == nil { // a pass cut short by a stop is no failure
+		if err != nil && !stopped(ctx) { // a pass cut short by a stop is no failure; one its deadline ended is
 			a.failed.Add(ctx, 1, metric.WithAttributes(a.shardAttr))
 			a.j.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointJanitorFailed)
 			a.j.diags.Logger().ErrorContext(ctx, "Janitor: maintaining the archive tables; the next pass retries",

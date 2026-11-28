@@ -251,8 +251,8 @@ func openAndMigrate(ctx context.Context, cfg Config, dsn string, sc ShardConfig)
 		db.SetConnMaxLifetime(1 * time.Hour)
 	}
 	applyTelemetry(cfg, db)
-	// On Open's context, the host's Startup's, with no deadline of the engine's: a migration's cost grows with the data
-	// it changes - an index built, a column rewritten - and one that cannot finish in time would fail every Startup.
+	// On Open's context alone, the host's Startup's: a deadline of the engine's here fails every Startup once a
+	// migration outgrows it.
 	err = db.Migrate(ctx, sequenceName, migrations.Live())
 	if err == nil {
 		err = checkOwner(ctx, db)

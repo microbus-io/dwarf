@@ -308,9 +308,8 @@ func (e *Engine) archiveDayLength() time.Duration {
 func (e *Engine) startArchives(ctx context.Context) error {
 	return errors.Trace(e.db.OnEach(ctx, func(ctx context.Context, db *sequel.DB, shard int) error {
 		a := e.archiveOn(shard)
-		// On Startup's own context, as the live tables' migration is: today's tables hold the rows archived so far,
-		// and a new archive migration changes them, as it does every retained day's - a cost that grows with the rows,
-		// where one past a deadline would fail every Startup.
+		// On Startup's own context alone, as the live tables' migration is: a new archive migration changes the rows
+		// today's tables already hold, as it does every retained day's.
 		err := a.EnsureToday(ctx)
 		if err == nil {
 			err = a.MigrateDays(ctx, e.retentionDays)

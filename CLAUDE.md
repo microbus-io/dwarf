@@ -214,9 +214,9 @@ matching one before working there:**
   `engine/CLAUDE.md`, "Worker context"). An API operation's answers its caller 503, or 504 where a retry could do the
   work twice (`engine/CLAUDE.md`, admission). Two calls keep tighter bounds of their own: the backlog gauge's aggregate
   (10 s, a cost cap) and PostgreSQL's 2 s lock timeout on dropping an archive day (a bound on the readers queued
-  behind the drop). Schema migrations - the live tables' at shard open, the archive days' (today's and the retained) at
-  `Startup` - take none of a kind, only `Startup`'s context: their cost grows with the data they change, and one past a deadline
-  would fail every `Startup` (`internal/database/CLAUDE.md`).
+  behind the drop). Schema migrations take none of a kind, only `Startup`'s context: the live tables' at shard open, and
+  at `Startup` the archive days' - today, the days ahead and the retained - with the clock and catalog reads that pass
+  makes (`internal/database/CLAUDE.md`).
 - **Ids are bound, never written into SQL:** every distinct statement text is prepared and cached per connection,
   so an id in the text grows every connection's cache without bound (measured ~3 MB of PostgreSQL backend memory per
   cached statement carrying 8,192 ids). Bind ids; bind a list with `database.IDList` (padded to one of five lengths,

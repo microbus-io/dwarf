@@ -6,7 +6,7 @@
 ## The migration sequence: what must never change once deployed
 
 The live tables' migrations are `live/<n>.sql`, and each day's archive tables' are `archive/<n>.sql` (below).
-`database.Open` runs `db.Migrate(sequenceName, migrations.Live())` (`internal/database/database.go`). `sequel`
+`database.Open` runs `db.Migrate(ctx, sequenceName, migrations.Live())` (`internal/database/database.go`). `sequel`
 records progress per **sequence name** in `sequel_migrations(seq_name, seq_num, completed)` and, on every open,
 runs only the files numbered **above the highest completed `seq_num`** for that name. Every rule below follows
 from that watermark.

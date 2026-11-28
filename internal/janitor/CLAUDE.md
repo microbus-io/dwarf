@@ -82,7 +82,7 @@ and the recovery jobs' included.
   which takes the failure path - split, held, its failure episode begun. Read as a stop, a batch too large for its
   deadline kept its position and size and failed whole on every pass. A round's checks read the job's own context,
   which the deadline does not end. Pinned by `TestSweep_ABatchDeadlineIsAFailure` (fails with `stopped` a plain
-  `ctx.Err()`).
+  `ctx.Err()`) and, for archive retention's counted and logged failure, `TestArchiveRetention_AFailedPassIsCountedAndAStopIsNot`.
 - **The turn is a common turn on the janitor's shard** (`Shard.WaitTurn`), dispatch's band. A lower band could starve
   the jobs at peak load and let the live tables grow; equal standing does not guarantee them any share, which the
   batch timings are there to show.
@@ -111,9 +111,9 @@ and the recovery jobs' included.
 `Pause` cancels the active period's context and returns; `Resume` waits for that period's goroutines to be gone
 before the jobs start over, so two never run one job. `Stop` ends the run: it cancels and joins, and a stopped
 janitor never resumes. A batch in flight is abandoned - its statement cancelled, its transaction rolled back - which
-strands nothing: every write is one statement or one transaction. Jobs have no deadline, so cancellation is the only
-thing that ends a blocked one; the engine stops the janitors before it drains its workers for that reason
-(`engine/CLAUDE.md`). **Archive retention making a day can hold a stop up to 15 seconds**: sequel's `Migrate` stops
+strands nothing: every write is one statement or one transaction. A blocked batch holds its job until its Long
+deadline, so cancellation is what ends one sooner; the engine stops the janitors before it drains its workers for
+that reason (`engine/CLAUDE.md`). **Archive retention making a day can hold a stop up to 15 seconds**: sequel's `Migrate` stops
 on the batch's context, but marking a file complete and giving up its lock are not stopped by it, so a `Stop`, or a
 `Resume` after a `Pause`, can wait that long - and the engine resumes under its pools lock. Accepted: a day is made
 once a day.
