@@ -44,6 +44,7 @@ type Cache[K comparable, V any] struct {
 	idle       bool       // the TTL runs from an entry's last load, not from its store
 	ll         *list.List // front = most-recently-used
 	items      map[K]*list.Element
+	now        func() time.Time // time.Now; a same-package test replaces it before use, to move time itself
 }
 
 type entry[K comparable, V any] struct {
@@ -61,6 +62,7 @@ func New[K comparable, V any](maxEntries int, ttl time.Duration) *Cache[K, V] {
 		ttl:        ttl,
 		ll:         list.New(),
 		items:      make(map[K]*list.Element),
+		now:        time.Now,
 	}
 }
 
@@ -75,6 +77,7 @@ func NewWeighted[K comparable, V any](maxWeight int64, maxEntries int, idle time
 		idle:       true,
 		ll:         list.New(),
 		items:      make(map[K]*list.Element),
+		now:        time.Now,
 	}
 }
 
@@ -114,7 +117,7 @@ func (c *Cache[K, V]) StoreWeighted(key K, value V, weight int64) {
 		c.weight += weight - ent.weight
 		ent.value = value
 		ent.weight = weight
-		ent.lastUsed = time.Now()
+		ent.lastUsed = c.now()
 		c.ll.MoveToFront(el)
 	} else {
 		c.insert(key, value, weight)
@@ -157,7 +160,7 @@ func (c *Cache[K, V]) AddWeight(key K, delta int64) {
 	ent.weight += delta
 	c.weight += delta
 	if c.idle {
-		ent.lastUsed = time.Now()
+		ent.lastUsed = c.now()
 	}
 	c.ll.MoveToFront(el)
 	c.evict()
@@ -185,7 +188,7 @@ func (c *Cache[K, V]) live(key K) (*list.Element, bool) {
 		return nil, false
 	}
 	ent := el.Value.(*entry[K, V])
-	now := time.Now()
+	now := c.now()
 	if c.ttl > 0 && now.Sub(ent.lastUsed) > c.ttl {
 		c.remove(el)
 		return nil, false
@@ -204,14 +207,14 @@ func (c *Cache[K, V]) tooHeavy(weight int64) bool {
 
 // insert adds a new entry at the front. Must hold c.mu.
 func (c *Cache[K, V]) insert(key K, value V, weight int64) {
-	c.items[key] = c.ll.PushFront(&entry[K, V]{key: key, value: value, weight: weight, lastUsed: time.Now()})
+	c.items[key] = c.ll.PushFront(&entry[K, V]{key: key, value: value, weight: weight, lastUsed: c.now()})
 	c.weight += weight
 }
 
 // evict removes least-recently-used entries until the cache fits its bounds. With an idle TTL the list is
 // also in order of last use, so expired entries collect at the back and are removed here too. Must hold c.mu.
 func (c *Cache[K, V]) evict() {
-	now := time.Now()
+	now := c.now()
 	for {
 		oldest := c.ll.Back()
 		if oldest == nil {

@@ -62,18 +62,34 @@ func TestLRUCache_EvictsLeastRecentlyUsed(t *testing.T) {
 	assert.True(ok)
 }
 
+// fakeClock is a cache's time under test: it moves only when the test advances it, so an expiry is a fact of the
+// test's own arithmetic rather than of how fast the machine ran.
+type fakeClock struct{ at time.Time }
+
+func (f *fakeClock) Now() time.Time          { return f.at }
+func (f *fakeClock) Advance(d time.Duration) { f.at = f.at.Add(d) }
+
+// stillClock sets c's time to a clock that moves only when advanced.
+func stillClock[K comparable, V any](c *Cache[K, V]) *fakeClock {
+	clk := &fakeClock{at: time.Now()}
+	c.now = clk.Now
+	return clk
+}
+
 func TestLRUCache_TTLExpiry(t *testing.T) {
 	assert := testarossa.For(t)
 
 	c := New[int, string](8, 20*time.Millisecond)
+	clk := stillClock(c)
 	c.Store(1, "a")
+	clk.Advance(20 * time.Millisecond)
 	v, ok := c.Load(1)
-	assert.True(ok)
+	assert.True(ok, "alive at its TTL")
 	assert.Equal("a", v)
 
-	time.Sleep(40 * time.Millisecond)
+	clk.Advance(time.Millisecond)
 	_, ok = c.Load(1)
-	assert.False(ok)
+	assert.False(ok, "expired past its TTL")
 }
 
 func TestLRUCache_ZeroMaxEntriesNoEvict(t *testing.T) {
@@ -205,12 +221,13 @@ func TestLRUCache_IdleExpiry(t *testing.T) {
 	assert := testarossa.For(t)
 
 	c := NewWeighted[int, string](100, 0, 60*time.Millisecond)
+	clk := stillClock(c)
 	c.StoreWeighted(1, "read", 6)
 	c.StoreWeighted(2, "unread", 6)
 
 	// Reading 1 keeps it alive past the idle time it would otherwise have expired at.
 	for range 4 {
-		time.Sleep(25 * time.Millisecond)
+		clk.Advance(25 * time.Millisecond)
 		_, ok := c.Load(1)
 		assert.True(ok)
 	}
@@ -219,7 +236,7 @@ func TestLRUCache_IdleExpiry(t *testing.T) {
 	assert.Equal(int64(6), c.Weight())
 
 	// Expired entries collect at the back and are removed by the next store, read or not.
-	time.Sleep(80 * time.Millisecond)
+	clk.Advance(61 * time.Millisecond)
 	c.StoreWeighted(3, "new", 1)
 	assert.Equal(1, c.Len())
 	assert.Equal(int64(1), c.Weight())
@@ -230,11 +247,12 @@ func TestLRUCache_CountTTLRunsFromStore(t *testing.T) {
 
 	// A count-bounded cache keeps its TTL from the store: reading does not extend it.
 	c := New[int, string](8, 60*time.Millisecond)
+	clk := stillClock(c)
 	c.Store(1, "a")
-	time.Sleep(35 * time.Millisecond)
+	clk.Advance(35 * time.Millisecond)
 	_, ok := c.Load(1)
 	assert.True(ok)
-	time.Sleep(35 * time.Millisecond)
+	clk.Advance(35 * time.Millisecond)
 	_, ok = c.Load(1)
-	assert.False(ok)
+	assert.False(ok, "a load does not extend a count-bounded cache's TTL")
 }
