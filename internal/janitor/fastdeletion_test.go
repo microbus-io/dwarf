@@ -176,15 +176,12 @@ func TestDelete_ResidencySplitsTheStampedRoots(t *testing.T) {
 	root := seedTrees(t, r.db, 1, soloShape)[0]
 	_, err := r.db.ExecContext(ctx, "UPDATE dwarf_flows SET delete_after_ms=1 WHERE flow_id=?", root)
 	assert.NoError(err)
+	backdate(t, r, root, time.Second) // its stamp due a second ago: overdue by no steal grace, fresh by an hour's
 	selectWith := func(steal time.Duration, ordinal int) []int {
 		where, args := stampedResidency(2, ordinal, true, share{1, 1}, steal)
 		roots, err := scanStamped(ctx, r.db, r.seams, where, args, 512)
 		assert.NoError(err)
 		return rootIDs(roots)
-	}
-	deadline := time.Now().Add(5 * time.Second * timeoutScale)
-	for !slices.Contains(selectWith(0, 1-root%2), root) && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
 	}
 	assert.True(slices.Contains(selectWith(0, 1-root%2), root), "an overdue stamped root, any class")
 	assert.False(slices.Contains(selectWith(time.Hour, 1-root%2), root), "not another class's while fresh")
