@@ -18,6 +18,7 @@ package janitor
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -80,37 +81,93 @@ func testJob(name string, round func(ctx context.Context, batch batchFunc) bool)
 	return &funcJob{name: name, idle: time.Second, roundFn: round}
 }
 
-// await polls cond until it holds or the deadline passes.
-func await(t *testing.T, within time.Duration, cond func() bool, msg string) {
-	t.Helper()
-	deadline := time.Now().Add(within)
-	for !cond() {
-		if time.Now().After(deadline) {
-			t.Fatal(msg)
+// recorder returns a job's round that records when each of its first n rounds began, on the channel it returns, and
+// reports progress as told. Once it has recorded n, a round waits for its cancellation, so the job neither spins nor
+// runs on unrecorded.
+func recorder(n int, progress bool) (round func(ctx context.Context, _ batchFunc) bool, at chan time.Time) {
+	at = make(chan time.Time, n)
+	return func(ctx context.Context, _ batchFunc) bool {
+		select {
+		case at <- time.Now():
+			return progress
+		default:
+			<-ctx.Done()
+			return false
 		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	}, at
 }
 
-// blockingSQL is a statement that runs until it is cancelled.
-func blockingSQL(driver string) string {
+// collect receives n values from ch, failing the test with msg if they do not all arrive within the ceiling.
+func collect[T any](t *testing.T, ch <-chan T, n int, msg string) []T {
+	t.Helper()
+	ceiling := time.After(10 * time.Second * timeoutScale)
+	got := make([]T, 0, n)
+	for len(got) < n {
+		select {
+		case v := <-ch:
+			got = append(got, v)
+		case <-ceiling:
+			t.Fatalf("%s: %d of %d", msg, len(got), n)
+		}
+	}
+	return got
+}
+
+// gaps returns the intervals between consecutive times.
+func gaps(at []time.Time) []time.Duration {
+	var d []time.Duration
+	for i := 1; i < len(at); i++ {
+		d = append(d, at[i].Sub(at[i-1]))
+	}
+	return d
+}
+
+// blockingSQL is a statement that runs until it is cancelled, told apart by label from another run of it.
+func blockingSQL(driver string, label string) string {
 	switch driver {
 	case "pgx":
-		return "SELECT pg_sleep(600)"
+		return "SELECT pg_sleep(600) AS " + label
 	case "mysql", "mariadb":
-		return "SELECT SLEEP(600)"
+		return "SELECT SLEEP(600) AS " + label
 	case "mssql":
 		return "WAITFOR DELAY '00:10:00'"
 	default:
-		return "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<1000000000000) SELECT MAX(x) FROM c"
+		return "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<1000000000000) SELECT MAX(x) AS " + label + " FROM c"
+	}
+}
+
+// awaitRunning waits until the server runs statement, read from its own view of its sessions: a positive reading,
+// which only a statement already begun can give. Only PostgreSQL's view is read here; on the other dialects it waits
+// a fixed moment, and a statement not begun by then is cancelled before it starts, which passes a test of its
+// cancellation without its subject.
+func awaitRunning(t *testing.T, db *sequel.DB, statement string) {
+	t.Helper()
+	if db.DriverName() != "pgx" {
+		time.Sleep(200 * time.Millisecond)
+		return
+	}
+	deadline := time.Now().Add(10 * time.Second * timeoutScale)
+	for {
+		var n int
+		err := db.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM pg_stat_activity WHERE state='active' AND query=?", statement).Scan(&n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n > 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the server never ran %q", statement)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 
 // TestJanitor_EachJobRunsOnItsOwnGoroutine pins one goroutine per job: a job blocked in its round holds back no other.
 func TestJanitor_EachJobRunsOnItsOwnGoroutine(t *testing.T) {
 	t.Parallel()
-	var other atomic.Int64
 	blocked := make(chan struct{}, 1)
+	otherRound, otherAt := recorder(10, false)
 	testJanitor(t, nil, nil, func(j *Janitor) { j.SetIdle(time.Millisecond) },
 		testJob("blocked", func(ctx context.Context, _ batchFunc) bool {
 			select {
@@ -120,53 +177,50 @@ func TestJanitor_EachJobRunsOnItsOwnGoroutine(t *testing.T) {
 			<-ctx.Done()
 			return false
 		}),
-		testJob("other", func(ctx context.Context, _ batchFunc) bool {
-			other.Add(1)
-			return false
-		}),
+		testJob("other", otherRound),
 	)
 	<-blocked
-	await(t, 5*time.Second, func() bool { return other.Load() >= 10 }, "a blocked job held back another")
+	collect(t, otherAt, 10, "a blocked job held back another")
 }
 
 // TestJanitor_ARoundWithoutProgressWaits pins the idle wait: a job whose rounds make no progress - its candidates
 // held or failing - runs a round per idle period rather than spinning, while one that makes progress runs back to
-// back.
+// back. A round's wait starts after the round, so every round of the first begins at least an idle period after the
+// one before; were a round with progress followed by the wait too, no round of the second would begin sooner.
 func TestJanitor_ARoundWithoutProgressWaits(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
-	var idle, busy atomic.Int64
-	j := testJanitor(t, nil, nil, func(j *Janitor) { j.SetIdle(100 * time.Millisecond) },
-		testJob("idle", func(ctx context.Context, _ batchFunc) bool {
-			idle.Add(1)
-			return false
-		}),
-		testJob("busy", func(ctx context.Context, _ batchFunc) bool {
-			busy.Add(1)
-			time.Sleep(time.Millisecond)
-			return true
-		}),
-	)
-	time.Sleep(time.Second)
-	j.Stop()
-	assert.True(idle.Load() >= 5 && idle.Load() <= 12, "%d rounds without progress in a second at 100ms idle", idle.Load())
-	assert.True(busy.Load() > 100, "%d rounds with progress in a second", busy.Load())
+	const idle = 100 * time.Millisecond
+	idleRound, idleAt := recorder(4, false)
+	busyRound, busyAt := recorder(20, true)
+	testJanitor(t, nil, nil, func(j *Janitor) { j.SetIdle(idle) }, testJob("idle", idleRound), testJob("busy", busyRound))
+	for _, gap := range gaps(collect(t, idleAt, 4, "rounds without progress")) {
+		assert.True(gap >= idle, "a round %v after one without progress, at %v idle", gap, idle)
+	}
+	assert.True(slices.Min(gaps(collect(t, busyAt, 20, "rounds with progress"))) < idle, "rounds with progress wait")
 }
 
-// TestJanitor_EachJobKeepsItsOwnIdle pins that the idle wait is the job's own, until a test replaces every job's.
+// TestJanitor_EachJobKeepsItsOwnIdle pins that the idle wait is the job's own, until a test replaces every job's: each
+// job's rounds begin at least its own wait apart, and the short job's sooner than the long job's wait.
 func TestJanitor_EachJobKeepsItsOwnIdle(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
-	var short, long atomic.Int64
-	shortJob := testJob("short", func(context.Context, batchFunc) bool { short.Add(1); return false })
-	shortJob.idle = 50 * time.Millisecond
-	longJob := testJob("long", func(context.Context, batchFunc) bool { long.Add(1); return false })
-	longJob.idle = 400 * time.Millisecond
-	j := testJanitor(t, nil, nil, nil, shortJob, longJob)
-	time.Sleep(time.Second)
-	j.Stop()
-	assert.True(short.Load() >= 10, "%d rounds at 50ms", short.Load())
-	assert.True(long.Load() >= 2 && long.Load() <= 4, "%d rounds at 400ms", long.Load())
+	const shortIdle, longIdle = 50 * time.Millisecond, 400 * time.Millisecond
+	shortRound, shortAt := recorder(5, false)
+	shortJob := testJob("short", shortRound)
+	shortJob.idle = shortIdle
+	longRound, longAt := recorder(3, false)
+	longJob := testJob("long", longRound)
+	longJob.idle = longIdle
+	testJanitor(t, nil, nil, nil, shortJob, longJob)
+	shortGaps := gaps(collect(t, shortAt, 5, "the short job's rounds"))
+	for _, gap := range shortGaps {
+		assert.True(gap >= shortIdle, "a round %v after the last, at %v idle", gap, shortIdle)
+	}
+	assert.True(slices.Min(shortGaps) < longIdle, "the short job waits the long job's idle")
+	for _, gap := range gaps(collect(t, longAt, 3, "the long job's rounds")) {
+		assert.True(gap >= longIdle, "a round %v after the last, at %v idle", gap, longIdle)
+	}
 }
 
 // TestJanitor_DrainReturnsWhereAJobWouldWait pins the test hook: Drain runs a job until a round makes no progress, goes
@@ -182,8 +236,12 @@ func TestJanitor_DrainReturnsWhereAJobWouldWait(t *testing.T) {
 		testJob("work", func(ctx context.Context, _ batchFunc) bool { return work.Add(1) <= 3 }),
 		testJob("failing", func(ctx context.Context, _ batchFunc) bool { failing.Add(1); return false }),
 	)
-	time.Sleep(50 * time.Millisecond)
-	assert.Equal(int64(0), work.Load()+failing.Load(), "a Manual janitor runs no goroutine")
+	j.life.Lock()
+	for _, rn := range j.jobs {
+		assert.True(rn.cancel == nil, "a Manual janitor starts no goroutine, here for %s", rn.name)
+	}
+	j.life.Unlock()
+	assert.Equal(int64(0), work.Load()+failing.Load(), "nothing runs before the Drain")
 	j.Drain(t.Context())
 	assert.Equal(int64(5), work.Load(), "three rounds of work, then one without, then a pass without")
 	assert.Equal(int64(2), failing.Load(), "a failing job is run once per pass")
@@ -223,8 +281,9 @@ func TestJanitor_DrainReturnsWhereAJobWouldWait(t *testing.T) {
 func TestJanitor_PauseAndResume(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
-	var rounds, resets, ended atomic.Int64
+	var rounds, resets atomic.Int64
 	in := make(chan struct{}, 1)
+	ended := make(chan struct{}, 1)
 	jb := testJob("job", func(ctx context.Context, _ batchFunc) bool {
 		rounds.Add(1)
 		select {
@@ -232,7 +291,10 @@ func TestJanitor_PauseAndResume(t *testing.T) {
 		default:
 		}
 		<-ctx.Done()
-		ended.Add(1)
+		select {
+		case ended <- struct{}{}:
+		default:
+		}
 		return false
 	})
 	jb.onReset = func() { resets.Add(1) }
@@ -241,16 +303,21 @@ func TestJanitor_PauseAndResume(t *testing.T) {
 	assert.Equal(int64(1), resets.Load(), "the first resume starts the job over too")
 
 	j.Pause()
-	await(t, 5*time.Second, func() bool { return ended.Load() == 1 }, "a pause cancels the round in flight")
-	before := rounds.Load()
-	time.Sleep(50 * time.Millisecond)
+	collect(t, ended, 1, "a pause cancels the round in flight")
+	j.life.Lock()
+	rn := j.jobs[0]
+	j.life.Unlock()
+	gone := make(chan struct{})
+	go func() { rn.done.Wait(); close(gone) }()
+	collect(t, gone, 1, "the job's goroutine ends with the pause")
+	assert.Equal(int64(1), rounds.Load(), "no round after the pause")
 	j.Drain(t.Context())
-	assert.Equal(before, rounds.Load(), "a paused janitor runs no round")
+	assert.Equal(int64(1), rounds.Load(), "a paused janitor runs no round, a Drain's included")
 
 	j.Resume()
 	<-in
 	assert.Equal(int64(2), resets.Load(), "a resume starts the job over")
-	assert.Equal(before+1, rounds.Load())
+	assert.Equal(int64(2), rounds.Load())
 }
 
 // TestJanitor_ABlockedStatementIsCancelled pins cancellation of a job inside a statement that would not end on its own
@@ -260,13 +327,17 @@ func TestJanitor_ABlockedStatementIsCancelled(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
 	db := newRig(t, 30).db
-	in := make(chan struct{}, 1)
+	labels := make(chan string, 2)
+	labels <- "paused"
+	labels <- "stopped"
+	in := make(chan string, 1)
 	out := make(chan error, 1)
 	j := testJanitor(t, db, nil, func(j *Janitor) { j.SetIdle(10 * time.Millisecond) },
 		testJob("job", func(ctx context.Context, batch batchFunc) bool {
 			err := batch(ctx, func(ctx context.Context, h handle) error {
-				in <- struct{}{}
-				_, err := h.ExecContext(ctx, blockingSQL(h.DriverName()))
+				statement := blockingSQL(h.DriverName(), <-labels)
+				in <- statement
+				_, err := h.ExecContext(ctx, statement)
 				return err
 			})
 			out <- err
@@ -274,8 +345,7 @@ func TestJanitor_ABlockedStatementIsCancelled(t *testing.T) {
 		}),
 	)
 	for _, stop := range []func(){j.Pause, j.Stop} {
-		<-in
-		time.Sleep(200 * time.Millisecond) // into the statement
+		awaitRunning(t, db, <-in)
 		start := time.Now()
 		stop()
 		select {
@@ -367,16 +437,21 @@ func TestJanitor_JobAgesReportTimeSinceProgress(t *testing.T) {
 	j.SetManual(true)
 	assert.Len(j.JobAges(time.Now()), 0, "nothing to report before the first resume")
 	j.Start(t.Context())
+	beforeResume := time.Now()
 	j.Resume()
+	resumed := time.Now()
 	defer j.Stop()
-	assert.True(j.JobAges(time.Now())["job"] < time.Second)
+	now := time.Now()
+	assert.True(j.JobAges(now)["job"] <= now.Sub(beforeResume), "zero at the resume")
 
-	time.Sleep(100 * time.Millisecond)
 	j.Drain(t.Context())
-	assert.True(j.JobAges(time.Now())["job"] >= 100*time.Millisecond, "a round without progress resets nothing")
+	now = time.Now()
+	assert.True(j.JobAges(now)["job"] >= now.Sub(resumed), "a round without progress resets nothing")
+	beforeProgress := time.Now()
 	progress.Store(true)
 	j.Drain(t.Context())
-	assert.True(j.JobAges(time.Now())["job"] < 50*time.Millisecond, "a round with progress resets it")
+	now = time.Now()
+	assert.True(j.JobAges(now)["job"] <= now.Sub(beforeProgress), "a round with progress resets it")
 }
 
 // TestJanitor_ADrainBesideTheGoroutineNeverOverlapsARound pins that one job's rounds never overlap, so a test's Drain
