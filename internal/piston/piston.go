@@ -880,21 +880,23 @@ func (p *Piston) countBands(ctx context.Context, part string, partArgs []any, ca
 	// access pays nothing here.
 	pass := database.WaitTurn(ctx)
 	defer pass.Return()
-	rows, err := p.db.QueryContext(ctx, bandCountsQuery(p.db.DriverName(), part, maxBand, capacity), args...)
+	dbCtx, cancel := p.sh.DeadlineLong(ctx)
+	defer cancel() // after the rows close, which a defer below does first
+	rows, err := p.db.QueryContext(dbCtx, bandCountsQuery(p.db.DriverName(), part, maxBand, capacity), args...)
 	if err != nil {
-		return nil, errors.Trace(err)
+		return nil, errors.Trace(database.Deadlined(dbCtx, err))
 	}
 	defer rows.Close()
 	counts := make(map[int]int, maxBand)
 	for rows.Next() {
 		var b, n int
 		if err := rows.Scan(&b, &n); err != nil {
-			return nil, errors.Trace(err)
+			return nil, errors.Trace(database.Deadlined(dbCtx, err))
 		}
 		counts[b] = n
 	}
 	if err := rows.Err(); err != nil {
-		return nil, errors.Trace(err)
+		return nil, errors.Trace(database.Deadlined(dbCtx, err))
 	}
 	last, counted := 0, 0
 	for b := 1; b <= maxBand+1 && counted < capacity; b++ {
@@ -924,9 +926,11 @@ func (p *Piston) tallyBands(ctx context.Context, part string, partArgs []any, ba
 	// no query of its own. It is measured from not_before, not created_at: a step that slept for an hour has
 	// been WAITING only since it came due.
 	sent = time.Now()
-	rows, err := p.db.QueryContext(ctx, bandTallyQuery(part, bands, p.MaxPriority()), args...)
+	dbCtx, cancel := p.sh.DeadlineLong(ctx)
+	defer cancel() // after the rows close, which a defer below does first
+	rows, err := p.db.QueryContext(dbCtx, bandTallyQuery(part, bands, p.MaxPriority()), args...)
 	if err != nil {
-		return nil, nil, sent, errors.Trace(err)
+		return nil, nil, sent, errors.Trace(database.Deadlined(dbCtx, err))
 	}
 	defer rows.Close()
 	dueMs = map[int]float64{}
@@ -935,7 +939,7 @@ func (p *Piston) tallyBands(ctx context.Context, part string, partArgs []any, ba
 		var rowDueMs float64
 		var weight int
 		if err := rows.Scan(&t.Key, &t.Count, &t.AgeMs, &weight, &t.Band, &rowDueMs); err != nil {
-			return nil, nil, sent, errors.Trace(err)
+			return nil, nil, sent, errors.Trace(database.Deadlined(dbCtx, err))
 		}
 		t.Weight = float64(weight)
 		t.Count = min(t.Count, capacity)
@@ -943,7 +947,7 @@ func (p *Piston) tallyBands(ctx context.Context, part string, partArgs []any, ba
 		dueMs[t.Band] = max(dueMs[t.Band], rowDueMs)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, nil, sent, errors.Trace(err)
+		return nil, nil, sent, errors.Trace(database.Deadlined(dbCtx, err))
 	}
 	return tallies, dueMs, sent, nil
 }
@@ -1085,9 +1089,11 @@ func (p *Piston) FetchSteps(ctx context.Context, shard int, fetches []planner.Fe
 	// ordering argument as in ScanBand.
 	pass := database.WaitTurn(ctx)
 	defer pass.Return()
-	rows, err := p.db.QueryContext(ctx, stmt, args...)
+	dbCtx, cancel := p.sh.DeadlineLong(ctx)
+	defer cancel() // after the rows close, which a defer below does first
+	rows, err := p.db.QueryContext(dbCtx, stmt, args...)
 	if err != nil {
-		return nil, nil, errors.Trace(err)
+		return nil, nil, errors.Trace(database.Deadlined(dbCtx, err))
 	}
 	defer rows.Close()
 	out := map[planner.Slot][]int{}
@@ -1097,7 +1103,7 @@ func (p *Piston) FetchSteps(ctx context.Context, shard int, fetches []planner.Fe
 		// Every dialect's query projects (priority, fairness_key, step_id, lineage_id) in that order - see
 		// fetchQuery, which keeps the projection uniform precisely so this loop is shared.
 		if err := rows.Scan(&slot.Band, &slot.Key, &stepID, &lineageID); err != nil {
-			return nil, nil, errors.Trace(err)
+			return nil, nil, errors.Trace(database.Deadlined(dbCtx, err))
 		}
 		out[slot] = append(out[slot], stepID)
 		if lineageID != 0 {
@@ -1108,7 +1114,7 @@ func (p *Piston) FetchSteps(ctx context.Context, shard int, fetches []planner.Fe
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, nil, errors.Trace(err)
+		return nil, nil, errors.Trace(database.Deadlined(dbCtx, err))
 	}
 	stolen := p.rankByResidue(out, capOf, replicas, ordinal)
 	if stolen > 0 {

@@ -102,7 +102,7 @@ func (w *sweep) hold(ctx context.Context, j *Janitor, root dueRoot, err error) {
 	w.failed++
 	n := w.failed
 	w.mu.Unlock()
-	if ctx.Err() != nil {
+	if stopped(ctx) {
 		return
 	}
 	j.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointJanitorFailed)

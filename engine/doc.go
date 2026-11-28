@@ -73,6 +73,12 @@ limitations under the License.
 // for non-destructive recovery; Delete/Purge retain; ShardInfo summarizes each shard. See
 // https://docs.dwarf.run for guides.
 //
+// Each operation's work on a database is bounded by a deadline the engine sets, apart from any on the caller's
+// context. An operation the database did not finish in time returns a 503: try again. It returns a 504 instead where
+// trying again could do the work twice: Create, Continue, Fork and Resume when the deadline ended their commit, whose
+// outcome is then unknown - a retried Resume resolves the flow's next interrupt - and Run once its flow exists, which
+// is awaited by the key Run returns.
+//
 // # Security model
 //
 // Flow keys ("{shard}-{hour}-{flowID}-{token}") and step keys ("{shard}-{hour}-{flowID}-{stepID}-{token}") are

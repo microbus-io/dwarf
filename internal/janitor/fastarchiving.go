@@ -267,7 +267,7 @@ func (f *FastArchiving) batch(ctx context.Context, h handle) bool {
 		f.reaped.Add(ctx, int64(removed.unarchived),
 			metric.WithAttributes(f.shardAttr, attribute.String("reason", ReasonNoRetention)))
 	}
-	if ctx.Err() != nil {
+	if stopped(ctx) {
 		return false // stopped: no failure, and the position stays
 	}
 	f.after = candidates[last]
@@ -349,7 +349,7 @@ func (f *FastArchiving) restriction(driver string) (where string, args []any) {
 // failed records an archive failure, unless ctx ended: a stop is no failure. Only the first failure of an episode is
 // logged.
 func (f *FastArchiving) failed(ctx context.Context, what string, err error) {
-	if ctx.Err() != nil {
+	if stopped(ctx) {
 		return
 	}
 	f.j.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointJanitorFailed)
@@ -380,7 +380,7 @@ func (f *FastArchiving) clearUnlessFailedSince(start time.Time) {
 
 // logError logs a failed statement - unless ctx ended, which means the job was stopped on purpose.
 func (f *FastArchiving) logError(ctx context.Context, msg string, args ...any) {
-	if ctx.Err() != nil {
+	if stopped(ctx) {
 		return
 	}
 	f.j.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointJanitorFailed)

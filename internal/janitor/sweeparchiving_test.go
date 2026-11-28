@@ -586,3 +586,54 @@ func hasAttrs(kvs []attribute.KeyValue, attrs map[string]string) bool {
 	}
 	return found == len(attrs)
 }
+
+// TestSweep_ABatchDeadlineIsAFailure pins that a batch its deadline ended takes the failure path, not a stop's: the
+// sweep takes the trees again a root at a time in the same round, so a batch too large for its deadline is split rather
+// than left at its position and size, retried whole on every pass. The batch is held inside its move until the
+// deadline has passed.
+func TestSweep_ABatchDeadlineIsAFailure(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx := t.Context()
+	r := newRig(t, 30)
+	r.settings.overdue = 0
+	roots := seedTrees(t, r.db, 3, callShape)
+
+	// Fast archiving fails each tree and passes it, so the trees are behind its position: the sweep's.
+	var faults []string
+	for _, id := range roots {
+		fault := diagnostics.Join(diagnostics.FaultReapMidTree, strconv.Itoa(id))
+		r.seams.InjectN(fault, 10000)
+		faults = append(faults, fault)
+	}
+	for r.roundOf(ctx, JobFastArchiving) {
+	}
+	for _, fault := range faults {
+		r.seams.Withdraw(fault)
+	}
+
+	timeout := 400 * time.Millisecond
+	r.shard.SetTimeoutLong(timeout)
+	r.seams.Break(diagnostics.CheckpointReapDeleted)
+	progress := make(chan bool, 1)
+	go func() { progress <- r.roundOf(ctx, JobSweepArchiving) }()
+	assert.Must(assert.True(r.seams.WaitTimeout(ctx, diagnostics.CheckpointReapDeleted, 10*time.Second), "the sweep's move never ran"))
+	time.Sleep(timeout + 200*time.Millisecond)
+	r.seams.Resume(diagnostics.CheckpointReapDeleted)
+	assert.True(<-progress, "the round after a batch its deadline ended made no progress: read as a stop")
+	live := 0
+	for _, id := range roots {
+		flows, _ := treeCount(t, r, "dwarf_flows", "dwarf_steps", id)
+		live += flows
+	}
+	assert.True(live < 2*len(roots), "no tree moved in the round: the batch was not taken again a root at a time")
+
+	r.shard.SetTimeoutLong(0)
+	for range 2 * len(roots) { // a sweep that completes makes no progress; the next one takes what it held
+		r.roundOf(ctx, JobSweepArchiving)
+	}
+	for _, id := range roots {
+		flows, steps := treeCount(t, r, "dwarf_flows", "dwarf_steps", id)
+		assert.Zero(flows+steps, "root %d", id)
+	}
+}

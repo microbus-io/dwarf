@@ -181,7 +181,7 @@ func (l *LargeArchiving) reset() {
 
 // failed records a failure of the job, unless ctx ended: a stop is no failure.
 func (l *LargeArchiving) failed(ctx context.Context) {
-	if ctx.Err() != nil {
+	if stopped(ctx) {
 		return
 	}
 	l.mu.Lock()
@@ -430,7 +430,7 @@ func (l *LargeArchiving) probe(ctx context.Context, q sequel.Executor) {
 
 // logError logs a failed statement - unless ctx ended, which means the job was stopped on purpose.
 func (l *LargeArchiving) logError(ctx context.Context, msg string, args ...any) {
-	if ctx.Err() != nil {
+	if stopped(ctx) {
 		return
 	}
 	l.j.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointJanitorFailed)

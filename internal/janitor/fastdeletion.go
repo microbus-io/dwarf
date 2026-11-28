@@ -157,7 +157,7 @@ func (f *FastDeletion) batch(ctx context.Context, h handle) bool {
 		f.reaped.Add(ctx, int64(removed.unarchived),
 			metric.WithAttributes(f.shardAttr, attribute.String("reason", ReasonDeleted)))
 	}
-	if ctx.Err() != nil {
+	if stopped(ctx) {
 		return false // stopped: no failure, and the position stays
 	}
 	f.after = candidates[len(candidates)-1] // a cut that could not be read passes every candidate
@@ -189,7 +189,7 @@ func (f *FastDeletion) restriction() (where string, args []any) {
 
 // logError logs a failed statement - unless ctx ended, which means the job was stopped on purpose.
 func (f *FastDeletion) logError(ctx context.Context, msg string, args ...any) {
-	if ctx.Err() != nil {
+	if stopped(ctx) {
 		return
 	}
 	f.j.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointJanitorFailed)

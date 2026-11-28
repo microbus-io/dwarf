@@ -72,6 +72,17 @@ and the recovery jobs' included.
   dispatch that arrived since. A batch whose context carries a claim fails rather than run, logged by the janitor -
   the same check catches a batch inside a batch, a turn taken while one is held. Pinned by
   `TestJanitor_EachBatchTakesAFreshClaim`.
+- **Each batch's work is bounded by one Long deadline, taken after its turn** (`Shard.DeadlineLong`), so its wait for
+  the turn is not counted. Every job finds its work by a scan of the shard - closed or stamped roots, running steps,
+  open flows - so a batch is work that spans flows however small its writes, and one deadline covers every job, the
+  recovery passes, expiration and archive retention alike. A call inside a batch that is optional takes a shorter one
+  of its own (the recovery passes' registry read, the Sonar's). sequel's `Migrate`, which archive retention runs to
+  make a day, takes no context, so the deadline ends the pass between days, not inside one. **Inside a batch a job
+  tells a stop from the deadline** (`stopped`): the context ends either way, and a deadline is the batch failing,
+  which takes the failure path - split, held, its failure episode begun. Read as a stop, a batch too large for its
+  deadline kept its position and size and failed whole on every pass. A round's checks read the job's own context,
+  which the deadline does not end. Pinned by `TestSweep_ABatchDeadlineIsAFailure` (fails with `stopped` a plain
+  `ctx.Err()`).
 - **The turn is a common turn on the janitor's shard** (`Shard.WaitTurn`), dispatch's band. A lower band could starve
   the jobs at peak load and let the live tables grow; equal standing does not guarantee them any share, which the
   batch timings are there to show.

@@ -41,7 +41,7 @@ import (
 //
 // The design is a copy-only-keep clone, re-parking ancestor callers up the surgraph chain, a created->pending
 // crash-gate, and uniform scheduling resolution.
-func (e *Engine) forkFlow(ctx context.Context, stepKey string, stateOverrides any) (string, error) {
+func (e *Engine) forkFlow(ctx context.Context, stepKey string, stateOverrides any) (_ string, err error) {
 	shardNum, forkStepHour, forkFlowID, forkStepID, forkStepToken, err := keys.ParseStepKey(stepKey)
 	if err != nil {
 		return "", errors.Trace(err)
@@ -64,6 +64,8 @@ func (e *Engine) forkFlow(ctx context.Context, stepKey string, stateOverrides an
 	// and ahead of anything arriving after it.
 	ctx, doneTurn := e.opTurn(ctx, shardNum, "fork")
 	defer doneTurn()
+	ctx, endDeadline := e.opDeadline(ctx, shardNum, (*database.Shard).DeadlineMedium)
+	defer endDeadline(&err)
 
 	// The live tables first, then the day the tree was archived in. Each pass opens its transaction by locking the
 	// source root, and reads the source only under that lock: the janitor locks a root before it moves the tree, so a
@@ -107,7 +109,9 @@ func (e *Engine) forkFrom(ctx context.Context, db *sequel.DB, src flowTables, sh
 	forkStepToken string, forkStepHour int, overrides workflow.State, traceParent *string) (string, error) {
 	var cc *forkClone
 	var rootFlowID, newRootFlowID int
+	reachedCommit := false
 	err := db.Transact(ctx, func(tx *sequel.Tx) error {
+		reachedCommit = false
 		// diagnostics.FaultForkCommit fails this transaction once, before the clone runs, so the test proves the whole
 		// clone rolls back atomically (origin byte-identical, zero partial clone rows) and a retry then
 		// forks cleanly - pinning Fork's "crash mid-clone rolls back, origin never mutated" claim.
@@ -137,11 +141,14 @@ func (e *Engine) forkFrom(ctx context.Context, db *sequel.DB, src flowTables, sh
 			"UPDATE dwarf_steps SET status=?, not_before=NOW_UTC(), lease_expires=NOW_UTC(), updated_at=NOW_UTC() WHERE step_id=? AND status='"+workflow.StatusCreated+"'",
 			workflow.StatusPending, cc.newLeafStepID,
 		)
+		reachedCommit = txErr == nil && ctx.Err() == nil
 		return errors.Trace(txErr)
 	})
 	if err == nil && e.diags.Seams().Enabled() && e.diags.Seams().IsFault(diagnostics.Join(diagnostics.FaultForkCommitLost, strconv.Itoa(forkFlowID))) {
 		err = e.commitLostErr(ctx, diagnostics.FaultForkCommitLost, strconv.Itoa(forkFlowID))
 	}
+	err = database.Deadlined(ctx, err)
+	noteUncertainCommit(ctx, err, reachedCommit)
 	if errors.Is(err, errForkSourceNotHere) {
 		return "", errForkSourceNotHere
 	}

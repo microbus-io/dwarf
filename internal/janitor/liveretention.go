@@ -173,7 +173,7 @@ func (l *LiveRetention) batch(ctx context.Context, h handle) outcome {
 		// Counted before the stop check: a batch that committed as the job was stopped still counts.
 		l.reaped.Add(ctx, int64(flows), metric.WithAttributes(l.shardAttr, attribute.String("reason", ReasonArchiveFailed)))
 	}
-	if ctx.Err() != nil {
+	if stopped(ctx) {
 		return idle // stopped: no failure, and the position stays
 	}
 	last := len(candidates) - 1
@@ -276,7 +276,7 @@ func (l *LiveRetention) restriction(driver string, cutoff time.Time) (where stri
 
 // logError logs a failed statement - unless ctx ended, which means the job was stopped on purpose.
 func (l *LiveRetention) logError(ctx context.Context, msg string, args ...any) {
-	if ctx.Err() != nil {
+	if stopped(ctx) {
 		return
 	}
 	l.j.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointJanitorFailed)

@@ -165,6 +165,12 @@ func TestPeerFault_BlindnessIsPerShard(t *testing.T) {
 func awaitBlindness(t *testing.T, e *Engine, shard int, want bool) {
 	t.Helper()
 	pass := diagnostics.Join(diagnostics.CheckpointPeerPass, strconv.Itoa(shard))
+	if want {
+		// A read begun before the fault was armed can still land after the shard first reads blind by the clock alone,
+		// and read it healthy for two more cadences. Passes run one at a time, so a second one beginning from here
+		// means that read is done.
+		enginetest.AwaitVisits(t, e.diags.Seams(), 2, 30*time.Second, pass)
+	}
 	deadline := time.Now().Add(30 * time.Second * enginetest.TimeoutScale())
 	for e.blindOn(shard) != want {
 		if time.Now().After(deadline) {

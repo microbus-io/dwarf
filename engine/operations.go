@@ -135,6 +135,8 @@ func (e *Engine) create(ctx context.Context, workflowURL string, initialState an
 	// second turn deadlock against each other.
 	ctx, doneTurn := e.opTurn(ctx, shardNum, "create")
 	defer doneTurn()
+	ctx, endDeadline := e.opDeadline(ctx, shardNum, (*database.Shard).DeadlineShort)
+	defer endDeadline(&err)
 	flowKey, err = e.createWithGraph(ctx, shardNum, workflowURL, graph, state, "", opts, 0, 0, 0, 0, 0, nil)
 	return flowKey, errors.Trace(err)
 }
@@ -396,7 +398,9 @@ func (e *Engine) createWithGraph(ctx context.Context, shardNum int, workflowURL 
 	var newFlowID, newStepID int64
 	var newFlowHour int
 	dbCtx, dbCancel := e.deadlineShort(ctx, shardNum)
+	reachedCommit := false
 	err = db.Transact(dbCtx, func(tx *sequel.Tx) error {
+		reachedCommit = false
 		// The hook adjusts a copy, so a retried transaction starts from the seed as built.
 		attempt := seed
 		if beforeInsert != nil {
@@ -407,13 +411,15 @@ func (e *Engine) createWithGraph(ctx context.Context, shardNum int, workflowURL 
 		}
 		var err error
 		newFlowID, newStepID, newFlowHour, err = e.insertFlowTx(dbCtx, tx, attempt)
+		reachedCommit = err == nil && dbCtx.Err() == nil
 		return err
 	})
-	err = database.Deadlined(dbCtx, err)
-	dbCancel()
 	if err == nil && e.diags.Seams().Enabled() && e.diags.Seams().IsFault(diagnostics.Join(diagnostics.FaultCreateCommitLost, workflowURL)) {
 		err = e.commitLostErr(ctx, diagnostics.FaultCreateCommitLost, workflowURL)
 	}
+	err = database.Deadlined(dbCtx, err)
+	dbCancel()
+	noteUncertainCommit(ctx, err, reachedCommit)
 	if err != nil {
 		return "", errors.Trace(err)
 	}
@@ -454,7 +460,7 @@ func splitTerminateCancelReason(status, reason string) (terminateReason, cancelR
 }
 
 // snapshot returns the current outcome of a flow.
-func (e *Engine) snapshot(ctx context.Context, flowKey string) (*workflow.FlowOutcome, error) {
+func (e *Engine) snapshot(ctx context.Context, flowKey string) (_ *workflow.FlowOutcome, err error) {
 	shardNum, flowHour, flowID, flowToken, err := keys.ParseFlowKey(flowKey)
 	if err != nil {
 		return nil, errors.Trace(err)
@@ -470,6 +476,8 @@ func (e *Engine) snapshot(ctx context.Context, flowKey string) (*workflow.FlowOu
 	// and ahead of anything arriving after it.
 	ctx, doneTurn := e.opTurn(ctx, shardNum, "snapshot")
 	defer doneTurn()
+	ctx, endDeadline := e.opDeadline(ctx, shardNum, (*database.Shard).DeadlineMedium)
+	defer endDeadline(&err)
 
 	var flowStatus string
 	var finalStateJSON []byte
@@ -822,7 +830,7 @@ func checkReason(reason string) error {
 // terminate forcefully stops a flow and its whole subgraph subtree, unconditionally. Root-only: a subgraph
 // child is not an independently terminable unit (its parent is parked on it, and the unit of any lifecycle
 // change is the tree), so a child key is rejected rather than silently widened into a tree-wide terminate.
-func (e *Engine) terminate(ctx context.Context, flowKey string, reason string) error {
+func (e *Engine) terminate(ctx context.Context, flowKey string, reason string) (err error) {
 	if err := checkReason(reason); err != nil {
 		return errors.Trace(err)
 	}
@@ -841,6 +849,8 @@ func (e *Engine) terminate(ctx context.Context, flowKey string, reason string) e
 	// and ahead of anything arriving after it.
 	ctx, doneTurn := e.opTurn(ctx, shardNum, "terminate")
 	defer doneTurn()
+	ctx, endDeadline := e.opDeadline(ctx, shardNum, (*database.Shard).DeadlineMedium)
+	defer endDeadline(&err)
 
 	var flowStatus string
 	var surgraphFlowID int
@@ -898,7 +908,7 @@ func (e *Engine) terminate(ctx context.Context, flowKey string, reason string) e
 // watermark write is itself guarded on cancel_watermark=0, so two concurrent calls that both read zero raise
 // it once. A no-op on a closed flow, rather than a 409: the flow write is guarded to open flows, so
 // it can never rewrite a recorded outcome.
-func (e *Engine) cancel(ctx context.Context, flowKey string, reason string) error {
+func (e *Engine) cancel(ctx context.Context, flowKey string, reason string) (err error) {
 	if err := checkReason(reason); err != nil {
 		return errors.Trace(err)
 	}
@@ -914,6 +924,8 @@ func (e *Engine) cancel(ctx context.Context, flowKey string, reason string) erro
 
 	ctx, doneTurn := e.opTurn(ctx, shardNum, "cancel")
 	defer doneTurn()
+	ctx, endDeadline := e.opDeadline(ctx, shardNum, (*database.Shard).DeadlineMedium)
+	defer endDeadline(&err)
 
 	var surgraphFlowID, watermark int
 	var status string
@@ -1034,7 +1046,7 @@ func (e *Engine) cancel(ctx context.Context, flowKey string, reason string) erro
 // deleted inline: it stamps delete_after_ms=1 (due at once) on the root, and the janitor's deletion jobs remove the
 // whole tree. An archived one is marked in its day (deleteArchivedFlow). An open flow is a 409: the caller terminates
 // it first, so Delete cannot race a Resume.
-func (e *Engine) deleteFlow(ctx context.Context, flowKey string) error {
+func (e *Engine) deleteFlow(ctx context.Context, flowKey string) (err error) {
 	shardNum, flowHour, flowID, flowToken, err := keys.ParseFlowKey(flowKey)
 	if err != nil {
 		return errors.Trace(err)
@@ -1050,6 +1062,8 @@ func (e *Engine) deleteFlow(ctx context.Context, flowKey string) error {
 	// and ahead of anything arriving after it.
 	ctx, doneTurn := e.opTurn(ctx, shardNum, "delete")
 	defer doneTurn()
+	ctx, endDeadline := e.opDeadline(ctx, shardNum, (*database.Shard).DeadlineShort)
+	defer endDeadline(&err)
 
 	var flowStatus string
 	var surgraphFlowID int
@@ -1214,6 +1228,7 @@ func (e *Engine) run(ctx context.Context, workflowURL string, initialState any, 
 	if err != nil {
 		return "", nil, errors.Trace(err)
 	}
+	noteCreated(ctx)
 	// A wait that runs out does NOT tear the flow down: it is durable and already running on the engine's own
 	// worker lifetime, independent of this call. Terminating here would destroy healthy, in-progress work (a
 	// durable retry-until-success job especially) just because the caller stopped waiting. The flowKey comes
@@ -1245,7 +1260,7 @@ func (e *Engine) awaitStopped(ctx context.Context, flowKey string) (*workflow.Fl
 var errResumeLost = errors.New("resume lost to a concurrent terminalization")
 
 // resume continues a flow paused by flow.Interrupt, delivering resume data to the leaf interrupt park.
-func (e *Engine) resume(ctx context.Context, flowKey string, data any) error {
+func (e *Engine) resume(ctx context.Context, flowKey string, data any) (err error) {
 	shardNum, flowHour, flowID, flowToken, err := keys.ParseFlowKey(flowKey)
 	if err != nil {
 		return errors.Trace(err)
@@ -1277,6 +1292,8 @@ func (e *Engine) resume(ctx context.Context, flowKey string, data any) error {
 	// and ahead of anything arriving after it.
 	ctx, doneTurn := e.opTurn(ctx, shardNum, "resume")
 	defer doneTurn()
+	ctx, endDeadline := e.opDeadline(ctx, shardNum, (*database.Shard).DeadlineMedium)
+	defer endDeadline(&err)
 
 	var flowStatus string
 	var surgraphFlowID int
@@ -1342,8 +1359,10 @@ func (e *Engine) resume(ctx context.Context, flowKey string, data any) error {
 	e.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointResumeBeforeFlowWrite)
 
 	lost := false
+	reachedCommit := false
 	err = db.Transact(ctx, func(tx *sequel.Tx) error {
 		lost = false
+		reachedCommit = false
 		// diagnostics.FaultResumeCommit fails this transaction once, before any write, so the test proves it rolls back
 		// atomically (the flow stays interrupted, its steps untouched) and a retry then resumes cleanly.
 		if e.diags.Seams().IsFault(diagnostics.FaultResumeCommit) {
@@ -1404,11 +1423,16 @@ func (e *Engine) resume(ctx context.Context, flowKey string, data any) error {
 				chainFlowID, chainFlowID,
 			)
 		}
+		reachedCommit = ctx.Err() == nil
 		return nil
 	})
 	if err == nil && e.diags.Seams().Enabled() && e.diags.Seams().IsFault(diagnostics.Join(diagnostics.FaultResumeCommitLost, strconv.Itoa(flowID))) {
 		err = e.commitLostErr(ctx, diagnostics.FaultResumeCommitLost, strconv.Itoa(flowID))
 	}
+	// A retried Resume selects the flow's next interrupted step afresh, so one whose commit may have landed would
+	// hand this Resume's data to another prompt: uncertain, a 504.
+	err = database.Deadlined(ctx, err)
+	noteUncertainCommit(ctx, err, reachedCommit)
 	if lost {
 		return errors.New("flow is not interrupted", http.StatusConflict)
 	}
@@ -1451,6 +1475,8 @@ func (e *Engine) continueFlow(ctx context.Context, flowKey string, additionalSta
 	// and ahead of anything arriving after it.
 	ctx, doneTurn := e.opTurn(ctx, shardNum, "continue")
 	defer doneTurn()
+	ctx, endDeadline := e.opDeadline(ctx, shardNum, (*database.Shard).DeadlineShort)
+	defer endDeadline(&err)
 
 	// The source is read with no lock and outside the insert's transaction, from the live tables or the archive: a
 	// completed flow is immutable, and the new flow copies its state, graph and policy rather than referencing it, so
@@ -1557,11 +1583,15 @@ func (e *Engine) continueFlow(ctx context.Context, flowKey string, additionalSta
 	}
 	var newFlowID, newStepID int64
 	var newFlowHour int
+	reachedCommit := false
 	err = db.Transact(ctx, func(tx *sequel.Tx) error {
 		var err error
 		newFlowID, newStepID, newFlowHour, err = e.insertFlowTx(ctx, tx, seed)
+		reachedCommit = err == nil && ctx.Err() == nil
 		return err
 	})
+	err = database.Deadlined(ctx, err)
+	noteUncertainCommit(ctx, err, reachedCommit)
 	if err != nil {
 		return "", errors.Trace(err)
 	}

@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/microbus-io/dwarf/internal/archiver"
+	"github.com/microbus-io/dwarf/internal/database"
 	"github.com/microbus-io/dwarf/internal/diagnostics"
 	"github.com/microbus-io/dwarf/internal/janitor"
 	"github.com/microbus-io/dwarf/internal/migrations"
@@ -66,14 +67,16 @@ func (e *Engine) PurgeBefore(ctx context.Context, before time.Time) (err error) 
 	}
 	defer release(&err)
 	day := archiver.DayOf(before, e.dayLength())
-	return errors.Trace(e.db.OnEach(ctx, func(ctx context.Context, db *sequel.DB, shard int) error {
+	return errors.Trace(e.db.OnEach(ctx, func(ctx context.Context, db *sequel.DB, shard int) (err error) {
 		ctx, doneTurn := e.opTurn(ctx, shard, "purge_before")
 		defer doneTurn()
+		ctx, endDeadline := e.opDeadline(ctx, shard, (*database.Shard).DeadlineLong)
+		defer endDeadline(&err)
 		a := e.archiveOn(shard)
 		if a == nil {
 			return errors.New("shard %d has no archive in this run; the engine is restarting", shard, http.StatusServiceUnavailable)
 		}
-		_, err := a.DropBefore(ctx, day)
+		_, err = a.DropBefore(ctx, day)
 		return errors.Trace(err)
 	}))
 }
@@ -304,11 +307,15 @@ func (e *Engine) archiveDayLength() time.Duration {
 // after the shards' schema migrations, before anything reads a day.
 func (e *Engine) startArchives(ctx context.Context) error {
 	return errors.Trace(e.db.OnEach(ctx, func(ctx context.Context, db *sequel.DB, shard int) error {
+		// The retained days, every one read in the catalog and migrated: work that spans the shard's days.
+		ctx, endDeadline := e.deadlineLong(ctx, shard)
+		defer endDeadline()
 		a := e.archiveOn(shard)
 		err := a.EnsureToday(ctx)
 		if err == nil {
 			err = a.MigrateDays(ctx, e.retentionDays)
 		}
+		err = database.Deadlined(ctx, err)
 		if err != nil {
 			return errors.New("shard %d", shard, err)
 		}
@@ -343,7 +350,9 @@ func (e *Engine) refreshArchives(ctx context.Context) {
 		// A turn on the shard, so the pass queues for its connections like any other caller.
 		ctx, doneTurn := e.dbTurn(ctx, shard)
 		defer doneTurn()
-		if err := e.archiveOn(shard).Refresh(ctx); err != nil {
+		ctx, endDeadline := e.deadlineShort(ctx, shard)
+		defer endDeadline()
+		if err := database.Deadlined(ctx, e.archiveOn(shard).Refresh(ctx)); err != nil {
 			e.logSweepError(ctx, "Reading the archive's days; the next pass retries", "shard", shard, "error", err)
 		}
 		return nil

@@ -138,6 +138,10 @@ func (e *Engine) resolveStoppedFlows(ctx context.Context, shard int, flowKeys []
 	// connections like any other caller instead of taking them from work already under way.
 	ctx, doneTurn := e.dbTurn(ctx, shard)
 	defer doneTurn()
+	// The pass's lookups grow with the keys parked on the shard, across flows. The pre-scan below has a short
+	// deadline of its own inside this one: it is optional, and one that stalls must leave the lookups their time.
+	ctx, endPass := sh.DeadlineLong(ctx)
+	defer endPass()
 
 	// A key parked on a running flow cannot have moved, so most of the lookup's binds below re-ask about
 	// rows that did not change. This scan settles the only ones that CAN have - the flows stopped inside
@@ -154,20 +158,21 @@ func (e *Engine) resolveStoppedFlows(ctx context.Context, shard int, flowKeys []
 	//
 	// The statuses are inlined - binding one is the filtered-index landmine - and are exactly the set
 	// isStoppedStatus admits. The window is bound, so the statement text is fixed.
-	recent, err := db.QueryContext(ctx,
+	scanCtx, endScan := sh.DeadlineShort(ctx)
+	recent, err := db.QueryContext(scanCtx,
 		"SELECT flow_id, flow_token, created_hour, status FROM dwarf_flows WHERE status IN ('"+
 			workflow.StatusCompleted+"','"+workflow.StatusFailed+"','"+
 			workflow.StatusTerminated+"','"+workflow.StatusCancelled+"','"+workflow.StatusInterrupted+
 			"') AND updated_at>=DATE_ADD_MILLIS(NOW_UTC(), ?)",
 		-2*e.latchSweepInterval.Milliseconds())
 	if err != nil {
-		fail(err) // recorded, not fatal - the lookup still covers every key this shard holds
+		fail(database.Deadlined(scanCtx, err)) // recorded, not fatal - the lookup still covers every key this shard holds
 	} else {
 		for recent.Next() {
 			var flowID, flowHour int
 			var flowToken, status string
 			if err := recent.Scan(&flowID, &flowToken, &flowHour, &status); err != nil {
-				fail(err)
+				fail(database.Deadlined(scanCtx, err))
 				break
 			}
 			// The row spells its own key, so a parked caller is found by lookup and the token check
@@ -181,10 +186,11 @@ func (e *Engine) resolveStoppedFlows(ctx context.Context, shard int, flowKeys []
 			settled[flowKey] = status
 		}
 		if err := recent.Err(); err != nil {
-			fail(err)
+			fail(database.Deadlined(scanCtx, err))
 		}
 		recent.Close()
 	}
+	endScan()
 
 	// Sorted for stable chunk boundaries across passes, for the same reason the board sorts.
 	parked := slices.Sorted(maps.Keys(wanted))
@@ -205,7 +211,7 @@ func (e *Engine) resolveStoppedFlows(ctx context.Context, shard int, flowKeys []
 		rows, err := db.QueryContext(ctx,
 			"SELECT flow_id, flow_token, created_hour, status FROM dwarf_flows WHERE flow_id IN ("+ph+")", binds...)
 		if err != nil {
-			fail(err)
+			fail(database.Deadlined(ctx, err))
 			continue
 		}
 		complete := true
@@ -213,14 +219,14 @@ func (e *Engine) resolveStoppedFlows(ctx context.Context, shard int, flowKeys []
 			var flowID, flowHour int
 			var flowToken, status string
 			if err := rows.Scan(&flowID, &flowToken, &flowHour, &status); err != nil {
-				fail(err)
+				fail(database.Deadlined(ctx, err))
 				complete = false
 				break
 			}
 			found[keys.NewFlowKey(shard, flowHour, flowID, flowToken)] = status
 		}
 		if err := rows.Err(); err != nil {
-			fail(err)
+			fail(database.Deadlined(ctx, err))
 			complete = false
 		}
 		rows.Close()

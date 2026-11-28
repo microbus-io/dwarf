@@ -27,6 +27,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/microbus-io/dwarf/internal/database"
 	"github.com/microbus-io/dwarf/internal/diagnostics"
 	"github.com/microbus-io/dwarf/internal/keys"
 	"github.com/microbus-io/dwarf/internal/staterefs"
@@ -35,7 +36,7 @@ import (
 	"github.com/microbus-io/sequel"
 )
 
-func (e *Engine) history(ctx context.Context, flowKey string) ([]workflow.FlowStep, error) {
+func (e *Engine) history(ctx context.Context, flowKey string) (_ []workflow.FlowStep, err error) {
 	shardNum, flowHour, flowID, flowToken, err := keys.ParseFlowKey(flowKey)
 	if err != nil {
 		return nil, errors.Trace(err)
@@ -51,6 +52,8 @@ func (e *Engine) history(ctx context.Context, flowKey string) ([]workflow.FlowSt
 	// and ahead of anything arriving after it.
 	ctx, doneTurn := e.opTurn(ctx, shardNum, "history")
 	defer doneTurn()
+	ctx, endDeadline := e.opDeadline(ctx, shardNum, (*database.Shard).DeadlineMedium)
+	defer endDeadline(&err)
 	// delete_after_ms=0 excludes a flow scheduled for deletion: History is the full step detail a disposable
 	// flow is discarding, so it 404s during the grace window (Snapshot/Await still serve the outcome). Only the
 	// root is stamped, so a subgraph child's key is checked against its root's row (a root is its own root).
@@ -209,7 +212,7 @@ func assembleHistory(flowID int, childByCaller map[int]subgraphChild, stepsByFlo
 	return steps
 }
 
-func (e *Engine) step(ctx context.Context, stepKey string) (*workflow.FlowStep, error) {
+func (e *Engine) step(ctx context.Context, stepKey string) (_ *workflow.FlowStep, err error) {
 	shardNum, stepHour, stepFlowID, stepID, stepToken, err := keys.ParseStepKey(stepKey)
 	if err != nil {
 		return nil, errors.Trace(err)
@@ -225,6 +228,8 @@ func (e *Engine) step(ctx context.Context, stepKey string) (*workflow.FlowStep, 
 	// and ahead of anything arriving after it.
 	ctx, doneTurn := e.opTurn(ctx, shardNum, "step")
 	defer doneTurn()
+	ctx, endDeadline := e.opDeadline(ctx, shardNum, (*database.Shard).DeadlineMedium)
+	defer endDeadline(&err)
 	var fs *workflow.FlowStep
 	found, err := e.queryLiveOrArchive(ctx, db, shardNum, stepFlowID, stepHour, closeTree, func(t flowTables) (bool, error) {
 		var err error
@@ -503,7 +508,7 @@ func (e *Engine) skipSurgraphBackward(ctx context.Context, db *sequel.DB, t flow
 	return id, nil
 }
 
-func (e *Engine) fingerprint(ctx context.Context, flowKey string) (string, string, error) {
+func (e *Engine) fingerprint(ctx context.Context, flowKey string) (_, _ string, err error) {
 	shardNum, flowHour, flowID, flowToken, err := keys.ParseFlowKey(flowKey)
 	if err != nil {
 		return "", "", errors.Trace(err)
@@ -519,6 +524,8 @@ func (e *Engine) fingerprint(ctx context.Context, flowKey string) (string, strin
 	// and ahead of anything arriving after it.
 	ctx, doneTurn := e.opTurn(ctx, shardNum, "fingerprint")
 	defer doneTurn()
+	ctx, endDeadline := e.opDeadline(ctx, shardNum, (*database.Shard).DeadlineMedium)
+	defer endDeadline(&err)
 	// The digest is the same on either side: a tree moves as it is, its updated_at with it.
 	var status string
 	var digest []byte
@@ -588,16 +595,18 @@ func (e *Engine) fingerprint(ctx context.Context, flowKey string) (string, strin
 func (e *Engine) shardInfo(ctx context.Context) ([]ShardSummary, error) {
 	indices, pos := e.shardOrdinals()
 	results := make([]ShardSummary, len(indices))
-	e.db.OnEach(ctx, func(ctx context.Context, db *sequel.DB, shardIdx int) error {
+	e.db.OnEach(ctx, func(ctx context.Context, db *sequel.DB, shardIdx int) (err error) {
 		// This pass takes a turn on the shard it is about to read, so a background sweep queues for its
 		// connections like any other caller instead of taking them from work already under way.
 		ctx, doneTurn := e.opTurn(ctx, shardIdx, "shard_info")
 		defer doneTurn()
+		ctx, endDeadline := e.opDeadline(ctx, shardIdx, (*database.Shard).DeadlineShort)
+		defer endDeadline(&err)
 		r := &results[pos[shardIdx]]
 		r.Index = shardIdx
 		start := time.Now()
 		var one int
-		err := db.QueryRowContext(ctx, "SELECT 1").Scan(&one)
+		err = db.QueryRowContext(ctx, "SELECT 1").Scan(&one)
 		r.Latency = time.Since(start)
 		if err != nil {
 			r.Error = err.Error()

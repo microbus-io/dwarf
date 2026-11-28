@@ -62,6 +62,11 @@ the owner reads its candidate steps first, so an owner that claimed after the re
 It trusts the read only when this replica's own row is fresh and names this run: a row still holding the previous
 run's beat says nothing about whether this run's beats land.
 
+**Every statement here takes the shard's short deadline** (`Shard.DeadlineShort`): each is a fixed amount of work,
+a row of this replica's own or the registry's few rows. `register`'s UPDATE and its fallback share one. **The read
+owns its deadline for every caller** - the pass, and the owner's `LiveRuns` - so an owner does not wrap it in a
+second.
+
 The windows and the beat are **constants with plain fields behind them**, not setters, because they are
 this package's policy — derived from which errors are safe in which direction rather than from anything an
 owner knows better. Do not export a setter/getter pair for them: it doubles the surface for the benefit of

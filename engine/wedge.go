@@ -86,10 +86,11 @@ func (e *Engine) recoveryPass(job string, shard int, pass func(ctx context.Conte
 	}
 }
 
-// logSweepError logs a failed statement of a background pass - unless the pass's ctx is done, which means the
-// engine is stopping and abandoned the pass on purpose.
+// logSweepError logs a failed statement of a background pass - unless the pass's ctx was cancelled, which means the
+// engine or the job is stopping and abandoned the pass on purpose. A pass its shard deadline ended is logged: that is
+// the pass failing, and the log is what names the statement it failed in.
 func (e *Engine) logSweepError(ctx context.Context, msg string, args ...any) {
-	if ctx.Err() != nil {
+	if ctx.Err() != nil && !database.IsShardDeadline(context.Cause(ctx)) {
 		return
 	}
 	e.diags.Logger().ErrorContext(ctx, msg, args...)
@@ -290,17 +291,10 @@ func (e *Engine) peerLossSonar(ctx context.Context, shard int) *peers.Sonar {
 
 // liveRuns reads shard's live runs for a recovery pass, or nil when the read cannot be acted on: it failed, this
 // replica's own row was not fresh in it or did not name this run yet, or the registry's healthy run broke while the pass read its candidates. The
-// read has a short deadline of its own: it is optional, and a registry read that stalls must not hold up the expired
-// rewinds of the pass it serves.
+// read is optional, and its short deadline (the Sonar's, inside the pass's) keeps a registry read that stalls from
+// holding up the expired rewinds of the pass it serves.
 func (e *Engine) liveRuns(ctx context.Context, shard int, sonar *peers.Sonar) (map[int64]bool, error) {
-	sh, err := e.db.Shard(shard)
-	if err != nil {
-		return nil, errors.Trace(err)
-	}
-	dbCtx, dbCancel := sh.DeadlineShort(ctx)
-	live, ok, err := sonar.LiveRuns(dbCtx)
-	err = database.Deadlined(dbCtx, err)
-	dbCancel()
+	live, ok, err := sonar.LiveRuns(ctx)
 	if err != nil {
 		e.logSweepError(ctx, "Recovery sweep: reading the peer registry", "shard", shard, "error", err)
 		return nil, errors.Trace(err)
@@ -417,7 +411,8 @@ func (e *Engine) recoverWedgedSubgraphParks(ctx context.Context, db *sequel.DB, 
 	var failed error
 	for _, w := range hits {
 		if ctx.Err() != nil {
-			return ctx.Err() // abandoned by a pause or a stop; the next pass finds what is left
+			e.logSweepError(ctx, "Recovery pass ran past its deadline; the next pass finds what is left", "shard", shard)
+			return ctx.Err() // abandoned by a pause or a stop, or ran out of time; the next pass finds what is left
 		}
 		// The child that owns the park, as the scan read it off the caller, decides the disposition, and every
 		// delivery below is fenced on it: a caller re-parked on a newer child since the scan is left alone.
@@ -532,7 +527,8 @@ func (e *Engine) recoverOrphanedSubgraphChildren(ctx context.Context, db *sequel
 	var failed error
 	for _, o := range hits {
 		if ctx.Err() != nil {
-			return ctx.Err() // abandoned by a pause or a stop; the next pass finds what is left
+			e.logSweepError(ctx, "Recovery pass ran past its deadline; the next pass finds what is left", "shard", shard)
+			return ctx.Err() // abandoned by a pause or a stop, or ran out of time; the next pass finds what is left
 		}
 		e.diags.Logger().ErrorContext(ctx, "Wedge sweep: terminating orphaned subgraph child whose parent is terminal",
 			"shard", shard, "childFlow", keys.CorrelationID(shard, o.hour, o.flowID))
@@ -680,7 +676,8 @@ func (e *Engine) sweepOpenFlows(ctx context.Context, db *sequel.DB, shard int, a
 	var hits []orphanFlow
 	for chunk := range slices.Chunk(running, inListChunk) {
 		if ctx.Err() != nil {
-			return ctx.Err() // abandoned by a pause or a stop; the next pass finds what is left
+			e.logSweepError(ctx, "Recovery pass ran past its deadline; the next pass finds what is left", "shard", shard)
+			return ctx.Err() // abandoned by a pause or a stop, or ran out of time; the next pass finds what is left
 		}
 		ph, ids := inList(chunk)
 		ids = append(ids, hitArgs...)
@@ -719,7 +716,8 @@ func (e *Engine) sweepOpenFlows(ctx context.Context, db *sequel.DB, shard int, a
 
 	for _, o := range hits {
 		if ctx.Err() != nil {
-			return ctx.Err() // abandoned by a pause or a stop; the next pass finds what is left
+			e.logSweepError(ctx, "Recovery pass ran past its deadline; the next pass finds what is left", "shard", shard)
+			return ctx.Err() // abandoned by a pause or a stop, or ran out of time; the next pass finds what is left
 		}
 		// The scan read without locks, so its verdict is re-taken under the flow-row lock. Since the scan the flow may
 		// have gone terminal, a flagged step may have stopped qualifying (its worker's lease extended, or a peer's

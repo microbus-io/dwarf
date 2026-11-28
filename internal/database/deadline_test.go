@@ -19,6 +19,7 @@ package database
 import (
 	"context"
 	"database/sql"
+	"net/http"
 	"testing"
 	"time"
 
@@ -127,4 +128,67 @@ func TestDeadline_DeadlinedMarksWhatThePassedDeadlineEnded(t *testing.T) {
 	cancelled, cancelNow := context.WithCancel(context.Background())
 	cancelNow()
 	assert.False(IsDeadline(Deadlined(cancelled, sql.ErrTxDone)), "a cancellation is not a deadline")
+
+	// The caller's own deadline is a deadline, but not the shard's; the shard's is both, whatever the driver returned.
+	assert.False(IsShardDeadline(marked))
+	sh := NewShard(1, nil)
+	sh.SetTimeoutShort(time.Nanosecond)
+	dbCtx, dbCancel := sh.DeadlineShort(context.Background())
+	defer dbCancel()
+	<-dbCtx.Done()
+	for _, err := range []error{sql.ErrTxDone, dbCtx.Err(), errors.Trace(dbCtx.Err())} {
+		marked = Deadlined(dbCtx, err)
+		assert.True(IsDeadline(marked))
+		assert.True(IsShardDeadline(marked), "%v", err)
+		assert.True(errors.Is(marked, err), "the original error is kept")
+	}
+	assert.False(IsShardDeadline(Deadlined(context.Background(), errors.Trace(context.DeadlineExceeded))))
+
+	// An error carrying a status its caller chose - a transaction callback's 409 - is the caller's answer, deadline or not.
+	conflict := errors.New("source is open", http.StatusConflict)
+	kept := Deadlined(dbCtx, conflict)
+	assert.False(IsDeadline(kept))
+	assert.Equal(http.StatusConflict, errors.StatusCode(kept))
+}
+
+// TestDeadline_ANestedDeadlineIsCountedOnce pins that a deadline nested in another of the package's is counted once,
+// under the one whose timer ended the call: an enclosing deadline hands its cause down to the call inside it.
+func TestDeadline_ANestedDeadlineIsCountedOnce(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+
+	// The outer Long fires; the inner Short, still within its own timeout, is not counted.
+	sh := NewShard(1, nil)
+	sh.SetTimeoutLong(time.Millisecond)
+	outer, cancelOuter := sh.DeadlineLong(context.Background())
+	inner, cancelInner := sh.DeadlineShort(outer)
+	<-inner.Done()
+	cancelInner()
+	cancelOuter()
+	shortCalls, _, longCalls := sh.Deadlines()
+	assert.Equal(int64(0), shortCalls)
+	assert.Equal(int64(1), longCalls)
+
+	// The inner Short fires; the outer Long, its own timer still running, is not counted.
+	sh = NewShard(1, nil)
+	sh.SetTimeoutShort(time.Millisecond)
+	outer, cancelOuter = sh.DeadlineLong(context.Background())
+	inner, cancelInner = sh.DeadlineShort(outer)
+	<-inner.Done()
+	cancelInner()
+	cancelOuter()
+	shortCalls, _, longCalls = sh.Deadlines()
+	assert.Equal(int64(1), shortCalls)
+	assert.Equal(int64(0), longCalls)
+
+	// Of one kind: the outer fires first, and the inner inherits its cause.
+	sh = NewShard(1, nil)
+	sh.SetTimeoutShort(time.Millisecond)
+	outer, cancelOuter = sh.DeadlineShort(context.Background())
+	inner, cancelInner = sh.DeadlineShort(outer)
+	<-inner.Done()
+	cancelInner()
+	cancelOuter()
+	shortCalls, _, _ = sh.Deadlines()
+	assert.Equal(int64(1), shortCalls)
 }

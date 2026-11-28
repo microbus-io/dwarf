@@ -91,12 +91,24 @@ misclassed by them as fixed work.
   A deadline from the crew's non-cancellable context, or from one context per caller, registers on nothing shared.
 - **A call that keeps running past its deadline is split, not given longer.** A timeout that grows after each
   expiry (20 min, 40 min) only postpones the next; the fix is a scan bounded by a batch, as the janitor's are.
-- **Counted at the cancel, by the cause.** The context is cancelled with an unexported cause, and the returned
-  cancel counts the call when that cause is what ended it. A caller's own sooner deadline ends the context with
-  the caller's cause, so it is not counted; a call that returned just as the deadline passed is, which only
-  overcounts a call that nearly ran out. Pinned by `TestDeadline_OnlyADeadlinePassingIsCounted`.
+- **Counted at the cancel, by the cause - once, under the timer that fired.** The context is cancelled with an
+  unexported cause, one per kind (`causes`), and the returned cancel counts the call when its own cause ended it and
+  its parent was not already ended by that cause. A deadline nested in another of this package's - the janitor's
+  batch around a recovery pass's registry read, an operation around its transaction - inherits the outer one's
+  cause when the outer fires first, so a shared cause counted both. A caller's own sooner deadline ends the context
+  with the caller's cause, so it is not counted; a call that returned just as the deadline passed is, which only
+  overcounts a call that nearly ran out. Pinned by `TestDeadline_OnlyADeadlinePassingIsCounted` and
+  `TestDeadline_ANestedDeadlineIsCountedOnce`.
 - **`IsDeadline` matches any deadline passing**, this package's or the caller's (`context.DeadlineExceeded` in the
   chain): either way the call was cut short, not refused, and a caller classifying the error treats both alike.
+  **`IsShardDeadline` matches only this package's**, as `Deadlined` marks it (the cause, which unwraps to
+  `context.DeadlineExceeded`): a caller that answers its own caller differently for the two - the engine's
+  admission, a 503 for the database and the caller's own error for the caller's timeout - tests that one. The cause
+  rides on the error of the call that failed, so it says which call the deadline cut short, where a record of the
+  deadline firing anywhere in an operation would also claim an error the operation went on to return of its own.
+- **A shard's calls as it opens - its measurements and its owner check - take the short timeout as a plain context
+  deadline** (`openDeadline`): no `Shard` exists yet to count them. The schema migration that runs first is not
+  bounded: sequel's `Migrate` takes no context.
 - **Every statement of a transaction runs on the deadline's context, not the caller's.** `database/sql` rolls a
   transaction back when its context ends, but only once the statement in flight returns, and a statement on a
   context with no deadline never does.
@@ -105,7 +117,10 @@ misclassed by them as fixed work.
   `sql.ErrTxDone`; SQL Server's driver can report a `StreamError` when the cancel's acknowledgement never comes, which
   does not unwrap to the deadline. Unmarked, either reads as some other failure, and a lost connection's path ends in
   the failure classifier. A `sql.ErrNoRows` is left as it is: it is the database's answer, and callers compare it with
-  `==`. Pinned by `TestDeadline_DeadlinedMarksWhatThePassedDeadlineEnded`.
+  `==`. **So is an error carrying a status other than 500**: the caller's own code chose it - a 409 a transaction's
+  callback returned, a permanent 413 - and a deadline passing as the transaction rolled back does not make it the
+  database's failure. Marked, Fork's 409 for an open source became a retryable 503. A driver's and a context's errors
+  carry no status (500), so every failure the database call produced is still marked. Pinned by `TestDeadline_DeadlinedMarksWhatThePassedDeadlineEnded`.
 - **On MySQL, MariaDB and SQL Server the deadline does not bound everything.** go-sql-driver stops watching the context
   once `BeginTx` returns and finishes the transaction without one, so a server that stops answering at `COMMIT` or
   `ROLLBACK` holds the caller and its turn until the connection fails. go-mssqldb, with its default connection timeout

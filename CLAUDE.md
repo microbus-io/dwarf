@@ -211,7 +211,10 @@ matching one before working there:**
   names the flow by its key, **long** (10 min) work that spans flows. Never derive one from a cancellable context many
   callers share. A deadline firing is transient: the call is retried or its step handed back, and a deadline never fails
   a step or a flow, nor reaches the failure classifier (`internal/database/CLAUDE.md`; the retry paths in
-  `engine/CLAUDE.md`, "Worker context").
+  `engine/CLAUDE.md`, "Worker context"). An API operation's answers its caller 503, or 504 where a retry could do the
+  work twice (`engine/CLAUDE.md`, admission). Two calls keep tighter bounds of their own: the backlog gauge's aggregate
+  (10 s, a cost cap) and PostgreSQL's 2 s lock timeout on dropping an archive day (a bound on the readers queued
+  behind the drop).
 - **Ids are bound, never written into SQL:** every distinct statement text is prepared and cached per connection,
   so an id in the text grows every connection's cache without bound (measured ~3 MB of PostgreSQL backend memory per
   cached statement carrying 8,192 ids). Bind ids; bind a list with `database.IDList` (padded to one of five lengths,

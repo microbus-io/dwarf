@@ -32,7 +32,10 @@ import (
 var backlogInterval = 30 * time.Second
 
 // backlogQueryTimeout bounds one shard's backlog aggregate, the wait for its turn included. A refresh that
-// fails keeps the previous reading.
+// fails keeps the previous reading. It is this call's own bound, not a shard deadline of its kind (Long, a scan of the
+// due backlog), and tighter on purpose: it caps what an optional gauge may cost a shard, and the refresh that runs
+// into it is one against a saturated shard with a deep backlog - at 10 minutes, refreshes 30 s apart would scan that
+// backlog all but continuously.
 const backlogQueryTimeout = 10 * time.Second
 
 // backlogStaleIntervals is how many refresh intervals old a reading may be and still be reported. Past it -

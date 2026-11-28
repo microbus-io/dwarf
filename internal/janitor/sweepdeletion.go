@@ -185,7 +185,7 @@ func (s *SweepDeletion) batch(ctx context.Context, h handle) outcome {
 		// Counted before the stop check: a batch that committed as the job was stopped still counts.
 		s.addReaped(ctx, removed.unarchived)
 	}
-	if ctx.Err() != nil {
+	if stopped(ctx) {
 		return idle // stopped: no failure, and the position stays
 	}
 	if err != nil {
@@ -213,7 +213,7 @@ func (s *SweepDeletion) chunk(ctx context.Context, h handle, budget limit) outco
 		s.addReaped(ctx, deleted.unarchived)
 		s.j.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointReapChunkDone)
 	}
-	if ctx.Err() != nil {
+	if stopped(ctx) {
 		return idle // stopped: the tree stays current, and its next chunk is taken when the job runs again
 	}
 	if err != nil {
@@ -250,7 +250,7 @@ func (s *SweepDeletion) addReaped(ctx context.Context, unarchived int) {
 
 // logError logs a failed statement - unless ctx ended, which means the job was stopped on purpose.
 func (s *SweepDeletion) logError(ctx context.Context, msg string, args ...any) {
-	if ctx.Err() != nil {
+	if stopped(ctx) {
 		return
 	}
 	s.j.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointJanitorFailed)

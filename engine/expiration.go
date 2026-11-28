@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/microbus-io/dwarf/internal/database"
 	"github.com/microbus-io/dwarf/internal/diagnostics"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/errors"
@@ -96,6 +97,7 @@ func (e *Engine) expirePass(ctx context.Context, shard, after int) (next int, pr
 		// Checked per page as well as per root: a page holding no open root - closed flows waiting for archiving, a
 		// large tree's subgraph children - would otherwise walk on past the budget, and past a stop.
 		if ctx.Err() != nil {
+			e.logExpireError(ctx, "Expiring flows ran past the pass's deadline; the next pass goes on", "shard", shard)
 			return after, false
 		}
 		if pages > 0 && overBudget() {
@@ -110,6 +112,7 @@ func (e *Engine) expirePass(ctx context.Context, shard, after int) (next int, pr
 		for _, r := range roots {
 			// A stop before a root leaves the position just short of it, never past the rest of the page.
 			if ctx.Err() != nil {
+				e.logExpireError(ctx, "Expiring flows ran past the pass's deadline; the next pass goes on", "shard", shard)
 				return r.flowID - 1, false
 			}
 			if attempts > 0 && overBudget() {
@@ -181,10 +184,10 @@ func (e *Engine) expiredPage(ctx context.Context, db *sequel.DB, after int) (roo
 	return roots, last, n < e.expirePage, nil
 }
 
-// logExpireError logs a failure of the expiration pass and reports it as its janitor job's - unless the pass's ctx is
-// done: a stop is no failure.
+// logExpireError logs a failure of the expiration pass and reports it as its janitor job's - unless the pass's ctx was
+// cancelled: a stop is no failure. A pass its shard deadline ended is one.
 func (e *Engine) logExpireError(ctx context.Context, msg string, args ...any) {
-	if ctx.Err() != nil {
+	if ctx.Err() != nil && !database.IsShardDeadline(context.Cause(ctx)) {
 		return
 	}
 	e.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointJanitorFailed)

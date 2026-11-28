@@ -177,7 +177,7 @@ func (d *DeleteMarked) batch(ctx context.Context, h handle) outcome {
 	for ; d.at < len(d.days); d.at, d.after = d.at+1, 0 {
 		var err error
 		roots, err = markedIn(ctx, h, seams, d.days[d.at], d.after, d.w.limit(d.batchRoots))
-		if ctx.Err() != nil {
+		if stopped(ctx) {
 			return idle // stopped: the position stays
 		}
 		if sequel.IsUndefinedTableError(err) {
@@ -210,7 +210,7 @@ func (d *DeleteMarked) batch(ctx context.Context, h handle) outcome {
 	if err == nil {
 		deleted, err = deleteMarkedTrees(ctx, h, seams, sfx, cut)
 	}
-	if ctx.Err() != nil {
+	if stopped(ctx) {
 		return idle // stopped: the position stays
 	}
 	if sequel.IsUndefinedTableError(err) {
@@ -253,7 +253,7 @@ func (d *DeleteMarked) chunk(ctx context.Context, h handle, budget limit) outcom
 	if err == nil {
 		d.j.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointReapChunkDone)
 	}
-	if ctx.Err() != nil {
+	if stopped(ctx) {
 		return idle // stopped: the tree stays current, and its next chunk is taken when the job runs again
 	}
 	gone := sequel.IsUndefinedTableError(err) // the day dropped: its trees with it
@@ -301,7 +301,7 @@ func markedIn(ctx context.Context, q sequel.Executor, seams *seamster.Seamster, 
 	var err error
 	if d := q.DriverName(); d == "mysql" || d == "mariadb" {
 		rows, err = q.QueryContext(ctx, "SELECT flow_id, created_hour FROM "+flows+" FORCE INDEX (idx_"+flows+"_delete_after)"+where, after, limit)
-		if err != nil && !sequel.IsUndefinedTableError(err) && ctx.Err() == nil {
+		if err != nil && !sequel.IsUndefinedTableError(err) && !stopped(ctx) {
 			rows, err = q.QueryContext(ctx, "SELECT flow_id, created_hour FROM "+flows+where, after, limit)
 		}
 	} else {
@@ -377,7 +377,7 @@ func stillMarked(ctx context.Context, q sequel.Executor, sfx string, roots []int
 
 // logError logs a failed statement - unless ctx ended, which means the job was stopped on purpose.
 func (d *DeleteMarked) logError(ctx context.Context, msg string, args ...any) {
-	if ctx.Err() != nil {
+	if stopped(ctx) {
 		return
 	}
 	d.j.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointJanitorFailed)

@@ -641,7 +641,10 @@ func (s *Sonar) Withdraw(ctx context.Context, draining bool) error {
 	if draining {
 		flag = 1
 	}
-	_, err := s.db.ExecContext(ctx, "UPDATE dwarf_peers SET working=0, draining=? WHERE engine_id=?", flag, s.engineID)
+	dbCtx, cancel := s.sh.DeadlineShort(ctx)
+	_, err := s.db.ExecContext(dbCtx, "UPDATE dwarf_peers SET working=0, draining=? WHERE engine_id=?", flag, s.engineID)
+	err = database.Deadlined(dbCtx, err)
+	cancel()
 	return errors.Trace(err)
 }
 
@@ -651,7 +654,10 @@ func (s *Sonar) Withdraw(ctx context.Context, draining bool) error {
 // may have been pruned on some shards and not others. Registration writes the profile's value either way, so
 // the read decides only which place the replica returns to, never whether its shards agree.
 func (s *Sonar) StoredOrderingSeq(ctx context.Context) (seq int64, found bool, err error) {
-	err = s.db.QueryRowContext(ctx, "SELECT ordering_seq FROM dwarf_peers WHERE engine_id=?", s.engineID).Scan(&seq)
+	dbCtx, cancel := s.sh.DeadlineShort(ctx)
+	err = s.db.QueryRowContext(dbCtx, "SELECT ordering_seq FROM dwarf_peers WHERE engine_id=?", s.engineID).Scan(&seq)
+	err = database.Deadlined(dbCtx, err)
+	cancel()
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, false, nil
 	}
@@ -667,7 +673,10 @@ func (s *Sonar) StoredOrderingSeq(ctx context.Context) (seq int64, found bool, e
 // already cancelled by then - and Run having returned is what makes the delete stick, since no beat can
 // follow it and a beat never creates a row.
 func (s *Sonar) Leave(ctx context.Context) error {
-	_, err := s.db.ExecContext(ctx, "DELETE FROM dwarf_peers WHERE engine_id=?", s.engineID)
+	dbCtx, cancel := s.sh.DeadlineShort(ctx)
+	_, err := s.db.ExecContext(dbCtx, "DELETE FROM dwarf_peers WHERE engine_id=?", s.engineID)
+	err = database.Deadlined(dbCtx, err)
+	cancel()
 	return errors.Trace(err)
 }
 
@@ -683,7 +692,7 @@ func (s *Sonar) Leave(ctx context.Context) error {
 // millisecond. Join runs before anything has beaten, and the repair path has just OBSERVED the row absent.
 // This replica is the only writer of its own row, and rowMu orders this against its other writes (the beat
 // and Withdraw), so that observation cannot be raced.
-func (s *Sonar) register(ctx context.Context) error {
+func (s *Sonar) register(ctx context.Context) (err error) {
 	// diagnostics.FaultPeerBeatErr covers this as well as the beat, and the reason is the repair below: a Sonar that observes
 	// itself absent re-registers, so gating only the beat would let a replica which cannot prove its liveness
 	// resurrect its own row - with a FRESH seen_at - the moment a peer pruned it. The fault's premise is that
@@ -693,6 +702,12 @@ func (s *Sonar) register(ctx context.Context) error {
 	}
 	s.rowMu.Lock()
 	defer s.rowMu.Unlock()
+	// One deadline for the UPDATE and its fallback, a fixed amount of work on one row.
+	dbCtx, cancel := s.sh.DeadlineShort(ctx)
+	defer func() {
+		err = database.Deadlined(dbCtx, err)
+		cancel()
+	}()
 	prof := s.profile.Load()
 	working := 0
 	if prof.Working {
@@ -712,7 +727,7 @@ func (s *Sonar) register(ctx context.Context) error {
 		update, args = "UPDATE dwarf_peers SET seen_at=NOW_UTC(), run_id=?, working=?, draining=?, rtt_us=?, ordering_seq=? WHERE engine_id=?",
 			[]any{s.runID, working, draining, prof.RTT.Microseconds(), prof.OrderingSeq, s.engineID}
 	}
-	res, err := s.db.ExecContext(ctx, update, args...)
+	res, err := s.db.ExecContext(dbCtx, update, args...)
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -728,7 +743,7 @@ func (s *Sonar) register(ctx context.Context) error {
 	// before inserting, or the INSERT collides with it. Measured: two registrations back to back collided in 70 of
 	// 200 runs on MariaDB.
 	var present int
-	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM dwarf_peers WHERE engine_id=?", s.engineID).Scan(&present); err != nil {
+	if err := s.db.QueryRowContext(dbCtx, "SELECT COUNT(*) FROM dwarf_peers WHERE engine_id=?", s.engineID).Scan(&present); err != nil {
 		return errors.Trace(err)
 	}
 	if present > 0 {
@@ -738,7 +753,7 @@ func (s *Sonar) register(ctx context.Context) error {
 	if seq == 0 {
 		seq = time.Now().UnixMilli()
 	}
-	_, err = s.db.ExecContext(ctx,
+	_, err = s.db.ExecContext(dbCtx,
 		"INSERT INTO dwarf_peers (engine_id, run_id, seen_at, ordering_seq, working, draining, rtt_us) VALUES (?, ?, NOW_UTC(), ?, ?, ?, ?)",
 		s.engineID, s.runID, seq, working, draining, prof.RTT.Microseconds())
 	return errors.Trace(err)
@@ -840,8 +855,11 @@ func (s *Sonar) publishBeat(ctx context.Context, dispatched, draining bool) bool
 	} else {
 		set += ", draining=0"
 	}
-	_, err := s.db.ExecContext(ctx,
+	dbCtx, cancel := s.sh.DeadlineShort(ctx)
+	_, err := s.db.ExecContext(dbCtx,
 		"UPDATE dwarf_peers SET "+set+" WHERE engine_id=?", s.runID, s.engineID)
+	err = database.Deadlined(dbCtx, err)
+	cancel()
 	// Logged on the edges, as blindness is: a failed beat is retried on every pass, so a line per failure would
 	// be four a second per shard, from every replica, in exactly the incident it reports.
 	if err != nil {
@@ -881,13 +899,17 @@ func (s *Sonar) read(ctx context.Context) ([]peer, error) {
 	if s.faulted(diagnostics.FaultPeerReadErr) {
 		return nil, errors.New("injected fault: " + diagnostics.FaultPeerReadErr)
 	}
-	rows, err := s.db.QueryContext(ctx,
+	// The read's one deadline, for every caller: the pass, and the owner's LiveRuns. A registry of a few rows is a
+	// fixed amount of work.
+	dbCtx, cancel := s.sh.DeadlineShort(ctx)
+	defer cancel() // after the rows close, which a defer below does first
+	rows, err := s.db.QueryContext(dbCtx,
 		"SELECT engine_id, run_id, DATE_DIFF_MILLIS(NOW_UTC(), seen_at) AS seen_age_ms,"+
 			" DATE_DIFF_MILLIS(NOW_UTC(), dispatched_at) AS dispatch_age_ms,"+
 			" ordering_seq, working, draining"+
 			" FROM dwarf_peers ORDER BY engine_id")
 	if err != nil {
-		return nil, errors.Trace(err)
+		return nil, errors.Trace(database.Deadlined(dbCtx, err))
 	}
 	defer rows.Close()
 	var out []peer
@@ -895,14 +917,14 @@ func (s *Sonar) read(ctx context.Context) ([]peer, error) {
 		var p peer
 		var working, draining int
 		if err := rows.Scan(&p.engineID, &p.runID, &p.seenAgeMs, &p.dispatchAgeMs, &p.orderingSeq, &working, &draining); err != nil {
-			return nil, errors.Trace(err)
+			return nil, errors.Trace(database.Deadlined(dbCtx, err))
 		}
 		p.working = working != 0
 		p.draining = draining != 0
 		out = append(out, p)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, errors.Trace(err)
+		return nil, errors.Trace(database.Deadlined(dbCtx, err))
 	}
 	return out, nil
 }
@@ -1091,8 +1113,11 @@ func (s *Sonar) prune(ctx context.Context, dead []int64) {
 	for i, id := range dead {
 		args[i] = id
 	}
-	_, err := s.db.ExecContext(ctx,
+	dbCtx, cancel := s.sh.DeadlineShort(ctx)
+	_, err := s.db.ExecContext(dbCtx,
 		"DELETE FROM dwarf_peers WHERE engine_id IN ("+strings.Repeat("?,", len(dead)-1)+"?)", args...)
+	err = database.Deadlined(dbCtx, err)
+	cancel()
 	if err != nil && ctx.Err() == nil {
 		s.diags.Logger().ErrorContext(ctx, "Pruning peer registry", "shard", s.shard, "error", err)
 	}

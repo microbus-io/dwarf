@@ -69,6 +69,34 @@ func (e *Engine) deadlineMedium(ctx context.Context, shardNum int) (context.Cont
 	return sh.DeadlineMedium(ctx)
 }
 
+// deadlineLong is deadlineShort for work that spans flows - a scan of a shard's open or closed flows, a list
+// (database.Shard.DeadlineLong).
+func (e *Engine) deadlineLong(ctx context.Context, shardNum int) (context.Context, context.CancelFunc) {
+	sh, err := e.db.Shard(shardNum)
+	if err != nil {
+		return ctx, func() {}
+	}
+	return sh.DeadlineLong(ctx)
+}
+
+// opDeadline bounds an operation's work on a shard by the deadline its kind takes - kind is one of database.Shard's
+// Deadline methods - from inside its turn, and returns the end to defer with the operation's error. The end marks the
+// error as the shard's deadline when that deadline passed (database.Deadlined), whatever the driver returned, so
+// admission answers it 503 or 504; an error carrying a status the operation chose is its own answer, and is left as
+// it is. An unclassified failure the operation's own code made as the deadline passed - a decode after the read - is
+// attributed to the deadline: no status tells it from the database's.
+func (e *Engine) opDeadline(ctx context.Context, shardNum int, kind func(*database.Shard, context.Context) (context.Context, context.CancelFunc)) (context.Context, func(*error)) {
+	sh, err := e.db.Shard(shardNum)
+	if err != nil {
+		return ctx, func(*error) {}
+	}
+	dbCtx, cancel := kind(sh, ctx)
+	return dbCtx, func(errp *error) {
+		*errp = database.Deadlined(dbCtx, *errp)
+		cancel()
+	}
+}
+
 // opTurn is dbTurn for an API operation's entry point. Its release also records how long the operation held
 // the shard - the wait for the turn plus the database work under it - as dwarf_shard_operation_seconds. An operation
 // takes one per shard it works on, so it records one sample per shard; any further turn it needs is a plain

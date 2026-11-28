@@ -31,6 +31,8 @@ import (
 // shard set itself. A failed probe returns 0, for the caller to fall back on rather than mis-size on a transient
 // error.
 func probeRTT(ctx context.Context, db *sequel.DB) time.Duration {
+	ctx, cancel := openDeadline(ctx)
+	defer cancel()
 	const samples = 6
 	best := time.Duration(math.MaxInt64)
 	for i := range samples {
@@ -63,6 +65,8 @@ const clockOffsetLogged = time.Second
 // is counted from UTC_TIMESTAMP, never UNIX_TIMESTAMP(NOW()), which reads the session's zone and is an hour off
 // across a daylight-saving fold. Every spelling rounds down, so the server's reading is never later than its clock.
 func readClock(ctx context.Context, db *sequel.DB) (onServer, local time.Time, roundTrip time.Duration) {
+	ctx, cancel := openDeadline(ctx)
+	defer cancel()
 	var stmt string
 	switch db.DriverName() {
 	case "pgx":
@@ -91,6 +95,8 @@ func readClock(ctx context.Context, db *sequel.DB) (onServer, local time.Time, r
 // SQL always does. Read once when the shard opens: Postgres and SQL Server change the limit only on a server restart,
 // and a managed service's resize restarts or fails the server over.
 func readMaxConnections(ctx context.Context, db *sequel.DB) int {
+	ctx, cancel := openDeadline(ctx)
+	defer cancel()
 	var q string
 	switch db.DriverName() {
 	case "pgx":
@@ -107,4 +113,10 @@ func readMaxConnections(ctx context.Context, db *sequel.DB) int {
 		return 0
 	}
 	return max(0, n)
+}
+
+// openDeadline bounds one of a shard's calls as it opens - its measurements, its owner check - by the short timeout. No
+// Shard exists yet to count one that runs past it (Shard.Deadlines).
+func openDeadline(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, ShortTimeout)
 }

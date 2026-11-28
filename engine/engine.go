@@ -1301,7 +1301,8 @@ func (e *Engine) resolveFlowOptions(opts *workflow.FlowOptions) *workflow.FlowOp
 //
 // An error from the host's LoadGraph is returned with its own status code, so a 503 (the graph's source
 // unreachable) tells the caller to try again; nothing is created. A workflowURL that is not valid
-// (workflow.IsValidURL) is a 400.
+// (workflow.IsValidURL) is a 400. A 504 means the database did not confirm the commit in time: the flow may exist,
+// and a retry may create a second.
 func (e *Engine) Create(ctx context.Context, workflowURL string, initialState any, opts *workflow.FlowOptions) (flowKey string, err error) {
 	ctx, release, err := e.admitIngress(ctx, "create")
 	if err != nil {
@@ -1345,6 +1346,8 @@ func (e *Engine) Fingerprint(ctx context.Context, flowKey string) (fingerprint s
 // the one Snapshot reports - and the flow runs again once none is left. Returns 404 for an unknown key, 400 for a
 // malformed key or a subgraph child's, or resume data that is not JSON-marshalable or holds text the database
 // cannot store, 413 for resume data over the size limit, and 409 for a flow that is not interrupted, including one a Terminate stopped first.
+// A 504 means the database did not confirm the commit in time and it may have landed: check the flow before resuming
+// again, since a second Resume resolves the next interrupt.
 func (e *Engine) Resume(ctx context.Context, flowKey string, resumeData any) (err error) {
 	ctx, release, err := e.admitIngress(ctx, "resume")
 	if err != nil {
@@ -1403,7 +1406,8 @@ func (e *Engine) Cancel(ctx context.Context, flowKey string, reason string) (err
 // Fork clones a closed flow's prefix up to the given step into a new, self-contained running flow and
 // re-executes from that step with optional stateOverrides applied to it. The original flow is never
 // modified. The fork inherits the original's scheduling and baggage (it does not take FlowOptions).
-// Returns the new flow's key.
+// Returns the new flow's key. A 504 means the database did not confirm the commit in time: the fork may exist, and a
+// retry may make a second.
 func (e *Engine) Fork(ctx context.Context, stepKey string, stateOverrides any) (flowKey string, err error) {
 	ctx, release, err := e.admitIngress(ctx, "fork")
 	if err != nil {
@@ -1640,14 +1644,18 @@ func (e *Engine) Poll(ctx context.Context, flowKey string) (outcome *workflow.Fl
 // (the key is the flow's identity, not part of the outcome). opts carries scheduling and the opaque host
 // Baggage; nil opts uses defaults.
 //
-// Error semantics differ by phase. A create failure returns flowKey "" and a nil outcome - no flow
-// exists. An error from the host's LoadGraph is a create failure, returned with its own status code. An
+// Error semantics differ by phase. A create failure returns flowKey "" and a nil outcome: the create was not
+// confirmed, and usually no flow exists. Two can leave a flow with no key to name it, so running again after either may
+// create a second: a 504, where the database did not confirm the commit in time, and a 503 from a Shutdown that
+// cancelled the call as its commit landed (see Shutdown). An error from the host's LoadGraph is a create failure,
+// returned with its own status code. An
 // await failure - most commonly the caller's ctx expiring before the flow stops - leaves the flow running
 // (it is durable and not bound to this call) and returns its flowKey with a nil outcome and the error, so
 // the caller keeps a handle to Await/Snapshot/Terminate it later. Run never terminates the flow
 // on the caller's behalf; a caller that wants the flow torn down on timeout calls Terminate explicitly. As
 // with Await, a wait that runs out returns a 408 error that satisfies errors.Is(err,
-// context.DeadlineExceeded).
+// context.DeadlineExceeded). A database that did not answer the wait in time is a 504 with the flowKey: await it,
+// rather than run again.
 func (e *Engine) Run(ctx context.Context, workflowURL string, initialState any, opts *workflow.FlowOptions) (flowKey string, outcome *workflow.FlowOutcome, err error) {
 	ctx, release, err := e.admitIngress(ctx, "run")
 	if err != nil {
@@ -1664,7 +1672,7 @@ func (e *Engine) Run(ctx context.Context, workflowURL string, initialState any, 
 //
 // Continue builds on the flow it is given, so continuing one flow twice makes two successors; a caller that
 // chains flows continues the key each Continue returns. Like Create, it is not idempotent: a Continue retried
-// after a lost response makes a second flow. It returns 404 for an unknown key, 400 for a subgraph child's
+// after a lost response makes a second flow, and a 504 means the database did not confirm its commit in time. It returns 404 for an unknown key, 400 for a subgraph child's
 // key or additionalState holding an invalid field name (workflow.IsValidFieldName) or text the database cannot
 // store, and 409 for a flow that is not completed or is scheduled for deletion.
 func (e *Engine) Continue(ctx context.Context, flowKey string, additionalState any) (nextKey string, err error) {

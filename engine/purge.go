@@ -109,13 +109,15 @@ func (e *Engine) onShardsOf(ctx context.Context, rows []listRow, fn func(ctx con
 	if len(byShard) == 0 {
 		return nil
 	}
-	return errors.Trace(e.db.OnEach(ctx, func(ctx context.Context, db *sequel.DB, shardIdx int) error {
+	return errors.Trace(e.db.OnEach(ctx, func(ctx context.Context, db *sequel.DB, shardIdx int) (err error) {
 		mine := byShard[shardIdx]
 		if len(mine) == 0 {
 			return nil
 		}
 		ctx, doneTurn := e.opTurn(ctx, shardIdx, "purge")
 		defer doneTurn()
+		ctx, endDeadline := e.opDeadline(ctx, shardIdx, (*database.Shard).DeadlineLong)
+		defer endDeadline(&err)
 		return fn(ctx, db, mine)
 	}))
 }

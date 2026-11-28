@@ -19,6 +19,7 @@ package database
 import (
 	"context"
 	"database/sql"
+	"net/http"
 	"time"
 
 	"github.com/microbus-io/errors"
@@ -43,8 +44,18 @@ const (
 	numKinds
 )
 
-// errDeadline is the cause of a context that a deadline ended.
-var errDeadline = errors.New("database call ran past its deadline")
+// deadlineError is the cause of a context one of this package's deadlines ended, one per kind. It unwraps to
+// context.DeadlineExceeded, so IsDeadline matches an error Deadlined marks with it.
+type deadlineError struct {
+	kind kind
+}
+
+func (e *deadlineError) Error() string { return "database call ran past its deadline" }
+
+func (e *deadlineError) Unwrap() error { return context.DeadlineExceeded }
+
+// causes are the kinds' causes. One per kind, so a deadline nested in one of another kind is told apart from it.
+var causes = [numKinds]*deadlineError{{kind: short}, {kind: medium}, {kind: long}}
 
 // DeadlineShort returns ctx bounded by the short timeout, and the cancel to call as soon as the call is done with the
 // database - after its Scan, after its rows close, after its Transact returns. Every statement of a transaction runs
@@ -66,7 +77,8 @@ var errDeadline = errors.New("database call ran past its deadline")
 // context registers with it, so concurrent callers deriving deadlines from one shared cancellable context all take
 // its lock. A call that runs past its deadline fails with an error IsDeadline matches, and is counted (Deadlines). A
 // ctx whose own deadline comes sooner keeps it. On MySQL, MariaDB and SQL Server the driver can finish a transaction,
-// or write to the socket, past the deadline, so there the deadline does not bound everything.
+// or write to the socket, past the deadline, so there the deadline does not bound everything. A deadline nested in
+// another of this package's is counted once, under the one whose timer ended the call.
 func (s *Shard) DeadlineShort(ctx context.Context) (context.Context, context.CancelFunc) {
 	return s.deadline(ctx, short)
 }
@@ -82,9 +94,12 @@ func (s *Shard) DeadlineLong(ctx context.Context) (context.Context, context.Canc
 }
 
 func (s *Shard) deadline(ctx context.Context, k kind) (context.Context, context.CancelFunc) {
-	dbCtx, cancel := context.WithTimeoutCause(ctx, s.timeout(k), errDeadline)
+	cause := causes[k]
+	dbCtx, cancel := context.WithTimeoutCause(ctx, s.timeout(k), cause)
 	return dbCtx, func() {
-		if context.Cause(dbCtx) == errDeadline {
+		// An enclosing deadline that ended the call first hands its cause down: of another kind it is not this one's,
+		// and of this kind the parent already carries it.
+		if context.Cause(dbCtx) == cause && context.Cause(ctx) != cause {
 			s.deadlines[k].Add(1)
 		}
 		cancel()
@@ -137,15 +152,34 @@ func IsDeadline(err error) bool {
 	return errors.Is(err, context.DeadlineExceeded)
 }
 
-// Deadlined returns err marked as a deadline when ctx's deadline has passed, so IsDeadline matches it. Pass every
-// call's error through it with the call's context: a deadline does not always surface as one - a transaction rolled
-// back as its deadline passed reports sql.ErrTxDone from its Commit, and a driver may report a cancellation it never
-// had acknowledged as a stream error. A no-row result is the database's answer, not a failure, and is left as it is.
+// IsShardDeadline reports whether err is a call one of this package's deadlines cut short, marked by Deadlined - not
+// one its caller's own deadline ended, which IsDeadline matches as well.
+func IsShardDeadline(err error) bool {
+	var d *deadlineError
+	return errors.As(err, &d)
+}
+
+// Deadlined returns err marked as a deadline when ctx's deadline has passed, so IsDeadline matches it, and
+// IsShardDeadline too when the deadline was one of this package's. Pass every call's error through it with the call's
+// context: a deadline does not always surface as one - a transaction rolled back as its deadline passed reports
+// sql.ErrTxDone from its Commit, and a driver may report a cancellation it never had acknowledged as a stream error. A
+// no-row result is the database's answer, not a failure, and is left as it is, as is an error carrying a status other
+// than 500: the caller's own code chose it - a 409 a transaction's callback returned, a 413 for a payload too large -
+// and a deadline passing as the transaction rolled back does not make it one.
 //
 //	err = sh.DB().Transact(dbCtx, func(tx *sequel.Tx) error { ... })
 //	err = database.Deadlined(dbCtx, err)
 func Deadlined(ctx context.Context, err error) error {
-	if err == nil || err == sql.ErrNoRows || IsDeadline(err) || !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+	if err == nil || err == sql.ErrNoRows || errors.StatusCode(err) != http.StatusInternalServerError {
+		return err
+	}
+	if cause, ok := context.Cause(ctx).(*deadlineError); ok {
+		if IsShardDeadline(err) {
+			return err
+		}
+		return errors.Join(err, cause)
+	}
+	if IsDeadline(err) || !errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		return err
 	}
 	return errors.Join(err, context.DeadlineExceeded)

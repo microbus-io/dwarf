@@ -267,6 +267,8 @@ func openAndMigrate(ctx context.Context, cfg Config, dsn string, sc ShardConfig)
 // drop, and runs later migrations that cannot alter the tables. It is not retried; nothing short of a different
 // role clears it.
 func checkOwner(ctx context.Context, db *sequel.DB) error {
+	ctx, cancel := openDeadline(ctx)
+	defer cancel()
 	if db.DriverName() != "pgx" {
 		return nil
 	}

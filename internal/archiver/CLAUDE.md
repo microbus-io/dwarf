@@ -120,7 +120,10 @@ it holds a privilege on.
 exclusive lock, which waits behind every statement reading the table while every later statement queues behind the
 wait; bounded, a pass that cannot get the lock fails and the next one retries. MySQL and SQL Server have no
 per-transaction form (their lock timeouts are session settings, which would stay on the pooled connection), so there
-a drop waits for its lock unbounded.
+a drop waits for its lock as long as its caller's deadline allows - archive retention's batch, `PurgeBefore`'s
+operation, both Long. **Do not replace the lock timeout with that deadline**, or a shorter one: the timeout bounds
+the queue every reader of the day waits in behind the drop, which a deadline on the drop's own call does not - at 30 s
+every archived read of the day stalls for up to 30 s, at 10 minutes for up to 10.
 
 **Retention is in days, and a day is kept until it ENDED `retention` days ago** (`Maintain` drops `d < today -
 retention`, written as a bound on `d` so a retention near the largest int cannot overflow; `MigrateDays` uses the

@@ -137,7 +137,7 @@ func scanListRow(rows *sequel.Rows, shardIdx int, withDay bool) (listRow, error)
 
 // summary reads one flow's summary by its key, from the live tables or the archive, with the lists' columns and
 // scanner so the two cannot disagree. A flow marked for deletion is not found, as the lists leave it out.
-func (e *Engine) summary(ctx context.Context, flowKey string) (*workflow.FlowSummary, error) {
+func (e *Engine) summary(ctx context.Context, flowKey string) (_ *workflow.FlowSummary, err error) {
 	shardNum, flowHour, flowID, flowToken, err := keys.ParseFlowKey(flowKey)
 	if err != nil {
 		return nil, errors.Trace(err)
@@ -149,6 +149,8 @@ func (e *Engine) summary(ctx context.Context, flowKey string) (*workflow.FlowSum
 	db := sh.DB()
 	ctx, doneTurn := e.opTurn(ctx, shardNum, "summary")
 	defer doneTurn()
+	ctx, endDeadline := e.opDeadline(ctx, shardNum, (*database.Shard).DeadlineShort)
+	defer endDeadline(&err)
 	var lr listRow
 	found, err := e.queryLiveOrArchive(ctx, db, shardNum, flowID, flowHour, closeNone, func(t flowTables) (bool, error) {
 		rows, err := db.QueryContext(ctx, "SELECT "+summaryColumns+" FROM "+t.flows+" f"+summaryJoins(t)+
@@ -280,7 +282,7 @@ func (e *Engine) listLive(ctx context.Context, query workflow.Query, statuses []
 	branchQuery.Status = "" // each branch names its own
 	indices, pos := e.shardOrdinals()
 	perShard := make([][]listRow, len(indices))
-	err = e.db.OnEach(ctx, func(ctx context.Context, db *sequel.DB, shardIdx int) error {
+	err = e.db.OnEach(ctx, func(ctx context.Context, db *sequel.DB, shardIdx int) (err error) {
 		if query.Shard != 0 && shardIdx != query.Shard {
 			return nil
 		}
@@ -288,6 +290,8 @@ func (e *Engine) listLive(ctx context.Context, query workflow.Query, statuses []
 		// taking them from work already under way.
 		ctx, doneTurn := e.opTurn(ctx, shardIdx, op)
 		defer doneTurn()
+		ctx, endDeadline := e.opDeadline(ctx, shardIdx, (*database.Shard).DeadlineLong)
+		defer endDeadline(&err)
 		conds, condArgs := e.listFilters(db.DriverName(), shardIdx, branchQuery)
 		timeConds, timeArgs := timeConditions(db.DriverName(), "f.updated_at", query)
 		branchWhere := strings.Join(append(conds, timeConds...), " AND ")
@@ -369,7 +373,7 @@ func (e *Engine) listArchived(ctx context.Context, query workflow.Query, limit i
 	}
 	indices, pos := e.shardOrdinals()
 	perShard := make([][]listRow, len(indices))
-	err = e.db.OnEach(ctx, func(ctx context.Context, db *sequel.DB, shardIdx int) error {
+	err = e.db.OnEach(ctx, func(ctx context.Context, db *sequel.DB, shardIdx int) (err error) {
 		if query.Shard != 0 && shardIdx != query.Shard {
 			return nil
 		}
@@ -379,6 +383,8 @@ func (e *Engine) listArchived(ctx context.Context, query workflow.Query, limit i
 		}
 		ctx, doneTurn := e.opTurn(ctx, shardIdx, op)
 		defer doneTurn()
+		ctx, endDeadline := e.opDeadline(ctx, shardIdx, (*database.Shard).DeadlineLong)
+		defer endDeadline(&err)
 		// Every archived flow is closed, so no status condition is added when the query names none: one would only
 		// steer the planner to the status index rather than the archive-time one the order wants.
 		conds, condArgs := e.listFilters(db.DriverName(), shardIdx, query)

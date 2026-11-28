@@ -228,6 +228,36 @@ every admitted call's context with `errIngressShutdown`, and waits until each ha
   recorded on its row, so a cancelled probe reads as a shard down). A new operation of that shape does the same.
 - **A call cancelled mid-write may have taken effect:** a Create whose commit lands as its reply is cut reports 503
   for a flow that exists, as a call whose caller gives up does. `Shutdown`'s godoc says so.
+- **A call the shard's deadline cut short answers 503, or 504 where a retry could do it twice** (`deadlineErr`).
+  Each operation takes one deadline per shard right after its `opTurn` (`opDeadline`), of the kind its work grows
+  with: Short for Create, Continue, Delete, Summary and ShardInfo; Medium for Snapshot (so Await and Poll), Terminate,
+  Cancel, Resume - its chain is at most 65 flows, but each level's statements read a flow's steps - Fork, History,
+  Step and Fingerprint; Long for the lists, Purge and PurgeBefore.
+  - *The cause rides on the error of the call that failed.* The operation's deadline, at its end, marks its error
+    with the shard's cause when that deadline passed (`database.Deadlined`), whatever the driver returned: SQL
+    Server's stream error does not unwrap to the deadline. An error carrying a status the operation chose - Fork's 409
+    for an open source as its rollback crossed the deadline, a 400 a reducer returned after it, Await's 408 - is its
+    own answer and is left as it is (`Deadlined` keeps any status but 500). What no status can tell apart is an
+    unclassified failure the operation's own code made as the deadline passed, a decode after the read: attributed to
+    the deadline, a 503 the retry clears. Admission maps an error that carries the cause (`database.IsShardDeadline`) while the
+    caller's own context is alive. **Do not decide it from a record that a deadline fired anywhere in the operation**:
+    such a record cannot say which error the deadline caused, so it rewrites an error the operation went on to
+    return of its own, and a driver error that hides the deadline misses it.
+  - *504 where a retry could do the work twice*, recorded on the call (`ingressCall`): a commit that may have landed
+    (`noteUncertainCommit`, in Create's, Continue's, Fork's and Resume's transactions: the closure ran to its end with
+    its context alive, and the deadline then ended the commit) - a retried Create, Continue or Fork makes a second
+    flow, and a retried Resume selects the flow's next interrupted step afresh and hands it this Resume's data; and
+    Run's wait once its flow exists (`noteCreated`), awaited by its key. A context already ended at the closure's end
+    means database/sql refuses the COMMIT, as `sql.ErrTxDone` is its rollback: both certain, so both 503. Do not
+    answer either 504 case 503: a caller retries a 503. **An established 504 stands over a Shutdown** that cancelled
+    the call after it, whose 503 would invite the retry.
+
+  Pinned by `TestIngress_ADatabaseDeadlineIs503` (fails with the marking off), `TestIngress_AnUncertainCommitIs504`
+  (a stream error a 503, a 400 and a 408 kept, the 504 over a Shutdown), and at the operations
+  `TestDeadline_ALostCreateCommitIs504`, `TestDeadline_AResumeCutShortBeforeItsTransactionIs503`,
+  `TestDeadline_ALostResumeCommitIs504` (two interruptions, one left; fails with Resume's note off) and
+  `TestDeadline_ARunCutShortInItsWaitIs504` (fails with the created mark off). A background pass logs a deadline that
+  ended it, and not a stop (`logSweepError`, `logExpireError`).
 - **The check of `started` and the count-in share `ingressMu` with `closeIngress`.** Checked outside it, a call
   passes the check, `closeIngress` finds nothing in flight, and the call runs into the next run.
 - **The record of `dwarf_ingress_operations` is made inside `release`, before the call counts out.** After it, its

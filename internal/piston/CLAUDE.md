@@ -174,6 +174,10 @@ circumstance a dispatching piston meets constantly. Here it is a configured **mo
 They implement `pipeline.BandSource` and `pipeline.StepSource` — one per loop, so neither loop can reach
 the other's query — which is the whole reason the piston owns both. Nothing else has the handle. Their per-query rationale lives in their doc comments; the cross-cutting rules are:
 
+**Each statement runs under the shard's Long deadline** (`Shard.DeadlineLong`), taken after its turn and released
+after its rows close: the counts, the tally and the fetch each read across flows, and the tally grows with the due
+backlog. A deadline that fires is the cycle's error, and takes the pipeline's error policy like any other.
+
 **The band scan is TWO statements, whatever the number of bands.** Priorities run `1..MaxPriority` (5 by
 default, at most 100 - the engine's `SetMaxPriority`), so the bands are known in advance:
 

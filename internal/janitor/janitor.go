@@ -376,6 +376,15 @@ func (j *Janitor) round(ctx context.Context, rn *runningJob) bool {
 }
 
 // batch returns the batchFunc of the job named name.
+// stopped reports whether ctx ended because the job is stopping - a pause, a stop, its removal - rather than because the
+// batch's deadline passed. Inside a batch, ctx is the batch's deadline context, and a deadline is the batch failing:
+// it takes the failure path, its roots split and taken again one at a time, its failure episode begun, as any failed
+// batch does. Read as a stop, a batch too large for its deadline kept its position and size, and failed the same way
+// on every pass with nothing to show for it.
+func stopped(ctx context.Context) bool {
+	return ctx.Err() != nil && !database.IsShardDeadline(context.Cause(ctx))
+}
+
 func (j *Janitor) batch(name string) batchFunc {
 	return func(ctx context.Context, fn func(ctx context.Context, h handle) error) error {
 		if database.HasClaim(ctx) {
@@ -392,7 +401,12 @@ func (j *Janitor) batch(name string) batchFunc {
 		if j.diags.Seams().Enabled() {
 			j.diags.Seams().Checkpoint(ctx, diagnostics.Join(diagnostics.CheckpointJanitorBatchTurn, name))
 		}
-		err := fn(ctx, j.shard.DB())
+		// One deadline for the batch's whole work, taken after the turn so its wait is not counted: every job finds its
+		// work by a scan of the shard - its closed or stamped roots, its running steps, its open flows - so a batch is
+		// work that spans flows, however small its writes.
+		dbCtx, cancel := j.shard.DeadlineLong(ctx)
+		err := database.Deadlined(dbCtx, fn(dbCtx, j.shard.DB()))
+		cancel()
 		j.recordBatch(ctx, name, turned.Sub(start), time.Since(turned))
 		return err
 	}

@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/microbus-io/dwarf/hosts"
+	"github.com/microbus-io/dwarf/internal/database"
 	"github.com/microbus-io/dwarf/internal/diagnostics"
 	"github.com/microbus-io/dwarf/internal/enginetest"
 	"github.com/microbus-io/dwarf/workflow"
@@ -480,4 +481,109 @@ func TestIngress_ShutdownEndsShardInfo(t *testing.T) {
 		assert.Must(assert.True(false, "Shutdown never returned"))
 	}
 	assertRestartServes(t, e, "ingress.shards/g")
+}
+
+// TestIngress_ADatabaseDeadlineIs503 pins the release's reading of a shard deadline: an operation whose database work
+// the shard's deadline cut short answers a 503, which a caller retries, while the same operation cut short by the
+// caller's own deadline keeps the caller's error.
+func TestIngress_ADatabaseDeadlineIs503(t *testing.T) {
+	assert := testarossa.For(t)
+	ctx := t.Context()
+	mux := hosts.NewMux()
+	g := workflow.NewGraph("DeadlineIs503")
+	g.SetURL("A", "deadline503/a")
+	g.AddTransition("A", workflow.End)
+	mux.HandleGraph("deadline503/g", g)
+	mux.HandleTask("deadline503/a", func(ctx context.Context, f *workflow.Flow) error { return nil })
+	e := NewEngineUnderTest(t.Name())
+	defer e.Shutdown(ctx)
+	e.SetHost(mux)
+	assert.Must(assert.NoError(e.Startup(ctx)))
+	flowKey, _, err := e.Run(ctx, "deadline503/g", nil, nil)
+	assert.Must(assert.NoError(err))
+
+	sh, err := e.db.Shard(1)
+	assert.Must(assert.NoError(err))
+	sh.SetTimeoutMedium(time.Nanosecond)
+	defer sh.SetTimeoutMedium(0)
+	_, err = e.Snapshot(ctx, flowKey)
+	assert.Error(err)
+	assert.Equal(http.StatusServiceUnavailable, errors.StatusCode(err), "%v", err)
+
+	expired, cancel := context.WithTimeout(ctx, time.Nanosecond)
+	defer cancel()
+	<-expired.Done()
+	_, err = e.Snapshot(expired, flowKey)
+	assert.Error(err)
+	assert.NotEqual(http.StatusServiceUnavailable, errors.StatusCode(err), "the caller's own deadline: %v", err)
+}
+
+// TestIngress_AnUncertainCommitIs504 pins noteUncertainCommit: a transaction creating a flow whose commit the shard's
+// deadline ended answers a 504, since the flow may exist and a retry makes another; a commit database/sql rolled back
+// before sending it (sql.ErrTxDone) is certain, and answers the 503 of any cut-short call.
+func TestIngress_AnUncertainCommitIs504(t *testing.T) {
+	assert := testarossa.For(t)
+	e := NewEngineUnderTest(t.Name())
+	defer e.Shutdown(t.Context())
+	e.SetHost(hosts.NewMux())
+	assert.Must(assert.NoError(e.Startup(t.Context())))
+	sh, err := e.db.Shard(1)
+	assert.Must(assert.NoError(err))
+	sh.SetTimeoutShort(time.Nanosecond)
+	defer sh.SetTimeoutShort(0)
+
+	commit := func(commitErr error) error {
+		ctx, release, err := e.admitIngress(t.Context(), "")
+		assert.Must(assert.NoError(err))
+		dbCtx, cancel := sh.DeadlineShort(ctx)
+		<-dbCtx.Done()
+		err = database.Deadlined(dbCtx, commitErr)
+		cancel()
+		noteUncertainCommit(ctx, err, true)
+		release(&err)
+		return err
+	}
+	err = commit(errors.New("commit reply cut off"))
+	assert.Equal(http.StatusGatewayTimeout, errors.StatusCode(err), "%v", err)
+	err = commit(sql.ErrTxDone)
+	assert.Equal(http.StatusServiceUnavailable, errors.StatusCode(err), "%v", err)
+
+	// An operation's deadline marks the failure that reaches its end, as admission maps it: an unclassified one,
+	// whatever the driver returned - SQL Server's stream error does not unwrap to the deadline - is the shard's
+	// deadline, while a status the operation chose after the deadline passed is its own answer.
+	operation := func(opErr error, created bool) error {
+		ctx, release, err := e.admitIngress(t.Context(), "")
+		assert.Must(assert.NoError(err))
+		if created {
+			noteCreated(ctx)
+		}
+		opCtx, end := e.opDeadline(ctx, 1, (*database.Shard).DeadlineShort)
+		<-opCtx.Done()
+		err = opErr
+		end(&err)
+		release(&err)
+		return err
+	}
+	err = operation(errors.New("stream error"), false)
+	assert.Equal(http.StatusServiceUnavailable, errors.StatusCode(err), "an unclassified failure: %v", err)
+	err = operation(errors.New("bad input", http.StatusBadRequest), false)
+	assert.Equal(http.StatusBadRequest, errors.StatusCode(err), "a status the operation chose: %v", err)
+	err = operation(errors.New("wait ran out", http.StatusRequestTimeout), true)
+	assert.Equal(http.StatusRequestTimeout, errors.StatusCode(err), "Run's 408 after its flow exists: %v", err)
+
+	// A 504 the deadline established stands over a Shutdown that cancelled the call after it.
+	ctx, release, err := e.admitIngress(t.Context(), "")
+	assert.Must(assert.NoError(err))
+	dbCtx, cancel := sh.DeadlineShort(ctx)
+	<-dbCtx.Done()
+	err = database.Deadlined(dbCtx, errors.New("commit reply cut off"))
+	cancel()
+	noteUncertainCommit(ctx, err, true)
+	e.ingressMu.Lock()
+	for _, cancelCall := range e.ingress {
+		cancelCall(errIngressShutdown)
+	}
+	e.ingressMu.Unlock()
+	release(&err)
+	assert.Equal(http.StatusGatewayTimeout, errors.StatusCode(err), "a Shutdown turned the uncertain commit into a 503: %v", err)
 }

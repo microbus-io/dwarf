@@ -268,7 +268,7 @@ func (s *SweepArchiving) batch(ctx context.Context, h handle) outcome {
 		s.reaped.Add(ctx, int64(removed.unarchived),
 			metric.WithAttributes(s.shardAttr, attribute.String("reason", ReasonNoRetention)))
 	}
-	if ctx.Err() != nil {
+	if stopped(ctx) {
 		return idle // stopped: no failure, and the position stays
 	}
 	if err != nil {
@@ -317,7 +317,7 @@ func (s *SweepArchiving) restriction(driver string, archiving bool) (where strin
 // failure records an archive failure, unless ctx ended: a stop is no failure. Only the first failure of an episode is
 // logged.
 func (s *SweepArchiving) failure(ctx context.Context, what string, err error) {
-	if ctx.Err() != nil {
+	if stopped(ctx) {
 		return
 	}
 	s.j.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointJanitorFailed)
@@ -336,7 +336,7 @@ func (s *SweepArchiving) failure(ctx context.Context, what string, err error) {
 
 // logError logs a failed statement - unless ctx ended, which means the job was stopped on purpose.
 func (s *SweepArchiving) logError(ctx context.Context, msg string, args ...any) {
-	if ctx.Err() != nil {
+	if stopped(ctx) {
 		return
 	}
 	s.j.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointJanitorFailed)
