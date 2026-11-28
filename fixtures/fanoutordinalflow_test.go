@@ -18,14 +18,47 @@ package fixtures
 
 import (
 	"context"
+	"sync"
 	"testing"
-	"time"
 
 	"github.com/microbus-io/dwarf/engine"
 	"github.com/microbus-io/dwarf/hosts"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/testarossa"
 )
+
+// reverseOrder makes n branches pass a point in reverse input order: branch i waits, before it, until branch i+1 has
+// passed it, so each later branch's step after the point is created first. A wait ends with its task's context, so a
+// branch that never passes fails the one waiting on it rather than holding the flow.
+type reverseOrder struct {
+	passed []chan struct{}
+	pass   []func()
+}
+
+func newReverseOrder(n int) *reverseOrder {
+	r := &reverseOrder{passed: make([]chan struct{}, n), pass: make([]func(), n)}
+	for i := range n {
+		ch := make(chan struct{})
+		r.passed[i], r.pass[i] = ch, sync.OnceFunc(func() { close(ch) })
+	}
+	return r
+}
+
+// wait holds branch i until branch i+1 has passed; the last branch does not wait.
+func (r *reverseOrder) wait(ctx context.Context, i int) error {
+	if i+1 >= len(r.passed) {
+		return nil
+	}
+	select {
+	case <-r.passed[i+1]:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// passedBy records that branch i has passed.
+func (r *reverseOrder) passedBy(i int) { r.pass[i]() }
 
 // TestFanOutOrdinalFlow pins that an order-sensitive reducer (append/concat/union) folds a MULTI-STEP branch's
 // output in input-array order, not in the order the branches happened to complete. fan_out_ordinal identifies
@@ -34,7 +67,7 @@ import (
 // completion order, making the reduced result nondeterministic.
 //
 // The graph is Split -forEach-> Work -> Post -> Join. Only Post writes the reducer field, so the fold order is
-// the order of the Post steps. Work sleeps longest for the EARLIEST element, so the branches complete in
+// the order of the Post steps. Each Work waits for the next element's Post to start, so the branches complete in
 // REVERSE input order - the completion order and the input order disagree, and the result must follow input
 // order regardless.
 func TestFanOutOrdinalFlow(t *testing.T) {
@@ -63,17 +96,17 @@ func TestFanOutOrdinalFlow(t *testing.T) {
 	mux.HandleTask("fanoutordinalflow.verify:828/split", func(ctx context.Context, f *workflow.Flow) error {
 		return nil
 	})
-	// The first step of the branch sleeps LONGEST for the earliest element, so branch 0 finishes last: the
+	// The first step of the branch waits for the next element's Post to start, so branch 0 finishes last: the
 	// Post steps are created (and thus ordered by step_id) in reverse input order.
+	items := []string{"a", "b", "c", "d"}
+	order := newReverseOrder(len(items))
 	mux.HandleTask("fanoutordinalflow.verify:828/work", func(ctx context.Context, f *workflow.Flow) error {
-		idx := f.GetInt("itemIndex")
-		cnt := f.GetInt("itemCount")
-		time.Sleep(time.Duration(cnt-idx) * 50 * time.Millisecond)
-		return nil
+		return order.wait(ctx, f.GetInt("itemIndex"))
 	})
 	// The SECOND step of the branch writes the reducer field. Its fan_out_ordinal must be inherited from Work,
 	// or every Post lands in the ordinal-0 bucket and folds by step_id = completion order.
 	mux.HandleTask("fanoutordinalflow.verify:828/post", func(ctx context.Context, f *workflow.Flow) error {
+		order.passedBy(f.GetInt("itemIndex"))
 		f.Set("results", []string{f.GetString("item")})
 		return nil
 	})
@@ -82,18 +115,18 @@ func TestFanOutOrdinalFlow(t *testing.T) {
 	})
 
 	_, outcome, err := eng.Run(ctx, "fanoutordinalflow.verify:828/fan-out-ordinal",
-		map[string]any{"items": []string{"a", "b", "c", "d"}}, nil)
+		map[string]any{"items": items}, nil)
 	assert.NoError(err)
 	assert.Equal(workflow.StatusCompleted, outcome.Status)
-	// Deterministic input order, NOT the reverse completion order the sleeps force.
+	// Deterministic input order, NOT the reverse completion order the waits force.
 	assert.Equal([]string{"a", "b", "c", "d"}, toStringSlice(stateVal(outcome.State, "results")),
 		"an append reducer must fold a multi-step branch in input-array order, not completion order")
 }
 
 // TestFanOutOrdinalFlow_Nested pins the nested layer: an inner fan-in step is a member of its OUTER cohort, so
 // it must carry the spawning cell's ordinal, or the OUTER fan-in folds the per-cell results by inner-cohort
-// completion order. Each cell runs a one-chunk inner fan-out; the chunk sleeps longest for the earliest cell,
-// so the cells converge in REVERSE order. The outer append reducer must still be in cell input order.
+// completion order. Each cell runs a one-chunk inner fan-out; each chunk waits for the next cell's inner fan-in to
+// start, so the cells converge in REVERSE order. The outer append reducer must still be in cell input order.
 func TestFanOutOrdinalFlow_Nested(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
@@ -129,16 +162,16 @@ func TestFanOutOrdinalFlow_Nested(t *testing.T) {
 		f.Set("chunks", []string{f.GetString("cell") + "-0"})
 		return nil
 	})
-	// The chunk sleeps longest for the earliest cell, so the inner cohorts converge in reverse cell order.
+	// The chunk waits for the next cell's inner fan-in to start, so the inner cohorts converge in reverse cell order.
+	cells := []string{"a", "b", "c"}
+	order := newReverseOrder(len(cells))
 	mux.HandleTask("fanoutordinalflow.verify:828/n-chunk", func(ctx context.Context, f *workflow.Flow) error {
-		idx := f.GetInt("cellIndex")
-		cnt := f.GetInt("cellCount")
-		time.Sleep(time.Duration(cnt-idx) * 50 * time.Millisecond)
-		return nil
+		return order.wait(ctx, f.GetInt("cellIndex"))
 	})
 	// The INNER fan-in records its cell. It is an outer-cohort member; its ordinal must be the cell's, or the
 	// outer fan-in folds these by completion (reverse) order.
 	mux.HandleTask("fanoutordinalflow.verify:828/n-joinchunk", func(ctx context.Context, f *workflow.Flow) error {
+		order.passedBy(f.GetInt("cellIndex"))
 		f.Set("order", []string{f.GetString("cell")})
 		return nil
 	})
@@ -147,7 +180,7 @@ func TestFanOutOrdinalFlow_Nested(t *testing.T) {
 	})
 
 	_, outcome, err := eng.Run(ctx, "fanoutordinalflow.verify:828/nested-ordinal",
-		map[string]any{"cells": []string{"a", "b", "c"}}, nil)
+		map[string]any{"cells": cells}, nil)
 	assert.NoError(err)
 	assert.Equal(workflow.StatusCompleted, outcome.Status)
 	assert.Equal([]string{"a", "b", "c"}, toStringSlice(stateVal(outcome.State, "order")),

@@ -25,7 +25,11 @@ import (
 
 	"github.com/microbus-io/dwarf/engine"
 	"github.com/microbus-io/dwarf/hosts"
+	"github.com/microbus-io/dwarf/internal/accessors"
+	"github.com/microbus-io/dwarf/internal/diagnostics"
+	"github.com/microbus-io/dwarf/internal/enginetest"
 	"github.com/microbus-io/dwarf/workflow"
+	"github.com/microbus-io/errors"
 	"github.com/microbus-io/testarossa"
 )
 
@@ -77,9 +81,22 @@ func TestCohortDeadEndFlow(t *testing.T) {
 			f.SetBool("ok", false)
 			return nil
 		}
-		// A live sibling: sleep so the dead-end branch is disposed of while this one is still executing, then
-		// route to the fan-in. The flow must wait for this to settle, never terminalize out from under it.
-		time.Sleep(200 * time.Millisecond)
+		// A live sibling: hold until the dead-end branch's dispatch has ended, so it is disposed of while this one
+		// is still executing, then route to the fan-in. The flow must wait for this to settle, never terminalize out
+		// from under it. Two dispatches end before this one can: the spawn's and the dead end's.
+		seams := accessors.Seams(eng)
+		ceiling := time.After(10 * time.Second * enginetest.TimeoutScale())
+		for {
+			ended := seams.Waiter(diagnostics.CheckpointClaimedDispatchDone)
+			if seams.Visits(diagnostics.CheckpointClaimedDispatchDone) >= 2 {
+				break
+			}
+			select {
+			case <-ended:
+			case <-ceiling:
+				return errors.New("the dead-end branch's dispatch never ended")
+			}
+		}
 		atomic.StoreInt32(&slowSiblingFinished, 1)
 		f.SetBool("ok", true)
 		return nil
