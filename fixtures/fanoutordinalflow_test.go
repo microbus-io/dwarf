@@ -28,8 +28,9 @@ import (
 )
 
 // reverseOrder makes n branches pass a point in reverse input order: branch i waits, before it, until branch i+1 has
-// passed it, so each later branch's step after the point is created first. A wait ends with its task's context, so a
-// branch that never passes fails the one waiting on it rather than holding the flow.
+// passed it, so each later branch's step after the point is created first. The n branches must be able to run at
+// once - all but the last are held - which the test engine's workers allow for a handful. A wait ends with its task's
+// context, so a branch that never passes fails the one waiting on it rather than holding the flow.
 type reverseOrder struct {
 	passed []chan struct{}
 	pass   []func()
