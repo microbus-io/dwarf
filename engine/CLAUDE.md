@@ -4682,9 +4682,10 @@ sized in the claim CAS - see "Time Budgets") lapses, and `recoverExpiredLeases` 
 
 ### A long read holds back vacuum, and on `dwarf_steps` the slowdown feeds itself
 
-A trap to recognize, not a mechanism: the engine's background reads carry no deadline, by decision. The one
-exception is the backlog-gauge aggregate (`backlogQueryTimeout`, 10s): it feeds a gauge, not dispatch, so a
-refresh that times out only keeps the previous reading.
+A trap to recognize, not a mechanism: the engine's background reads take only the Long deadline (10 min), a backstop
+against a hang, and the loop below runs well inside it. The one shorter bound is the backlog-gauge aggregate
+(`backlogQueryTimeout`, 10s): it feeds a gauge, not dispatch, so a refresh that times out only keeps the previous
+reading.
 
 **What happens:**
 - **Every claim leaves an index entry behind.** The `pending -> running -> terminal` updates change `status`, an
@@ -4707,24 +4708,40 @@ refresh that times out only keeps the previous reading.
 
 **The engine recovers on its own** once the long statement ends, losing throughput meanwhile and nothing else.
 
-**Why no deadline on background reads (decided):**
+**Why the background reads' deadline is the Long one and no shorter (decided):** the piston's tally, scan and
+fetch, and every janitor batch - the orphan sweep among them - run under `DeadlineLong`.
 - Every value is an assumption about database size. The band scan costs O(due rows at the band) and the orphan
   sweep O(running flows), so a bound that fits one deployment fails every attempt on a larger one.
-- A failed tally clears the shard from planning, so a scan that can never finish stops that shard's supply and
-  the backlog never drains - a wedge where today there is a slowdown.
+- A failed tally clears the shard from planning, so a scan that can never finish within its deadline stops that
+  shard's supply and the backlog never drains - a wedge where without the deadline there is a slowdown. So the value
+  sits far above any healthy run, and **a scan that grows toward it is split into batches, never given longer**: a
+  timeout that grows after each expiry only postpones the next (`internal/database/CLAUDE.md`).
 - Even the fetch, normally bounded by keys x per-key cap, fails every attempt while something outside the engine
-  holds the horizon.
+  holds the horizon long enough; `dwarf_db_deadlines_exceeded{kind="long"}` on one shard is that sign.
 - A fuse (bound only N attempts in a row) removes the wedge but turns a too-small bound into permanent wasted
   work.
-- Revisit only with evidence of what starts the loop.
+- Shorten it only with evidence of what starts the loop.
 
 **To diagnose:** read the oldest snapshot holder in `pg_stat_activity` - `backend_xmin` age, `xact_start`,
 `query_start`, the query - and the "dead but not yet removable" counts in autovacuum's log. A long read of the
-engine's own, an operator session, a host query or a replication slot can each start it. **Server-side bounds
-(`statement_timeout`, `idle_in_transaction_session_timeout`, `transaction_timeout`) on the engine's database, role
-or DSN are the same deadline set out of the engine's sight, and the docs warn against them:** no value can
-anticipate how deep the backlog will grow, so a timeout reproduces the tally wedge above. An idle-in-transaction
-timeout also kills transactions that sit idle while a busy replica is slow.
+engine's own, an operator session, a host query or a replication slot can each start it.
+
+**Server-side bounds: an idle-in-transaction timeout, and nothing else.**
+- **`statement_timeout` and `transaction_timeout` (MySQL's `max_execution_time`) the docs warn against.** On the
+  engine's database, role or DSN they are a deadline set out of the engine's sight: no value anticipates how deep
+  the backlog grows, so one reproduces the tally wedge above; the engine's own deadlines already bound its calls, and
+  on PostgreSQL cancel the server's statement; and they bound the schema migrations, which run with no deadline on
+  purpose (`internal/database/CLAUDE.md`).
+- **`idle_in_transaction_session_timeout` (MariaDB's `idle_transaction_timeout`), about a minute, the docs
+  recommend.** It ends the one transaction no client deadline can: one left open by a replica that died, froze or was
+  partitioned mid-transaction, which otherwise holds its flow-row and spawn-row locks, and on PostgreSQL the
+  horizon above, until TCP keepalive gives up (over two hours at Linux's defaults) or, for a frozen host whose kernel
+  still answers, never. It cannot end a healthy one, because **no transaction waits on anything outside the database
+  once it begins**: turns, the cohort stripe and host calls all come before `Transact`, so a transaction's idle gaps
+  are the engine's own Go work between statements: milliseconds, longest at a wide fan-in's fold (a 150,000-branch
+  fan-in lands 2.3 s after its last branch on PostgreSQL 16, the fold within that). **Do not add a wait inside a
+  transaction** - a turn, a Go lock, a host call, a sleep, a channel: beyond the hold-and-wait it risks, it lets the
+  recommended timeout end transactions that would have committed. MySQL and SQL Server have no such setting.
 
 ### Per-Function Crash Analysis
 
