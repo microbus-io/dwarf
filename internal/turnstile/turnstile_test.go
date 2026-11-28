@@ -71,7 +71,7 @@ func TestTurnstile_BoundsConcurrency(t *testing.T) {
 			admitted.Add(1)
 		}
 	})
-	time.Sleep(20 * time.Millisecond)
+	assert.True(queued(ts, 1), "a third turn must wait") // blocked once queued; a turnstile that admitted it never queues it
 	assert.Equal(int32(0), admitted.Load(), "a third turn must wait")
 
 	p1.Return()
