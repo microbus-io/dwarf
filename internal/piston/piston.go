@@ -627,12 +627,11 @@ func (p *Piston) recordSupply(ctx context.Context, r pipeline.SupplyResult) {
 		in.queryDuration.Record(ctx, r.Fetching.Seconds(),
 			metric.WithAttributes(p.shardAttr, attribute.String("phase", "fetch_steps")))
 	}
-	// The two non-query phases are recorded on the same histogram. The instrument's name says "query" for
-	// historical reasons - it predates them - and renaming it would break the dashboards it is a public
-	// surface for, so the phase label carries the distinction instead. Recording them matters because
-	// planning is the one cost in the design that scales with fairness-key CARDINALITY (the lottery re-rolls
-	// per slot over every key), and because the phases together are what reconstructs a cycle now that there
-	// is no end-to-end histogram of one. Planning sits on the hot loop - once per supply cycle, an order of
+	// The two non-query phases are recorded on the same histogram. The instrument's name says "query", and it
+	// keeps it: renaming it would break the dashboards it is a public surface for, so the phase label carries the
+	// distinction instead. Recording them matters because planning is the one cost in the design that scales with
+	// fairness-key CARDINALITY (the lottery re-rolls per slot over every key), and because the phases together are
+	// what reconstructs a cycle, which has no end-to-end histogram of its own. Planning sits on the hot loop - once per supply cycle, an order of
 	// magnitude more often than a scan at the reference cadence - so it is the phase to watch as fairness-key
 	// cardinality grows.
 	if r.Planning > 0 {

@@ -30,17 +30,15 @@ limitations under the License.
 //	gate.Close()  // releases the goroutines waiting on a permit
 //	crew.Drain()
 //
-// It is GROW-ON-DEMAND, and the whole rule is one question asked at one place: a worker that has just taken
-// a candidate adds a peer if NOBODY is left idle. So the crew holds a standing reserve of one, and that
-// reserve is what makes a single edge trigger sufficient - see considerGrowth.
+// It is GROW-ON-DEMAND: a worker that has just taken a candidate adds a peer if NOBODY is left idle, so the crew
+// holds a standing reserve of one.
 //
 // It SHRINKS the same way - locally, with no coordinator: a worker that has held a candidate for too little
 // of its own recent wall clock retires on a coin flip, never below Min. See considerRetirement.
 //
 // The gate belongs to the caller: the crew holds *a* gate without knowing what it gates, takes a permit
-// before removing work from the cache, and hands it back when the handler says so. It is deliberately NOT
-// consulted by the growth rule; blocking on it is what the rule reads instead, since a worker waiting for a
-// permit is counted idle.
+// before removing work from the cache, and hands it back when the handler says so. A worker waiting for a permit
+// counts idle, so a gate that blocks is what stops growth at saturation.
 //
 // The cache and the gate, not ctx, are the stop signals: close them, then Drain. Every Set* is safe to
 // call from anywhere at any time; Start and Drain are the caller's lifecycle and must not overlap.

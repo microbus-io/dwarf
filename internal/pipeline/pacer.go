@@ -21,8 +21,7 @@ limitations under the License.
 //
 // They meet only at the planner, and share nothing else. The Tallier publishes what this shard has due;
 // the Supplier reads the fleet-wide plan that follows from every shard's report, resolves its own slice of
-// it to steps, and pushes them. Keeping them apart is what keeps the scan - whose cost grows with the
-// backlog - off the path that feeds the workers.
+// it to steps, and pushes them.
 //
 // Neither type runs a loop or holds a goroutine. Each Cycle paces itself - it sleeps at the FRONT, for
 // whatever remains of the interval since that loop's last cycle began - so a caller drives each in a tight

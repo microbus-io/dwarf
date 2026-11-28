@@ -44,7 +44,7 @@ RUN_ENV="DWARF_TESTING_ARCHIVE_DAY=600s" WIN_MIN=30 one_run va-days $SAT -archiv
 # ---- sustained load: the 100% and 95% rates come from hr-sat's window mean (10 s samples), in flows/s of the
 # 10-step chain.
 WIN_MIN=6 one_run hr-sat $SAT
-# Lock-manager pressure (rerun order item 10): the same saturated load with 32 and then 128 goroutines reading the
+# Lock-manager pressure: the same saturated load with 32 and then 128 goroutines reading the
 # History of archived flows, against hr-sat as the no-reads control. Read: s-mon's nfp= (locks outside the fast-path
 # slots) and LWLock/LockManager waits, steps/s against hr-sat, the artifact's archivedReads (reads/s, p50/p99).
 WIN_MIN=6 one_run va-reads32 $SAT -archived-readers 32

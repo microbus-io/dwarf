@@ -18,8 +18,7 @@ limitations under the License.
 //
 // One Sonar works one shard: it owns this replica's registry row there - creating it, refreshing it,
 // deleting it - reads the whole registry on its own clock, and publishes what the reading implies. An owner
-// with N shards runs N of them, and nothing here spans shards: every timestamp in the registry belongs to
-// the shard that stamped it, so a fleet view assembled from two shards would be comparing two clocks.
+// with N shards runs N of them, and nothing here spans shards.
 //
 // A Sonar is a CONSUMER of its shard. The shard arrives already open and is closed by whoever opened it, so
 // there is no Open, no Close, and no say over pool sizes. Each pass takes a priority turn on the shard, and the
@@ -43,8 +42,7 @@ limitations under the License.
 // unknown fleet.
 //
 // Leave needs a live context, so the owner calls it after Run has returned rather than relying on Run to
-// clean up on the way out. Run having returned is also what makes the delete stick: no beat can follow it,
-// and a beat never creates a row.
+// clean up on the way out; with Run returned, no beat follows the delete.
 //
 // # What it publishes
 //
@@ -59,8 +57,7 @@ limitations under the License.
 // was last read successfully, which an owner should surface: a Sonar that cannot read holds every one of its
 // published values frozen.
 //
-// A failed read publishes NOTHING - every getter keeps reporting the last good reading - because a read
-// that did not happen is not evidence that anybody left.
+// A failed read publishes NOTHING: every getter keeps reporting the last good reading.
 package peers
 
 import (

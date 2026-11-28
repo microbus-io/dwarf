@@ -26,10 +26,8 @@ limitations under the License.
 //	...
 //	ctx = turnstile.Away(ctx, d)                        // back from d spent waiting on something else
 //
-// Nothing is wrapped, so each call site chooses where its own pass begins and ends. That is deliberate:
-// only the call site knows when the resource is really released. A query hands back a cursor that keeps
-// holding a connection until it is closed, so a wrapper returning that cursor could not know when to hand
-// the pass back, while the call site simply holds it until it has finished reading.
+// Nothing is wrapped: each call site chooses where its own pass begins and ends, and holds it until the resource is
+// released - a query's until its rows are closed.
 //
 // A PASS MUST STRICTLY ENCLOSE THE RESOURCE IT ORDERS ACCESS TO - for the whole time it is held, which for
 // a query means until its rows are closed and for a transaction means until it commits. Never take a pass
