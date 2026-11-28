@@ -373,17 +373,17 @@ func TestDeadline_ACallEndsWithTheLease(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	// The lease is the 1 s budget plus the 1 s margin from the claim; the medium deadline is 5 minutes.
-	giveUp = time.Now().Add(10 * time.Second * enginetest.TimeoutScale())
-	for waiting() > 0 {
-		if time.Now().After(giveUp) {
-			t.Fatal("the failure write outlived the step's lease")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	// The dispatch returns only once the write gives up, which it cannot do by finishing while the row is held: the
+	// lease ends it, the 1 s budget plus the 1 s margin from the claim, long before its 5-minute medium deadline.
+	// Do not wait for the session to stop waiting instead: a lock waiter reads as not waiting for a moment when its
+	// deadlock check runs, deadlock_timeout into the wait, and a holder released then lets the write commit inside
+	// its lease.
+	enginetest.AwaitVisitCount(t, e.diags.Seams(), 1, 10*time.Second, diagnostics.CheckpointClaimedDispatchDone)
 	short, medium, long := sh.Deadlines()
 	assert.Equal(int64(0), short+medium+long, "the lease ended the call, not the call's own deadline")
 	assert.NoError(holder.Rollback())
+	assert.Equal(1, enginetest.CountRows(t, e, 1, "SELECT COUNT(*) FROM dwarf_flows WHERE flow_id=? AND status='"+workflow.StatusRunning+"'", flowID),
+		"the first run's failure landed after its lease ended")
 
 	// Test mode runs no recovery pass of its own.
 	driveLeaseRecovery(t, e, 10*time.Second*enginetest.TimeoutScale(), func() bool { return runs.Load() == 2 })
