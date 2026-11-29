@@ -103,6 +103,22 @@ func rootStops(ctx context.Context, q sequel.Executor, flowID int) (stops int, r
 	return stops, reason, errors.Trace(err)
 }
 
+// highestID reads the shard's highest id in column of table - step_id of dwarf_steps, flow_id of dwarf_flows - or 0
+// for an empty table. Ids are allocated in increasing order on a shard, one writer per shard, so every id allocated
+// after the read is above what it returns (TestHighestID_AnIDAllocatedAfterTheReadIsAboveIt). On PostgreSQL that holds
+// only at the sequences' CACHE 1, the BIGSERIAL default: with a larger cache each session allocates from its own block.
+// It takes no shared lock: on SQL Server without READ_COMMITTED_SNAPSHOT a locking MAX waits on the newest row while
+// its insert is uncommitted, so it reads past locks, an uncommitted insert included - work begun before the read.
+func highestID(ctx context.Context, q sequel.Executor, table, column string) (id int, err error) {
+	from := table
+	if q.DriverName() == "mssql" {
+		from += " WITH (NOLOCK)"
+	}
+	var highest sql.NullInt64
+	err = q.QueryRowContext(ctx, "SELECT MAX("+column+") FROM "+from).Scan(&highest)
+	return int(highest.Int64), errors.Trace(err)
+}
+
 // closedUnpark is the unpark_after_ms a stopping root's closing write sets from its stops: due at once for deletion
 // when it was asked to be deleted once stopped, else none. otherwise is what a root asked nothing writes.
 func closedUnpark(stops, otherwise int) int {
