@@ -1,4 +1,4 @@
-"""Charts for https://docs.dwarf.run/performance/benchmark/ (the local four-dialect comparison). The cloud page's charts are drawn by
+"""Charts for https://docs.dwarf.run/performance/benchmark/ (the local dialect comparison). The cloud page's charts are drawn by
 bench/charts_cloud.py.
 
 Run from the repo root with matplotlib available:
@@ -7,6 +7,7 @@ Run from the repo root with matplotlib available:
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+import matplotlib.ticker
 
 # Reference palette (dataviz skill), fixed slot order 1-4; text/surface tokens.
 S1, S2, S3, S4 = "#2a78d6", "#1baf7a", "#eda100", "#008300"
@@ -24,66 +25,38 @@ plt.rcParams.update({
 })
 OUT = "../cloudflarepages/docs.dwarf.run/content/performance"
 
-def finish(fig, ax, path):
-    fig.tight_layout()
+def finish(fig, ax, path, **layout):
+    fig.tight_layout(**layout)
     fig.savefig(path, dpi=200, facecolor=SURFACE, bbox_inches="tight")
     plt.close(fig)
     print("wrote", path)
 
-# ---- 6. Local four-dialect comparison (https://docs.dwarf.run/performance/benchmark/) ----
-# Medians of three runs from fixtures/benchmark_test.go; those come from `go test`
-# output rather than a JSON artifact, so they are transcribed here.
-DIALECTS = ["SQLite", "PostgreSQL", "MariaDB", "SQL Server"]
-STEPS_BY_SHARD = {              # shards -> steps/s per dialect, median of 3 runs
-    1: [1381, 1152, 848, 441],
-    2: [2016, 1226, 719, 489],
-    3: [1992, 1109, 789, 473],
+# ---- 6. Local dialect comparison (https://docs.dwarf.run/performance/benchmark/) ----
+# Medians of three rounds from bench/results/20261128-1056-dialects2/ (gitignored; its CLAUDE.md holds every arm):
+# `linear`, 128 closed-loop submitters, one shard, 3-minute windows, each database alone in Docker's VM with the bench
+# beside it. Transcribed here so the chart redraws without the artifacts.
+DBS = ["PostgreSQL", "MariaDB", "MySQL", "SQLite, file", "SQLite, memory", "SQL Server\n(Azure SQL Edge, 4 cores)"]
+STEPS = {                        # payload -> steps/s per database, in DBS order
+    "No payload":         [5964, 3909, 3023, 1649, 1620, 1136],
+    "8 KB of JSON a step": [1327, 1591, 1515, 989, 1170, 729],
 }
-fig, ax = plt.subplots(figsize=(8, 4.4))
-xs = range(len(DIALECTS))
-w = 0.21
-for i, (shards, color) in enumerate([(1, S1), (2, S2), (3, S3)]):
-    # 2px surface gap between adjacent bars comes from the width/offset pair below.
-    off = (i - 1) * (w + 0.015)
-    bars = ax.bar([x + off for x in xs], STEPS_BY_SHARD[shards], width=w,
-                  color=color, zorder=2, label=f"{shards} shard" + ("s" if shards > 1 else ""))
-    if shards == 1:  # direct-label one series only; a number on every bar is noise
-        for b, v in zip(bars, STEPS_BY_SHARD[shards]):
-            ax.annotate(f"{v}", (b.get_x() + b.get_width() / 2, v), xytext=(0, 4),
-                        textcoords="offset points", ha="center", color=INK, fontsize=9.5)
-ax.set_title("Steps throughput by dialect and shard count (laptop, co-located)")
-ax.set_ylabel("steps / second")
-ax.set_xticks(list(xs))
-ax.set_xticklabels(DIALECTS)
-ax.set_ylim(0, 2300)
-ax.legend(loc="upper right", frameon=False, fontsize=9.5)
-ax.grid(axis="x", visible=False)
-finish(fig, ax, f"{OUT}/benchmark-dialects.png")
-
-# ---- 7. Local state-payload byte rate (https://docs.dwarf.run/performance/benchmark/) ----
-SIZES = [4, 64, 256, 1024]       # KB
-PAYLOAD_MBPS = {                 # dialect -> payloadMB/s, median of 3 runs
-    "SQLite":     [5.1, 44.0, 74.1, 83.0],
-    "PostgreSQL": [3.9, 59.0, 128.0, 211.7],
-    "MariaDB":    [2.5, 31.7, 71.5, 92.1],
-    "SQL Server": [1.8, 22.5, 63.7, 100.5],
-}
-fig, ax = plt.subplots(figsize=(8, 4.4))
-# SQL Server and SQLite cross between 256 KB and 1 MB, so they take the best-separated
-# pair of hues (ΔE 22.9) rather than the two greens the natural ordering would give them.
-for (name, color) in [("PostgreSQL", S1), ("SQL Server", S2), ("SQLite", S3), ("MariaDB", S4)]:
-    ys = PAYLOAD_MBPS[name]
-    ax.plot(SIZES, ys, color=color, linewidth=2, marker="o", markersize=6,
-            markeredgecolor=SURFACE, markeredgewidth=1.5, label=name)
-    ax.annotate(name, (SIZES[-1], ys[-1]), xytext=(8, 0), textcoords="offset points",
-                color=INK, fontsize=9.5, va="center")
-ax.set_title("Caller state bytes moved per second, by payload size")
-ax.set_xlabel("payload carried through every step")
-ax.set_ylabel("payload MB / second")
-ax.set_xscale("log", base=2)
-ax.set_xticks(SIZES)
-ax.set_xticklabels(["4 KB", "64 KB", "256 KB", "1 MB"])
-ax.set_xlim(3, 2400)
-ax.set_ylim(0, 235)
-ax.legend(loc="upper left", frameon=False, fontsize=9.5)
-finish(fig, ax, f"{OUT}/benchmark-dialects-payload.png")
+fig, axes = plt.subplots(1, 2, figsize=(10, 4.4), sharey=True)
+for ax, (payload, color) in zip(axes, [("No payload", S1), ("8 KB of JSON a step", S2)]):
+    vals = STEPS[payload]
+    ys = range(len(DBS))
+    bars = ax.barh(list(ys), vals, height=0.62, color=color, zorder=2)
+    for b, v in zip(bars, vals):
+        ax.annotate(f"{v:,}", (v, b.get_y() + b.get_height() / 2), xytext=(4, 0),
+                    textcoords="offset points", va="center", color=INK, fontsize=9.5)
+    ax.set_title(payload)
+    ax.set_xlabel("steps / second")
+    ax.set_xlim(0, max(vals) * 1.18)
+    ax.xaxis.set_major_locator(matplotlib.ticker.MaxNLocator(4))
+    ax.xaxis.set_major_formatter(matplotlib.ticker.StrMethodFormatter("{x:,.0f}"))
+    ax.grid(axis="y", visible=False)
+axes[0].set_yticks(list(range(len(DBS))))
+axes[0].set_yticklabels(DBS)
+axes[0].invert_yaxis()
+fig.suptitle("Steps per second by database (laptop, median of three runs)", x=0.01, ha="left",
+             fontsize=13, fontweight="bold", color=INK)
+finish(fig, axes[0], f"{OUT}/benchmark-dialects.png", w_pad=3)

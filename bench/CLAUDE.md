@@ -94,11 +94,14 @@ small ones by its 0.8 ms latency. Four things to hold onto:
   (a 1 KB value stays inline and uncompressed, a 2 KB one is compressed). Unconfirmed - those runs' stored bytes
   were not recorded; `archiveStepsBytes` in `results[].db` now does.
 - **`W` depends on compressibility.** The incompressible default payload logs more per byte; quote which one.
-- **Which TOAST compressor is faster depends on what binds, so the rigs keep PostgreSQL's default (pglz).** On a
-  WAL-bound shard (documents of a few KB) pglz's tighter output logs less per step and wins; on a CPU-bound one
-  (documents near a megabyte) lz4's cheaper compression wins, by more. Neither is recommended to operators. An arm that
-  changes it sets it on the bench's role (`ALTER ROLE postgres SET default_toast_compression`), which every new
-  session reads: no flag patch, no restart, and a fresh database per arm keeps earlier values out.
+- **Which TOAST compressor is faster depends on what binds, so the rigs keep PostgreSQL's default: pglz through 18,
+  lz4 from 19.** On a WAL-bound Cloud SQL shard (documents of a few KB) pglz's tighter output logs less per step and
+  won by 14%; on a CPU-bound one (documents near a megabyte) lz4's cheaper compression won, by 37%. On a laptop's
+  Docker VM, where the server shares its cores with the bench, PostgreSQL 19 at 8 KB ran 960 steps/s with pglz in one
+  arm against 1,283-1,434 with lz4: pglz logged only ~7% less per step, and its flushes ran ~50% slower per byte.
+  Neither is recommended to operators. An arm that changes it sets it on the bench's role (`ALTER ROLE postgres SET
+  default_toast_compression`) or on the arm's database (`ALTER DATABASE`), which every new session reads: no flag
+  patch, no restart, and a fresh database per arm keeps earlier values out.
 - **The archive's copy is part of `W`.** An arm with archiving held off (`DWARF_TESTING_ARCHIVE_GRACE`) is not the
   shipped rate: the copy and the delete add WAL per step, a saturated shard pays it as longer flushes, and the held-off
   arm runs faster by about the difference in flush time. Compare such arms by steps/s x flush_ms, and quote the
