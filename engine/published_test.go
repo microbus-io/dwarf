@@ -57,7 +57,7 @@ func publish(t *testing.T, e *Engine, rootKey string, at time.Time) (day int) {
 		{"INSERT INTO " + migrations.StepsTable(day) + " SELECT * FROM dwarf_steps WHERE flow_id IN (SELECT flow_id FROM dwarf_flows WHERE root_flow_id=?)", []any{rootID}},
 		{"INSERT INTO " + migrations.FlowsTable(day) + " (" + cols + ") SELECT " + cols + " FROM dwarf_flows WHERE root_flow_id=?", []any{rootID}},
 		{"UPDATE " + migrations.FlowsTable(day) + " SET archived_at=" + stamp + " WHERE root_flow_id=?", []any{arg, rootID}},
-		{"UPDATE dwarf_flows SET delete_after_ms=1, archive_attempt_at=" + stamp + ", archived_at=" + stamp + " WHERE flow_id=?", []any{arg, arg, rootID}},
+		{"UPDATE dwarf_flows SET unpark_after_ms=1, archive_attempt_at=" + stamp + ", archived_at=" + stamp + " WHERE flow_id=?", []any{arg, arg, rootID}},
 	} {
 		if _, err := db.ExecContext(ctx, stmt.sql, stmt.args...); err != nil {
 			t.Fatal(err)
@@ -84,7 +84,7 @@ func attemptCleared(t *testing.T, e *Engine, rootKey string) bool {
 	return published == 0
 }
 
-// archiveMark returns the archive root's delete_after_ms in day, and -1 when the row is not there.
+// archiveMark returns the archive root's unpark_after_ms in day, and -1 when the row is not there.
 func archiveMark(t *testing.T, e *Engine, rootKey string, day int) int {
 	t.Helper()
 	_, _, rootID, _, _ := keys.ParseFlowKey(rootKey)
@@ -94,7 +94,7 @@ func archiveMark(t *testing.T, e *Engine, rootKey string, day int) int {
 	}
 	db := sh.DB()
 	mark := -1
-	_ = db.QueryRowContext(t.Context(), "SELECT delete_after_ms FROM "+migrations.FlowsTable(day)+" WHERE flow_id=?", rootID).Scan(&mark)
+	_ = db.QueryRowContext(t.Context(), "SELECT unpark_after_ms FROM "+migrations.FlowsTable(day)+" WHERE flow_id=?", rootID).Scan(&mark)
 	return mark
 }
 
@@ -179,7 +179,7 @@ func TestPublished_DeleteOfACopyAlreadyGone(t *testing.T) {
 				assert.Must(assert.NoError(err))
 				db := sh.DB()
 				stamp, arg := database.SQLTime(db.DriverName(), at)
-				_, err = db.ExecContext(ctx, "UPDATE dwarf_flows SET delete_after_ms=1, archive_attempt_at="+stamp+" WHERE flow_id=?", arg, rootID)
+				_, err = db.ExecContext(ctx, "UPDATE dwarf_flows SET unpark_after_ms=1, archive_attempt_at="+stamp+" WHERE flow_id=?", arg, rootID)
 				assert.Must(assert.NoError(err))
 			} else {
 				day := publish(t, e, rootKey, at)
@@ -214,7 +214,7 @@ func TestPublished_AStampClearsAnAttempt(t *testing.T) {
 	assert.Must(assert.NoError(err))
 	assert.NoError(e.Delete(ctx, rootKey))
 	var stamped int
-	assert.NoError(db.QueryRowContext(ctx, "SELECT delete_after_ms FROM dwarf_flows WHERE flow_id=?", rootID).Scan(&stamped))
+	assert.NoError(db.QueryRowContext(ctx, "SELECT unpark_after_ms FROM dwarf_flows WHERE flow_id=?", rootID).Scan(&stamped))
 	assert.True(stamped > 0)
 	assert.True(attemptCleared(t, e, rootKey), "stamped without an attempt: an ordinary deletion")
 }

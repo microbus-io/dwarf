@@ -90,7 +90,7 @@ func refreshDay(ctx context.Context, a *archiver.Archive, noQuietMargin bool, d 
 func publishedSQL(driver string) (string, []any) {
 	none, noneArg := NoAttemptSQL(driver)
 	sentinel, arg := database.SQLTime(driver, database.MaxSQLTime().Truncate(time.Second))
-	return "((delete_after_ms>0 AND archive_attempt_at>" + none + ") OR archived_at<" + sentinel + ")", []any{noneArg, arg}
+	return "((unpark_after_ms>0 AND archive_attempt_at>" + none + ") OR archived_at<" + sentinel + ")", []any{noneArg, arg}
 }
 
 // removal is what one transaction removed from the live tables: flow rows, and of those, the rows of trees deleted
@@ -252,7 +252,7 @@ const archivedStepColumns = "step_id, flow_id, step_depth, step_token, task_name
 // the table.
 const archivedFlowColumns = "flow_id, flow_token, workflow_url, workflow_name, graph, graph_bytes, graph_hash, payload_ver," +
 	" baggage, baggage_bytes, status, stopped_step_id, surgraph_flow_id, surgraph_step_id, root_flow_id, depth, forked_from_step," +
-	" trace_parent, delete_on_completion, delete_after_ms, final_state, final_state_bytes, error, cancel_reason," +
+	" trace_parent, delete_on_completion, unpark_after_ms, parked, final_state, final_state_bytes, error, cancel_reason," +
 	" cancel_watermark, priority, fairness_key, fairness_weight, time_budget_ms, engine_id, created_hour, created_at," +
 	" started_at, updated_at, touch"
 

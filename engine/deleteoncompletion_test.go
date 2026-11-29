@@ -235,7 +235,7 @@ func TestDelete_ReaperRemovesTree(t *testing.T) {
 	assert.NoError(e.Delete(ctx, fk))
 	assert.Equal(2, shardFlowCount(t, e, shardNum), "marked, not deleted inline")
 
-	time.Sleep(5 * time.Millisecond) // let the 1ms delete_after_ms elapse (in-memory SQLite is sub-ms)
+	time.Sleep(5 * time.Millisecond) // let the 1ms unpark_after_ms elapse (in-memory SQLite is sub-ms)
 	e.reapDueFlows(ctx)
 	assert.Equal(0, shardFlowCount(t, e, shardNum)) // root and child both removed - no orphan
 }
@@ -268,7 +268,7 @@ func TestDeleteOnCompletion_KeepsFailedFlow(t *testing.T) {
 	// The failed flow is never scheduled for deletion, so no drain - now or later - can remove it.
 	shardNum, _, flowID, _, err := keys.ParseFlowKey(fk)
 	assert.NoError(err)
-	assert.Equal(1, enginetest.CountRows(t, e, shardNum, "SELECT COUNT(*) FROM dwarf_flows WHERE flow_id=? AND delete_after_ms=0", flowID))
+	assert.Equal(1, enginetest.CountRows(t, e, shardNum, "SELECT COUNT(*) FROM dwarf_flows WHERE flow_id=? AND unpark_after_ms=0", flowID))
 }
 
 // TestDeleteOnCompletion_ReaperCascadesSubgraph asserts that when a disposable root flow completes, the janitor
@@ -318,9 +318,9 @@ func TestDeleteOnCompletion_ReaperCascadesSubgraph(t *testing.T) {
 	enginetest.AwaitFlowStatus(t, e, fk, workflow.StatusCompleted, time.Minute)
 	assert.Equal(2, shardFlowCount(t, e, shardNum)) // root + subgraph child
 	// Only the root is stamped; the child goes with it because the reap keys on root_flow_id.
-	assert.Equal(1, enginetest.CountRows(t, e, shardNum, "SELECT COUNT(*) FROM dwarf_flows WHERE delete_after_ms>0"))
+	assert.Equal(1, enginetest.CountRows(t, e, shardNum, "SELECT COUNT(*) FROM dwarf_flows WHERE unpark_after_ms>0"))
 
-	time.Sleep(5 * time.Millisecond) // let the 1ms delete_after_ms elapse on the database clock
+	time.Sleep(5 * time.Millisecond) // let the 1ms unpark_after_ms elapse on the database clock
 	e.reapDueFlows(ctx)
 	assert.Equal(0, shardFlowCount(t, e, shardNum)) // root and child both removed - no orphan
 }

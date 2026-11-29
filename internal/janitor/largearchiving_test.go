@@ -134,7 +134,7 @@ func setAttempt(t *testing.T, r *rig, root int, at time.Time) {
 func deleteLive(t *testing.T, r *rig, root int) {
 	t.Helper()
 	none, arg := NoAttemptSQL(r.db.DriverName())
-	if _, err := r.db.ExecContext(t.Context(), "UPDATE dwarf_flows SET delete_after_ms=1, archive_attempt_at="+none+" WHERE flow_id=?", arg, root); err != nil {
+	if _, err := r.db.ExecContext(t.Context(), "UPDATE dwarf_flows SET unpark_after_ms=1, archive_attempt_at="+none+" WHERE flow_id=?", arg, root); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -218,7 +218,7 @@ func TestStage_ALargeTreeIsPublishedWhole(t *testing.T) {
 	assert.Equal(wantSteps, gotSteps)
 	assert.Equal(len(wantFlows), visibleInDay(t, r, today, root))
 	var stamp int
-	assert.NoError(r.db.QueryRowContext(ctx, "SELECT delete_after_ms FROM dwarf_flows WHERE flow_id=?", root).Scan(&stamp))
+	assert.NoError(r.db.QueryRowContext(ctx, "SELECT unpark_after_ms FROM dwarf_flows WHERE flow_id=?", root).Scan(&stamp))
 	assert.Equal(1, stamp, "published: stamped")
 	assert.True(attemptAt(t, r, root).After(noAttempt), "with its attempt kept")
 

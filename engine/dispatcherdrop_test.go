@@ -332,7 +332,7 @@ func halfCopied(t *testing.T, e *Engine) int {
 		var trees int
 		err := db.QueryRowContext(t.Context(), "SELECT COUNT(DISTINCT f.root_flow_id) FROM dwarf_flows f JOIN "+
 			migrations.StepsTable(day)+" s ON s.flow_id=f.flow_id WHERE f.root_flow_id IN (SELECT flow_id FROM dwarf_flows"+
-			" WHERE "+janitor.AttemptedSQL(db.DriverName())+" AND delete_after_ms=0)").Scan(&trees)
+			" WHERE "+janitor.AttemptedSQL(db.DriverName())+" AND unpark_after_ms=0)").Scan(&trees)
 		if err != nil {
 			t.Fatal(err)
 		}

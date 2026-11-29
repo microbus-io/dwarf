@@ -158,7 +158,7 @@ func markDue(t *testing.T, e *Engine) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = sh.DB().ExecContext(t.Context(), "UPDATE dwarf_flows SET updated_at=DATE_ADD_MILLIS(updated_at, ?) WHERE delete_after_ms>0", -1000)
+	_, err = sh.DB().ExecContext(t.Context(), "UPDATE dwarf_flows SET updated_at=DATE_ADD_MILLIS(updated_at, ?) WHERE unpark_after_ms>0", -1000)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -239,7 +239,7 @@ func TestExpiration_TerminatesTheOldOpenRoots(t *testing.T) {
 	assert.Equal(workflow.StatusInterrupted, status, "a younger flow is left alone")
 	assert.Equal(int64(3), sumAt(collect(t, reader), "dwarf_flows_expired", map[string]string{"shard": "1"}), "roots, not their children")
 
-	assert.Equal(3, enginetest.CountRows(t, e, 1, "SELECT COUNT(*) FROM dwarf_flows WHERE delete_after_ms=1"),
+	assert.Equal(3, enginetest.CountRows(t, e, 1, "SELECT COUNT(*) FROM dwarf_flows WHERE unpark_after_ms=1"),
 		"each root marked for deletion with its termination, and only the roots")
 
 	// Nothing more to do: a second pass ends nothing and counts nothing.

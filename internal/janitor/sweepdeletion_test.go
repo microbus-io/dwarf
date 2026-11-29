@@ -57,11 +57,11 @@ func (r *rig) deletionRounds(ctx context.Context) (n int) {
 	return n
 }
 
-// stampOf returns the delete_after_ms of root.
+// stampOf returns the unpark_after_ms of root.
 func stampOf(t *testing.T, r *rig, root int) int {
 	t.Helper()
 	var stamp int
-	if err := r.db.QueryRowContext(t.Context(), "SELECT delete_after_ms FROM dwarf_flows WHERE flow_id=?", root).Scan(&stamp); err != nil {
+	if err := r.db.QueryRowContext(t.Context(), "SELECT unpark_after_ms FROM dwarf_flows WHERE flow_id=?", root).Scan(&stamp); err != nil {
 		t.Fatal(err)
 	}
 	return stamp
@@ -451,7 +451,7 @@ func TestSweepDeletion_TakesWhatFastDeletionPassed(t *testing.T) {
 	r := newRig(t, 30)
 	roots := seedTrees(t, r.db, 2, callShape)
 	// The first in its grace when fast deletion passes the second.
-	_, err := r.db.ExecContext(ctx, "UPDATE dwarf_flows SET delete_after_ms=3600000, updated_at=NOW_UTC() WHERE flow_id=?", roots[0])
+	_, err := r.db.ExecContext(ctx, "UPDATE dwarf_flows SET unpark_after_ms=3600000, updated_at=NOW_UTC() WHERE flow_id=?", roots[0])
 	assert.NoError(err)
 	stampTree(t, r.db, roots[1])
 	r.deletionRounds(ctx)
@@ -589,7 +589,7 @@ func TestSweepDeletion_FollowsFastDeletionsResidueClass(t *testing.T) {
 	var own, other []int
 	for _, id := range roots {
 		// Due a second ago: well within the steal grace, so another class's root is not stolen.
-		_, err := r.db.ExecContext(ctx, "UPDATE dwarf_flows SET delete_after_ms=1, updated_at=DATE_ADD_MILLIS(NOW_UTC(), -1000) WHERE flow_id=?", id)
+		_, err := r.db.ExecContext(ctx, "UPDATE dwarf_flows SET unpark_after_ms=1, updated_at=DATE_ADD_MILLIS(NOW_UTC(), -1000) WHERE flow_id=?", id)
 		assert.NoError(err)
 		if id%2 == 0 {
 			own = append(own, id)
@@ -649,7 +649,7 @@ func TestSweepDeletion_TheGauges(t *testing.T) {
 	r.meter = sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)).Meter("test")
 	r.settings.overdue = 0
 	root := seedTrees(t, r.db, 1, callShape)[0]
-	_, err := r.db.ExecContext(ctx, "UPDATE dwarf_flows SET delete_after_ms=1, updated_at=DATE_ADD_MILLIS(NOW_UTC(), -120000) WHERE flow_id=?", root)
+	_, err := r.db.ExecContext(ctx, "UPDATE dwarf_flows SET unpark_after_ms=1, updated_at=DATE_ADD_MILLIS(NOW_UTC(), -120000) WHERE flow_id=?", root)
 	assert.NoError(err)
 	fault := diagnostics.Join(diagnostics.FaultReapMidTree, strconv.Itoa(root))
 	r.seams.InjectN(fault, 10000)

@@ -36,11 +36,18 @@ const DirectoryTable = "dwarf_flow_days"
 
 // VisibleSQL is the condition that the flow aliased f is visible, given its root aliased r, joined on
 // r.flow_id=NULLIF(f.root_flow_id, f.flow_id): a root unmarked itself, or a child whose root is in the same tables and
-// unmarked. It is the one rule every reader of the flows tables applies, live and archived: a root is marked for
-// deletion by delete_after_ms>0, and its whole tree is hidden with it; an archived child whose root is not in its day
-// is a copy not published, and hidden too. The NULLIF keeps a root from probing itself.
+// unmarked (UnmarkedSQL). It is the one rule every reader of the flows tables applies, live and archived: a root marked
+// for deletion has its whole tree hidden with it; an archived child whose root is not in its day is a copy not
+// published, and hidden too. The NULLIF keeps a root from probing itself.
 func VisibleSQL(f, r string) string {
-	return "((" + f + ".root_flow_id=" + f + ".flow_id AND " + f + ".delete_after_ms=0) OR " + r + ".delete_after_ms=0)"
+	return "((" + f + ".root_flow_id=" + f + ".flow_id AND " + UnmarkedSQL(f) + ") OR " + UnmarkedSQL(r) + ")"
+}
+
+// UnmarkedSQL is the condition that the root aliased r is not marked for deletion. unpark_after_ms>0 marks it only
+// with no stop bit set: on an open root asked to stop, the stops in its parked bits, it is when the janitor's work on
+// the tree is due, and a stopping tree stays readable. An archived root is closed, so its bits are clear.
+func UnmarkedSQL(r string) string {
+	return "(" + r + ".unpark_after_ms=0 OR " + r + ".parked<>0)"
 }
 
 // forgetBatch is how many of the directory's expired rows one statement deletes: one bound list.

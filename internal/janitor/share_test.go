@@ -430,7 +430,7 @@ func TestShare_EachLargeArchivingJobTakesItsShare(t *testing.T) {
 
 // TestShare_TheScansWalkTheirIndexes pins the share's SQL on PostgreSQL, in a populated table with statistics: with a
 // share and a residue class, the closed scan walks idx_dwarf_flows_closed_roots in order on one process, and the stamped scan
-// walks idx_dwarf_flows_delete_after in order. Written as a range, the share is estimated at 0.5% of the rows: the
+// walks idx_dwarf_flows_unpark in order. Written as a range, the share is estimated at 0.5% of the rows: the
 // closed scan then starts parallel workers, and the stamped scan reads and sorts every stamped root.
 func TestShare_TheScansWalkTheirIndexes(t *testing.T) {
 	t.Parallel()
@@ -446,7 +446,7 @@ func TestShare_TheScansWalkTheirIndexes(t *testing.T) {
 		" 'completed', 0, 0, 0, (NOW() AT TIME ZONE 'UTC') - make_interval(secs => ($2 - g) * 0.01 + 120)"+
 		" FROM generate_series(1, $2) g", []byte("{}"), n)
 	assert.Must(assert.NoError(err))
-	_, err = r.db.ExecContext(ctx, "UPDATE dwarf_flows SET delete_after_ms=1 WHERE flow_id % 10 IN (0, 5)")
+	_, err = r.db.ExecContext(ctx, "UPDATE dwarf_flows SET unpark_after_ms=1 WHERE flow_id % 10 IN (0, 5)")
 	assert.Must(assert.NoError(err))
 	_, err = r.db.ExecContext(ctx, "ANALYZE dwarf_flows")
 	assert.Must(assert.NoError(err))
@@ -469,7 +469,7 @@ func TestShare_TheScansWalkTheirIndexes(t *testing.T) {
 	assert.False(strings.Contains(got, "Gather") || strings.Contains(got, "Bitmap"), "one process, in index order: %s", got)
 	where, args = stampedResidency(2, 0, true, share{2, 2}, stealGrace)
 	got = plan(stampedScanSQL(r.db.DriverName(), where, args, defaultBatchRoots))
-	assert.Contains(got, "Index Scan using idx_dwarf_flows_delete_after", got)
+	assert.Contains(got, "Index Scan using idx_dwarf_flows_unpark", got)
 	assert.False(strings.Contains(got, "Gather") || strings.Contains(got, "Bitmap") || strings.Contains(got, "Sort"),
 		"one process, in index order: %s", got)
 }

@@ -27,6 +27,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/microbus-io/dwarf/internal/archiver"
 	"github.com/microbus-io/dwarf/internal/database"
 	"github.com/microbus-io/dwarf/internal/diagnostics"
 	"github.com/microbus-io/dwarf/internal/keys"
@@ -54,15 +55,15 @@ func (e *Engine) history(ctx context.Context, flowKey string) (_ []workflow.Flow
 	defer doneTurn()
 	ctx, endDeadline := e.opDeadline(ctx, shardNum, (*database.Shard).DeadlineMedium)
 	defer endDeadline(&err)
-	// delete_after_ms=0 excludes a flow scheduled for deletion: History is the full step detail a disposable
-	// flow is discarding, so it 404s during the grace window (Snapshot/Await still serve the outcome). Only the
-	// root is stamped, so a subgraph child's key is checked against its root's row (a root is its own root).
+	// An unmarked root (archiver.UnmarkedSQL) excludes a flow scheduled for deletion: History is the full step detail
+	// a disposable flow is discarding, so it 404s during the grace window (Snapshot/Await still serve the outcome).
+	// Only the root is stamped, so a subgraph child's key is checked against its root's row (a root is its own root).
 	var history []workflow.FlowStep
 	found, err := e.queryLiveOrArchive(ctx, db, shardNum, flowID, flowHour, closeTree, func(t flowTables) (bool, error) {
 		var exists int
 		err := db.QueryRowContext(ctx,
 			"SELECT 1 FROM "+t.flows+" f JOIN "+t.flows+" r ON r.flow_id=f.root_flow_id"+
-				" WHERE f.flow_id=? AND f.flow_token=? AND f.created_hour=? AND r.delete_after_ms=0", flowID, flowToken, flowHour).Scan(&exists)
+				" WHERE f.flow_id=? AND f.flow_token=? AND f.created_hour=? AND "+archiver.UnmarkedSQL("r"), flowID, flowToken, flowHour).Scan(&exists)
 		if err == sql.ErrNoRows {
 			return false, nil
 		}

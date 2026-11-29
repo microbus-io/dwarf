@@ -33,7 +33,8 @@ CREATE TABLE IF NOT EXISTS dwarf_flows (
     forked_from_step     BIGINT       NOT NULL DEFAULT 0,
     trace_parent         VARCHAR(128) NOT NULL DEFAULT '',
     delete_on_completion TINYINT      NOT NULL DEFAULT 0,
-    delete_after_ms      INT          NOT NULL DEFAULT 0,
+    unpark_after_ms      INT          NOT NULL DEFAULT 0,
+    parked               TINYINT      NOT NULL DEFAULT 0,
     final_state          LONGTEXT     NOT NULL DEFAULT ('{}'),
     final_state_bytes    INT          NOT NULL DEFAULT 0,
     error                TEXT         NOT NULL DEFAULT (''),
@@ -57,7 +58,7 @@ CREATE TABLE IF NOT EXISTS dwarf_flows (
     INDEX idx_dwarf_flows_surgraph (surgraph_flow_id),
     INDEX idx_dwarf_flows_surgraph_step (surgraph_step_id),
     INDEX idx_dwarf_flows_root (root_flow_id),
-    INDEX idx_dwarf_flows_delete_after (delete_after_ms),
+    INDEX idx_dwarf_flows_unpark (unpark_after_ms, parked),
     INDEX idx_dwarf_flows_attempt (archive_attempt_at)
 );
 
@@ -85,7 +86,8 @@ CREATE TABLE IF NOT EXISTS dwarf_flows (
     forked_from_step     BIGINT           NOT NULL DEFAULT 0,
     trace_parent         VARCHAR(128) COLLATE "C" NOT NULL DEFAULT '',
     delete_on_completion SMALLINT         NOT NULL DEFAULT 0,
-    delete_after_ms      INT              NOT NULL DEFAULT 0,
+    unpark_after_ms      INT              NOT NULL DEFAULT 0,
+    parked               SMALLINT         NOT NULL DEFAULT 0,
     final_state          TEXT             NOT NULL DEFAULT '{}',
     final_state_bytes    INT              NOT NULL DEFAULT 0,
     error                TEXT             NOT NULL DEFAULT '',
@@ -110,7 +112,7 @@ CREATE TABLE IF NOT EXISTS dwarf_flows (
 CREATE INDEX idx_dwarf_flows_status ON dwarf_flows (status, updated_at);
 
 -- DRIVER: pgx
-CREATE INDEX idx_dwarf_flows_closed_roots ON dwarf_flows (status, updated_at, flow_id) WHERE surgraph_flow_id=0 AND delete_after_ms=0;
+CREATE INDEX idx_dwarf_flows_closed_roots ON dwarf_flows (status, updated_at, flow_id) WHERE surgraph_flow_id=0 AND unpark_after_ms=0;
 
 -- DRIVER: pgx
 CREATE INDEX idx_dwarf_flows_workflow_url ON dwarf_flows (workflow_url);
@@ -125,7 +127,7 @@ CREATE INDEX idx_dwarf_flows_surgraph_step ON dwarf_flows (surgraph_step_id) WHE
 CREATE INDEX idx_dwarf_flows_root ON dwarf_flows (root_flow_id, flow_id);
 
 -- DRIVER: pgx
-CREATE INDEX idx_dwarf_flows_delete_after ON dwarf_flows (flow_id) WHERE delete_after_ms > 0;
+CREATE INDEX idx_dwarf_flows_unpark ON dwarf_flows (parked, flow_id) WHERE unpark_after_ms > 0;
 
 -- DRIVER: pgx
 CREATE INDEX idx_dwarf_flows_attempt ON dwarf_flows (flow_id) WHERE archive_attempt_at > '2000-01-01 00:00:00';
@@ -154,7 +156,8 @@ CREATE TABLE dwarf_flows (
     forked_from_step     BIGINT        NOT NULL DEFAULT 0,
     trace_parent         NVARCHAR(128) COLLATE Latin1_General_100_BIN2 NOT NULL DEFAULT '',
     delete_on_completion TINYINT       NOT NULL DEFAULT 0,
-    delete_after_ms      INT           NOT NULL DEFAULT 0,
+    unpark_after_ms      INT           NOT NULL DEFAULT 0,
+    parked               TINYINT       NOT NULL DEFAULT 0,
     final_state          VARBINARY(MAX) NOT NULL DEFAULT 0x7B7D,
     final_state_bytes    INT            NOT NULL DEFAULT 0,
     error                NVARCHAR(MAX) COLLATE Latin1_General_100_BIN2 NOT NULL DEFAULT '',
@@ -191,7 +194,7 @@ CREATE INDEX idx_dwarf_flows_surgraph_step ON dwarf_flows (surgraph_step_id) WHE
 CREATE INDEX idx_dwarf_flows_root ON dwarf_flows (root_flow_id);
 
 -- DRIVER: mssql
-CREATE INDEX idx_dwarf_flows_delete_after ON dwarf_flows (flow_id) WHERE delete_after_ms > 0;
+CREATE INDEX idx_dwarf_flows_unpark ON dwarf_flows (parked, flow_id) WHERE unpark_after_ms > 0;
 
 -- DRIVER: mssql
 CREATE INDEX idx_dwarf_flows_attempt ON dwarf_flows (flow_id) WHERE archive_attempt_at > '2000-01-01 00:00:00';
@@ -217,7 +220,8 @@ CREATE TABLE IF NOT EXISTS dwarf_flows (
     forked_from_step     INTEGER  NOT NULL DEFAULT 0,
     trace_parent         TEXT     NOT NULL DEFAULT '',
     delete_on_completion INTEGER  NOT NULL DEFAULT 0,
-    delete_after_ms      INTEGER  NOT NULL DEFAULT 0,
+    unpark_after_ms      INTEGER  NOT NULL DEFAULT 0,
+    parked               INTEGER  NOT NULL DEFAULT 0,
     final_state          TEXT     NOT NULL DEFAULT '{}',
     final_state_bytes    INTEGER  NOT NULL DEFAULT 0,
     error                TEXT     NOT NULL DEFAULT '',
@@ -253,7 +257,7 @@ CREATE INDEX idx_dwarf_flows_surgraph_step ON dwarf_flows (surgraph_step_id) WHE
 CREATE INDEX idx_dwarf_flows_root ON dwarf_flows (root_flow_id);
 
 -- DRIVER: sqlite
-CREATE INDEX idx_dwarf_flows_delete_after ON dwarf_flows (flow_id) WHERE delete_after_ms > 0;
+CREATE INDEX idx_dwarf_flows_unpark ON dwarf_flows (parked, flow_id) WHERE unpark_after_ms > 0;
 
 -- DRIVER: sqlite
 CREATE INDEX idx_dwarf_flows_attempt ON dwarf_flows (flow_id) WHERE archive_attempt_at > '2000-01-01 00:00:00.000';

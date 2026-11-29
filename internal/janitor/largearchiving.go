@@ -383,7 +383,7 @@ func (l *LargeArchiving) next(ctx context.Context, q sequel.Executor) (root int,
 		var id int
 		var t time.Time
 		err := q.QueryRowContext(ctx, "SELECT flow_id, archive_attempt_at FROM "+table+" WHERE "+AttemptedSQL(driver)+
-			" AND delete_after_ms=0 AND surgraph_flow_id=0 AND flow_id"+op+"?"+inShare+" ORDER BY flow_id LIMIT_OFFSET(1, 0)",
+			" AND unpark_after_ms=0 AND surgraph_flow_id=0 AND flow_id"+op+"?"+inShare+" ORDER BY flow_id LIMIT_OFFSET(1, 0)",
 			append([]any{from}, shareArgs...)...).Scan(&id, &t)
 		if err == sql.ErrNoRows {
 			return 0, time.Time{}, false, nil
@@ -415,7 +415,7 @@ func (l *LargeArchiving) probe(ctx context.Context, q sequel.Executor) {
 	}
 	inShare, shareArgs := l.share.sql(0, 0, false)
 	err := q.QueryRowContext(ctx, "SELECT DATE_DIFF_MILLIS(NOW_UTC(), MIN(archive_attempt_at)) FROM "+from+
-		" WHERE "+AttemptedSQL(driver)+" AND delete_after_ms=0 AND surgraph_flow_id=0"+inShare, shareArgs...).Scan(&ageMs)
+		" WHERE "+AttemptedSQL(driver)+" AND unpark_after_ms=0 AND surgraph_flow_id=0"+inShare, shareArgs...).Scan(&ageMs)
 	if err != nil {
 		l.logError(ctx, "Janitor: reading the oldest archive attempt", "error", err)
 		return
@@ -441,7 +441,7 @@ func (l *LargeArchiving) logError(ctx context.Context, msg string, args ...any) 
 // that fails is taken for no, so the position is kept.
 func treeGone(ctx context.Context, q sequel.Executor, root int) bool {
 	var stamp int
-	err := q.QueryRowContext(ctx, "SELECT delete_after_ms FROM dwarf_flows WHERE flow_id=?", root).Scan(&stamp)
+	err := q.QueryRowContext(ctx, "SELECT unpark_after_ms FROM dwarf_flows WHERE flow_id=?", root).Scan(&stamp)
 	return err == sql.ErrNoRows || (err == nil && stamp > 0)
 }
 
@@ -471,7 +471,7 @@ func (l *LargeArchiving) stageChunk(ctx context.Context, h handle, root int, pos
 			return err
 		}
 		locked, err := lockRoots(ctx, tx, "", true, "flow_id=? AND status IN ("+database.TerminalStatusesSQL+")"+
-			" AND surgraph_flow_id=0 AND delete_after_ms=0 AND archive_attempt_at="+atExpr, root, atArg)
+			" AND surgraph_flow_id=0 AND unpark_after_ms=0 AND archive_attempt_at="+atExpr, root, atArg)
 		if err != nil {
 			return errors.Trace(err)
 		}
@@ -619,7 +619,7 @@ func (l *LargeArchiving) stageChunk(ctx context.Context, h handle, root int, pos
 		if err := c.flowRows(ctx, tx, []int{root}, groups*stageGroup); err != nil {
 			return errors.Trace(err)
 		}
-		if _, err := tx.ExecContext(ctx, "UPDATE dwarf_flows SET delete_after_ms=1, archived_at=(SELECT archived_at FROM "+c.flows+" WHERE flow_id=?) WHERE flow_id=?", root, root); err != nil {
+		if _, err := tx.ExecContext(ctx, "UPDATE dwarf_flows SET unpark_after_ms=1, archived_at=(SELECT archived_at FROM "+c.flows+" WHERE flow_id=?) WHERE flow_id=?", root, root); err != nil {
 			return errors.Trace(err)
 		}
 		published = at.seen + 1

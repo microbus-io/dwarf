@@ -184,7 +184,7 @@ func TestJanitor_ShutdownCancelsTheJobsBeforeTheWorkersDrain(t *testing.T) {
 	// A tree stamped for deletion: fast deletion locks its root and holds its transaction's connection at the
 	// breakpoint. The test takes the rest of the pool.
 	root := seedTrees(t, db, 1, callShape)[0]
-	_, err = db.ExecContext(t.Context(), "UPDATE dwarf_flows SET delete_after_ms=1 WHERE flow_id=?", root)
+	_, err = db.ExecContext(t.Context(), "UPDATE dwarf_flows SET unpark_after_ms=1 WHERE flow_id=?", root)
 	assert.Must(assert.NoError(err))
 	assert.Must(assert.True(e.diags.Seams().WaitTimeout(t.Context(), diagnostics.CheckpointReapBatchLocked, 10*time.Second*enginetest.TimeoutScale()),
 		"a batch holds its transaction"))

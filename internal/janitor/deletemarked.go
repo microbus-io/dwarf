@@ -292,15 +292,15 @@ func markedIn(ctx context.Context, q sequel.Executor, seams *seamster.Seamster, 
 	flows := "dwarf_flows" + daySuffix(day)
 	where := " WHERE " + markedSQL + " AND flow_id>? ORDER BY flow_id LIMIT_OFFSET(?, 0)"
 	if d := q.DriverName(); d == "mysql" || d == "mariadb" {
-		// The index there is the full (delete_after_ms): an equality, with the primary key InnoDB appends, seeks in
+		// The index there is the full (unpark_after_ms): an equality, with the primary key InnoDB appends, seeks in
 		// flow_id order, where a range reads and sorts every mark of the day for each batch. Every mark is 1 (a Delete's,
 		// a Purge's, a published copy's taken back).
-		where = " WHERE delete_after_ms=1 AND surgraph_flow_id=0 AND flow_id>? ORDER BY flow_id LIMIT_OFFSET(?, 0)"
+		where = " WHERE unpark_after_ms=1 AND surgraph_flow_id=0 AND flow_id>? ORDER BY flow_id LIMIT_OFFSET(?, 0)"
 	}
 	var rows *sequel.Rows
 	var err error
 	if d := q.DriverName(); d == "mysql" || d == "mariadb" {
-		rows, err = q.QueryContext(ctx, "SELECT flow_id, created_hour FROM "+flows+" FORCE INDEX (idx_"+flows+"_delete_after)"+where, after, limit)
+		rows, err = q.QueryContext(ctx, "SELECT flow_id, created_hour FROM "+flows+" FORCE INDEX (idx_"+flows+"_unpark)"+where, after, limit)
 		if err != nil && !sequel.IsUndefinedTableError(err) && !stopped(ctx) {
 			rows, err = q.QueryContext(ctx, "SELECT flow_id, created_hour FROM "+flows+where, after, limit)
 		}

@@ -1051,7 +1051,7 @@ func (e *Engine) cancel(ctx context.Context, flowKey string, reason string) (err
 }
 
 // deleteFlow removes a closed flow and its subgraph subtree. A live one is marked for deletion - its rows are not
-// deleted inline: it stamps delete_after_ms=1 (due at once) on the root, and the janitor's deletion jobs remove the
+// deleted inline: it stamps unpark_after_ms=1 (due at once) on the root, and the janitor's deletion jobs remove the
 // whole tree. An archived one is marked in its day (deleteArchivedFlow). An open flow is a 409: the caller terminates
 // it first, so Delete cannot race a Resume.
 func (e *Engine) deleteFlow(ctx context.Context, flowKey string) (err error) {
@@ -1122,7 +1122,7 @@ func (e *Engine) deleteFlow(ctx context.Context, flowKey string) (err error) {
 		}
 		found = true
 		var stamp, attempted int
-		err = tx.QueryRowContext(ctx, "SELECT delete_after_ms, CASE WHEN "+janitor.AttemptedSQL(driver)+" THEN 1 ELSE 0 END,"+
+		err = tx.QueryRowContext(ctx, "SELECT unpark_after_ms, CASE WHEN "+janitor.AttemptedSQL(driver)+" THEN 1 ELSE 0 END,"+
 			" archive_attempt_at FROM dwarf_flows WHERE flow_id=?", flowID).Scan(&stamp, &attempted, &at)
 		if err != nil {
 			return errors.Trace(err)
@@ -1130,20 +1130,20 @@ func (e *Engine) deleteFlow(ctx context.Context, flowKey string) (err error) {
 		// The attempt's day must not shift with the MySQL driver's location.
 		at = database.StoredTime(at)
 		if stamp == 0 {
-			_, err := tx.ExecContext(ctx, "UPDATE dwarf_flows SET delete_after_ms=1, archive_attempt_at="+none+" WHERE flow_id=?", noneArg, flowID)
+			_, err := tx.ExecContext(ctx, "UPDATE dwarf_flows SET unpark_after_ms=1, archive_attempt_at="+none+" WHERE flow_id=?", noneArg, flowID)
 			live = 1
 			return errors.Trace(err)
 		}
 		if attempted == 0 {
 			if stamp > 1 {
-				_, err := tx.ExecContext(ctx, "UPDATE dwarf_flows SET delete_after_ms=1 WHERE flow_id=?", flowID)
+				_, err := tx.ExecContext(ctx, "UPDATE dwarf_flows SET unpark_after_ms=1 WHERE flow_id=?", flowID)
 				live = 1
 				return errors.Trace(err)
 			}
 			return nil
 		}
 		res, err := tx.ExecContext(ctx, "UPDATE "+migrations.FlowsTable(archiver.DayOf(at, e.dayLength()))+
-			" SET delete_after_ms=1 WHERE flow_id=? AND delete_after_ms=0", flowID)
+			" SET unpark_after_ms=1 WHERE flow_id=? AND unpark_after_ms=0", flowID)
 		if sequel.IsUndefinedTableError(err) {
 			dropped = true
 			return errors.Trace(err)
@@ -1164,7 +1164,7 @@ func (e *Engine) deleteFlow(ctx context.Context, flowKey string) (err error) {
 		// even if another Delete or the live cleanup wins before this follow-up, guarded by the stamp and the attempt.
 		expr, arg := database.SQLTime(driver, at)
 		_, err = db.ExecContext(ctx, "UPDATE dwarf_flows SET archive_attempt_at="+none+" WHERE flow_id=?"+
-			" AND delete_after_ms>0 AND archive_attempt_at="+expr, noneArg, flowID, arg)
+			" AND unpark_after_ms>0 AND archive_attempt_at="+expr, noneArg, flowID, arg)
 		live, archived = 0, 0
 	}
 	if err != nil {
@@ -1493,15 +1493,15 @@ func (e *Engine) continueFlow(ctx context.Context, flowKey string, additionalSta
 	// cover. A check would make an older replica in a rolling upgrade refuse a Continue it can serve.
 	var flowStatus, workflowURL, fairnessKey, graphHash string
 	var finalStateJSON, graphJSON, baggageJSON []byte
-	var surgraphFlowID, deleteAfterMs, priority, timeBudgetMs int
+	var surgraphFlowID, unparkAfterMs, priority, timeBudgetMs int
 	var fairnessWeight int
 	found, err := e.queryLiveOrArchive(ctx, db, shardNum, flowID, flowHour, closeNone, func(t flowTables) (bool, error) {
 		publication, args := publicationColumn(db.DriverName(), t)
 		var published int
 		err := db.QueryRowContext(ctx,
-			"SELECT "+publication+", status, surgraph_flow_id, delete_after_ms, final_state, graph, graph_hash, workflow_url, baggage, priority, fairness_key, fairness_weight, time_budget_ms FROM "+t.flows+" WHERE flow_id=? AND flow_token=? AND created_hour=?",
+			"SELECT "+publication+", status, surgraph_flow_id, unpark_after_ms, final_state, graph, graph_hash, workflow_url, baggage, priority, fairness_key, fairness_weight, time_budget_ms FROM "+t.flows+" WHERE flow_id=? AND flow_token=? AND created_hour=?",
 			append(args, flowID, flowToken, flowHour)...,
-		).Scan(&published, &flowStatus, &surgraphFlowID, &deleteAfterMs, &finalStateJSON, &graphJSON, &graphHash, &workflowURL, &baggageJSON, &priority, &fairnessKey, &fairnessWeight, &timeBudgetMs)
+		).Scan(&published, &flowStatus, &surgraphFlowID, &unparkAfterMs, &finalStateJSON, &graphJSON, &graphHash, &workflowURL, &baggageJSON, &priority, &fairnessKey, &fairnessWeight, &timeBudgetMs)
 		if err == sql.ErrNoRows {
 			return false, nil
 		}
@@ -1526,7 +1526,7 @@ func (e *Engine) continueFlow(ctx context.Context, flowKey string, additionalSta
 		return "", errors.New("flow is not completed (status: %s)", flowStatus, http.StatusConflict)
 	}
 	// A flow scheduled for deletion is logically gone, as for Fork.
-	if deleteAfterMs > 0 {
+	if unparkAfterMs > 0 {
 		return "", errors.New("flow is scheduled for deletion", http.StatusConflict)
 	}
 

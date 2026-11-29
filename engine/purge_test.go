@@ -199,7 +199,7 @@ func TestPurge_OldestArchivedFirstAndOnlyTheArchive(t *testing.T) {
 		assert.Must(assert.NoError(err))
 		db := sh.DB()
 		var after int
-		assert.NoError(db.QueryRowContext(ctx, "SELECT delete_after_ms FROM dwarf_flows WHERE flow_id=?", root).Scan(&after))
+		assert.NoError(db.QueryRowContext(ctx, "SELECT unpark_after_ms FROM dwarf_flows WHERE flow_id=?", root).Scan(&after))
 		return after > 0
 	}
 
@@ -330,7 +330,7 @@ func TestDelete_AnArchivedTreeWaitsForAForkOfIt(t *testing.T) {
 	// off to delete the tree.
 	sh, err := e.db.Shard(1)
 	assert.Must(assert.NoError(err))
-	awaitLockWaiter(t, sh.DB(), "%SET delete_after_ms=1%", 500*time.Millisecond, "the Delete never waited on the Fork's lock")
+	awaitLockWaiter(t, sh.DB(), "%SET unpark_after_ms=1%", 500*time.Millisecond, "the Delete never waited on the Fork's lock")
 	select {
 	case err := <-deleted:
 		t.Errorf("the Delete finished (%v) while Fork held the archived root", err)

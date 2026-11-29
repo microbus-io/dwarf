@@ -33,7 +33,8 @@ CREATE TABLE IF NOT EXISTS dwarf_flows_archive (
     forked_from_step     BIGINT       NOT NULL DEFAULT 0,
     trace_parent         VARCHAR(128) NOT NULL DEFAULT '',
     delete_on_completion TINYINT      NOT NULL DEFAULT 0,
-    delete_after_ms      INT          NOT NULL DEFAULT 0,
+    unpark_after_ms      INT          NOT NULL DEFAULT 0,
+    parked               TINYINT      NOT NULL DEFAULT 0,
     final_state          LONGTEXT     NOT NULL DEFAULT ('{}'),
     final_state_bytes    INT          NOT NULL DEFAULT 0,
     error                TEXT         NOT NULL DEFAULT (''),
@@ -58,7 +59,7 @@ CREATE TABLE IF NOT EXISTS dwarf_flows_archive (
     INDEX idx_dwarf_flows_archive_root (root_flow_id),
     INDEX idx_dwarf_flows_archive_archived (archived_at),
     INDEX idx_dwarf_flows_archive_roots (surgraph_flow_id, archived_at, flow_id),
-    INDEX idx_dwarf_flows_archive_delete_after (delete_after_ms)
+    INDEX idx_dwarf_flows_archive_unpark (unpark_after_ms)
 );
 
 -- DRIVER: mysql mariadb
@@ -85,7 +86,8 @@ CREATE TABLE IF NOT EXISTS dwarf_flows_archive (
     forked_from_step     BIGINT           NOT NULL DEFAULT 0,
     trace_parent         VARCHAR(128) COLLATE "C" NOT NULL DEFAULT '',
     delete_on_completion SMALLINT         NOT NULL DEFAULT 0,
-    delete_after_ms      INT              NOT NULL DEFAULT 0,
+    unpark_after_ms      INT              NOT NULL DEFAULT 0,
+    parked               SMALLINT         NOT NULL DEFAULT 0,
     final_state          TEXT             NOT NULL DEFAULT '{}',
     final_state_bytes    INT              NOT NULL DEFAULT 0,
     error                TEXT             NOT NULL DEFAULT '',
@@ -127,7 +129,7 @@ CREATE INDEX IF NOT EXISTS idx_dwarf_flows_archive_archived ON dwarf_flows_archi
 CREATE INDEX IF NOT EXISTS idx_dwarf_flows_archive_roots ON dwarf_flows_archive (archived_at, flow_id) WHERE surgraph_flow_id = 0;
 
 -- DRIVER: pgx
-CREATE INDEX IF NOT EXISTS idx_dwarf_flows_archive_delete_after ON dwarf_flows_archive (flow_id) WHERE delete_after_ms > 0;
+CREATE INDEX IF NOT EXISTS idx_dwarf_flows_archive_unpark ON dwarf_flows_archive (flow_id) WHERE unpark_after_ms > 0;
 
 -- DRIVER: pgx
 ALTER TABLE dwarf_flows_archive SET (autovacuum_freeze_min_age = 0, autovacuum_vacuum_insert_scale_factor = 0.01, toast.autovacuum_freeze_min_age = 0, toast.autovacuum_vacuum_insert_scale_factor = 0.01);
@@ -153,7 +155,8 @@ IF OBJECT_ID(N'dwarf_flows_archive', N'U') IS NULL CREATE TABLE dwarf_flows_arch
     forked_from_step     BIGINT        NOT NULL DEFAULT 0,
     trace_parent         NVARCHAR(128) COLLATE Latin1_General_100_BIN2 NOT NULL DEFAULT '',
     delete_on_completion TINYINT       NOT NULL DEFAULT 0,
-    delete_after_ms      INT           NOT NULL DEFAULT 0,
+    unpark_after_ms      INT           NOT NULL DEFAULT 0,
+    parked               TINYINT       NOT NULL DEFAULT 0,
     final_state          VARBINARY(MAX) NOT NULL DEFAULT 0x7B7D,
     final_state_bytes    INT            NOT NULL DEFAULT 0,
     error                NVARCHAR(MAX) COLLATE Latin1_General_100_BIN2 NOT NULL DEFAULT '',
@@ -198,7 +201,7 @@ IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'idx_dwarf_flows_archive_
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'idx_dwarf_flows_archive_roots_status' AND object_id = OBJECT_ID(N'dwarf_flows_archive')) CREATE INDEX idx_dwarf_flows_archive_roots_status ON dwarf_flows_archive (status, archived_at, flow_id) WHERE surgraph_flow_id = 0;
 
 -- DRIVER: mssql
-IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'idx_dwarf_flows_archive_delete_after' AND object_id = OBJECT_ID(N'dwarf_flows_archive')) CREATE INDEX idx_dwarf_flows_archive_delete_after ON dwarf_flows_archive (flow_id) WHERE delete_after_ms > 0;
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'idx_dwarf_flows_archive_unpark' AND object_id = OBJECT_ID(N'dwarf_flows_archive')) CREATE INDEX idx_dwarf_flows_archive_unpark ON dwarf_flows_archive (flow_id) WHERE unpark_after_ms > 0;
 
 -- DRIVER: sqlite
 CREATE TABLE IF NOT EXISTS dwarf_flows_archive (
@@ -221,7 +224,8 @@ CREATE TABLE IF NOT EXISTS dwarf_flows_archive (
     forked_from_step     INTEGER  NOT NULL DEFAULT 0,
     trace_parent         TEXT     NOT NULL DEFAULT '',
     delete_on_completion INTEGER  NOT NULL DEFAULT 0,
-    delete_after_ms      INTEGER  NOT NULL DEFAULT 0,
+    unpark_after_ms      INTEGER  NOT NULL DEFAULT 0,
+    parked               INTEGER  NOT NULL DEFAULT 0,
     final_state          TEXT     NOT NULL DEFAULT '{}',
     final_state_bytes    INTEGER  NOT NULL DEFAULT 0,
     error                TEXT     NOT NULL DEFAULT '',
@@ -262,4 +266,4 @@ CREATE INDEX IF NOT EXISTS idx_dwarf_flows_archive_archived ON dwarf_flows_archi
 CREATE INDEX IF NOT EXISTS idx_dwarf_flows_archive_roots ON dwarf_flows_archive (archived_at, flow_id) WHERE surgraph_flow_id = 0;
 
 -- DRIVER: sqlite
-CREATE INDEX IF NOT EXISTS idx_dwarf_flows_archive_delete_after ON dwarf_flows_archive (flow_id) WHERE delete_after_ms > 0;
+CREATE INDEX IF NOT EXISTS idx_dwarf_flows_archive_unpark ON dwarf_flows_archive (flow_id) WHERE unpark_after_ms > 0;

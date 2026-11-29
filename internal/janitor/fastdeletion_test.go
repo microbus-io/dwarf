@@ -48,7 +48,7 @@ func TestDelete_AStampedTreeIsDeletedWhenItsStampIsDue(t *testing.T) {
 	roots := seedTrees(t, r.db, 3, callShape)
 	stampTree(t, r.db, roots[0])
 	stampTree(t, r.db, roots[1])
-	_, err := r.db.ExecContext(ctx, "UPDATE dwarf_flows SET delete_after_ms=? WHERE flow_id=?", time.Hour.Milliseconds(), roots[2])
+	_, err := r.db.ExecContext(ctx, "UPDATE dwarf_flows SET unpark_after_ms=? WHERE flow_id=?", time.Hour.Milliseconds(), roots[2])
 	assert.NoError(err)
 	r.pass(ctx)
 	for i, id := range roots {
@@ -174,7 +174,7 @@ func TestDelete_ResidencySplitsTheStampedRoots(t *testing.T) {
 	ctx := t.Context()
 	r := newRig(t, 30)
 	root := seedTrees(t, r.db, 1, soloShape)[0]
-	_, err := r.db.ExecContext(ctx, "UPDATE dwarf_flows SET delete_after_ms=1 WHERE flow_id=?", root)
+	_, err := r.db.ExecContext(ctx, "UPDATE dwarf_flows SET unpark_after_ms=1 WHERE flow_id=?", root)
 	assert.NoError(err)
 	backdate(t, r, root, time.Second) // its stamp due a second ago: overdue by no steal grace, fresh by an hour's
 	selectWith := func(steal time.Duration, ordinal int) []int {
@@ -188,7 +188,7 @@ func TestDelete_ResidencySplitsTheStampedRoots(t *testing.T) {
 	assert.True(slices.Contains(selectWith(time.Hour, root%2), root), "its own class's")
 }
 
-// TestDelete_TheStampedScanWalksTheStampedIndex pins the stamped scan's plan to idx_dwarf_flows_delete_after - keyed
+// TestDelete_TheStampedScanWalksTheStampedIndex pins the stamped scan's plan to idx_dwarf_flows_unpark - keyed
 // on flow_id over the stamped roots alone on PostgreSQL and SQLite, named with FORCE INDEX on MySQL and MariaDB.
 // Without it the scan walks the primary key past every unstamped root ahead of the first stamped one: an archive
 // outage's whole held backlog, on every round from the front.
@@ -252,7 +252,7 @@ func TestDelete_TheStampedScanWalksTheStampedIndex(t *testing.T) {
 		return errRollback
 	})
 	assert.True(errors.Is(err, errRollback), "%v", err)
-	assert.Contains(plan.String(), "idx_dwarf_flows_delete_after", "%s", plan.String())
+	assert.Contains(plan.String(), "idx_dwarf_flows_unpark", "%s", plan.String())
 	if d := db.DriverName(); d == "pgx" || d == "sqlite" {
 		assert.False(strings.Contains(plan.String(), "Sort") || strings.Contains(plan.String(), "TEMP B-TREE"),
 			"no sort: %s", plan.String())
@@ -270,9 +270,9 @@ func TestDelete_TheLockRechecksTheStamp(t *testing.T) {
 	for _, root := range roots {
 		stampTree(t, r.db, root)
 	}
-	_, err := r.db.ExecContext(ctx, "UPDATE dwarf_flows SET delete_after_ms=0 WHERE flow_id=?", roots[0])
+	_, err := r.db.ExecContext(ctx, "UPDATE dwarf_flows SET unpark_after_ms=0 WHERE flow_id=?", roots[0])
 	assert.NoError(err)
-	_, err = r.db.ExecContext(ctx, "UPDATE dwarf_flows SET delete_after_ms=? WHERE flow_id=?", time.Hour.Milliseconds(), roots[1])
+	_, err = r.db.ExecContext(ctx, "UPDATE dwarf_flows SET unpark_after_ms=? WHERE flow_id=?", time.Hour.Milliseconds(), roots[1])
 	assert.NoError(err)
 	removed, err := move(ctx, r.db, r.seams, roots, stampedDueSQL, nil, nil)
 	assert.NoError(err)

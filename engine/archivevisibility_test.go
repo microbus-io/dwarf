@@ -150,7 +150,7 @@ func TestArchiveVisibility_AMarkedTreeIsHidden(t *testing.T) {
 	sh, err := e.db.Shard(1)
 	assert.Must(assert.NoError(err))
 	db := sh.DB()
-	_, err = db.ExecContext(ctx, "UPDATE "+migrations.FlowsTable(today)+" SET delete_after_ms=1 WHERE flow_id=?", rootID)
+	_, err = db.ExecContext(ctx, "UPDATE "+migrations.FlowsTable(today)+" SET unpark_after_ms=1 WHERE flow_id=?", rootID)
 	assert.Must(assert.NoError(err))
 	assert.Zero(closedListed(t, e))
 	assertHidden(t, e, rootKey, rootStep, "a marked root")

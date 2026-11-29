@@ -434,7 +434,7 @@ func deleteStepsFrom(ctx context.Context, tx *sequel.Tx, sfx string, flow, after
 
 // markedSQL is the condition, on a day's flows row, that it is a root marked for deletion: by a Delete or a Purge, or
 // as a published tree's archive copy a Delete took back. A deletion rechecks it under the root's lock.
-const markedSQL = "delete_after_ms>0 AND surgraph_flow_id=0"
+const markedSQL = "unpark_after_ms>0 AND surgraph_flow_id=0"
 
 // daySuffix is the suffix of day's archive tables: dwarf_flows and dwarf_steps with it are the day's.
 func daySuffix(day int) string {

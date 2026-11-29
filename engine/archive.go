@@ -197,11 +197,12 @@ const (
 )
 
 // liveFlowStanding reports whether the live flow with flowID is there and its root neither stamped for deletion and due
-// nor gone: the closing read of a pass on the live side. A DeleteOnCompletion root inside its grace is standing.
+// nor gone: the closing read of a pass on the live side. A DeleteOnCompletion root inside its grace is standing, and so
+// is a root asked to stop (archiver.UnmarkedSQL).
 func liveFlowStanding(ctx context.Context, db *sequel.DB, flowID int) (bool, error) {
 	var one int
 	err := db.QueryRowContext(ctx, "SELECT 1 FROM dwarf_flows f JOIN dwarf_flows r ON r.flow_id=f.root_flow_id"+
-		" WHERE f.flow_id=? AND NOT (r.delete_after_ms>0 AND DATE_ADD_MILLIS(r.updated_at, r.delete_after_ms)<=NOW_UTC())",
+		" WHERE f.flow_id=? AND NOT (r.unpark_after_ms>0 AND r.parked=0 AND DATE_ADD_MILLIS(r.updated_at, r.unpark_after_ms)<=NOW_UTC())",
 		flowID).Scan(&one)
 	if err == sql.ErrNoRows {
 		return false, nil
@@ -216,7 +217,7 @@ func liveFlowStanding(ctx context.Context, db *sequel.DB, flowID int) (bool, err
 func liveFlowUnpublished(ctx context.Context, db *sequel.DB, flowID int) (bool, error) {
 	var one int
 	err := db.QueryRowContext(ctx, "SELECT 1 FROM dwarf_flows f JOIN dwarf_flows r ON r.flow_id=f.root_flow_id"+
-		" WHERE f.flow_id=? AND NOT (r.delete_after_ms>0 AND r."+janitor.AttemptedSQL(db.DriverName())+")", flowID).Scan(&one)
+		" WHERE f.flow_id=? AND NOT (r.unpark_after_ms>0 AND r."+janitor.AttemptedSQL(db.DriverName())+")", flowID).Scan(&one)
 	if err == sql.ErrNoRows {
 		return false, nil
 	}
@@ -229,7 +230,7 @@ func publicationColumn(driver string, t flowTables) (string, []any) {
 	if t != liveTables {
 		return "0", nil
 	}
-	return "CASE WHEN delete_after_ms>0 AND " + janitor.AttemptedSQL(driver) + " THEN 1 ELSE 0 END", nil
+	return "CASE WHEN unpark_after_ms>0 AND " + janitor.AttemptedSQL(driver) + " THEN 1 ELSE 0 END", nil
 }
 
 // archiveFlowVisible reports whether t's flows table holds the flow with flowID, visible: its root in the same table and

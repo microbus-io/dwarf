@@ -110,7 +110,11 @@ func (f *FastDeletion) idleWait() time.Duration {
 
 // stampedDueSQL is the condition, on a live flows row, that it is a root stamped for deletion whose stamp is due. Only
 // roots carry a stamp, and the surgraph_flow_id=0 guard makes that explicit. A batch rechecks it under the root's lock.
-const stampedDueSQL = "delete_after_ms>0 AND surgraph_flow_id=0 AND DATE_ADD_MILLIS(updated_at, delete_after_ms)<=NOW_UTC()"
+//
+// unpark_after_ms>0 is a deletion stamp only with no stop bit set: on a root asked to stop it is when the janitor's
+// work on the open root is due, and its tree is not to be deleted until the write that closes it clears the bits. The
+// parked=0 is inlined, never bound, so it seeks the stamped index's leading column.
+const stampedDueSQL = "unpark_after_ms>0 AND parked=0 AND surgraph_flow_id=0 AND DATE_ADD_MILLIS(updated_at, unpark_after_ms)<=NOW_UTC()"
 
 // round runs one batch.
 func (f *FastDeletion) round(ctx context.Context, batch batchFunc) (progress bool) {
@@ -209,19 +213,19 @@ func stampedResidency(count, ordinal int, ok bool, s share, steal time.Duration)
 	if !restricts(count, ordinal, ok) {
 		return clause, args
 	}
-	return clause + " AND (flow_id % ? = ? OR DATE_ADD_MILLIS(updated_at, delete_after_ms)<=DATE_ADD_MILLIS(NOW_UTC(), ?))",
+	return clause + " AND (flow_id % ? = ? OR DATE_ADD_MILLIS(updated_at, unpark_after_ms)<=DATE_ADD_MILLIS(NOW_UTC(), ?))",
 		append(args, count, ordinal, -steal.Milliseconds())
 }
 
 // scanStamped selects up to limit stamped roots due for deletion, restricted by where, in flow_id order.
 //
 // ORDER BY flow_id is required: LIMIT_OFFSET compiles to OFFSET/FETCH on SQL Server, which rejects it without one. It
-// walks idx_dwarf_flows_delete_after, keyed on flow_id over the stamped roots only, in its own order. Without that index
-// every dialect walks the primary key past every unstamped root ahead of the first stamped one - an archive outage's
-// whole held backlog, on every round (PostgreSQL: 1.29 s at 1.2M held roots, 0.35 ms with it). MySQL and MariaDB have
-// no partial index, so their index is the full (delete_after_ms) one and the scan is told to use it: it then reads
-// every stamped root and sorts them, bounded by what is stamped rather than by what is held; left to itself MariaDB
-// walked the primary key.
+// walks idx_dwarf_flows_unpark, keyed on (parked, flow_id) over the stamped roots only: the parked=0 range, in flow_id
+// order. Without that index every dialect walks the primary key past every unstamped root ahead of the first stamped
+// one - an archive outage's whole held backlog, on every round (PostgreSQL: 1.29 s at 1.2M held roots, 0.35 ms with
+// it). MySQL and MariaDB have no partial index, so their index is the full (unpark_after_ms, parked) one and the scan
+// is told to use it: it then reads every stamped root and sorts them, bounded by what is stamped rather than by what is
+// held; left to itself MariaDB walked the primary key.
 func scanStamped(ctx context.Context, q sequel.Executor, seams *seamster.Seamster, where string, whereArgs []any, limit int) (roots []dueRoot, err error) {
 	stmt, args := stampedScanSQL(q.DriverName(), where, whereArgs, limit)
 	rows, err := q.QueryContext(ctx, stmt, args...)
@@ -248,7 +252,7 @@ func scanStamped(ctx context.Context, q sequel.Executor, seams *seamster.Seamste
 func stampedScanSQL(driver, where string, whereArgs []any, limit int) (string, []any) {
 	from := "dwarf_flows"
 	if driver == "mysql" || driver == "mariadb" {
-		from += " FORCE INDEX (idx_dwarf_flows_delete_after)"
+		from += " FORCE INDEX (idx_dwarf_flows_unpark)"
 	}
 	return "SELECT flow_id, updated_at, created_hour FROM " + from + " WHERE " +
 			stampedDueSQL + where + " ORDER BY flow_id LIMIT_OFFSET(?, 0)",

@@ -58,7 +58,7 @@ func rootIDs(roots []dueRoot) []int {
 // closedDueSQL is the condition, on a live flows row, that it is a closed root due grace after its close and not
 // stamped for deletion, and its argument. A batch rechecks it under the root's lock.
 func closedDueSQL(grace time.Duration) (cond string, args []any) {
-	return "status IN (" + database.TerminalStatusesSQL + ") AND surgraph_flow_id=0 AND delete_after_ms=0" +
+	return "status IN (" + database.TerminalStatusesSQL + ") AND surgraph_flow_id=0 AND unpark_after_ms=0" +
 		" AND updated_at<=DATE_ADD_MILLIS(NOW_UTC(), ?)", []any{-grace.Milliseconds()}
 }
 
@@ -138,7 +138,7 @@ func closedScanSQL(driver string, grace time.Duration, where string, whereArgs [
 			" CASE WHEN " + AttemptedSQL(driver) + " THEN 1 ELSE 0 END AS attempted," +
 			" DATE_DIFF_MILLIS(NOW_UTC(), updated_at) AS age_ms" +
 			" FROM dwarf_flows WHERE status='" + status + "'" +
-			" AND updated_at<=DATE_ADD_MILLIS(NOW_UTC(), ?) AND surgraph_flow_id=0 AND delete_after_ms=0" +
+			" AND updated_at<=DATE_ADD_MILLIS(NOW_UTC(), ?) AND surgraph_flow_id=0 AND unpark_after_ms=0" +
 			where + " ORDER BY updated_at, flow_id LIMIT_OFFSET(?, 0)) due_" + status
 		args = append(args, -grace.Milliseconds())
 		args = append(args, whereArgs...)
@@ -216,7 +216,7 @@ func stampClosed(ctx context.Context, h handle, root int, due string, dueArgs []
 			return errors.Trace(err)
 		}
 		none, noneArg := NoAttemptSQL(tx.DriverName())
-		if _, err := tx.ExecContext(ctx, "UPDATE dwarf_flows SET delete_after_ms=1, archive_attempt_at="+none+" WHERE flow_id=?", noneArg, root); err != nil {
+		if _, err := tx.ExecContext(ctx, "UPDATE dwarf_flows SET unpark_after_ms=1, archive_attempt_at="+none+" WHERE flow_id=?", noneArg, root); err != nil {
 			return errors.Trace(err)
 		}
 		stamped = true

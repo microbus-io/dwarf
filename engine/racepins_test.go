@@ -176,10 +176,10 @@ func TestReaperDeletesRunningDescendant(t *testing.T) {
 	}
 
 	// Stamp the closed root due (as Delete/DeleteOnCompletion would) and reap. The janitor only selects roots
-	// where `DATE_ADD_MILLIS(updated_at, delete_after_ms) <= NOW_UTC()`, so backdate updated_at 60s to put the
-	// due moment unconditionally in the past (delete_after_ms=1 alone hinges on sub-ms timing - flaky). The
+	// where `DATE_ADD_MILLIS(updated_at, unpark_after_ms) <= NOW_UTC()`, so backdate updated_at 60s to put the
+	// due moment unconditionally in the past (unpark_after_ms=1 alone hinges on sub-ms timing - flaky). The
 	// janitor then deletes by root_flow_id, so the running descendant goes too - no reguard on descendant status.
-	_, err = db.ExecContext(ctx, "UPDATE dwarf_flows SET delete_after_ms=1, updated_at=DATE_ADD_MILLIS(NOW_UTC(), ?) WHERE flow_id=?", -60000, rootID)
+	_, err = db.ExecContext(ctx, "UPDATE dwarf_flows SET unpark_after_ms=1, updated_at=DATE_ADD_MILLIS(NOW_UTC(), ?) WHERE flow_id=?", -60000, rootID)
 	assert.NoError(err)
 	e.reapDueFlows(ctx)
 

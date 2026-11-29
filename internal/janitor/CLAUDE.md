@@ -312,7 +312,7 @@ A batch of trees leaves the live tables in one transaction: moved into a day's a
 The fast deletion jobs (`JobFastDeletion`, one a share): the trees stamped for deletion - a Delete's, a
 DeleteOnCompletion's once its grace has run, a published tree's live copy - deleted whole as their stamps come due, one
 batch a round, by the same transaction as an archive move with no day (`move`, the stamp rechecked under the root lock).
-Each walks the stamped roots of its share by `flow_id` through `idx_dwarf_flows_delete_after`, from a position it moves
+Each walks the stamped roots of its share by `flow_id` through `idx_dwarf_flows_unpark`, from a position it moves
 past every root a round considered, and starts over when its residue class changes, as fast archiving does.
 
 - **A stamped tree is deleted whole, whatever its descendants' status - deliberately; do not reguard on it.** Only a
@@ -478,8 +478,8 @@ The job that deletes the archived trees marked for deletion (`JobArchiveDeletion
 - **A day whose deletions all fail holds the days after it back**: each failing root costs a failed batch, and a round
   gives way after eight, so such a day passes about seven roots a round. Accepted, as every sweep through a failing
   backlog is slow: the gauges show it, and a day failing whole is an operator's problem first.
-- **On MySQL and MariaDB the probe seeks on `delete_after_ms=1`**: their deletion index is the full
-  `(delete_after_ms)`, so an equality - every mark is 1 - with the primary key InnoDB appends is a seek in `flow_id`
+- **On MySQL and MariaDB the probe seeks on `unpark_after_ms=1`**: their deletion index is the full
+  `(unpark_after_ms)`, so an equality - every mark is 1 - with the primary key InnoDB appends is a seek in `flow_id`
   order, where a range read and sorted every mark of the day for each batch.
 - **No residue class**, as live retention: replicas meeting on a root skip it on PostgreSQL and MySQL. It waits 30 s
   after a round without progress, as every repair job.
@@ -651,7 +651,7 @@ stamped for deletion with its attempt kept. The protocol:
   margin, can put more on it, which only a list paging across the tie would notice. The lists show a staged tree
   under its attempt's time.
 - **Publication is the last chunk:** the root's last steps, its flow row and directory row, and the live root stamped
-  `delete_after_ms=1` with T kept and its `archived_at` copied from the archive root, in one transaction. Stamped with T
+  `unpark_after_ms=1` with T kept and its `archived_at` copied from the archive root, in one transaction. Stamped with T
   means published, so a lost response is retried as nothing to stage (`TestStage_APublishedTreeIsNotCopiedAgain`).
   **It waits for the day after the attempt's to be whole**, since a locate finds a flow only where the day after its
   own is. **A waiting copy first runs a statement on its own day**: a copy whose every row is in writes nothing else

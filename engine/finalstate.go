@@ -718,18 +718,18 @@ func (e *Engine) completeFlow(ctx context.Context, shardNum int, flowID int, ste
 		}
 		finalStateJSON = fs
 		workflowURL = wf
-		// A DeleteOnCompletion root schedules its own deletion by stamping delete_after_ms = deletionGrace, so
+		// A DeleteOnCompletion root schedules its own deletion by stamping unpark_after_ms = deletionGrace, so
 		// the janitor removes it (and its subgraph descendants, keyed on root_flow_id) after the grace window.
 		// It is NOT deleted inline: the flow stays `completed` for the window so its outcome is
 		// Await/Snapshot-observable (an inline delete would 404 the caller). Root-only (surgraph_flow_id=0);
-		// the stamp is part of the same status transition, so delete_after_ms > 0 always implies terminal.
-		deleteAfterMs := 0
+		// the stamp is part of the same status transition, so unpark_after_ms > 0 always implies terminal.
+		unparkAfterMs := 0
 		if deleteOnCompletion && surgraphFlowID == 0 {
-			deleteAfterMs = int(e.deletionGrace.Milliseconds())
+			unparkAfterMs = int(e.deletionGrace.Milliseconds())
 		}
 		res, err := tx.ExecContext(dbCtx,
-			"UPDATE dwarf_flows SET status=?, final_state=?, final_state_bytes=?, delete_after_ms=?, stopped_step_id=?, updated_at=NOW_UTC(), touch=1-touch WHERE flow_id=? AND status NOT IN ("+database.TerminalStatusesSQL+")",
-			workflow.StatusCompleted, finalStateJSON, len(finalStateJSON), deleteAfterMs, stepID, flowID,
+			"UPDATE dwarf_flows SET status=?, final_state=?, final_state_bytes=?, unpark_after_ms=?, stopped_step_id=?, updated_at=NOW_UTC(), touch=1-touch WHERE flow_id=? AND status NOT IN ("+database.TerminalStatusesSQL+")",
+			workflow.StatusCompleted, finalStateJSON, len(finalStateJSON), unparkAfterMs, stepID, flowID,
 		)
 		if err != nil {
 			return errors.Trace(err)

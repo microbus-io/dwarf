@@ -332,7 +332,7 @@ func TestSweep_AtRetentionZeroItDeletes(t *testing.T) {
 	closeTreesAgo(t, r.db, time.Hour, big) // due, behind the position
 	r.fastRounds(ctx)
 	var stamp int
-	assert.NoError(r.db.QueryRowContext(ctx, "SELECT delete_after_ms FROM dwarf_flows WHERE flow_id=?", big).Scan(&stamp))
+	assert.NoError(r.db.QueryRowContext(ctx, "SELECT unpark_after_ms FROM dwarf_flows WHERE flow_id=?", big).Scan(&stamp))
 	assert.Zero(stamp, "behind fast archiving's position: not fast's")
 
 	r.sweepRounds(ctx)
@@ -340,7 +340,7 @@ func TestSweep_AtRetentionZeroItDeletes(t *testing.T) {
 		flows, steps := treeCount(t, r, "dwarf_flows", "dwarf_steps", id)
 		assert.Zero(flows+steps, "deleted: root %d", id)
 	}
-	assert.NoError(r.db.QueryRowContext(ctx, "SELECT delete_after_ms FROM dwarf_flows WHERE flow_id=?", big).Scan(&stamp))
+	assert.NoError(r.db.QueryRowContext(ctx, "SELECT unpark_after_ms FROM dwarf_flows WHERE flow_id=?", big).Scan(&stamp))
 	assert.Equal(1, stamp, "stamped for deletion in chunks")
 }
 

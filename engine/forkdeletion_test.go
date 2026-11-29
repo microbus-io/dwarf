@@ -102,7 +102,7 @@ func TestFork_DeletedBeforeItsLock(t *testing.T) {
 				"Fork never reached its clone")
 			assert.NoError(e.Delete(ctx, fk))
 			if tc.reaped {
-				time.Sleep(5 * time.Millisecond) // let the 1ms delete_after_ms elapse on the database clock
+				time.Sleep(5 * time.Millisecond) // let the 1ms unpark_after_ms elapse on the database clock
 				e.reapDueFlows(ctx)
 			}
 			e.diags.Seams().Resume(diagnostics.CheckpointForkBeforeClone)

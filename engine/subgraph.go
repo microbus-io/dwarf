@@ -273,7 +273,7 @@ func (e *Engine) terminateSubtree(ctx context.Context, shardNum, flowID, flowHou
 				// begins only on a closed root, and Fork's clone does not copy one - so the mark writes none.
 				mark := ""
 				if deleteTree && fid.(int) == flowID {
-					mark = "delete_after_ms=1, "
+					mark = "unpark_after_ms=1, "
 				}
 				batch.queue(func(res *sequel.BatchResults) error {
 					r, err := res.Exec()

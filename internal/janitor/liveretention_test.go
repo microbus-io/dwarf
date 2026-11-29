@@ -52,7 +52,7 @@ func (r *rig) retentionRounds(ctx context.Context) {
 func stampsDue(t *testing.T, r *rig, roots ...int) {
 	t.Helper()
 	for _, root := range roots {
-		if _, err := r.db.ExecContext(t.Context(), "UPDATE dwarf_flows SET updated_at=DATE_ADD_MILLIS(NOW_UTC(), -1000) WHERE flow_id=? AND delete_after_ms>0", root); err != nil {
+		if _, err := r.db.ExecContext(t.Context(), "UPDATE dwarf_flows SET updated_at=DATE_ADD_MILLIS(NOW_UTC(), -1000) WHERE flow_id=? AND unpark_after_ms>0", root); err != nil {
 			t.Fatal(err)
 		}
 	}

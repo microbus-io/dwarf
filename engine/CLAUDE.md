@@ -3897,7 +3897,7 @@ pages the hot path still writes, at a cost in CPU, and 1 min measured best on bo
 Deleting without archiving is either operator-driven (`Delete`, `Purge`) or an explicit author opt-in
 (`DeleteOnCompletion`): a flow whose output and history are not needed. `Delete` reaches both sides; `Purge` reads
 only the archive (`purge.go`). **Neither deletes a row in the call, on either side: each only marks** (user). A live
-root is stamped; an archived root is marked in its day (`markArchived`: `delete_after_ms=1` on the day's root, a
+root is stamped; an archived root is marked in its day (`markArchived`: `unpark_after_ms=1` on the day's root, a
 statement per `purgeChunk` roots), which hides the whole tree from every read at once and counts it removed, and the
 janitor's archive deletion sweep deletes it (`internal/janitor/CLAUDE.md`). So a call sizes nothing, takes no lock
 past its statement, and has no deadline of its own; the cost is that the storage is released when the sweep comes to
@@ -3905,15 +3905,15 @@ it - after the marked trees before it, a large one deleted one at a time. `dwarf
 marked trees a sweep found and could not delete; a retained day it could not read is logged.
 
 **On the live side, deletion is deferred: mark, then reap.** No path deletes live rows inline. `DeleteOnCompletion`,
-`Delete` and expiration **stamp `delete_after_ms`** on the target **root** flow (`0`=keep; `>0`=reap at `updated_at + delete_after_ms`);
-the janitor's deletion jobs later remove the whole tree, keyed on `root_flow_id`: fast deletion in one transaction
-with other small trees, or sweep deletion, for a tree larger than a batch, in chunks with the root last
-(`internal/janitor/CLAUDE.md`). A retention of 0 and live retention stamp such a tree before its first chunk.
+`Delete` and expiration **stamp `unpark_after_ms`** on the target **root** flow (`0`=keep; `>0`, with no stop bit in
+`parked`, = reap at `updated_at + unpark_after_ms`); the janitor's deletion jobs later remove the whole tree, keyed
+on `root_flow_id`: fast deletion in one transaction with other small trees, or sweep deletion, for a tree larger than
+a batch, in chunks with the root last (`internal/janitor/CLAUDE.md`). A retention of 0 and live retention stamp such a tree before its first chunk.
 Only a closed root is ever stamped, so no rows are deleted where a lifecycle op could interleave
 (see "Deletion race gate" below), and a disposable flow's **outcome is observable** during its grace window.
 
 - **`FlowOptions.DeleteOnCompletion`** - the author declares a flow fire-and-forget (durable-execution jobs whose
-  output and history are not needed). On success `completeFlow` stamps `delete_after_ms = deletionGrace` (hardcoded
+  output and history are not needed). On success `completeFlow` stamps `unpark_after_ms = deletionGrace` (hardcoded
   **1 min**; a per-flow duration would be retention policy, out of scope) **in the same transaction** that marks the
   flow `completed`. An *event* trigger on success, not a clock: `failed`/`terminated`/`cancelled`/`interrupted` flows
   are **never**
@@ -3933,7 +3933,7 @@ terminate inside a delete, and nothing either operation does can then race a `Re
 - **`Delete(flowKey)`** authenticates the key and rejects a child (400) or open root (409). It then locks the live
   root (`lockFlowRows`, waiting rather than skipping a held root) and **decides on the locked row**, since a
   publication or the live copy's cleanup can run between the checks and the lock: an unstamped root is stamped
-  (`delete_after_ms=1`) with its archive attempt cleared, abandoning a staged copy in progress; a root in
+  (`unpark_after_ms=1`) with its archive attempt cleared, abandoning a staged copy in progress; a root in
   DeleteOnCompletion's grace is made due at once; a stamped root with no attempt is being deleted already; a published
   root - stamped with its attempt - has its archive copy marked on the attempt's day and its attempt cleared, live root
   then archive root, publication's order. A dropped day ends that transaction, and a guarded follow-up clears the
@@ -4019,16 +4019,17 @@ wiring (`janitor.go`):
 descendant. The deferred path stamps only the root (whose own status is 409-guarded, so an open root is never
 stamped) and the janitor deletes the whole `root_flow_id` tree; why the one open descendant such a tree can hold, an
 orphaned child, is safe to delete is in `internal/janitor/CLAUDE.md`, "Fast deletion". The stamped roots are walked
-through `idx_dwarf_flows_delete_after` (`internal/migrations/CLAUDE.md`). (`deletionGrace` is an Engine field, not a constant,
+through `idx_dwarf_flows_unpark` (`internal/migrations/CLAUDE.md`). (`deletionGrace` is an Engine field, not a constant,
 only so a test can shorten it. In test mode the janitors are Manual, so engine-package tests force the deletion with a
 drain (`reapDueFlows`), and a test of the background removal sets `janitorManual` false with a short `janitorIdle`
 (`shortenDeletion`); fixtures verify the observable public contract via the lists/`History`/`Snapshot`.)
 
 **Deletion race gate.** Because deletion is an *orthogonal column*, not a status, the invariant that keeps a
-deletion from racing a lifecycle op is **`delete_after_ms > 0 ⟹ terminal status`**, and the janitor reaps only
-terminal-rooted trees. Every stamp holds it by stamping only a closed root: DeleteOnCompletion stamps the root it
-completes, expiration the root it terminates in the same UPDATE, and `Delete` refuses an open one. A closed flow never changes status again, so a live
-`delete_after_ms` never coexists with a resumable flow.
+deletion from racing a lifecycle op is **a deletion stamp ⟹ terminal status** (`unpark_after_ms > 0` with no stop
+bit in `parked`: on an open root asked to stop, the column is when the janitor's work on it is due), and the janitor
+reaps only terminal-rooted trees. Every stamp holds it by stamping only a closed root: DeleteOnCompletion stamps the
+root it completes, expiration the root it terminates in the same UPDATE, and `Delete` refuses an open one. A closed
+flow never changes status again, so a live deletion stamp never coexists with a resumable flow.
 
 **`Resume` still carries a root-flow gate, against `Terminate`.** A `Terminate` that commits between `resume`'s
 pre-transaction status read and its transaction has terminated the tree's steps, so `resume`'s step writes
@@ -4040,7 +4041,7 @@ preserve `resume`'s steps-first lock order (shared with `Terminate`). This gate 
 chain-flow update, which legitimately matches 0 rows when a *sibling* interrupt still holds the flow (fan-out
 resume-one-at-a-time), so it cannot serve as the race gate. Pinned by `TestResumeLosesToTerminate_Deterministic`.
 
-**Reads/derivations of a `delete_after_ms > 0` flow.** `Snapshot`/`Await` serve the outcome (the observability win);
+**Reads/derivations of a flow stamped for deletion.** `Snapshot`/`Await` serve the outcome (the observability win);
 The lists and `History` exclude it; `Continue` and `Fork` **409** (each names a specific doomed flow); `Resume` 409s and `Terminate` is a nil no-op
 (terminal); `Delete` is idempotent-success.
 
@@ -4196,7 +4197,7 @@ Each shard keeps a pair of archive tables per UTC day (the mechanism and its tra
     the day. An archived root is locked in its day's table: a `touch` flip on SQLite and SQL Server, and on
     PostgreSQL a `FOR NO KEY UPDATE` that marks the row too, clearing its page's all-frozen bit in a table set to
     freeze early - a small cost a Fork of an archived source pays. **The lock tests the root's status and deletion
-    mark itself** (`AND status IN (terminal) AND delete_after_ms=0` on the locked row): on MySQL a plain read after
+    mark itself** (`AND status IN (terminal) AND unpark_after_ms=0` on the locked row): on MySQL a plain read after
     it sees the snapshot taken when the lock statement began, before a Delete that committed while it waited, so a
     post-lock check would miss it. A root that has not closed is never locked, so a refused Fork crosses no lock order
     with `Terminate`. The fork's root span is minted once across the two passes. Fork does not use

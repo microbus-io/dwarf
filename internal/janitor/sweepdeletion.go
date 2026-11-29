@@ -236,7 +236,7 @@ func (s *SweepDeletion) chunk(ctx context.Context, h handle, budget limit) outco
 // after the sweep's position and at or behind its end.
 func (s *SweepDeletion) restriction() (where string, args []any) {
 	where, args = stampedResidency(s.end.count, s.end.ordinal, s.end.partitioned, s.end.share, s.overdue+stealGrace)
-	where += " AND DATE_ADD_MILLIS(updated_at, delete_after_ms)<=DATE_ADD_MILLIS(NOW_UTC(), ?) AND flow_id>? AND flow_id<=?"
+	where += " AND DATE_ADD_MILLIS(updated_at, unpark_after_ms)<=DATE_ADD_MILLIS(NOW_UTC(), ?) AND flow_id>? AND flow_id<=?"
 	args = append(args, -s.overdue.Milliseconds(), s.after, s.end.after.flowID)
 	return where, args
 }

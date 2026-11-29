@@ -39,10 +39,11 @@ const (
 
 	// notDoomedStep and notDoomedFlow exclude the rows of a tree whose root is scheduled for deletion. Delete of an
 	// interrupted flow cancels it and leaves its interrupted leaf and parked callers for the janitor to remove with
-	// the whole tree, so a doomed tree legitimately holds shapes a live one may not.
+	// the whole tree, so a doomed tree legitimately holds shapes a live one may not. A root's unpark_after_ms is a
+	// deletion stamp only with no stop bit set (dr.parked, qualified: the subqueries read the steps' parked too).
 	notDoomedStep = " AND NOT EXISTS (SELECT 1 FROM dwarf_flows df JOIN dwarf_flows dr ON dr.flow_id=df.root_flow_id" +
-		" WHERE df.flow_id=s.flow_id AND dr.delete_after_ms>0)"
-	notDoomedFlow = " AND NOT EXISTS (SELECT 1 FROM dwarf_flows dr WHERE dr.flow_id=f.root_flow_id AND dr.delete_after_ms>0)"
+		" WHERE df.flow_id=s.flow_id AND dr.unpark_after_ms>0 AND dr.parked=0)"
+	notDoomedFlow = " AND NOT EXISTS (SELECT 1 FROM dwarf_flows dr WHERE dr.flow_id=f.root_flow_id AND dr.unpark_after_ms>0 AND dr.parked=0)"
 )
 
 // invariantCheck is one durable invariant, stated as a query counting the rows that violate it.
@@ -59,7 +60,7 @@ var invariantChecks = []invariantCheck{
 	// A closed flow retains no non-terminal step. A doomed tree is excluded: its interrupted leaf waits for the janitor.
 	{"closed flow with a non-terminal step",
 		"SELECT COUNT(*) FROM dwarf_steps s JOIN dwarf_flows f ON s.flow_id=f.flow_id" +
-			" WHERE f.status IN " + terminalSQL + " AND f.delete_after_ms=0 AND s.status IN " + nonTerminalSQL},
+			" WHERE f.status IN " + terminalSQL + " AND f.unpark_after_ms=0 AND s.status IN " + nonTerminalSQL},
 
 	{"terminal step with parked<>0",
 		"SELECT COUNT(*) FROM dwarf_steps WHERE status IN " + terminalSQL + " AND parked<>0"},
@@ -271,7 +272,7 @@ func CaptureOutcomesIn(t *testing.T, shards map[int]*sequel.DB) Outcomes {
 
 		rows, err = db.QueryContext(ctx,
 			"SELECT f.flow_id, f.created_hour, f.flow_token, f.status, f.error, f.cancel_reason, f.final_state,"+
-				" CASE WHEN r.delete_after_ms>0 THEN 1 ELSE 0 END"+
+				" CASE WHEN r.unpark_after_ms>0 AND r.parked=0 THEN 1 ELSE 0 END"+
 				" FROM dwarf_flows f LEFT JOIN dwarf_flows r ON r.flow_id=f.root_flow_id")
 		if !assert.NoError(err) {
 			continue

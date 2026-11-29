@@ -83,7 +83,7 @@ func TestWalk_AnArchiveMoveAboveTheBatchBudgetIsAtomic(t *testing.T) {
 	flows, steps := treeCount(t, r, "dwarf_flows", "dwarf_steps", root)
 	assert.Equal([2]int{2, 7}, [2]int{flows, steps})
 	var stamp int
-	assert.NoError(db.QueryRowContext(t.Context(), "SELECT delete_after_ms FROM dwarf_flows WHERE flow_id=?", root).Scan(&stamp))
+	assert.NoError(db.QueryRowContext(t.Context(), "SELECT unpark_after_ms FROM dwarf_flows WHERE flow_id=?", root).Scan(&stamp))
 	assert.Zero(stamp)
 	r.seams.Withdraw(diagnostics.FaultReapMidTree)
 	r.restart()
@@ -353,7 +353,7 @@ func TestFast_AtRetentionZeroATreeTooLargeForABatchIsStamped(t *testing.T) {
 	flows, steps := treeCount(t, r, "dwarf_flows", "dwarf_steps", large)
 	assert.Equal([2]int{2, 7}, [2]int{flows, steps}, "left whole")
 	var stamp int
-	assert.NoError(r.db.QueryRowContext(ctx, "SELECT delete_after_ms FROM dwarf_flows WHERE flow_id=?", large).Scan(&stamp))
+	assert.NoError(r.db.QueryRowContext(ctx, "SELECT unpark_after_ms FROM dwarf_flows WHERE flow_id=?", large).Scan(&stamp))
 	assert.Equal(1, stamp, "stamped, due at once")
 }
 
@@ -534,7 +534,7 @@ func TestFast_AHeldRootIsNotWaitedForWhenStamped(t *testing.T) {
 	flows, _ := treeCount(t, r, "dwarf_flows", "dwarf_steps", small)
 	assert.Zero(flows, "the tree after it is deleted")
 	var stamp int
-	assert.NoError(db.QueryRowContext(ctx, "SELECT delete_after_ms FROM dwarf_flows WHERE flow_id=?", large).Scan(&stamp))
+	assert.NoError(db.QueryRowContext(ctx, "SELECT unpark_after_ms FROM dwarf_flows WHERE flow_id=?", large).Scan(&stamp))
 	assert.Zero(stamp, "the held root was skipped, not stamped")
 }
 

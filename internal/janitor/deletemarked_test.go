@@ -61,7 +61,7 @@ func archiveTree(t *testing.T, r *rig, root, day int) []int {
 // markArchived marks the archived root in day for deletion, as a Delete does.
 func markArchived(t *testing.T, r *rig, day int, roots ...int) {
 	t.Helper()
-	if _, err := r.db.ExecContext(t.Context(), "UPDATE "+migrations.FlowsTable(day)+" SET delete_after_ms=1 WHERE flow_id IN ("+
+	if _, err := r.db.ExecContext(t.Context(), "UPDATE "+migrations.FlowsTable(day)+" SET unpark_after_ms=1 WHERE flow_id IN ("+
 		idsSQL(roots)+")"); err != nil {
 		t.Fatal(err)
 	}
@@ -404,7 +404,7 @@ func TestDeleteMarked_ADayWithoutTheDeletionIndexIsSwept(t *testing.T) {
 		t.Skip("midnight passed while the tree was archived")
 	}
 	markArchived(t, r, today, root)
-	index := "idx_" + migrations.FlowsTable(today) + "_delete_after"
+	index := "idx_" + migrations.FlowsTable(today) + "_unpark"
 	drop := "DROP INDEX " + index
 	if d := r.db.DriverName(); d == "mysql" || d == "mariadb" || d == "mssql" {
 		drop += " ON " + migrations.FlowsTable(today)
