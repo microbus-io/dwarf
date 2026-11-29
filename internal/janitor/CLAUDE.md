@@ -585,9 +585,19 @@ What the job owns is the discovery, the residue class, the positions and the pac
   one turn, each tree's walk going on from where the last round left it. The engine's walk counts every row it reads
   against it, a terminal step and a closed flow included (`engine/CLAUDE.md`).
 - **A walk that reaches its tree's end walks it again from the start once the backstop has passed** (the engine's
-  `stopBackstop`, 30 s), for as long as the root is open: the walk is not a complete record. A Retry or a Redeliver
+  `stopBackstop`, 30 s), for as long as the root is listed: the walk is not a complete record. A Retry or a Redeliver
   rewinds a row in place, an interrupt rewrites a leaf and its callers in place, and a flow already walked gains steps -
   all behind the position. Walked every round instead, a tree of a million steps would be read every second.
+- **But at once when the root's stops or work generation differ from those its walk began with** (`StopWalk.Parked`,
+  `Seq`, recorded from the listing as the walk begins): a stop asked since - a Terminate after a Cancel - or work
+  re-armed, which the engine does when a cancelling tree's covered step interrupts after a walk ended its work. Waiting
+  out the backstop there would hold that wake for 30 s. The listing reads the root's `cancel_watermark` and
+  `unpark_seq` for the pass beside its bits (`StoppingRoot.Cutoff`, `Seq`). Pinned by
+  `TestStops_AChangedMarkIsWalkedAgainAtOnce`.
+- **A walk under way starts over when its root's stops change**, so a Terminate asked during a Cancel's walk reaches
+  the waits the Cancel's walk passed without waiting for the rest of it. **Not when the generation changes**: a busy
+  tree re-arms as fast as its steps interrupt, and restarted at each re-arm its walk might never reach its end; the
+  walk goes on, and is walked again once it ends. Pinned by `TestStops_AStopAskedMidWalkStartsItOver`.
 - **Progress is a walk that read a step.** A round over trees all waiting for their backstop makes none, and the job
   idles.
 

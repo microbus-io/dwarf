@@ -30,18 +30,26 @@ import (
 // JobStops is the name the engine adds its stops job under.
 const JobStops = "stops"
 
-// StoppingRoot is an open root asked to stop, as the stops job found it: its key's parts and the stops asked of it, its
-// parked bits.
+// StoppingRoot is an open root asked to stop, as the stops job found it: its key's parts, the stops asked of it (its
+// parked bits), its cancel_watermark and its work generation (unpark_seq), carried for the pass.
 type StoppingRoot struct {
 	FlowID, CreatedHour, Parked int
 	Token                       string
+	Cutoff                      int
+	Seq                         int64
 }
 
 // StopWalk is where the walk of a stopping tree stands: the flow it is in and the last step done there, both 0 before
-// the walk begins, and when it last reached the tree's end, zero while it goes on.
+// the walk begins, and when it last reached the tree's end, zero while it goes on. Parked and Seq are the root's stops
+// and work generation as the job listed them when the walk began, which a walk reaching its end keeps until the next
+// begins: a walk under way starts over when the stops change, and one at its end is walked again at once when either
+// does. EndFlow and EndStep are the pass's own.
 type StopWalk struct {
-	Flow, Step int
-	Done       time.Time
+	Flow, Step       int
+	Done             time.Time
+	Parked           int
+	Seq              int64
+	EndFlow, EndStep int
 }
 
 // StopPass is the work on one stopping tree, from where walk stands: it walks at most budget of the tree's steps, does
@@ -56,8 +64,9 @@ type StopPass func(ctx context.Context, root StoppingRoot, walk *StopWalk, budge
 // once this one reaches its end. So no root waits behind more than a lap, a root marked meanwhile waits for the next,
 // and no tree's walk holds the others to a round's end. Reading the roots costs the round's budget too. The positions are kept in memory, a walk per tree: the root's mark is the durable record, so a position lost
 // costs a walk from the start. A tree walked to its end is walked again from the start once the backstop has passed
-// since, for as long as its root is open: the walk is not a complete record, since a step behind the position can
-// change.
+// since, for as long as its root is listed - the walk is not a complete record, since a step behind the position can
+// change - and at once when its root's stops or work generation differ from those its walk began with: a stop asked
+// since, or work re-armed.
 type Stops struct {
 	pass     StopPass
 	backstop time.Duration
@@ -141,10 +150,18 @@ func (s *Stops) round(ctx context.Context, batch batchFunc) (progress bool) {
 					s.walks[r.FlowID] = w
 				}
 				if !w.Done.IsZero() {
-					if time.Since(w.Done) < s.backstop {
+					if time.Since(w.Done) < s.backstop && w.Parked == r.Parked && w.Seq == r.Seq {
 						continue
 					}
 					*w = StopWalk{}
+				} else if w.Flow != 0 && w.Parked != r.Parked {
+					// A stop asked since the walk began - a Terminate under way on a Cancel's walk - starts it over for
+					// its own work, behind the old position too. Work re-armed does not: it is walked again once this
+					// walk ends, and restarting at every re-arm could keep a busy tree's walk from ever reaching its end.
+					*w = StopWalk{}
+				}
+				if w.Flow == 0 {
+					w.Parked, w.Seq = r.Parked, r.Seq // the walk begins
 				}
 				read, err := s.pass(ctx, r, w, max(budget, 1))
 				walked = true
@@ -224,7 +241,7 @@ func stoppingFrom(driver string) string {
 // idx_dwarf_flows_unpark, whose bits lead its key: the range above parked=0, among the roots with janitor work
 // (stoppingFrom).
 func scanStopping(ctx context.Context, q sequel.Executor, where string, whereArgs []any, limit int) (roots []StoppingRoot, err error) {
-	rows, err := q.QueryContext(ctx, "SELECT flow_id, created_hour, flow_token, parked FROM "+stoppingFrom(q.DriverName())+
+	rows, err := q.QueryContext(ctx, "SELECT flow_id, created_hour, flow_token, parked, cancel_watermark, unpark_seq FROM "+stoppingFrom(q.DriverName())+
 		" WHERE "+stoppingDueSQL+where+" ORDER BY flow_id LIMIT_OFFSET(?, 0)", append(slices.Clone(whereArgs), limit)...)
 	if err != nil {
 		return nil, errors.Trace(err)
@@ -232,7 +249,7 @@ func scanStopping(ctx context.Context, q sequel.Executor, where string, whereArg
 	defer rows.Close()
 	for rows.Next() {
 		var r StoppingRoot
-		if err := rows.Scan(&r.FlowID, &r.CreatedHour, &r.Token, &r.Parked); err != nil {
+		if err := rows.Scan(&r.FlowID, &r.CreatedHour, &r.Token, &r.Parked, &r.Cutoff, &r.Seq); err != nil {
 			return nil, errors.Trace(err)
 		}
 		roots = append(roots, r)

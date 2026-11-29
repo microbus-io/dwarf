@@ -24,6 +24,7 @@ import (
 
 	"github.com/microbus-io/dwarf/hosts"
 	"github.com/microbus-io/dwarf/internal/enginetest"
+	"github.com/microbus-io/dwarf/internal/janitor"
 	"github.com/microbus-io/dwarf/internal/keys"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/errors"
@@ -95,11 +96,11 @@ func TestStoppingRoot_IsReadableAndNotDeleted(t *testing.T) {
 	}
 	assert.Must(assert.Equal(2, tree()))
 
-	// A stop asked of the root, its work due a minute ago: a cancel's bit, which no job here acts on, so the tree
-	// stays as it is for the reads.
+	// A stop asked of the root, its work due a minute ago: a cancel's bit. Every job but the stops job is drained - its
+	// walk would end the work it is due for - so the tree stays as it is for the reads and the deletion jobs.
 	_, err = db.ExecContext(ctx, "UPDATE dwarf_flows SET parked=2, unpark_after_ms=1, updated_at=DATE_ADD_MILLIS(NOW_UTC(), -60000) WHERE flow_id=?", rootID)
 	assert.Must(assert.NoError(err))
-	e.drainJanitors(ctx)
+	drainAllButStops(ctx, e)
 	assert.Equal(2, tree(), "the deletion jobs left the stopping tree")
 	for _, fk := range []string{rootKey, childKey} {
 		_, err = e.Snapshot(ctx, fk)
@@ -126,6 +127,13 @@ func TestStoppingRoot_IsReadableAndNotDeleted(t *testing.T) {
 	open, err = e.ListOpen(ctx, workflow.Query{Limit: 10, IncludeSubgraphs: true})
 	assert.NoError(err)
 	assert.Len(open, 0, "a stamped tree is not listed")
-	e.drainJanitors(ctx)
+	drainAllButStops(ctx, e)
 	assert.Equal(0, tree(), "a stamped tree is deleted")
+}
+
+// drainAllButStops drains every janitor job but the stops job.
+func drainAllButStops(ctx context.Context, e *Engine) {
+	e.drainJanitorKinds(ctx, janitor.JobArchiveRetention, janitor.JobFastArchiving, janitor.JobSweepArchiving,
+		janitor.JobLargeArchiving, janitor.JobFastDeletion, janitor.JobSweepDeletion, janitor.JobLiveRetention,
+		janitor.JobArchiveDeletionSweep, janitor.JobLeaseRecovery, janitor.JobOrphanRepair, janitor.JobWedgeSweep)
 }

@@ -145,3 +145,66 @@ func TestStops_ASmallBudgetStillWalks(t *testing.T) {
 		})
 	}
 }
+
+// TestStops_AChangedMarkIsWalkedAgainAtOnce pins the backstop's exception: a tree walked to its end waits out the
+// backstop while its root's stops and work generation are those its walk began with, and is walked again at once when
+// either changed since - work re-armed, or a stop asked - with the walk recording the root as it then stands.
+func TestStops_AChangedMarkIsWalkedAgainAtOnce(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx := t.Context()
+	r := newRig(t, 30)
+	root := stoppingRoots(t, r, 1)[0]
+	var walks []StopWalk
+	j := stopsJanitor(t, r, func(ctx context.Context, root StoppingRoot, walk *StopWalk, budget int) (int, error) {
+		walks = append(walks, *walk)
+		walk.Done = time.Now()
+		return 1, nil
+	}, 100)
+	assert.True(j.round(ctx, j.jobs[0]), "the first walk")
+	assert.False(j.round(ctx, j.jobs[0]), "the walk waits out its backstop")
+	_, err := r.db.ExecContext(ctx, "UPDATE dwarf_flows SET unpark_seq=unpark_seq+1 WHERE flow_id=?", root)
+	assert.Must(assert.NoError(err))
+	assert.True(j.round(ctx, j.jobs[0]), "work re-armed is walked again at once")
+	assert.False(j.round(ctx, j.jobs[0]))
+	_, err = r.db.ExecContext(ctx, "UPDATE dwarf_flows SET parked=3 WHERE flow_id=?", root)
+	assert.Must(assert.NoError(err))
+	assert.True(j.round(ctx, j.jobs[0]), "a stop asked since is walked again at once")
+	if assert.Len(walks, 3) {
+		assert.Equal(int64(0), walks[0].Seq)
+		assert.Equal(int64(1), walks[1].Seq, "the walk records the generation it began with")
+		assert.Equal(3, walks[2].Parked, "and the stops")
+	}
+}
+
+// TestStops_AStopAskedMidWalkStartsItOver pins that a walk under way starts over when its root's stops change - a
+// Terminate asked during a Cancel's walk - recording the new stops, while work re-armed lets it go on.
+func TestStops_AStopAskedMidWalkStartsItOver(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx := t.Context()
+	r := newRig(t, 30)
+	root := stoppingRoots(t, r, 1)[0]
+	var walks []StopWalk
+	j := stopsJanitor(t, r, func(ctx context.Context, root StoppingRoot, walk *StopWalk, budget int) (int, error) {
+		walks = append(walks, *walk)
+		if walk.Flow == 0 {
+			walk.Flow = root.FlowID
+		}
+		walk.Step++ // never done: a wide tree, a page a round
+		return budget, nil
+	}, 100)
+	assert.True(j.round(ctx, j.jobs[0]))
+	_, err := r.db.ExecContext(ctx, "UPDATE dwarf_flows SET unpark_seq=unpark_seq+1 WHERE flow_id=?", root)
+	assert.Must(assert.NoError(err))
+	assert.True(j.round(ctx, j.jobs[0]))
+	_, err = r.db.ExecContext(ctx, "UPDATE dwarf_flows SET parked=3 WHERE flow_id=?", root)
+	assert.Must(assert.NoError(err))
+	assert.True(j.round(ctx, j.jobs[0]))
+	if assert.Len(walks, 3) {
+		assert.Equal(1, walks[1].Step, "work re-armed lets the walk go on")
+		assert.Equal(0, walks[2].Step, "a stop asked since starts it over")
+		assert.Equal(0, walks[2].Flow)
+		assert.Equal(3, walks[2].Parked, "recording the stops it begins with")
+	}
+}

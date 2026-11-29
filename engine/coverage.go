@@ -19,6 +19,7 @@ package engine
 import (
 	"context"
 	"database/sql"
+	"slices"
 
 	"github.com/microbus-io/dwarf/internal/database"
 	"github.com/microbus-io/errors"
@@ -60,6 +61,33 @@ func stepMarked(ctx context.Context, q sequel.Executor, stepID int) (marked bool
 		return false, nil
 	}
 	return cancelling != 0, errors.Trace(err)
+}
+
+// stepsMarked reads which of the steps stepIDs are marked covered, in statements of database.MaxListIDs ids, and how
+// many rows it read. A step gone reads as unmarked.
+func stepsMarked(ctx context.Context, q sequel.Executor, stepIDs []int) (marked map[int]bool, read int, err error) {
+	marked = make(map[int]bool, len(stepIDs))
+	for chunk := range slices.Chunk(stepIDs, database.MaxListIDs) {
+		ph, args := database.IDList(chunk)
+		rows, err := q.QueryContext(ctx, "SELECT step_id, cancelling FROM dwarf_steps WHERE step_id IN ("+ph+")", args...)
+		if err != nil {
+			return nil, read, errors.Trace(err)
+		}
+		for rows.Next() {
+			var id, cancelling int
+			if err := rows.Scan(&id, &cancelling); err != nil {
+				rows.Close()
+				return nil, read, errors.Trace(err)
+			}
+			marked[id] = cancelling != 0
+			read++
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, read, errors.Trace(err)
+		}
+	}
+	return marked, read, nil
 }
 
 // claimCoverage decides whether a Cancel covers the claimed step, from what the claim read: the step's own mark, or the

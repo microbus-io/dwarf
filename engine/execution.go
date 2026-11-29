@@ -19,6 +19,7 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"strconv"
 	"strings"
 
 	"github.com/microbus-io/dwarf/internal/database"
@@ -221,6 +222,18 @@ func (e *Engine) handleInterrupt(ctx context.Context, d *dispatch, interruptPayl
 		// replace. Every other running flow records 0. stopped_step_id is assigned BEFORE status: MySQL evaluates SET
 		// assignments left to right, so a CASE placed after status=? would read the new status.
 		// chainFlowIDs[0] is the leaf's flow and chainFlowIDs[i] the flow of the caller chainStepIDs[i-1].
+		//
+		// The write re-arms a cancelling root's janitor work: on the root carrying the cancel bit - a chain always
+		// reaches its root, and only a root carries stop bits - it makes the work due at once and raises its
+		// generation, so the stops job walks the tree again and a walk begun before this matches nothing at its end
+		// (clearCancelWork). A covered step can interrupt after the last walk: one marked while it ran, or one whose
+		// claim read the root before the Cancel committed. The interrupt is honoured, not intercepted at this write.
+		// Not for a step whose claim read the bit and found it uncovered: the cutoff is fixed and nothing coverage reads
+		// moves for it, so it stays uncovered, and its interrupt waits for its human without a walk of the tree.
+		rearm := 1
+		if d.sawCancel && !d.covered {
+			rearm = 0
+		}
 		stoppedAt := make(map[int]any, len(chainFlowIDs))
 		for i, chainFlowID := range chainFlowIDs {
 			if i == 0 {
@@ -235,10 +248,12 @@ func (e *Engine) handleInterrupt(ctx context.Context, d *dispatch, interruptPayl
 		for _, chainFlowID := range flowIDs {
 			args = append(args, chainFlowID, stoppedAt[chainFlowID.(int)])
 		}
-		args = append(args, workflow.StatusInterrupted)
+		args = append(args, workflow.StatusInterrupted, rearm, rearm)
 		args = append(args, ids...)
+		cancelBit := "(parked&" + strconv.Itoa(stopCancel) + ")<>0"
 		tx.ExecContext(dbCtx,
-			"UPDATE dwarf_flows SET stopped_step_id=CASE WHEN status='"+workflow.StatusRunning+"' AND stopped_step_id=0 THEN CASE flow_id"+strings.Repeat(" WHEN ? THEN ?", len(flowIDs))+" ELSE stopped_step_id END ELSE stopped_step_id END, status=?, updated_at=NOW_UTC(), touch=1-touch"+
+			"UPDATE dwarf_flows SET stopped_step_id=CASE WHEN status='"+workflow.StatusRunning+"' AND stopped_step_id=0 THEN CASE flow_id"+strings.Repeat(" WHEN ? THEN ?", len(flowIDs))+" ELSE stopped_step_id END ELSE stopped_step_id END, status=?, updated_at=NOW_UTC(), touch=1-touch,"+
+				" unpark_after_ms=CASE WHEN "+cancelBit+" AND ?=1 THEN 1 ELSE unpark_after_ms END, unpark_seq=CASE WHEN "+cancelBit+" AND ?=1 THEN unpark_seq+1 ELSE unpark_seq END"+
 				" SEEK_FROM(dwarf_flows, 1(flow_id)) WHERE flow_id IN ("+ph+") AND status IN ('"+workflow.StatusRunning+"', '"+workflow.StatusInterrupted+"')",
 			args...,
 		)

@@ -21,6 +21,7 @@ import (
 	"database/sql"
 	"math"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/microbus-io/dwarf/internal/cancelmarker"
@@ -135,9 +136,17 @@ const stopWalkSteps = 500
 // stopPass is the stops job's work on one stopping tree of shard: it walks the tree's flows in flow_id order, and each
 // open flow's steps in step_id order, from walk, and does what each open step needs for the stop to reach it. A step
 // that dispatch would not come to on its own is made to: a sleeping or backing-off one made due, an interrupted leaf
-// woken with its chain (wakeChain), an executing one taken back from its worker. A step pending and due is dispatch's,
-// a parked or interrupted caller is woken by its child, and a closed flow is passed. Each write is guarded on what the
-// walk read, so a step that moved since, or a second walker, changes nothing twice.
+// woken with its chain (wakeChain), an executing one taken back from its worker - or, for a Cancel, marked. A step
+// pending and due is dispatch's, a parked or interrupted caller is woken by its child, and a closed flow is passed.
+// Each write is guarded on what the walk read, so a step that moved since, or a second walker, changes nothing twice.
+//
+// A Cancel's walk (the cancel bit without the terminate bit) acts only on the steps the Cancel covers
+// (cancelSteps), and ends by clearing the root's work - the root left listed if its work was re-armed since the walk
+// began (clearCancelWork). A Terminate's acts on every open step, and its root stays listed until it closes.
+//
+// Each walk has a fixed end: the shard's highest step and flow ids when it begins. A tree adding steps or children
+// as fast as the walk reads them would otherwise keep it from its end. What lands past the end came after the stop was
+// asked, and its claim reads the root's bits; a wait there is reached as one behind the walk's position is.
 //
 // The walk pages by the indexes' ids and filters after: every step and every flow it reads counts against the budget,
 // a closed one included. Filtered in the query - open steps only, the next open flow - one statement could read every
@@ -145,7 +154,9 @@ const stopWalkSteps = 500
 // short would leave the position where it was, to read the same prefix again on every retry.
 func (e *Engine) stopPass(shard int) janitor.StopPass {
 	return func(ctx context.Context, root janitor.StoppingRoot, walk *janitor.StopWalk, budget int) (read int, err error) {
-		if root.Parked&stopTerminate == 0 {
+		terminating := root.Parked&stopTerminate != 0
+		cancelling := !terminating && root.Parked&stopCancel != 0
+		if !terminating && !cancelling {
 			walk.Done = time.Now()
 			return 0, nil
 		}
@@ -155,16 +166,44 @@ func (e *Engine) stopPass(shard int) janitor.StopPass {
 		}
 		db := sh.DB()
 		if walk.Flow == 0 {
-			walk.Flow, walk.Step = root.FlowID, 0 // listed, the root is open
+			endStep, err := highestID(ctx, db, "dwarf_steps", "step_id")
+			if err != nil {
+				return 0, errors.Trace(err)
+			}
+			endFlow, err := highestID(ctx, db, "dwarf_flows", "flow_id")
+			if err != nil {
+				return 1, errors.Trace(err)
+			}
+			read += 2
+			walk.Flow, walk.Step, walk.EndStep, walk.EndFlow = root.FlowID, 0, endStep, endFlow // listed, the root is open
 		}
 		for read < budget {
-			limit := min(budget-read, stopWalkSteps)
-			steps, err := e.stoppingSteps(ctx, db, walk.Flow, walk.Step, limit)
+			left := budget - read
+			if cancelling {
+				// A page's predecessors are read after it, at most one row a step: half of what is left keeps both in it.
+				// With too little left for a step and its predecessor the round ends, unless it has read nothing yet: a
+				// walk always moves on.
+				left /= 2
+				if left == 0 {
+					if read > 0 {
+						return read, nil
+					}
+					left = 1
+				}
+			}
+			limit := min(left, stopWalkSteps)
+			steps, err := e.stoppingSteps(ctx, db, walk.Flow, walk.Step, walk.EndStep, limit)
 			if err != nil {
 				return read, errors.Trace(err)
 			}
 			read += len(steps)
-			if err := e.stopSteps(ctx, db, shard, steps); err != nil {
+			if cancelling {
+				marks, err := e.cancelSteps(ctx, db, shard, root, steps)
+				read += marks
+				if err != nil {
+					return read, errors.Trace(err)
+				}
+			} else if err := e.stopSteps(ctx, db, shard, steps); err != nil {
 				return read, errors.Trace(err)
 			}
 			if len(steps) > 0 {
@@ -177,10 +216,15 @@ func (e *Engine) stopPass(shard int) janitor.StopPass {
 			for {
 				var next int
 				var status string
-				err := db.QueryRowContext(ctx, "SELECT flow_id, status FROM dwarf_flows WHERE root_flow_id=? AND flow_id>? ORDER BY flow_id LIMIT_OFFSET(1, 0)",
-					root.FlowID, walk.Flow).Scan(&next, &status)
+				err := db.QueryRowContext(ctx, "SELECT flow_id, status FROM dwarf_flows WHERE root_flow_id=? AND flow_id>? AND flow_id<=? ORDER BY flow_id LIMIT_OFFSET(1, 0)",
+					root.FlowID, walk.Flow, walk.EndFlow).Scan(&next, &status)
 				read++
 				if err == sql.ErrNoRows {
+					if cancelling {
+						if err := e.clearCancelWork(ctx, db, root.FlowID, walk.Seq); err != nil {
+							return read, errors.Trace(err)
+						}
+					}
 					walk.Done, walk.Flow, walk.Step = time.Now(), 0, 0
 					return read, nil
 				}
@@ -201,6 +245,17 @@ func (e *Engine) stopPass(shard int) janitor.StopPass {
 	}
 }
 
+// clearCancelWork ends a Cancel's work on root: due no more, so the job lists it no more, its cancel bit and cutoff left
+// where coverage reads them. It matches only the generation seq the walk began with, the root open with the cancel bit
+// and not the terminate bit: an interrupt that re-armed the work since the walk began - even after another walk's
+// clear - raised the generation, so a stale walk, a janitor's from before an ownership handoff included, leaves the
+// root listed; a Terminate since keeps it for its own work; and a root that closed keeps the stamp its close set.
+func (e *Engine) clearCancelWork(ctx context.Context, db *sequel.DB, rootID int, seq int64) error {
+	_, err := db.ExecContext(ctx, "UPDATE dwarf_flows SET unpark_after_ms=0 WHERE flow_id=? AND unpark_seq=? AND status NOT IN ("+database.TerminalStatusesSQL+")"+
+		" AND (parked&"+strconv.Itoa(stopCancel)+")<>0 AND (parked&"+strconv.Itoa(stopTerminate)+")=0", rootID, seq)
+	return errors.Trace(err)
+}
+
 // maxStepID is past every step id: a walk positioned there in a flow reads none of its steps. math.MaxInt, since
 // StopWalk.Step is an int on every target.
 const maxStepID = math.MaxInt
@@ -211,19 +266,20 @@ type stoppingStep struct {
 	status                         string
 	parked, parkedChild            int
 	runID                          int64
-	sleeping                       bool
+	sleeping, marked               bool
+	predecessorID                  int
 }
 
-// stoppingSteps reads up to limit steps of flowID after the step after, in step_id order, through the flow index,
-// whatever their status.
-func (e *Engine) stoppingSteps(ctx context.Context, db *sequel.DB, flowID, after, limit int) ([]stoppingStep, error) {
+// stoppingSteps reads up to limit steps of flowID after the step after and at most through, in step_id order, through
+// the flow index, whatever their status.
+func (e *Engine) stoppingSteps(ctx context.Context, db *sequel.DB, flowID, after, through, limit int) ([]stoppingStep, error) {
 	from := "dwarf_steps"
 	if db.DriverName() == "mysql" || db.DriverName() == "mariadb" {
 		from += " FORCE INDEX (idx_dwarf_steps_flow_id)"
 	}
 	rows, err := db.QueryContext(ctx, "SELECT step_id, flow_created_hour, status, parked, parked_child_flow_id, run_id, lease_seq,"+
-		" CASE WHEN not_before>NOW_UTC() THEN 1 ELSE 0 END FROM "+from+
-		" WHERE flow_id=? AND step_id>? ORDER BY step_id LIMIT_OFFSET(?, 0)", flowID, after, limit)
+		" CASE WHEN not_before>NOW_UTC() THEN 1 ELSE 0 END, cancelling, predecessor_id FROM "+from+
+		" WHERE flow_id=? AND step_id>? AND step_id<=? ORDER BY step_id LIMIT_OFFSET(?, 0)", flowID, after, through, limit)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -231,11 +287,11 @@ func (e *Engine) stoppingSteps(ctx context.Context, db *sequel.DB, flowID, after
 	var steps []stoppingStep
 	for rows.Next() {
 		s := stoppingStep{flowID: flowID}
-		var sleeping int
-		if err := rows.Scan(&s.stepID, &s.hour, &s.status, &s.parked, &s.parkedChild, &s.runID, &s.leaseSeq, &sleeping); err != nil {
+		var sleeping, marked int
+		if err := rows.Scan(&s.stepID, &s.hour, &s.status, &s.parked, &s.parkedChild, &s.runID, &s.leaseSeq, &sleeping, &marked, &s.predecessorID); err != nil {
 			return nil, errors.Trace(err)
 		}
-		s.sleeping = sleeping != 0
+		s.sleeping, s.marked = sleeping != 0, marked != 0
 		steps = append(steps, s)
 	}
 	return steps, errors.Trace(rows.Err())
@@ -252,7 +308,7 @@ func (e *Engine) stopSteps(ctx context.Context, db *sequel.DB, shard int, steps 
 		case s.status == workflow.StatusPending && s.sleeping:
 			sleepers = append(sleepers, s.stepID)
 		case s.status == workflow.StatusInterrupted && s.parkedChild == 0:
-			woken, err := e.wakeStoppingLeaf(ctx, db, shard, s)
+			woken, err := e.wakeStoppingLeaf(ctx, db, shard, s, false)
 			if err != nil {
 				failed = errors.Join(failed, err)
 			} else if woken {
@@ -272,7 +328,16 @@ func (e *Engine) stopSteps(ctx context.Context, db *sequel.DB, shard int, steps 
 			}
 		}
 	}
-	for chunk := range slices.Chunk(sleepers, database.MaxListIDs) {
+	if err := e.makeDue(ctx, db, sleepers); err != nil {
+		failed = errors.Join(failed, err)
+	}
+	return failed
+}
+
+// makeDue makes the pending steps of stepIDs due now, those still asleep.
+func (e *Engine) makeDue(ctx context.Context, db *sequel.DB, stepIDs []int) error {
+	var failed error
+	for chunk := range slices.Chunk(stepIDs, database.MaxListIDs) {
 		ph, args := database.IDList(chunk)
 		if _, err := db.ExecContext(ctx, "UPDATE dwarf_steps SET not_before=NOW_UTC() SEEK_FROM(dwarf_steps, 1(step_id))"+
 			" WHERE step_id IN ("+ph+") AND status='"+workflow.StatusPending+"' AND not_before>NOW_UTC()", args...); err != nil {
@@ -286,7 +351,12 @@ func (e *Engine) stopSteps(ctx context.Context, db *sequel.DB, shard int, steps 
 // so its claim preempts it. A chain woken from its leaf up re-parks a caller only once its child holds no interrupted
 // step, so every leaf of a terminating tree is woken and its chains all come down, each caller after its child. It
 // reports whether it woke the leaf: one a Resume or another walker woke first matches nothing.
-func (e *Engine) wakeStoppingLeaf(ctx context.Context, db *sequel.DB, shard int, s stoppingStep) (woken bool, err error) {
+//
+// A terminating tree's wake keeps every flow's record and every caller's prompt (keepStopped): a terminated flow names
+// the interrupt it waited at. A cancelling tree's wakes only the leaves its Cancel covers, as Resume's does - a
+// recovered flow runs on, and its own next interrupt must be recorded - and only while the root is not terminating,
+// whose wake that is.
+func (e *Engine) wakeStoppingLeaf(ctx context.Context, db *sequel.DB, shard int, s stoppingStep, cancel bool) (woken bool, err error) {
 	flowIDs, stepIDs, _, err := e.surgraphChainIn(ctx, db, liveTables, shard, s.flowID, s.hour, "")
 	if err != nil {
 		return false, errors.Trace(err)
@@ -298,11 +368,79 @@ func (e *Engine) wakeStoppingLeaf(ctx context.Context, db *sequel.DB, shard int,
 	for _, id := range stepIDs {
 		chain.callers = append(chain.callers, id.(int))
 	}
+	rootWhere, keepStopped := "status NOT IN ("+database.TerminalStatusesSQL+")", true
+	if cancel {
+		rootWhere, keepStopped = rootWhere+" AND (parked&"+strconv.Itoa(stopTerminate)+")=0", false
+	}
 	err = db.Transact(ctx, func(tx *sequel.Tx) error {
-		return e.wakeChain(ctx, tx, chain, s.stepID, s.leaseSeq, emptyJSON, "status NOT IN ("+database.TerminalStatusesSQL+")", true)
+		return e.wakeChain(ctx, tx, chain, s.stepID, s.leaseSeq, emptyJSON, rootWhere, keepStopped)
 	})
 	if errors.Is(err, errResumeLost) {
 		return false, nil
 	}
 	return err == nil, errors.Trace(err)
+}
+
+// cancelSteps does what each step a cancelling tree's walk read needs, for the steps its Cancel covers alone: a
+// covered sleeping step made due, a covered interrupted leaf woken with its chain, and a covered step executing marked
+// - not taken back: Cancel is graceful, so its task runs to its end and its completion write reads the mark back and
+// reroutes it. The mark is guarded on the run, the generation, running and not parked, and its row count is not read;
+// a parked caller is never marked, and is covered by its claim when its child revives it. An uncovered step is left
+// alone: a handler that caught the cancellation keeps its own sleep, and its own interrupt waits for its human. A woken
+// leaf is offered to this replica's cache; a sleeper made due is found by its shard's next cycle.
+//
+// The predecessors whose marks decide the steps' coverage are read once a page, each once: the successors of a step
+// that completed before the job marked it - a fan-out's branches asleep, say - all inherit from it. It returns how many
+// rows those reads read.
+func (e *Engine) cancelSteps(ctx context.Context, db *sequel.DB, shard int, root janitor.StoppingRoot, steps []stoppingStep) (reads int, err error) {
+	var waiting []stoppingStep
+	var predecessors []int
+	asked := map[int]bool{}
+	for _, s := range steps {
+		sleeping := s.status == workflow.StatusPending && s.sleeping
+		leaf := s.status == workflow.StatusInterrupted && s.parkedChild == 0
+		executing := s.status == workflow.StatusRunning && s.parked == parkedNone && !s.marked
+		if !sleeping && !leaf && !executing {
+			continue
+		}
+		waiting = append(waiting, s)
+		if !s.marked && s.stepID > root.Cutoff && s.predecessorID > 0 && s.predecessorID <= root.Cutoff && !asked[s.predecessorID] {
+			asked[s.predecessorID] = true
+			predecessors = append(predecessors, s.predecessorID)
+		}
+	}
+	marked, reads, err := stepsMarked(ctx, db, predecessors)
+	if err != nil {
+		return reads, errors.Trace(err)
+	}
+	var sleepers []int
+	var failed error
+	for _, s := range waiting {
+		covered := s.marked
+		if !covered {
+			covered, _ = coveredByCutoff(root.Cutoff, s.stepID, s.predecessorID, func() (bool, error) { return marked[s.predecessorID], nil })
+		}
+		switch {
+		case !covered:
+		case s.status == workflow.StatusPending:
+			sleepers = append(sleepers, s.stepID)
+		case s.status == workflow.StatusInterrupted:
+			woken, err := e.wakeStoppingLeaf(ctx, db, shard, s, true)
+			if err != nil {
+				failed = errors.Join(failed, err)
+			} else if woken {
+				e.enqueueStep(ctx, shard, s.stepID)
+			}
+		default:
+			if _, err := db.ExecContext(ctx,
+				"UPDATE dwarf_steps SET cancelling=1 WHERE step_id=? AND run_id=? AND lease_seq=? AND status='"+workflow.StatusRunning+"' AND parked=0",
+				s.stepID, s.runID, s.leaseSeq); err != nil {
+				failed = errors.Join(failed, errors.Trace(err))
+			}
+		}
+	}
+	if err := e.makeDue(ctx, db, sleepers); err != nil {
+		failed = errors.Join(failed, err)
+	}
+	return reads, failed
 }
