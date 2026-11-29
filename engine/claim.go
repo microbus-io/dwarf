@@ -58,12 +58,15 @@ type claimRow struct {
 	flowTimeBudgetMs                           int
 	flowCancelReason, graphHash                string
 	flowPayloadVer, flowDepth                  int
-	dest                                       [claimStepCols + claimFlowCols]any
+	// rootStops and rootCancelReason are the root's parked bits and reason - the flow's own, for a root's step.
+	rootStops        int
+	rootCancelReason string
+	dest             [claimStepCols + claimFlowCols]any
 }
 
 const (
 	claimStepCols = 26
-	claimFlowCols = 15
+	claimFlowCols = 17
 )
 
 // destinations points dest at the fields and returns the step's and the flow's scan destinations, which
@@ -76,7 +79,7 @@ func (r *claimRow) destinations() (step, flow []any) {
 		&r.stepCancelling, &r.replaying, &r.replayGoto, &r.replaySleepLeftMs, &r.replayOnError, &r.payloadDeferrals, &r.createdHour,
 		&r.flowToken, &r.flowStatus, &r.workflowURL, &r.baggageJSON, &r.traceParent, &r.flowCreatedAt,
 		&r.flowUpdatedAt, &r.flowPriority, &r.flowFairnessKey, &r.flowFairnessWeight, &r.flowTimeBudgetMs,
-		&r.flowCancelReason, &r.graphHash, &r.flowPayloadVer, &r.flowDepth,
+		&r.flowCancelReason, &r.graphHash, &r.flowPayloadVer, &r.flowDepth, &r.rootStops, &r.rootCancelReason,
 	}
 	return r.dest[:claimStepCols], r.dest[claimStepCols:]
 }
@@ -233,8 +236,20 @@ var (
 	claimSQLMySQL    = "UPDATE dwarf_steps SET " + claimSet("", "LAST_INSERT_ID(lease_seq+1)") + " WHERE step_id=? AND " + claimEligible("")
 	claimReadMySQL   = "SELECT " + claimCols("") + " FROM dwarf_steps WHERE step_id=? AND lease_seq=?"
 	claimSQLPostgres = "UPDATE dwarf_steps s SET " + claimSet("s.", "s.lease_seq+1") +
-		" FROM dwarf_flows f" +
+		" FROM " + claimFlowFrom +
 		" WHERE s.step_id=? AND " + claimEligible("s.") + " AND f.flow_id=s.flow_id" +
-		" RETURNING " + claimCols("s.") + "," +
-		" f.flow_token, f.status, f.workflow_url, f.baggage, f.trace_parent, f.created_at, f.updated_at, f.priority, f.fairness_key, f.fairness_weight, f.time_budget_ms, f.cancel_reason, f.graph_hash, f.payload_ver, f.depth"
+		" RETURNING " + claimCols("s.") + ", " + claimFlowSelect
+	// claimFlowRead is the flow row's read after a claim that did not join it.
+	claimFlowRead = "SELECT " + claimFlowSelect + " FROM " + claimFlowFrom + " WHERE f.flow_id=?"
+)
+
+// claimFlowFrom joins a claimed step's flow row (f) with its root's (r), and claimFlowSelect reads them in the order
+// claimRow scans them: the flow's columns, then the root's stops and reason. A root's own step looks no root up - the
+// NULLIF matches no row, as summaryJoins' does - and reads the flow's own. The root is read, not locked: a stop's mark
+// that commits after the read is met by the step's later writes instead (the transition, the flow's close).
+const (
+	claimFlowFrom   = "dwarf_flows f LEFT JOIN dwarf_flows r ON r.flow_id=NULLIF(f.root_flow_id, f.flow_id)"
+	claimFlowSelect = "f.flow_token, f.status, f.workflow_url, f.baggage, f.trace_parent, f.created_at, f.updated_at, f.priority," +
+		" f.fairness_key, f.fairness_weight, f.time_budget_ms, f.cancel_reason, f.graph_hash, f.payload_ver, f.depth," +
+		" COALESCE(r.parked, f.parked), COALESCE(r.cancel_reason, f.cancel_reason)"
 )

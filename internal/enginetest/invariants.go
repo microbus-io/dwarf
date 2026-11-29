@@ -65,6 +65,13 @@ var invariantChecks = []invariantCheck{
 	{"terminal step with parked<>0",
 		"SELECT COUNT(*) FROM dwarf_steps WHERE status IN " + terminalSQL + " AND parked<>0"},
 
+	// The stops asked of a flow are an open root's alone, each with its janitor work stamped: the write that closes
+	// the root clears them, and a bit left on a closed root would keep it from ever being archived or deleted.
+	{"stop bits on a child or a closed root",
+		"SELECT COUNT(*) FROM dwarf_flows WHERE parked<>0 AND (surgraph_flow_id<>0 OR status IN " + terminalSQL + ")"},
+	{"stop bits with no janitor work stamped",
+		"SELECT COUNT(*) FROM dwarf_flows WHERE parked<>0 AND unpark_after_ms=0"},
+
 	// A running flow with every step terminal is the orphan shape: nothing will ever advance it.
 	{"running flow with zero non-terminal steps",
 		"SELECT COUNT(*) FROM dwarf_flows f WHERE f.status='" + workflow.StatusRunning + "'" +

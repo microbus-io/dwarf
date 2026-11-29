@@ -95,8 +95,9 @@ func TestStoppingRoot_IsReadableAndNotDeleted(t *testing.T) {
 	}
 	assert.Must(assert.Equal(2, tree()))
 
-	// A stop asked of the root, its work due a minute ago.
-	_, err = db.ExecContext(ctx, "UPDATE dwarf_flows SET parked=1, unpark_after_ms=1, updated_at=DATE_ADD_MILLIS(NOW_UTC(), -60000) WHERE flow_id=?", rootID)
+	// A stop asked of the root, its work due a minute ago: a cancel's bit, which no job here acts on, so the tree
+	// stays as it is for the reads.
+	_, err = db.ExecContext(ctx, "UPDATE dwarf_flows SET parked=2, unpark_after_ms=1, updated_at=DATE_ADD_MILLIS(NOW_UTC(), -60000) WHERE flow_id=?", rootID)
 	assert.Must(assert.NoError(err))
 	e.reapDueFlows(ctx)
 	assert.Equal(2, tree(), "the deletion jobs left the stopping tree")

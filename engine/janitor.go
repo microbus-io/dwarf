@@ -40,7 +40,7 @@ func (e *Engine) startJanitors(ctx context.Context) {
 
 // janitorSettings are what the engine builds a janitor's jobs with, taken from its fields.
 type janitorSettings struct {
-	grace, overdue                    time.Duration
+	grace, overdue, backstop          time.Duration
 	batchRoots, batchRows, batchBytes int
 	stageRows, stageBytes             int
 	noQuietMargin                     bool
@@ -50,7 +50,7 @@ type janitorSettings struct {
 // janitorSettingsFor returns the settings the engine's fields give, with grace for the archive grace.
 func (e *Engine) janitorSettingsFor(grace time.Duration) janitorSettings {
 	return janitorSettings{
-		grace: grace, overdue: e.sweepOverdue,
+		grace: grace, overdue: e.sweepOverdue, backstop: e.stopBackstop,
 		batchRoots: e.reapBatch, batchRows: e.reapBatchRows, batchBytes: e.reapBatchBytes,
 		stageRows: e.reapStageRows, stageBytes: e.reapStageBytes,
 		noQuietMargin: e.noReapQuiet,
@@ -79,7 +79,8 @@ func fastJobs(n int, driver string) int {
 
 // addJanitorJobs adds a shard's janitor its jobs - archive retention; the fast archiving jobs, each with sweep
 // archiving behind it, and large-tree archiving into the shard's archive; the fast deletion jobs, each with sweep
-// deletion behind it; live retention; the archive deletion sweep; expiration, when the flow expiration is on - built
+// deletion behind it; live retention; the archive deletion sweep; the stops job, the work on the roots asked to stop;
+// expiration, when the flow expiration is on - built
 // with s, replacing the ones it has, which start over. Archive retention comes first: a drain runs the jobs in that
 // order, and fast archiving archives only into days archive retention has made.
 func (e *Engine) addJanitorJobs(j *janitor.Janitor, shard int, archive *archiver.Archive, s janitorSettings) {
@@ -139,6 +140,7 @@ func (e *Engine) addJanitorJobs(j *janitor.Janitor, shard int, archive *archiver
 	dm := janitor.NewDeleteMarked(archive, e.retentionDays)
 	dm.SetBatch(s.batchRoots, s.batchRows, s.batchBytes)
 	j.AddJob(janitor.JobArchiveDeletionSweep, dm)
+	j.AddJob(janitor.JobStops, janitor.NewStops(e.stopPass(shard), s.backstop, s.batchRows))
 	if s.expiration <= 0 {
 		j.RemoveJob(janitor.JobExpiration)
 		return

@@ -59,6 +59,7 @@ left behind.
 | Invariant | Checked by | Pinned behaviourally by |
 |---|---|---|
 | A closed flow holds no live step | `closed flow with a non-terminal step`, `terminal step with parked<>0` | |
+| A stop is an open root's alone, its janitor work stamped | `stop bits on a child or a closed root`, `stop bits with no janitor work stamped` | `engine/terminatedrain_test.go` |
 | A running flow has a step that will advance it | `running flow with zero non-terminal steps` | |
 | `created` is transient (Fork's clone only) | `flow at rest in created`, `step at rest in created` | |
 | Tree links resolve within one tree | `dangling surgraph link`, `root_flow_id not resolving to a self-root`, `cross-flow DAG edge` | |
@@ -168,6 +169,11 @@ stop signal - so each post-commit action needs a backstop, named here.
 | Recovery reset (`recoverStep`) | step `running` (contention or a database deadline) or `completed` and still advancing (a transition or flow completion that did not commit) | the step row | `status=<from> AND parked=0 AND lease_seq=?`, and `advancing=1` from `completed`: no-op | re-poll | `TestDeadline_ALostCompletionReplyLeavesTheClosedStepClosed` |
 | Lease recovery (`recoverExpiredLeases`) | step `running`, lease expired | by id | the predicate repeated: no-op | the piston | none yet |
 | Lease recovery, a gone owner or a previous run's (`recoverLostOwners`, `takeBack`) | step `running`, lease live, its run gone from a trusted registry, or claimed under this engine's id by another run | by id | the run and `lease_seq` read, still `running`: no-op; the reset bumps `lease_seq` | the piston | none yet |
+| Preemption under a terminating root (`preemptTerminated`, a `failStep`) | step `running` at the claim this dispatch took, the root's terminate bit read with it | the step row | as `failStep` | as `failStep` | as `failStep` |
+| A lost flow's close under a stop (`failFlowTx`) | a root's or child's last loss, in `failStep`'s or the resolving arrival's transaction | the root's row, read under its lock (`lockRootStops`); a child reads its root's bits plainly | flow `status NOT IN (terminal)`: already closed, no-op | as `failStep` | as `failStep` |
+| Stops: a sleeper made due (`stopSteps`, one statement) | step `pending`, `not_before` ahead | by id | `status='pending' AND not_before>NOW`: no-op | the piston | none yet |
+| Stops: an executing step taken back (`stopSteps`) | step `running`, `parked=0`, the run and `lease_seq` the walk read | by id | as lease recovery's take-back; the reset bumps `lease_seq` | the step's doorbell (the piston) | none yet |
+| Stops: an interrupted chain woken (`wakeStoppingLeaf`, `wakeChain`) | leaf `interrupted` at the `lease_seq` the walk read, root open | the chain's step rows, then the root's row | leaf `status='interrupted' AND lease_seq=?`, root open: rolls back, no-op | the leaf's doorbell (the piston); the walk's backstop | none yet |
 | Orphan repair (`recoverOrphanedFlows`) | step `completed`, `advancing=1`, lease expired - or live, its run gone from a trusted registry or another run of this engine's id - flow open | flow row, guarded `running`/`interrupted` | the step predicate repeated, or the run and `lease_seq` read; the rewind bumps `lease_seq` | the piston | none yet |
 
 **A lost-reply test waits for the retry, and records its baseline before it.** What the commit wrote runs on - the

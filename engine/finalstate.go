@@ -633,9 +633,10 @@ func (e *Engine) completeFlow(ctx context.Context, shardNum int, flowID int, ste
 	db := sh.DB()
 	var workflowURL, currentStatus string
 	var finalStateJSON []byte
-	var surgraphFlowID, surgraphStepID, priority int
+	var surgraphFlowID, surgraphStepID, priority, stops int
 	var deleteOnCompletion bool
 	completed, revived := false, false
+	closedAs := workflow.StatusCompleted
 	// diagnostics.FaultSubgraphReviveLost is consulted once per call, not per attempt of the transaction, so a single
 	// fire is not spent by an attempt a lock-contention retry discards.
 	reviveLostRead, reviveLost := false, false
@@ -648,6 +649,7 @@ func (e *Engine) completeFlow(ctx context.Context, shardNum int, flowID int, ste
 	dbCtx, dbCancel := e.deadlineMedium(ctx, shardNum)
 	err = db.Transact(dbCtx, func(tx *sequel.Tx) error {
 		completed, revived = false, false
+		closedAs = workflow.StatusCompleted
 		// diagnostics.FaultCompleteFlowCommit fails the flow-completion transaction after processStep has already
 		// marked the terminal step completed, so the test proves the write-first ordering + recovery defer
 		// keep the flow from stranding `running` with every step terminal. Non-retryable (a plain error).
@@ -660,12 +662,13 @@ func (e *Engine) completeFlow(ctx context.Context, shardNum int, flowID int, ste
 		// locking read on PostgreSQL and MySQL, a flip of the non-indexed `touch` elsewhere, never `updated_at`,
 		// which moves only on the status transition below, so idx_dwarf_flows_status is not churned twice.
 		//
-		// The lock grab also reads back the surgraph linkage, the disposable flag and the priority - needed for
-		// the caller's revive, the atomic disposable delete below and the ended counter - and it goes out in one statement batch with
+		// The lock grab also reads back the surgraph linkage, the disposable flag, the priority, the stops asked of
+		// the flow and its workflow URL - needed for the caller's revive, the atomic disposable delete below, the ended
+		// counter and the close of a terminating root - and it goes out in one statement batch with
 		// the read of the flow's completed tails, which the final state is merged from. It stays unguarded on
 		// status: the status gate is the later UPDATE, and the status read here tells a fenced step on an open flow
 		// from a retry that finds the flow already closed.
-		const lockedCols = "surgraph_flow_id, surgraph_step_id, delete_on_completion, status, priority"
+		const lockedCols = "surgraph_flow_id, surgraph_step_id, delete_on_completion, status, priority, parked, workflow_url"
 		const lockGrab = "UPDATE dwarf_flows SET touch=1-touch"
 		const lockWhere = " WHERE flow_id=?"
 		batch := newTxBatch(dbCtx, tx)
@@ -673,7 +676,7 @@ func (e *Engine) completeFlow(ctx context.Context, shardNum int, flowID int, ste
 			// A pipelined batch scans with the PostgreSQL driver's own conversions, which do not turn a SMALLINT
 			// into a bool, so the flag is scanned as the integer it is stored as.
 			var disposable int
-			err := res.QueryRow().Scan(&surgraphFlowID, &surgraphStepID, &disposable, &currentStatus, &priority)
+			err := res.QueryRow().Scan(&surgraphFlowID, &surgraphStepID, &disposable, &currentStatus, &priority, &stops, &workflowURL)
 			deleteOnCompletion = disposable != 0
 			return errors.Trace(err)
 		}
@@ -683,7 +686,7 @@ func (e *Engine) completeFlow(ctx context.Context, shardNum int, flowID int, ste
 		case "mysql", "mariadb":
 			batch.queue(readLocked, "SELECT "+lockedCols+" FROM dwarf_flows"+lockWhere+" FOR UPDATE", flowID)
 		case "mssql":
-			batch.queue(readLocked, lockGrab+" OUTPUT INSERTED.surgraph_flow_id, INSERTED.surgraph_step_id, INSERTED.delete_on_completion, INSERTED.status, INSERTED.priority"+lockWhere, flowID)
+			batch.queue(readLocked, lockGrab+" OUTPUT INSERTED.surgraph_flow_id, INSERTED.surgraph_step_id, INSERTED.delete_on_completion, INSERTED.status, INSERTED.priority, INSERTED.parked, INSERTED.workflow_url"+lockWhere, flowID)
 		default:
 			batch.queue(readLocked, lockGrab+lockWhere+" RETURNING "+lockedCols, flowID)
 		}
@@ -704,6 +707,17 @@ func (e *Engine) completeFlow(ctx context.Context, shardNum int, flowID int, ste
 			fenced = n == 0
 			return nil
 		}, "UPDATE dwarf_steps SET advancing=0 WHERE step_id=? AND lease_seq=? AND advancing=1", stepID, leaseSeq)
+		// The stops asked of the flow's root, by a plain read: a child's own row carries none. For a root it reads the
+		// row the grab just locked, and the grab's own read decides.
+		var rootStopsRead int
+		var rootReason string
+		batch.queue(func(res *sequel.BatchResults) error {
+			err := res.QueryRow().Scan(&rootStopsRead, &rootReason)
+			if err == sql.ErrNoRows {
+				return nil
+			}
+			return errors.Trace(err)
+		}, "SELECT r.parked, r.cancel_reason FROM dwarf_flows f JOIN dwarf_flows r ON r.flow_id=f.root_flow_id WHERE f.flow_id=?", flowID)
 		var tails terminalTails
 		queueCompletedTails(batch, flowID, &tails)
 		if err := batch.flush(); err != nil {
@@ -711,6 +725,28 @@ func (e *Engine) completeFlow(ctx context.Context, shardNum int, flowID int, ste
 		}
 		if fenced && !workflow.IsTerminalStatus(currentStatus) {
 			return errLeaseFenced
+		}
+		// A flow of a tree asked to terminate closes terminated, its last step having completed, as a lost flow of it
+		// does (terminateLostFlowTx): no final state, the root's reason, and a child's termination delivered to its
+		// caller, which its claim preempts. A root decides from the grab's own read of its row, so a mark that landed
+		// before the lock is seen, and one after it waits for this close and finds the root closed; its closing
+		// write clears the bits. A child decides from the plain read of its root: one completing in the instant of the
+		// mark keeps its own outcome, a true one, and the root still closes terminated.
+		reason := rootReason
+		if surgraphFlowID == 0 {
+			rootStopsRead = stops
+		}
+		if rootStopsRead&stopTerminate != 0 {
+			parentStepID := 0
+			if surgraphFlowID != 0 {
+				parentStepID = surgraphStepID
+			}
+			loss, err := e.terminateLostFlowTx(dbCtx, tx, flowID, rootStopsRead, reason, parentStepID, stepID)
+			if err != nil {
+				return errors.Trace(err)
+			}
+			completed, closedAs, revived = loss.status != "", workflow.StatusTerminated, loss.reDispatchParent
+			return nil
 		}
 		fs, wf, err := e.computeFinalStateFrom(dbCtx, tx, shardNum, flowID, flowToken, &tails)
 		if err != nil {
@@ -728,8 +764,8 @@ func (e *Engine) completeFlow(ctx context.Context, shardNum int, flowID int, ste
 			unparkAfterMs = int(e.deletionGrace.Milliseconds())
 		}
 		res, err := tx.ExecContext(dbCtx,
-			"UPDATE dwarf_flows SET status=?, final_state=?, final_state_bytes=?, unpark_after_ms=?, stopped_step_id=?, updated_at=NOW_UTC(), touch=1-touch WHERE flow_id=? AND status NOT IN ("+database.TerminalStatusesSQL+")",
-			workflow.StatusCompleted, finalStateJSON, len(finalStateJSON), unparkAfterMs, stepID, flowID,
+			"UPDATE dwarf_flows SET status=?, final_state=?, final_state_bytes=?, unpark_after_ms=?, stopped_step_id=?, updated_at=NOW_UTC(), touch=1-touch, parked=0 WHERE flow_id=? AND status NOT IN ("+database.TerminalStatusesSQL+")",
+			workflow.StatusCompleted, finalStateJSON, len(finalStateJSON), closedUnpark(stops, unparkAfterMs), stepID, flowID,
 		)
 		if err != nil {
 			return errors.Trace(err)
@@ -772,11 +808,11 @@ func (e *Engine) completeFlow(ctx context.Context, shardNum int, flowID int, ste
 		return false, nil
 	}
 
-	e.diags.Logger().InfoContext(ctx, "Flow status transition", "flow", keys.CorrelationID(shardNum, flowHour, flowID), "to", workflow.StatusCompleted)
-	e.metricFlowClosed(ctx, workflowURL, workflow.StatusCompleted, priority, shardNum)
+	e.diags.Logger().InfoContext(ctx, "Flow status transition", "flow", keys.CorrelationID(shardNum, flowHour, flowID), "to", closedAs)
+	e.metricFlowClosed(ctx, workflowURL, closedAs, priority, shardNum)
 	compositeID := keys.NewFlowKey(shardNum, flowHour, flowID, flowToken)
 
-	e.signalStop(ctx, compositeID, workflow.StatusCompleted)
+	e.signalStop(ctx, compositeID, closedAs)
 
 	if revived {
 		// A revived caller is pending and due, so its shard's next cycle finds it if the doorbell never rings.

@@ -277,8 +277,8 @@ func TestJanitor_TheProgressGauge(t *testing.T) {
 	driver := sh.DB().DriverName()
 	got := ages()
 	elapsed := time.Since(started).Seconds()
-	assert.Len(got, 6+2*fastJobs(fastArchivingJobs, driver)+fastJobs(largeArchivingJobs, driver)+2*fastJobs(fastDeletionJobs, driver),
-		"fast and sweep archiving, large-tree archiving, fast and sweep deletion, live retention, the archive deletion sweep, archive retention and the three recovery jobs are reported")
+	assert.Len(got, 7+2*fastJobs(fastArchivingJobs, driver)+fastJobs(largeArchivingJobs, driver)+2*fastJobs(fastDeletionJobs, driver),
+		"fast and sweep archiving, large-tree archiving, fast and sweep deletion, live retention, the archive deletion sweep, archive retention, the stops job and the three recovery jobs are reported")
 	first := janitor.ShareName(janitor.JobFastArchiving, 1)
 	assert.True(got[first] > 0 && got[first] <= elapsed, "age %v, %vs since the janitor could resume", got, elapsed)
 

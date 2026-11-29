@@ -489,7 +489,14 @@ func (e *Engine) claim(ctx context.Context, d *dispatch) (done bool, err error) 
 	d.claimed = true
 
 	if flowRead {
-		err = e.readFlowRow(ctx, d, "flow_token, status, workflow_url, baggage, trace_parent, created_at, updated_at, priority, fairness_key, fairness_weight, time_budget_ms, cancel_reason, graph_hash, payload_ver, depth", flowDest...)
+		// The root joins the flow row's own read, so it costs no round trip. On SQL Server without
+		// READ_COMMITTED_SNAPSHOT a child's read then waits behind a transaction holding its root's row, where it waits
+		// only on its own flow's.
+		flowPass := database.WaitTurn(ctx)
+		dbCtx, dbCancel := sh.DeadlineShort(ctx)
+		err = database.Deadlined(dbCtx, db.QueryRowContext(dbCtx, claimFlowRead, d.row.flowID).Scan(flowDest...))
+		dbCancel()
+		flowPass.Return()
 		if err != nil {
 			return true, errors.Trace(err)
 		}
@@ -523,7 +530,23 @@ func (e *Engine) claim(ctx context.Context, d *dispatch) (done bool, err error) 
 	if d.row.flowPayloadVer > payloadVer {
 		return true, errors.Trace(e.deferNewerPayload(ctx, d))
 	}
+	if d.row.rootStops&stopTerminate != 0 {
+		return true, errors.Trace(e.preemptTerminated(ctx, d))
+	}
 	return false, nil
+}
+
+// preemptTerminated fails a claimed step of a terminating tree terminated, without running its task: Terminate is
+// forceful, so the failure routes to no handler, and it comes before load, since nothing of the step's graph or state
+// is needed. A subgraph caller revived after its child is preempted too, and a replay, whose transition would only
+// insert steps to preempt. Its flow closes through the failure accounting it has - at once for a trunk step, once its
+// cohort resolves for a branch - and a child that closes delivers to its caller, so the tree closes from the bottom up.
+// A step whose claim read the root before the mark committed runs its task, and its later writes meet the mark.
+func (e *Engine) preemptTerminated(ctx context.Context, d *dispatch) error {
+	fctx, doneTurn := e.dbTurn(ctx, d.shard)
+	defer doneTurn()
+	_, err := e.failStepRetrying(fctx, d, terminatedError(d.row.rootCancelReason), heldRunning)
+	return errors.Trace(err)
 }
 
 // readFlowRow reads columns of the dispatch's flow row, on a turn of its own.

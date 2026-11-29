@@ -537,6 +537,54 @@ pass goes on after, forgotten at a resume - and the pace; the counters (`dwarf_f
 - **What it ends is marked for deletion**, and the deletion jobs delete it: mostly sweep deletion, within its window,
   since an expired root is old and so behind fast deletion's position once a newer root has been stamped.
 
+## Stops (`stops.go`)
+
+The job that does the janitor's work on the roots asked to stop (`JobStops`): a root's stops are the bits of its
+`parked`, with its `unpark_after_ms` the work's due time (`internal/migrations/CLAUDE.md`). **The work is the
+engine's** (`StopPass`, the engine's `stopPass`): what a step of a stopping tree needs is dispatch's business - which
+steps dispatch would not come to on its own, how an interrupted chain is woken, how an executing step is taken back.
+What the job owns is the discovery, the residue class, the positions and the pace.
+
+- **A fast job, with a 1 s idle wait**, so a new mark is found within a second. Not a direct call from the operation
+  that marks: the engine sends nothing to its peers, and a shard's janitor runs only on the replicas that dispatch it,
+  so only the poll serves whichever replica took the call.
+- **It finds its roots through `idx_dwarf_flows_unpark`** (`scanStopping`): `unpark_after_ms>0 AND parked>0`, the
+  range above the deletion scan's `parked=0` in the index's leading column, 64 a page in `flow_id` order. On MySQL and
+  MariaDB the named full index is `(unpark_after_ms, parked)`, which gives no `flow_id` order: a page reads every root
+  with janitor work and sorts what matches, bounded by what is stamped, as the deletion scan's is.
+- **The roots take turns, a lap at a time.** A lap's end is the highest stopping root when it begins (`lastStopping`);
+  a round goes on after the last root the previous one gave a turn, page after page, up to that end, and the next round
+  begins the next lap; a lap's end forgets the walks of roots it did not list. **Do not probe from the oldest every
+  round**: a root waiting out its backstop holds its place in the page, so the 65th waits until one of the first 64
+  closes, and one large early tree spends every round's budget before a later one is reached
+  (`TestStops_EveryRootTakesItsTurn`, `TestStops_ATreeSpendingTheBudgetTakesTurns`). **Nor let a lap run on past its
+  end**: a cursor that wraps only at a short page keeps moving forward while newer roots are marked as fast as it walks
+  them, and an older root, or one due its backstop, never has its turn again (`TestStops_ALapEndsWhereItBegan`).
+- **Reading the roots costs the round's budget**, a row a root and one for an empty page, and a round reads at most
+  four pages (`stopPagesPerRound`): with every root waiting out its backstop, a round otherwise reads every page of
+  them under its one turn, every second. **A page leaves the budget a row for a walk, and the round's first root is
+  walked whatever is left**: charged whole, a page as large as the budget spends it before any tree is read, and the
+  next round reads the same page - with a batch of 64 rows and 64 roots, or of one row and one root
+  (`TestStops_ASmallBudgetStillWalks`).
+- **Two dispatchers of a shard divide the trees by the residue class**, `flow_id % count = ordinal`, with no steal
+  grace: a dispatcher that leaves changes the class at its next reading, and the walks' writes are guarded on what they
+  read, so a class that fails open - two dispatchers on one tree - changes nothing twice.
+- **A walk per tree, kept in memory** (`StopWalk`): the flow it is in and the last step done there. The mark is the
+  durable record, so a restart or a resume loses nothing but the positions, and a lost one costs a walk from the
+  start. A walk whose root is no longer listed - closed, or another class's - is forgotten.
+- **A round spends one budget of rows across the trees** - the batch's rows, 4,000 - in turn, all in one batch under
+  one turn, each tree's walk going on from where the last round left it. The engine's walk counts every row it reads
+  against it, a terminal step and a closed flow included (`engine/CLAUDE.md`).
+- **A walk that reaches its tree's end walks it again from the start once the backstop has passed** (the engine's
+  `stopBackstop`, 30 s), for as long as the root is open: the walk is not a complete record. A Retry or a Redeliver
+  rewinds a row in place, an interrupt rewrites a leaf and its callers in place, and a flow already walked gains steps -
+  all behind the position. Walked every round instead, a tree of a million steps would be read every second.
+- **Progress is a walk that read a step.** A round over trees all waiting for their backstop makes none, and the job
+  idles.
+
+Pinned by the engine's `TestTerminateDrain_*` (a tree waiting in every way, closed by the job; the backstop's second
+walk) and by `TestStops_*` (the turns).
+
 ## Recovery (`recovery.go`)
 
 The jobs that run the engine's recovery repairs (`NewRecovery`): `lease_recovery`, `orphan_repair` and `wedge_sweep`,

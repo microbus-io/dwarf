@@ -601,6 +601,56 @@ lost its marker. Pass the text as an argument, `errors.New("%s", msg, ...)`.
 Pinned by `fixtures/gracefulcancelflow_test.go`, which the SQLite suite alone cannot vouch for - run it against
 a MySQL-family server as well.
 
+**A terminating tree drains through dispatch** (`stops.go`). A root asked to terminate carries the terminate bit in
+its `parked` - with its reason in `cancel_reason` and `unpark_after_ms=1`, the stops job's work due at once
+(`internal/migrations/CLAUDE.md`) - and nothing else is written: every step of the tree that comes up for dispatch is
+failed `terminated` at its claim, and each flow closes through the failure accounting it already has, from the bottom
+of the tree up, so the root closes last.
+- **The claim reads the root's bits beside its flow's row** (`claimFlowFrom`): joined into PostgreSQL's claim, and
+  into the flow read that follows the claim elsewhere, so no round trip is added. A root's own step looks no root up
+  (`NULLIF`, as `summaryJoins`). On PostgreSQL the join reads the claim statement's snapshot, so a claim whose
+  snapshot predates the mark runs its task, and its later writes meet the mark below.
+- **A claimed step under the bit is preempted before `load`** (`preemptTerminated`): no graph parse, no ref resolve,
+  no task, and `failStep` with `terminatedError`, routed to no `onError` - Terminate is forceful. A subgraph caller
+  revived after its child is preempted too, as is a replay. `failStep` writes such a step `terminated`, with no error.
+- **A step running when the mark lands finishes, and its transition goes through:** its successors - a fan-out's
+  included - and a subgraph it spawns are inserted and preempted at their claims. Do not guard the transition on the
+  bit: on the resolving cohort arrival's deferred grab, and the batched path's, a bail commits the counter bump with no
+  fan-in inserted and no `failFlowTx` run, so nothing would touch the flow again and the root would never close.
+- **A flow under the bit closes `terminated` whatever its losses**, with the root's reason, no error and no final
+  state (`terminateLostFlowTx`); a child delivers the termination to its caller, which its claim preempts. **The root
+  decides under its own row's lock** - `failFlowTx` takes it first (`lockRootStops`), `completeFlow` reads the bits
+  back from its grab - and its closing write clears every bit, `parked` last (MySQL evaluates `SET` left to right),
+  and sets `unpark_after_ms` from them (`closedUnpark`: due for deletion when asked, else none, a completed
+  DeleteOnCompletion root its grace). Decided from an earlier read, a root failing as the mark lands would close
+  `failed` with its bit still set: never archived, never deleted. A child reads its root's bits with a plain read
+  (`rootStops`): one closing in the instant of the mark keeps its own outcome, a true one, and the root still closes
+  `terminated`. A flow whose last step completes under the bit closes `terminated` too, not `completed`: a root
+  from its grab's read, a child from the plain read of its root that `completeFlow` batches with the grab, its
+  termination delivered to its caller.
+- **The stops job wakes what dispatch would not reach** (`stopPass`; its discovery, positions and pace are
+  `internal/janitor/CLAUDE.md`'s): a pending step due later - a Sleep, a Retry's or a Redeliver's backoff - made due; an
+  interrupted leaf woken with its chain, from the leaf up, by Resume's routine (`wakeChain`), so each caller is
+  re-parked only once its child holds no interrupted step and a caller is never claimed before its child closes; an
+  executing step taken back from its worker, with lease recovery's fence (`takeBack`: the run and the generation read,
+  a new generation, and `parked=0`, so a park its worker lands first wins). A parked or interrupted caller is left to
+  its child, and a step pending and due to dispatch. The task of a step taken back runs on to its end or its budget,
+  its writes fenced. **The job cannot set pending steps `terminated` itself:** a cohort resolves only when every
+  branch has been counted, which only `failStep` does.
+- **The walk pages by the indexes' ids and filters after**: a flow's steps by `step_id` through the flow index, the
+  tree's flows by `flow_id` through the root index, one flow at a time, every row read counting against the round's
+  budget, a terminal step and a closed flow included. **Do not filter in the query** (open steps only, the next open
+  flow): one statement then reads every terminal step of a wide flow, or every closed child of a wide tree, before its
+  limit, and a batch its deadline cuts short leaves the position where it was, to read the same prefix again.
+- **An interrupt, a backoff or a Sleep landing behind the job's position is not refused at its write** - a conditional
+  write read for its row count is the class that breaks the MySQL lease fence (see "Lease fencing") - but waits for
+  the job's walk again from the start, a backstop later.
+
+Pinned by `TestTerminateDrain_ATreeWaitingEverywhereCloses` (a sleeper, a backoff, two interrupted leaves under one
+caller and an executing task, the late worker changing nothing), `TestTerminateDrain_StepsClosingAfterTheMark` (a
+completion into a fan-out, a root's last step, a root failing for real, a tree deleted once stopped, none touched by
+the job, and a child's last step, whose child closes terminated) and `TestTerminateDrain_TheBackstopWalksTheTreeAgain`.
+
 **Fork** - The sole recovery/exploration operation, given closed-flow immutability. `Fork(stepKey,
 stateOverrides)` clones a closed flow's execution tree up to a chosen step into a brand-new,
 self-contained **root** flow, then re-runs from that step (optionally with `stateOverrides` merged onto it). The

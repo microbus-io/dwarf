@@ -361,6 +361,7 @@ type Engine struct {
 	deletionGrace       time.Duration // DeleteOnCompletion linger window before reap (1m)
 	archiveGrace        time.Duration // how long a closed root stays in the live tables before it is archived (1m)
 	sweepOverdue        time.Duration // how long past due a root waits before a sweep takes it (30s)
+	stopBackstop        time.Duration // how long after a stopping tree's walk ends it is walked again (stopBackstop)
 	reapBatch           int           // due roots one janitor batch considers (500)
 	reapBatchRows       int           // about how many rows one janitor batch moves, at least one tree (4000)
 	reapBatchBytes      int           // about how many payload bytes one janitor batch moves, at least one tree (16 MiB)
@@ -423,6 +424,7 @@ func NewEngine() *Engine {
 	e.deletionGrace = 1 * time.Minute
 	e.archiveGrace = 1 * time.Minute
 	e.sweepOverdue = janitor.DefaultSweepOverdue
+	e.stopBackstop = stopBackstop
 	// A batch under about 0.25 s on a 32 vCPU PostgreSQL under a saturated bench, where a transaction moved about
 	// 13 us a small row and 7.8 ms a MB of payload: 4,000 rows and 16 MiB together take ~0.18 s. The roots are one
 	// bound list of a length database.IDList pads to (500), and a large tree's chunk deletes or copies its step ids in

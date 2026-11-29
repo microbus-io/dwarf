@@ -134,11 +134,15 @@ func (e *Engine) failStep(ctx context.Context, d *dispatch, taskErr error, held 
 	// NUL, which Postgres rejects in `text`) would kill the very write that is
 	// supposed to be the clean one, and failOnPersistError would misread that as an unreachable database.
 	errMsg := sanitizeErrorMessage(taskErr.Error())
-	// A cancellation settles the step as cancelled. Either value differs from the running/completed row it
-	// replaces, which is what keeps the RowsAffected fence below honest on MySQL.
+	// A cancellation settles the step as cancelled, and a preemption under a terminating root as terminated, with no
+	// error, as every terminated step carries none. Each value differs from the running/completed row it replaces,
+	// which is what keeps the RowsAffected fence below honest on MySQL.
 	stepCancelled := workflow.IsCancelled(taskErr)
 	stepStatus := workflow.StatusFailed
-	if stepCancelled {
+	switch {
+	case isTerminatedError(taskErr):
+		stepStatus, errMsg = workflow.StatusTerminated, ""
+	case stepCancelled:
 		stepStatus = workflow.StatusCancelled
 	}
 	failFlow := false
@@ -252,10 +256,35 @@ type flowLoss struct {
 // lost flow looks like. lastLoss is the resolving step's own error, or nil for a completing arrival. stoppedStepID
 // is the step recorded as the one the flow stopped at: the failing step, or 0 for a completing arrival, which is not
 // the loss.
+//
+// Under a terminating root the flow closes terminated, whatever its losses, with the root's reason, no error and no
+// final state, and a child delivers the termination to its caller, which is preempted at its claim. The root decides
+// that under its own row's lock (lockRootStops), and its closing write clears every stop bit: a stop's mark can land
+// any time before the lock, and a closing write that decided from an earlier read would close the root failed with
+// its bit still set - never archived, never deleted. A child reads its root's bits with a plain read: one that closes
+// as the mark lands keeps its own outcome, a true one, and its root still closes terminated.
 func (e *Engine) failFlowTx(ctx context.Context, tx sequel.Executor, shardNum, flowID, flowHour int, flowToken string, cancelled bool, lastLoss error, parentStepID int, stoppedStepID int) (flowLoss, error) {
 	loss := flowLoss{status: workflow.StatusFailed, parentStepID: parentStepID}
 	if cancelled {
 		loss.status = workflow.StatusCancelled
+	}
+	var stops int
+	var reason string
+	var err error
+	if parentStepID == 0 {
+		var found bool
+		stops, reason, found, err = lockRootStops(ctx, tx, flowID)
+		if err == nil && !found {
+			return flowLoss{}, nil // gone: nothing to close
+		}
+	} else {
+		stops, reason, err = rootStops(ctx, tx, flowID)
+	}
+	if err != nil {
+		return flowLoss{}, errors.Trace(err)
+	}
+	if stops&stopTerminate != 0 {
+		return e.terminateLostFlowTx(ctx, tx, flowID, stops, reason, parentStepID, stoppedStepID)
 	}
 	lossErr := e.flowLossError(ctx, tx, flowID, cancelled, lastLoss)
 	finalStateJSON, _, err := e.computeFinalState(ctx, tx, shardNum, flowID, flowToken)
@@ -274,9 +303,11 @@ func (e *Engine) failFlowTx(ctx context.Context, tx sequel.Executor, shardNum, f
 			"flow", keys.CorrelationID(shardNum, flowHour, flowID), "error", err)
 		finalStateJSON = []byte("{}")
 	}
+	// The closing write clears a root's stop bits, parked last, since MySQL evaluates SET assignments left to right.
 	res, uerr := tx.ExecContext(ctx,
-		"UPDATE dwarf_flows SET final_state=?, final_state_bytes=?, status=?, error=?, stopped_step_id=?, updated_at=NOW_UTC(), touch=1-touch WHERE flow_id=? AND status NOT IN ("+database.TerminalStatusesSQL+")",
-		finalStateJSON, len(finalStateJSON), loss.status, flowErrorText(cancelled, lossErr), stoppedStepID, flowID,
+		"UPDATE dwarf_flows SET final_state=?, final_state_bytes=?, status=?, error=?, stopped_step_id=?, unpark_after_ms=?, updated_at=NOW_UTC(), touch=1-touch, parked=0"+
+			" WHERE flow_id=? AND status NOT IN ("+database.TerminalStatusesSQL+")",
+		finalStateJSON, len(finalStateJSON), loss.status, flowErrorText(cancelled, lossErr), stoppedStepID, rootUnpark(parentStepID, stops), flowID,
 	)
 	if uerr == nil {
 		if n, _ := res.RowsAffected(); n == 0 {
@@ -287,16 +318,51 @@ func (e *Engine) failFlowTx(ctx context.Context, tx sequel.Executor, shardNum, f
 			return flowLoss{}, nil
 		}
 	}
+	return e.deliverLoss(ctx, tx, loss, flowID, lossErr)
+}
+
+// terminateLostFlowTx closes, in tx, a flow of a terminating tree that resolved as a loss: terminated, with the root's
+// reason, no error and no final state - a terminated flow computes none. On the root it clears the stop bits and makes
+// the tree due for deletion if it was asked to be deleted once stopped; a child delivers the termination to its caller.
+func (e *Engine) terminateLostFlowTx(ctx context.Context, tx sequel.Executor, flowID, stops int, reason string, parentStepID, stoppedStepID int) (flowLoss, error) {
+	loss := flowLoss{status: workflow.StatusTerminated, parentStepID: parentStepID}
+	res, err := tx.ExecContext(ctx,
+		"UPDATE dwarf_flows SET final_state=?, final_state_bytes=?, status=?, error='', cancel_reason=?, stopped_step_id=?, unpark_after_ms=?, updated_at=NOW_UTC(), touch=1-touch, parked=0"+
+			" WHERE flow_id=? AND status NOT IN ("+database.TerminalStatusesSQL+")",
+		emptyJSON, len(emptyJSON), loss.status, reason, stoppedStepID, rootUnpark(parentStepID, stops), flowID,
+	)
+	if err != nil {
+		return flowLoss{}, errors.Trace(err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return flowLoss{}, nil // already closed, as above
+	}
+	return e.deliverLoss(ctx, tx, loss, flowID, terminatedError(reason))
+}
+
+// rootUnpark is the unpark_after_ms a lost flow's closing write sets: a root's from its stops (closedUnpark), and a
+// child's none, whatever its root's stops - only a root is stamped.
+func rootUnpark(parentStepID, stops int) int {
 	if parentStepID != 0 {
-		// Test checkpoint: a breakpoint here holds the child's flow row and the steps its loss wrote, with the caller
-		// not yet locked, so a test can have Cancel's mark lock the caller and wait on one of those steps before the
-		// delivery waits on the mark. On SQLite a hold here holds the database's write lock, so a test holding it
-		// makes no database call until it lets go.
-		e.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointBeforeFailureDelivery)
-		loss.reDispatchParent, err = e.deliverFlowFailureToParent(ctx, tx, parentStepID, flowID, lossErr)
-		if err != nil {
-			return flowLoss{}, errors.Trace(err)
-		}
+		return 0
+	}
+	return closedUnpark(stops, 0)
+}
+
+// deliverLoss is a lost flow's delivery to its parked caller, for a subgraph child, in the transaction that closed it.
+func (e *Engine) deliverLoss(ctx context.Context, tx sequel.Executor, loss flowLoss, flowID int, lossErr error) (flowLoss, error) {
+	if loss.parentStepID == 0 {
+		return loss, nil
+	}
+	// Test checkpoint: a breakpoint here holds the child's flow row and the steps its loss wrote, with the caller
+	// not yet locked, so a test can have Cancel's mark lock the caller and wait on one of those steps before the
+	// delivery waits on the mark. On SQLite a hold here holds the database's write lock, so a test holding it
+	// makes no database call until it lets go.
+	e.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointBeforeFailureDelivery)
+	var err error
+	loss.reDispatchParent, err = e.deliverFlowFailureToParent(ctx, tx, loss.parentStepID, flowID, lossErr)
+	if err != nil {
+		return flowLoss{}, errors.Trace(err)
 	}
 	return loss, nil
 }

@@ -270,10 +270,15 @@ func (e *Engine) terminateSubtree(ctx context.Context, shardNum, flowID, flowHou
 			terminalized = make([]bool, len(allFlowIDs))
 			for i, fid := range allFlowIDs {
 				// The mark is the root's, as every deletion mark is. An open root has no archive attempt - an attempt
-				// begins only on a closed root, and Fork's clone does not copy one - so the mark writes none.
-				mark := ""
-				if deleteTree && fid.(int) == flowID {
-					mark = "unpark_after_ms=1, "
+				// begins only on a closed root, and Fork's clone does not copy one - so the mark writes none. The
+				// closing write clears the root's stop bits, parked last, since MySQL evaluates SET assignments left to
+				// right, and makes the tree due for deletion when it was asked to be deleted once stopped.
+				mark, clear := "", ""
+				if fid.(int) == flowID {
+					mark, clear = "unpark_after_ms=CASE WHEN (parked & "+strconv.Itoa(stopDelete)+")<>0 THEN 1 ELSE 0 END, ", ", parked=0"
+					if deleteTree {
+						mark = "unpark_after_ms=1, "
+					}
 				}
 				batch.queue(func(res *sequel.BatchResults) error {
 					r, err := res.Exec()
@@ -285,7 +290,7 @@ func (e *Engine) terminateSubtree(ctx context.Context, shardNum, flowID, flowHou
 					terminalized[i] = n > 0
 					return nil
 				},
-					"UPDATE dwarf_flows SET final_state=?, final_state_bytes=?, status=?, cancel_reason=?, "+mark+"updated_at=NOW_UTC(), touch=1-touch WHERE flow_id=? AND status NOT IN ("+database.TerminalStatusesSQL+")",
+					"UPDATE dwarf_flows SET final_state=?, final_state_bytes=?, status=?, cancel_reason=?, "+mark+"updated_at=NOW_UTC(), touch=1-touch"+clear+" WHERE flow_id=? AND status NOT IN ("+database.TerminalStatusesSQL+")",
 					finalStates[i], len(finalStates[i]), workflow.StatusTerminated, reason, fid,
 				)
 			}
