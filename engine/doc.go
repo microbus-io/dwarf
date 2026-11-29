@@ -74,7 +74,9 @@ limitations under the License.
 // https://docs.dwarf.run for guides.
 //
 // Each operation's work on a database is bounded by a deadline the engine sets, apart from any on the caller's
-// context. An operation the database did not finish in time returns a 503: try again. It returns a 504 instead where
+// context. On MySQL, MariaDB and SQL Server, a database that stops answering as a transaction commits or rolls back,
+// or on SQL Server as a statement is sent, holds the operation past its deadline until its connection fails. An
+// operation the database did not finish in time returns a 503: try again. It returns a 504 instead where
 // trying again could do the work twice: Create, Continue, Fork and Resume when the deadline ended their commit, whose
 // outcome is then unknown - a retried Resume resolves the flow's next interrupt - and Run once its flow exists, which
 // is awaited by the key Run returns.
