@@ -1322,23 +1322,20 @@ func (e *Engine) resume(ctx context.Context, flowKey string, data any) (err erro
 		return errors.New("flow is not interrupted (status: %s)", flowStatus, http.StatusConflict)
 	}
 
-	upFlowIDs, upStepIDs, upCompositeIDs, err := e.surgraphChain(ctx, shardNum, flowID, flowHour, flowToken)
+	// Resume is addressed by the root, so the chain is the walk down from it to the leaf it selects.
+	downFlowIDs, downStepIDs, _, leafLeaseSeq, err := e.interruptedSubgraphChain(ctx, shardNum, flowID, flowHour, flowToken)
 	if err != nil {
 		return errors.Trace(err)
 	}
-	downFlowIDs, downStepIDs, downCompositeIDs, leafLeaseSeq, err := e.interruptedSubgraphChain(ctx, shardNum, flowID, flowHour, flowToken)
-	if err != nil {
-		return errors.Trace(err)
-	}
-
-	chainFlowIDs := append([]any{}, upFlowIDs...)
-	chainCompositeIDs := append([]string{}, upCompositeIDs...)
-	chainFlowIDs = append(chainFlowIDs, downFlowIDs[1:]...)
-	chainCompositeIDs = append(chainCompositeIDs, downCompositeIDs[1:]...)
-
 	leafStepID := downStepIDs[len(downStepIDs)-1]
-	parkStepIDs := append([]any{}, upStepIDs...)
-	parkStepIDs = append(parkStepIDs, downStepIDs[:len(downStepIDs)-1]...)
+	// The wake walks the chain from the leaf up.
+	var chain interruptChain
+	for i := len(downFlowIDs) - 1; i >= 0; i-- {
+		chain.flows = append(chain.flows, downFlowIDs[i].(int))
+	}
+	for i := len(downStepIDs) - 2; i >= 0; i-- {
+		chain.callers = append(chain.callers, downStepIDs[i].(int))
+	}
 
 	// leafLeaseSeq, read by the query that selected the leaf, names the interrupt this Resume selected: the step row
 	// is reused by flow.Retry, and every re-interrupt follows a fresh claim, which raises it. This read and the leaf
@@ -1376,60 +1373,14 @@ func (e *Engine) resume(ctx context.Context, flowKey string, data any) (err erro
 		if e.diags.Seams().IsFault(diagnostics.FaultResumeCommit) {
 			return errors.New("injected fault: " + diagnostics.FaultResumeCommit)
 		}
-		// One statement each over the whole chain, at most maxDepth+1 steps, ids ascending, as handleInterrupt's.
-		ph, ids := inList(lockOrder(append([]any{leafStepID}, parkStepIDs...)))
-		tx.ExecContext(ctx, "UPDATE dwarf_steps SET interrupt_payload=?, interrupt_payload_bytes=? SEEK_FROM(dwarf_steps, 1(step_id)) WHERE step_id IN ("+ph+")",
-			append([]any{emptyJSON, len(emptyJSON)}, ids...)...)
-		// A root's own interrupt has no parked caller to re-park.
-		if len(parkStepIDs) > 0 {
-			ph, ids := inList(lockOrder(parkStepIDs))
-			tx.ExecContext(ctx, "UPDATE dwarf_steps SET status=?, parked=?, updated_at=NOW_UTC()"+
-				" SEEK_FROM(dwarf_steps, 1(step_id)) WHERE step_id IN ("+ph+") AND status='"+workflow.StatusInterrupted+"'",
-				append([]any{workflow.StatusRunning, parkedSubgraph}, ids...)...)
-		}
-
-		// The leaf flip is this Resume's claim on the interrupt it selected outside the transaction. A zero-row match
-		// means a concurrent Resume (or Terminate) resolved that leaf first, so this one's payload would be discarded:
-		// roll back and 409. The root gate below cannot stand in for it - a sibling leaf still interrupted keeps the
-		// root interrupted, and both Resumes would pass it. The status alone does not name the interrupt: after
-		// another Resume, a flow.Retry re-runs the same row and can interrupt it again, and an unfenced flip would
-		// hand this Resume's payload to that later prompt. So the flip is fenced on the generation it selected.
-		leafRes, err := tx.ExecContext(ctx, "UPDATE dwarf_steps SET status=?, resume_data=?, resume_data_bytes=?, redeliveries=0, not_before=NOW_UTC(), lease_expires=NOW_UTC(), updated_at=NOW_UTC() WHERE step_id=? AND status='"+workflow.StatusInterrupted+"' AND lease_seq=?",
-			workflow.StatusPending, resumeDataJSON, len(resumeDataJSON), leafStepID, leafLeaseSeq)
-		if err != nil {
-			return errors.Trace(err)
-		}
-		if n, _ := leafRes.RowsAffected(); n == 0 {
-			lost = true
-			return errResumeLost
-		}
-
-		// Race gate against a concurrent Terminate. A Terminate that committed first has terminated the tree's
-		// steps, so the step writes above matched nothing and the flow update below would match nothing too:
-		// without this gate resume would return success for a resume that did not take effect. The root flow
-		// row is the serialization point: this guarded lock takes the row and confirms it is still interrupted.
-		// A zero-row match means Terminate won - roll the whole transaction back and 409. flowID is always the
-		// root here (subgraph-child keys were rejected above), which is exactly the row Terminate terminalizes.
-		n, gerr := lockFlowRows(ctx, tx, "flow_id=? AND status='"+workflow.StatusInterrupted+"'", flowID)
-		if gerr != nil {
-			return gerr
-		}
-		if n == 0 {
-			lost = true
-			return errResumeLost
-		}
-
-		for _, chainFlowID := range chainFlowIDs {
-			tx.ExecContext(ctx,
-				"UPDATE dwarf_flows SET status=?, stopped_step_id=0, updated_at=NOW_UTC(), touch=1-touch WHERE flow_id=? AND status='"+workflow.StatusInterrupted+"' AND (SELECT COUNT(*) FROM dwarf_steps WHERE flow_id=? AND status='"+workflow.StatusInterrupted+"')=0",
-				workflow.StatusRunning, chainFlowID, chainFlowID,
-			)
-			// A flow still interrupted by another step now records that one - the step Snapshot reports and the
-			// next Resume acts on - rather than the step just resumed.
-			tx.ExecContext(ctx,
-				"UPDATE dwarf_flows SET stopped_step_id=(SELECT step_id FROM dwarf_steps WHERE flow_id=? AND status='"+workflow.StatusInterrupted+"' ORDER BY updated_at, step_id LIMIT_OFFSET(1, 0)), touch=1-touch WHERE flow_id=? AND status='"+workflow.StatusInterrupted+"'",
-				chainFlowID, chainFlowID,
-			)
+		// A zero-row leaf flip means a concurrent Resume (or Terminate) resolved that leaf first, so this one's payload
+		// would be discarded; a root no longer interrupted means Terminate won. Either rolls back with a 409. The root
+		// gate cannot stand in for the leaf's: a sibling leaf still interrupted keeps the root interrupted, and both
+		// Resumes would pass it. flowID is always the root here (subgraph-child keys were rejected above), which is
+		// exactly the row Terminate terminalizes.
+		if err := e.wakeChain(ctx, tx, chain, leafStepID.(int), leafLeaseSeq, resumeDataJSON, "status='"+workflow.StatusInterrupted+"'"); err != nil {
+			lost = errors.Is(err, errResumeLost)
+			return err
 		}
 		reachedCommit = ctx.Err() == nil
 		return nil

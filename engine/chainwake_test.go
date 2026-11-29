@@ -1,0 +1,63 @@
+/*
+Copyright (c) 2026 Microbus LLC and various contributors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+	http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package engine
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/microbus-io/dwarf/internal/enginetest"
+	"github.com/microbus-io/dwarf/internal/keys"
+	"github.com/microbus-io/dwarf/workflow"
+	"github.com/microbus-io/errors"
+	"github.com/microbus-io/sequel"
+	"github.com/microbus-io/testarossa"
+)
+
+// TestWakeChain_ACallerIsNeverWokenAsALeaf pins the leaf flip's guard: a caller its interrupt flipped interrupted owns
+// its park, so a stale selection that offers it as the leaf - Resume reads the tree's flows and its interrupted steps
+// in two queries, and a child can interrupt between them - matches nothing and rolls back, rather than making the
+// caller dispatchable while its child still waits. A Resume that selects afresh then wakes the real leaf.
+func TestWakeChain_ACallerIsNeverWokenAsALeaf(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx := t.Context()
+	e := NewEngineUnderTest(t.Name())
+	defer e.Shutdown(context.Background())
+	e.SetHost(stopMux())
+	assert.Must(assert.NoError(e.Startup(ctx)))
+	rootKey, err := e.Create(ctx, "stop/parent", nil, nil)
+	assert.Must(assert.NoError(err))
+	enginetest.AwaitFlowStatus(t, e, rootKey, workflow.StatusInterrupted, time.Minute)
+	_, _, rootID, _, err := keys.ParseFlowKey(rootKey)
+	assert.Must(assert.NoError(err))
+	db := firstShard(e).DB()
+	var caller, leaseSeq, child int
+	assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT step_id, lease_seq, parked_child_flow_id FROM dwarf_steps WHERE flow_id=? AND status='interrupted'", rootID).
+		Scan(&caller, &leaseSeq, &child)))
+	assert.Must(assert.True(child != 0, "the caller owns its park"))
+
+	err = db.Transact(ctx, func(tx *sequel.Tx) error {
+		return e.wakeChain(ctx, tx, interruptChain{flows: []int{rootID}}, caller, leaseSeq, emptyJSON, "status='"+workflow.StatusInterrupted+"'")
+	})
+	assert.True(errors.Is(err, errResumeLost), "the stale selection rolls back")
+	assert.Equal(1, enginetest.CountRows(t, e, 1, "SELECT COUNT(*) FROM dwarf_steps WHERE step_id=? AND status='interrupted'", caller), "the caller still waits on its child")
+
+	assert.NoError(e.Resume(ctx, rootKey, map[string]any{"a": "yes"}))
+	enginetest.AwaitFlowStatus(t, e, rootKey, workflow.StatusCompleted, time.Minute)
+}

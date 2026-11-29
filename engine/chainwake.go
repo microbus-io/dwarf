@@ -1,0 +1,143 @@
+/*
+Copyright (c) 2026 Microbus LLC and various contributors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+	http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package engine
+
+import (
+	"context"
+	"database/sql"
+
+	"github.com/microbus-io/dwarf/workflow"
+	"github.com/microbus-io/errors"
+	"github.com/microbus-io/sequel"
+)
+
+// interruptChain is an interrupted leaf's surgraph chain, from the leaf up: flows[0] is the leaf's flow and the root
+// is last; callers[i] is the step of flows[i+1] that called flows[i], so there is one caller fewer than flows.
+type interruptChain struct {
+	flows   []int
+	callers []int
+}
+
+// wakeChain wakes an interrupted leaf and, from it up, the callers its interrupt flipped interrupted, in tx: the leaf
+// to pending with resumeData, fenced on leafLeaseSeq, the generation the query that selected it read. rootWhere is the
+// condition the root's row must meet under its lock (a status guard). A leaf no longer interrupted under that
+// generation, or a root that fails rootWhere, ends the wake with errResumeLost, and the caller rolls back.
+//
+// A caller is re-parked on its child - running, parkedSubgraph - only once the child holds no interrupted step, and a
+// flow is flipped running only once it holds none: an interrupt still waiting below a shared caller keeps that caller,
+// and every flow above it, interrupted, where the next Resume finds it. Re-parking every caller of the chain instead
+// leaves the root running with a leaf still waiting on its human, and every later Resume of the root a 409.
+//
+// The steps are written before the flows, the order an interrupt takes the same rows in: every step of the chain is
+// locked by the first statement, then the root's row. A concurrent interrupt or wake through a shared caller waits at
+// that caller, so each flow's interrupted steps are read with nothing on the chain changing under the read.
+//
+// A caller left interrupted keeps the prompt the next Resume addresses: its interrupt_payload is set to the payload of
+// the step its child flow now records it stopped at, bottom-up, so Snapshot of the root reports the interrupt still
+// waiting, never the one this wake answered.
+func (e *Engine) wakeChain(ctx context.Context, tx *sequel.Tx, chain interruptChain, leafStepID, leafLeaseSeq int, resumeData []byte, rootWhere string) error {
+	root := chain.flows[len(chain.flows)-1]
+	stepIDs := make([]any, 0, len(chain.callers)+1)
+	stepIDs = append(stepIDs, leafStepID)
+	for _, c := range chain.callers {
+		stepIDs = append(stepIDs, c)
+	}
+	// One statement over the whole chain, at most maxDepth+1 steps, ids ascending, as handleInterrupt's.
+	ph, ids := inList(lockOrder(stepIDs))
+	tx.ExecContext(ctx, "UPDATE dwarf_steps SET interrupt_payload=?, interrupt_payload_bytes=? SEEK_FROM(dwarf_steps, 1(step_id)) WHERE step_id IN ("+ph+")",
+		append([]any{emptyJSON, len(emptyJSON)}, ids...)...)
+
+	// The leaf flip is the wake's claim on the interrupt it selected. The status alone does not name the interrupt: a
+	// flow.Retry re-runs the same row and can interrupt it again, and an unfenced flip would hand this wake's data to
+	// that later prompt. Nor does the selection prove the step a leaf: Resume reads the tree's flows and its
+	// interrupted steps in two queries, so a child read running and interrupting before the second leaves its caller
+	// selected as a leaf. Only a leaf owns no park (parked_child_flow_id=0, which the interrupt leaves as the spawn
+	// wrote it on every caller); a caller flipped pending would run while its child still waits.
+	res, err := tx.ExecContext(ctx, "UPDATE dwarf_steps SET status=?, resume_data=?, resume_data_bytes=?, redeliveries=0, not_before=NOW_UTC(), lease_expires=NOW_UTC(), updated_at=NOW_UTC()"+
+		" WHERE step_id=? AND status='"+workflow.StatusInterrupted+"' AND lease_seq=? AND parked_child_flow_id=0",
+		workflow.StatusPending, resumeData, len(resumeData), leafStepID, leafLeaseSeq)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return errResumeLost
+	}
+	// The root's row is the serialization point with whatever closes the tree: a zero-row match means it no longer
+	// meets rootWhere, and the wake must not report success for writes that took no effect.
+	n, err := lockFlowRows(ctx, tx, "flow_id=? AND "+rootWhere, root)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	if n == 0 {
+		return errResumeLost
+	}
+
+	for i, flowID := range chain.flows {
+		// The flow's earliest interrupted step, Snapshot's order: none flips the flow running, one is what the flow now
+		// records it stopped at, and ends the walk.
+		var next int
+		err := tx.QueryRowContext(ctx,
+			"SELECT step_id FROM dwarf_steps WHERE flow_id=? AND status='"+workflow.StatusInterrupted+"' ORDER BY updated_at, step_id LIMIT_OFFSET(1, 0)",
+			flowID).Scan(&next)
+		if err != nil && err != sql.ErrNoRows {
+			return errors.Trace(err)
+		}
+		if next != 0 {
+			if _, err := tx.ExecContext(ctx, "UPDATE dwarf_flows SET stopped_step_id=?, touch=1-touch WHERE flow_id=? AND status='"+workflow.StatusInterrupted+"'",
+				next, flowID); err != nil {
+				return errors.Trace(err)
+			}
+			return errors.Trace(e.repointPrompts(ctx, tx, chain, i))
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE dwarf_flows SET status=?, stopped_step_id=0, updated_at=NOW_UTC(), touch=1-touch WHERE flow_id=? AND status='"+workflow.StatusInterrupted+"'",
+			workflow.StatusRunning, flowID); err != nil {
+			return errors.Trace(err)
+		}
+		if i == len(chain.callers) {
+			return nil // the root
+		}
+		// Re-parked on the child that owns its park: the interrupt left parked_child_flow_id as the spawn wrote it.
+		if _, err := tx.ExecContext(ctx, "UPDATE dwarf_steps SET status=?, parked=?, updated_at=NOW_UTC() WHERE step_id=? AND status='"+workflow.StatusInterrupted+"'"+parkOwnerGuard,
+			workflow.StatusRunning, parkedSubgraph, chain.callers[i], flowID); err != nil {
+			return errors.Trace(err)
+		}
+	}
+	return nil
+}
+
+// repointPrompts gives each caller of chain from callers[from] up the payload of the step its child flow records it
+// stopped at, bottom-up, so each reads the payload its child's next prompt has by the time the caller above reads it.
+// A caller and its child flow's recorded step are never in one table read, so MySQL's refusal of a subquery on an
+// UPDATE's own table does not arise: the payload is read, then bound.
+func (e *Engine) repointPrompts(ctx context.Context, tx *sequel.Tx, chain interruptChain, from int) error {
+	for i := from; i < len(chain.callers); i++ {
+		var payload []byte
+		err := tx.QueryRowContext(ctx,
+			"SELECT s.interrupt_payload FROM dwarf_flows f JOIN dwarf_steps s ON s.step_id=f.stopped_step_id WHERE f.flow_id=?",
+			chain.flows[i]).Scan(&payload)
+		if err == sql.ErrNoRows {
+			payload = emptyJSON
+		} else if err != nil {
+			return errors.Trace(err)
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE dwarf_steps SET interrupt_payload=?, interrupt_payload_bytes=? WHERE step_id=?",
+			payload, len(payload), chain.callers[i]); err != nil {
+			return errors.Trace(err)
+		}
+	}
+	return nil
+}
