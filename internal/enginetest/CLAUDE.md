@@ -100,9 +100,15 @@ or call an operation between executions. What follows is what the code alone doe
 - **The handler checks what it is handed, not only what it writes.** Measured: with the carrier handed its input
   without the earlier runs' changes, all 128 default histories passed while only the written tokens were checked.
 - **An operation overlaps engine work only where it is held at its own midpoint** - Cancel between its watermark's
-  commit and its mark, Terminate between its scan and its transaction - with a whole execution run inside. No hold
-  is inside an engine transaction: on SQLite a held transaction serializes every writer, so an overlap inside one is
-  a PostgreSQL lock-order question this test does not ask.
+  commit and its mark - with a whole execution run inside. No hold is inside an engine transaction: on SQLite a held
+  transaction serializes every writer, so an overlap inside one is a PostgreSQL lock-order question this test does
+  not ask. A Terminate's mark is one statement; its midpoint is between the mark and the stops job's walk, and an
+  execution across it was claimed before the mark and runs to its end under it.
+- **The stops job's walk is the driver's** (`walkStops`), run once right after a Terminate's mark - after the
+  execution, across one - and again while the driver waits for the tree to close. Run right after the mark, it takes
+  back every execution still running, held or at the door, so the model can say which writes are fenced: each such
+  step's preemption is a dispatch of its own, counted beside its worker's. Left to the janitor's pace, whether a held
+  execution's write lands before or after the walk would be the scheduler's choice.
 - **A sleep is an hour, and the driver ends it where the model wakes the step** - `not_before` brought to now, and
   the step offered to the dispatcher, whose piston would otherwise look again only an hour on. A sleep short enough
   to wait out makes an operation meant to land while the step sleeps race its wake, and lose under load.
@@ -125,14 +131,12 @@ or call an operation between executions. What follows is what the code alone doe
   contribution and cancellation policies. A disagreement is an engine defect or a policy the model failed to state;
   settle which before changing either. Extend it a rule at a time.
 - **Every closed outcome is recorded when its flow closes and compared after every later event** - a child's as
-  well as the root's - and each flow's final state is checked against the model's, frozen at its close. A Terminate
-  under a held execution, or a commit whose reply was lost, records them there, before the execution or the retry
-  goes on, as a lost-reply test records its baseline before the retry. Measured: with the retry rewind's
-  `status='running'` guard removed, every seed passed while the record was taken after the held dispatch returned,
-  the rewind having rewritten the terminated step by then; and a child's final state rewritten after its delivery
-  passed while only the root's close was recorded.
+  well as the root's - and each flow's final state is checked against the model's, frozen at its close. A commit
+  whose reply was lost records them there, before the retry goes on, as a lost-reply test records its baseline before
+  the retry. Measured: a child's final state rewritten after its delivery passed while only the root's close was
+  recorded.
 - **An event's checks wait for every dispatch it set going**: the execution it admitted, each preemption, and each
-  execution a Terminate let go from the door, whose fenced writes otherwise land after the checks.
+  execution at the door a Terminate's walk took back, whose fenced writes otherwise land after the checks.
 - **The floor is met by choosing seeds, never by tuning weights.** A default run takes seeds 1 to `hBaseSeeds`, then
   the lowest later seed for each `hFloor` situation they miss, found by generating from the model alone. Weights tuned
   until fixed seeds reach the floor reshuffle what every seed draws, so each change drops a different situation.
@@ -153,19 +157,22 @@ stop signal - so each post-commit action needs a backstop, named here.
 | Cohort arrival (`bumpCohortArrivals`, in the transition) | as above | the spawn row; the resolving arrival grabs the flow row after the bump | arriving row `lease_seq=? AND advancing=1`: roll back | the fan-in's doorbell (the piston) | `FaultAdvanceCommitLost`, `TestLostCommit_CohortArrival` |
 | Batched arrivals (`arrivalBatchTx`) | each member as above | the spawn row | each member's `lease_seq=? AND advancing=1`: that member is taken back off the counter | each member arrives alone, and finds its arrival landed | `FaultArrivalBatchCommitLost`, `TestCohortBatch_LostCommitAcknowledgement` |
 | Direct fan-in (`fireFanInDirect`) | source `completed`, `advancing=1` | flow row, guarded non-terminal: commit nothing | source `lease_seq=? AND advancing=1`: roll back | doorbell (the piston) | `FaultFanInDirectCommitLost`, `TestLostCommit_FanInDirect` |
-| Flow completion (`completeFlow`) | tail `completed`, `advancing=1` | flow row, unguarded | step `lease_seq=? AND advancing=1` on an open flow: fenced. Flow `status NOT IN (terminal)`: already closed, a no-op. Then a subgraph child's caller is revived (`reviveCaller`), guarded as the wedge sweep's revive below, after the flow row - the order Terminate and Cancel's mark cross, and `Transact` retries the deadlock (`TestReviveVsTerminate_Overlapping`), the mark its own (`TestCancelMarkVsChildEnd_Overlapping`) | stop signal (the latch board polls); a revived caller's doorbell (the piston) | `FaultCompleteFlowCommitLost`, `TestLostCommit_FlowCompletion` |
-| `failStep` | step `running`, or `completed` + `advancing=1` (`stepHeld`) | the step row | `<held> AND lease_seq=?`: fenced, abandon. A subgraph child's loss is delivered to its caller after the flow row - the order Terminate and Cancel's mark cross; the mark retries its own (`TestCancelMarkVsChildEnd_Overlapping`) | a lost flow's tail; the parent caller's doorbell (the piston) | `FaultFailStepCommitLost`, `TestLostCommit_FailStep` |
+| Flow completion (`completeFlow`) | tail `completed`, `advancing=1` | flow row, unguarded | step `lease_seq=? AND advancing=1` on an open flow: fenced. Flow `status NOT IN (terminal)`: already closed, a no-op. Under a terminate mark the flow closes `terminated` (`terminateLostFlowTx`), a root from the bits its grab read back, a child from a plain read of its root's. Then a subgraph child's caller is revived (`reviveCaller`), guarded as the wedge sweep's revive below, after the flow row - the order `terminateSubtree` and Cancel's mark cross, and `Transact` retries the deadlock (`TestReviveVsTerminate_Overlapping`), the mark its own (`TestCancelMarkVsChildEnd_Overlapping`) | stop signal (the latch board polls); a revived caller's doorbell (the piston) | `FaultCompleteFlowCommitLost`, `TestLostCommit_FlowCompletion` |
+| `failStep` | step `running`, or `completed` + `advancing=1` (`stepHeld`) | the step row | `<held> AND lease_seq=?`: fenced, abandon. A subgraph child's loss is delivered to its caller after the flow row - the order `terminateSubtree` and Cancel's mark cross; the mark retries its own (`TestCancelMarkVsChildEnd_Overlapping`) | a lost flow's tail; the parent caller's doorbell (the piston) | `FaultFailStepCommitLost`, `TestLostCommit_FailStep` |
 | Subgraph spawn (`createWithGraph` with `parkCaller`) | caller `running`, this `lease_seq` | the caller row | caller `status='running' AND parked=0 AND lease_seq=?`: gone, or already parked by a retry after a landed commit - roll back (`errCallerGone`). Then a caller at or under its flow's watermark is marked, its write's rows not counted, and the child is inserted cancelled | child's doorbell (the piston) | `FaultSubgraphSpawnCommitLost`, `TestFaultSite_SubgraphSpawnErr/commit_lost` |
 | Revive (`completeSurgraphFlow`, the wedge sweep's) | caller `running`, `parked=1`, child completed | the caller row | `parked_child_flow_id=<child>` (`parkOwnerGuard`): already settled, no-op | caller's doorbell (the piston) | `FaultReviveCommitLost`, `TestLostCommit_Revive` |
 | Error delivery (`deliverSubgraphError`, the wedge sweep's) | caller `running`, `parked=1`, child closed | the caller row | as the revive | caller's doorbell (the piston) | `FaultDeliverErrorCommitLost`, `TestLostCommit_DeliverError` |
 | Create (`createWithGraph`) | nothing | new rows | none | doorbell (the piston); Create reports an uncertain outcome, and a retry is a second flow | `FaultCreateCommitLost`, `TestLostCommit_Create` |
-| Resume (`resume`, waking the chain through `wakeChain`) | leaf `interrupted`, its `lease_seq` | the chain's step rows, then the root's row | leaf `status='interrupted' AND lease_seq=?`, root `status='interrupted'`: 409 | leaf's doorbell (the piston); a retried Resume is a 409 | `FaultResumeCommitLost`, `TestLostCommit_Resume` |
-| Terminate (`terminateSubtree`) | any open tree | the tree's step rows, then its flow rows, then steps again | flows `status NOT IN (terminal)` all zero: already closed, no-op; new children: roll back and re-run | stop signals (the latch board polls) | `FaultTerminateCommitLost`, `TestLostCommit_Terminate` |
+| Resume (`resume`, waking the chain through `wakeChain`) | leaf `interrupted`, its `lease_seq` | the chain's step rows, then the root's row | leaf `status='interrupted' AND lease_seq=?`, root `status='interrupted'` and its terminate bit clear: 409 | leaf's doorbell (the piston); a retried Resume is a 409 | `FaultResumeCommitLost`, `TestLostCommit_Resume` |
+| Terminate's mark (`terminate`, one statement) | an open root | the root's row | root `status NOT IN (terminal)` and its terminate bit clear: closed or already terminating, a nil no-op | the stops job finds the mark within its idle wait (`janitor.Stops`), and the drain is dispatch's | `FaultTerminateCommitLost`, `TestLostCommit_Terminate` |
+| Expiration's mark (`expireRoot`, one statement) | an open root `d` past its creation | the root's row | root open and not both its terminate and delete bits set: marked by an earlier pass, a no-op not counted | as Terminate's mark; the close stamps the tree for deletion | none yet |
+| Delete of a terminating root (`deleteFlow`, one statement) | an open root with its terminate bit set | the root's row | root open, terminate bit set, delete bit clear: asked already, nil - or closed since, a closed root's deletion | the root's closing write stamps it for deletion (`closedUnpark`) | none yet |
+| The orphan sweep's termination (`terminateSubtree`) | an open subtree under a closed parent | the subtree's step rows, then its flow rows, then steps again | flows `status NOT IN (terminal)` all zero: already closed, no-op; new children: roll back and re-run | stop signals (the latch board polls) | none yet (the race pins drive it directly, `terminateTree`) |
 | Fork (`forkFrom`) | a closed source | the source root | the source gone or marked: 404 / 409 | the leaf's doorbell (the piston); a retried Fork is a second fork | `FaultForkCommitLost`, `TestLostCommit_Fork` |
 | Retry rewind (`retry`) | step `running`, this `lease_seq` | the step row | `status='running' AND lease_seq=?`: fenced | none | none yet |
 | Redeliver rewind (`redeliverStep`, one statement) | step `running`, this `lease_seq` | the step row | `status='running' AND lease_seq=?`: fenced | none | none yet |
 | Interrupt (`handleInterrupt`) | leaf `running`, this `lease_seq` | the chain's step rows | the leaf must move to `interrupted` under its generation: roll back | stop signal | none yet |
-| Cancel's watermark (`cancel`) | an open tree | the tree's flow rows | `cancel_watermark=0`: already cancelled, re-apply the mark | the step marks, in chunks, each retried on contention since it crosses a child's completion or failure (`TestCancelMarkVsChildEnd_Overlapping`) | none yet |
+| Cancel's watermark (`cancel`) | an open tree | the root's row, then the tree's other flow rows | root open and its terminate bit clear: closed, gone or terminating, a nil no-op; `cancel_watermark=0`: already cancelled, re-apply the mark | the step marks, in chunks, each retried on contention since it crosses a child's completion or failure (`TestCancelMarkVsChildEnd_Overlapping`) | none yet |
 | Recovery reset (`recoverStep`) | step `running` (contention or a database deadline) or `completed` and still advancing (a transition or flow completion that did not commit) | the step row | `status=<from> AND parked=0 AND lease_seq=?`, and `advancing=1` from `completed`: no-op | re-poll | `TestDeadline_ALostCompletionReplyLeavesTheClosedStepClosed` |
 | Lease recovery (`recoverExpiredLeases`) | step `running`, lease expired | by id | the predicate repeated: no-op | the piston | none yet |
 | Lease recovery, a gone owner or a previous run's (`recoverLostOwners`, `takeBack`) | step `running`, lease live, its run gone from a trusted registry, or claimed under this engine's id by another run | by id | the run and `lease_seq` read, still `running`: no-op; the reset bumps `lease_seq` | the piston | none yet |

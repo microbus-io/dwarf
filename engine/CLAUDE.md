@@ -111,7 +111,7 @@ only after the task ran, the bytes were sent and the write retries ran out. Ever
 write checks the marshalled bytes first - a task's changes (before any outcome write), each successor's and
 fan-in's minted state, the interrupt payload, the final state, and at the door the initial state, baggage,
 `Continue`'s state, resume data and Fork's leaf. The error is a `permanentError` with a 413, so persist does not
-retry it and `failFlowTx`/`terminalFinalState` take an oversized final state as `{}`. **What it means for a flow:**
+retry it and `failFlowTx` takes an oversized final state as `{}`; a terminated flow computes none. **What it means for a flow:**
 refs keep carried fields out of `state`, so mid-flow the binding column is a step's `changes`; but every flow
 boundary flattens (`final_state`, `Continue`, subgraph in/out, Fork's leaf), so the whole state must fit when the
 flow ends. A fold under a reducer other than `append` is stored inline, so it can still
@@ -144,8 +144,8 @@ reaches hundreds is a loop written as recursion, which keeps a parked caller and
 flow's life; `Goto` or `Continue` is that loop, and a clear error at the spawn serves its author better. So a chain
 is at most 65 flows, and every walk along one - the interrupt's and Resume's, a child's delivery, Fork's
 `surgraphChain` - is bounded by it; the interrupt's and Resume's chain writes are one statement each, 231 binds at
-the most. The down-walks of Cancel and Terminate still scale with the tree's width, which is not bounded, and stay
-chunked.
+the most. Cancel's down-walk and the stops job's walk of a terminating tree still scale with the tree's width, which is not
+bounded: Cancel's stays chunked, and the walk pages through the tree a budget a round.
 - **Each flow row holds its `depth`**: 0 for a root (`Create`, `Continue`, Fork's new root), its parent's plus
   one at a spawn's insert (`createSubgraphFlow` reads the parent's with the rest of what the child inherits), and
   the origin's in Fork's clone, which keeps the tree's shape. A clone left at the column's default puts every
@@ -357,7 +357,7 @@ schedule), never the engine's.
 
 **Snapshot** - Returns a `*workflow.FlowOutcome` for a flow at the current moment. For terminal statuses
 (`completed`/`failed`/`terminated`/`cancelled`) it returns the flow's `final_state` (plus
-`Error`/`TerminateReason`/`CancelReason`); for
+`Error`/`TerminateReason`/`CancelReason`) - a terminated flow has none, its `State` empty; for
 `interrupted` it returns the interrupted step's merged `state+changes` and its `interrupt_payload`. When the
 flow has several interrupted steps, Snapshot picks the **same one the next `Resume` will resolve** - the one
 the flow row records (`stopped_step_id`), then the earliest-`updated_at` (`step_id` tiebreak), *not* by
@@ -409,55 +409,76 @@ rolls back with a 409. Pinned by `TestResume_ConcurrentResumesOfOneLeaf` and
 `TestResume_StaleResumeOfAReinterruptedLeaf` (frozen right after the selection and just before the transaction,
 with and without a sibling).
 
-**Terminate** - Aborts a created, running, or interrupted flow, forcefully and unconditionally: in-flight work is
-abandoned immediately, with no chance for any task to react. Walks **down** (`allSubgraphFlows`) the hierarchy,
-atomically terminates all steps across all flows, computes `final_state` per flow, and sets every flow to
-`terminated` with its own UPDATE, batched - all in one transaction (`terminateSubtree`), built so that neither a
-step created mid-terminate nor a subgraph spawned since its first scan escapes (the rules are under the
-orphaned-child sweep in "Background Recovery"). Must be addressed by the **root** flow key
-(400 on a subgraph-child key). Takes a reason string surfaced
-as `FlowOutcome.TerminateReason`.
+**Terminate** - Stops a running or interrupted tree, forcefully and unconditionally: every step of it that comes up for
+dispatch is failed `terminated` without running, routed to no `onError`, and the tree closes `terminated` from the
+bottom up. The call only asks. It marks the root - the terminate bit in its `parked`, the reason in `cancel_reason`
+(surfaced as `FlowOutcome.TerminateReason`), `unpark_after_ms=1` - in one statement, and returns; the drain is below
+("A terminating tree drains through dispatch"). Must be addressed by the **root** flow key (400 on a subgraph-child
+key), 404 on an unknown one. A closed root, an archived one, or one already terminating is a no-op returning nil, the
+first reason kept, so a retry after a lost reply changes nothing (`TestLostCommit_Terminate`).
+- **The mark writes the root's row and no other**, guarded on the root open and its bit clear, in a write-first
+  transaction of its own. It waits only behind a transaction holding the root's row - a flow's closing write, Resume's
+  wake, Cancel's watermark - which can run to the Medium deadline, and it takes no step lock, so it meets no
+  completion, revive or spawn in a lock order. Its cost does not grow with the tree. Pinned by
+  `TestTerminate_TakesNoStepLock` (every step row of the tree and the child's flow row held by another transaction,
+  on PostgreSQL and MySQL).
+- **Until the root closes, the tree reads as what it is**, running or interrupted, with `Terminating` set on its
+  `FlowOutcome` and `FlowSummary` (under "FlowOutcome and side-channel signals").
 
 *Down only - Terminate never walks up.* It is addressed only by the **root** flow key (a mid-tree key is
 rejected), so it has no ancestors to walk: `surgraphChain`, the up-walk
 helper, has no role here and would find nothing above a root. Every termination the engine performs is
-down-only or one-level: a root-addressed Terminate has no ancestors; the orphan sweep starts at a child whose
-ancestor chain is already terminal; and a child terminalizing settles its *one* caller step by
+down-only or one-level: a root-addressed Terminate marks a root, which has no ancestors; the orphan sweep starts at a
+child whose ancestor chain is already terminal; and a child terminalizing settles its *one* caller step by
 `surgraph_step_id` (a PK), not by walking to the root. (`surgraphChain`'s users are `handleInterrupt` and
 `Fork`.)
 
-**`terminateSubtree` is shared with the orphan sweep** (`terminateOrphanedSubtree`), and both treat a tree
-that is already terminal the same way: a no-op returning nil, as `Cancel` and a repeated `Delete` are. A
-zero-row flow UPDATE (a racing terminalization) **rolls the transaction back** rather than committing: the step
-writes would otherwise flip a straggler on a frozen tree, and the post-commit loop would count every flow in
-it as ended a second time.
+**`terminateSubtree` is the orphan sweep's** (`terminateOrphanedSubtree`): one transaction that terminates every open
+step of a subtree, locks its flow rows, terminates the steps again, and closes each flow `terminated` with its own
+UPDATE, batched, with no final state - built so that neither a step created mid-transaction nor a subgraph spawned
+since its first scan escapes (the rules are under the orphaned-child sweep in "Background Recovery"). A subtree already
+terminal is a no-op returning nil. A zero-row flow UPDATE (a racing terminalization) **rolls the transaction back**
+rather than committing: the step writes would otherwise flip a straggler on a frozen tree, and the post-commit loop
+would count every flow in it as ended a second time. The race pins that hold it against the writes it meets drive it
+directly (`terminateTree` in `racepins_test.go`).
 
-**Every UPDATE of the steps of a list of flows goes through `updateFlowSteps` (`flowsteps.go`)** - Terminate's two
-step passes and its lease bump, Cancel's mark, the orphan repair's rewind - **and every DELETE of them through
+**Every UPDATE of the steps of a list of flows goes through `updateFlowSteps` (`flowsteps.go`)** - `terminateSubtree`'s
+two step passes and its lease bump, Cancel's mark, the orphan repair's rewind - **and every DELETE of them through
 `deleteFlowSteps`** (the Retry reap of a caller's children). A list of flows, even one flow, bounds nothing: a
 `forEach` keeps its branches in one flow, so one flow can hold any number of open steps, or of completed ones still
 advancing (queued at a fan-in, or left by a crashed worker until the orphan repair), and a statement over it can lock
 every flow on the shard out until the transaction commits:
 - **On SQL Server** a statement taking ~5,000 row locks on a table escalates to a table lock. The ids are read first
-  and updated by primary key, 2,000 a statement, which keeps Terminate one transaction: locks of earlier statements
-  do not count toward the threshold, and a Terminate of 131,072 steps held ~137,000 row locks without escalating.
-  `UPDATE TOP (n)` passes are no substitute: a pass ends only when its rows stop matching, and the lease bump's
-  never do.
+  and updated by primary key, 2,000 a statement, which keeps `terminateSubtree` one transaction: locks of earlier
+  statements do not count toward the threshold, and a termination of 131,072 steps held ~137,000 row locks without
+  escalating. `UPDATE TOP (n)` passes are no substitute: a pass ends only when its rows stop matching, and the lease
+  bump's never do.
 - **On MySQL and MariaDB** the statement names `idx_dwarf_steps_flow_id`. At REPEATABLE READ, with one flow 11% of
   `dwarf_steps`, MariaDB scanned the whole table and locked every row, and MySQL served the lease bump from the
   status index, whose range locks the gap every step completing on the shard inserts into. Either way every flow
   on the shard waited; at READ COMMITTED neither did. The flow index still locks the gap after the flow's last step
-  until Terminate commits, and while the flow is the shard's newest, a new flow's first step waits on it.
+  until the termination commits, and while the flow is the shard's newest, a new flow's first step waits on it.
 
 Pinned by `TestTerminate_AWideOpenFanOutLeavesTheTablesUnlocked` (8,192 open steps, and 8,192 advancing ones; the
-Terminate held after its rescan while a flow runs beside it, with a newer flow after the wide one), and by SQL
+termination held after its rescan while a flow runs beside it, with a newer flow after the wide one), and by SQL
 Server's escalation count in `TestCancel_AWideOpenFanOutMarksWithoutEscalating` (the mark runs outside a
 transaction), `TestOrphanRepair_AWideFlowRewindsWithoutEscalating` and `TestRetry_AWideChildIsReapedWithoutEscalating`
 (each of the last two fails with a statement over the flow).
 
 **Cancel** - The graceful counterpart of Terminate: a cancellation is delivered as an error on each covered
 step's ordinary `onError` transition (detectable with `workflow.IsCancelled`), so an author can catch it and
-recover. Root-only (400 on a subgraph-child key), 404 on an unknown key, a no-op on a closed flow.
+recover. Root-only (400 on a subgraph-child key), 404 on an unknown key, a no-op on a closed flow and on one being
+terminated - Terminate wins, and its reason stands.
+- **The terminate bit is tested in the root's lock, the watermark transaction's first statement** (`cancel`): the
+  root alone, open and its bit clear, before any descendant. A root that closed since Cancel's read, left the live
+  tables, or was marked meanwhile locks no row, and Cancel returns nil. Read before the lock, the bit misses a
+  Terminate landing in between, and the watermark write replaces its reason in `cancel_reason`: the tree closes
+  `terminated` with the Cancel's reason. The locking read (the `touch` flip elsewhere) re-tests the predicate on the
+  row it waited for, so a Terminate either committed first and is seen, or waits and writes its reason after. It
+  leaves the watermark read the transaction's first plain read, which must follow every lock: at REPEATABLE READ,
+  MySQL fixes a transaction's snapshot at its first plain read. Pinned by `TestTerminating_ACancelReadBeforeTheMarkKeepsTheTerminateReason` and
+  `TestTerminating_ACancelWhoseRootLeftIsANoOp`, both held at `CheckpointCancelBeforeWatermark`, each failing with its
+  guard removed.
 
 *The mechanism is a per-step mark, consumed lazily.* `cancel()` writes the tree's `cancel_reason` and
 `cancel_watermark`, then sets `dwarf_steps.cancelling=1` on every `pending`/`running`/`interrupted` step of the tree,
@@ -501,8 +522,9 @@ under cancellation. Pinned by `engine/cancelgap_test.go` and by `ran_covered_wit
 **Do not order this by timestamp**, and **do not fold the watermark read into the lock-grab statement**: a
 millisecond clock ties a fast source with the `Cancel` (~1 in 4 runs lost it), and a Postgres `UPDATE`'s subquery
 reads the pre-lock snapshot. **Nor compute the watermark in a subquery of the UPDATE that writes it**: on MySQL a
-subquery inside DML share-locks the steps it reads after the flow rows are locked, the reverse of Terminate's
-order, and deadlocks against it. `cancel` reads the watermarks with a plain SELECT (a consistent read, no locks)
+subquery inside DML share-locks the steps it reads after the flow rows are locked, the reverse of the order the
+lifecycle mutations take the same rows in (steps, then flows: Resume's wake, `terminateSubtree`), and deadlocks
+against them. `cancel` reads the watermarks with a plain SELECT (a consistent read, no locks)
 and binds them (pinned on MySQL and Postgres by `TestCancelWatermark_TakesNoStepLocks`). The site comments
 (`successors.go`, `cancel` in `operations.go`) hold the detail.
 
@@ -541,8 +563,9 @@ READ_COMMITTED_SNAPSHOT the read waits behind a transaction holding the parent's
   child on, since everything after its entry step sits above its watermark. Pinned by the fixture's other cases.
 - **One race is accepted:** a spawn that reads the watermark before Cancel writes it, and commits after Cancel
   listed the tree's flows, is missed by both, as without this. Closing it needs the spawn to lock the parent's
-  flow row before the caller's step - the reverse of Terminate's steps-then-flows order - and Cancel to scan
-  again under its locks, as `terminateSubtree` does. A `Terminate` covers that child.
+  flow row before the caller's step - the reverse of the lifecycle mutations' steps-then-flows order - and Cancel to
+  scan again under its locks, as `terminateSubtree` does. A `Terminate` covers that child: born under the root's
+  mark, its first step is preempted at its claim.
 
 *Two rules at the claim are load-bearing:*
 
@@ -601,9 +624,10 @@ lost its marker. Pass the text as an argument, `errors.New("%s", msg, ...)`.
 Pinned by `fixtures/gracefulcancelflow_test.go`, which the SQLite suite alone cannot vouch for - run it against
 a MySQL-family server as well.
 
-**A terminating tree drains through dispatch** (`stops.go`). A root asked to terminate carries the terminate bit in
-its `parked` - with its reason in `cancel_reason` and `unpark_after_ms=1`, the stops job's work due at once
-(`internal/migrations/CLAUDE.md`) - and nothing else is written: every step of the tree that comes up for dispatch is
+**A terminating tree drains through dispatch** (`stops.go`). A root asked to terminate - by Terminate, or by the
+flow expiration (under "Data Retention") - carries the terminate bit in its `parked`, with its reason in
+`cancel_reason` and `unpark_after_ms=1`, the stops job's work due at once (`internal/migrations/CLAUDE.md`), and
+nothing else is written: every step of the tree that comes up for dispatch is
 failed `terminated` at its claim, and each flow closes through the failure accounting it already has, from the bottom
 of the tree up, so the root closes last.
 - **The claim reads the root's bits beside its flow's row** (`claimFlowFrom`): joined into PostgreSQL's claim, and
@@ -631,12 +655,22 @@ of the tree up, so the root closes last.
 - **The stops job wakes what dispatch would not reach** (`stopPass`; its discovery, positions and pace are
   `internal/janitor/CLAUDE.md`'s): a pending step due later - a Sleep, a Retry's or a Redeliver's backoff - made due; an
   interrupted leaf woken with its chain, from the leaf up, by Resume's routine (`wakeChain`), so each caller is
-  re-parked only once its child holds no interrupted step and a caller is never claimed before its child closes; an
+  re-parked only once its child holds no interrupted step and a caller is never claimed before its child closes -
+  every flow keeping the step it records it stopped at and every caller its prompt (`keepStopped`); an
   executing step taken back from its worker, with lease recovery's fence (`takeBack`: the run and the generation read,
   a new generation, and `parked=0`, so a park its worker lands first wins). A parked or interrupted caller is left to
   its child, and a step pending and due to dispatch. The task of a step taken back runs on to its end or its budget,
   its writes fenced. **The job cannot set pending steps `terminated` itself:** a cohort resolves only when every
   branch has been counted, which only `failStep` does.
+- **A caller parked on a child that closed without settling it is the wedge sweep's, as anywhere** - a lost revive or
+  delivery, which only a bug leaves, since a child's close settles its caller in the same transaction. The walk adds
+  no repair of its own for it, so such a tree stays open until the sweep re-arms the caller, minutes on, and its
+  claim preempts it. Pinned by `TestTerminateDrain_ALostDeliveryIsTheWedgeSweeps` (a revive lost before the mark, a
+  delivery lost under it).
+- **A flow stranded with no step left to stop is not closed** (an orphan: open, every step terminal and none
+  advancing, which only a bug leaves, and the stranded-flow alarm reports as `dwarf_flows_orphaned`). Nothing in it
+  comes up for dispatch and the walk acts on steps, so it stays open, `Terminating`. Decided (user, 2026-11-29): the
+  runbook reports such a flow for a repair by hand rather than the drain closing it.
 - **The walk pages by the indexes' ids and filters after**: a flow's steps by `step_id` through the flow index, the
   tree's flows by `flow_id` through the root index, one flow at a time, every row read counting against the round's
   budget, a terminal step and a closed flow included. **Do not filter in the query** (open steps only, the next open
@@ -649,7 +683,9 @@ of the tree up, so the root closes last.
 Pinned by `TestTerminateDrain_ATreeWaitingEverywhereCloses` (a sleeper, a backoff, two interrupted leaves under one
 caller and an executing task, the late worker changing nothing), `TestTerminateDrain_StepsClosingAfterTheMark` (a
 completion into a fan-out, a root's last step, a root failing for real, a tree deleted once stopped, none touched by
-the job, and a child's last step, whose child closes terminated) and `TestTerminateDrain_TheBackstopWalksTheTreeAgain`.
+the job, and a child's last step, whose child closes terminated), `TestTerminateDrain_TheBackstopWalksTheTreeAgain`,
+and the generated histories, whose model marks the tree and walks it at once after the mark, or after an execution
+that ran across it (`historymodel_test.go`'s `drain`).
 
 **Fork** - The sole recovery/exploration operation, given closed-flow immutability. `Fork(stepKey,
 stateOverrides)` clones a closed flow's execution tree up to a chosen step into a brand-new,
@@ -852,6 +888,7 @@ type FlowOutcome struct {
     InterruptPayload workflow.State // populated when Status == "interrupted"
     TerminateReason  string         // populated when Status == "terminated"
     CancelReason     string         // populated when Status == "cancelled"
+    Terminating      bool           // its tree is being terminated, and the flow is still open
 }
 ```
 
@@ -868,6 +905,21 @@ snapshot *at the time of the interrupt* and `InterruptPayload` as the raw `flow.
 the payload into `State` would be lossy (the caller could not tell workflow state from the resume request). A caller that
 wants the two combined applies the payload onto the state itself, field by field - a resume request is not fan-in
 data, so it does not go through the graph's reducers.
+
+**`Terminating` is read from the root, and only for an open flow** (`FlowOutcome`, and `FlowSummary` in the lists and
+`Summary`): the flow's own row is not marked, only its root's. `Snapshot` and the lists join the root as the lists
+already do for its key (`summaryJoins`), Snapshot only for an open flow; a closed one is never terminating, and joined
+for a closed child its read would wait behind a lock on its root on SQL Server without READ_COMMITTED_SNAPSHOT.
+- **An interrupted flow of a terminating tree is not stopped** (`Stopped()` false): it waits for no one, no Resume is
+  taken, and it is on its way to `terminated`. So Await waits for the close, and the latch's detector settles no
+  such key (`awaitStopped`), or it would wake its callers at every sweep only to park again. The detector's two reads
+  join the root for an interrupted row alone - no other status's stop depends on the root - for the same SQL Server
+  lock. Pinned by `TestTerminating_TheDetectorWaitsForTheClose` (the recent-stop scan and the keyed lookup alike, a
+  child and its root) and the `detected` arm of `TestTerminating_AWaitPassesAnUnreadablePrompt`.
+- **Snapshot still rebuilds its prompt; a wait does not** (`snapshot`'s `waiting`): a wait reads the outcome on every
+  release until the close, and a leaf state it cannot read would fail a wait for a tree the drain closes whatever its
+  state holds - the drain reads no step state. Pinned by `TestTerminating_AWaitPassesAnUnreadablePrompt` (Snapshot fails
+  on the unreadable leaf; Poll and Await do not) and `TestTerminating_TheOperationsOnAStoppingRoot`.
 
 ### Flow-stop notification is not an engine concern
 
@@ -1159,7 +1211,7 @@ each `Startup`) is gone from the shard's registry - no row refreshed within the 
   row, so the old run reads as gone to every trusted dispatcher of the shard, whether or not the restarted replica
   dispatches it. The restarted replica also takes them back itself as a previous run's (`previousRun`: this engine's
   id, another run), on every pass, whatever the registry says - lease recovery the running ones, the orphan repair
-  the advancing ones under the flow's lock, since a Terminate may have closed the flow since - so a lone replica does
+  the advancing ones under the flow's lock, since the flow may have closed since - so a lone replica does
   not wait out its own registry's health window. **Previous is an identity, never a clock.** A cutoff on the
   database's clock releases the current run's claims when the clock steps back past it, and one derived from the time
   elapsed in this process when a statement is slow to reach the database
@@ -1268,8 +1320,8 @@ not parallelism:
 - **On PostgreSQL the claim returns the flow row too** (`UPDATE dwarf_steps s ... FROM dwarf_flows f ...
   RETURNING s.*, f.*`), so dispatch reads the `graph` column only for a graph this replica has never parsed
   (the claim returns `graph_hash`). The join reads the flow row without locking it: Postgres locks only an
-  UPDATE's target rows, so the claim cannot deadlock with Cancel/Terminate, which lock the flow row before its
-  steps. **Do not extend it to SQL Server** as things stand: there the join takes a shared lock on the flow row
+  UPDATE's target rows, so the claim cannot deadlock with Cancel, which locks the flow rows before their steps, nor
+  wait on the root's row it joins for the terminate bit. **Do not extend it to SQL Server** as things stand: there the join takes a shared lock on the flow row
   while the claim holds the step row - the reverse of that order - unless the database runs
   `READ_COMMITTED_SNAPSHOT` (recommended, not enforced). SQLite's `RETURNING` cannot reference a joined table,
   and MySQL has no `RETURNING`; both keep the separate flow read.
@@ -1306,8 +1358,17 @@ not parallelism:
   takes anyway: the completion and loss writes (`completeFlow`, `failFlowTx`) record the step that ended the flow
   (0 for a completing arrival that resolves a failed cohort, which is not the loss); the interrupt write records
   each chain flow's interrupted step, the FIRST interrupt winning; Resume clears it on the flow it sets running and
-  re-points a flow left interrupted at its earliest remaining interrupted step; Terminate leaves
-  it. A running flow records 0. `FlowSummary.StoppedTaskName` and `Query.StoppedTaskName` read it. **Do not advance it per step:** on
+  re-points a flow left interrupted at its earliest remaining interrupted step; Terminate leaves it, so a terminated
+  flow names the interrupt it waited at when the tree was asked to stop, or none: the stops job's wake keeps every
+  flow's record and every caller's prompt (`wakeChain`'s `keepStopped`), and a close under the mark writes none
+  (`terminateLostFlowTx`) - a flow it woke from `interrupted` reads `running` with its record until it closes, a
+  moment later. Recorded by the drain instead, a fan-out would name whichever branch was preempted last; the godoc
+  promises the interrupt (`TestStoppedTask_TerminateKeepsWhatWasRecorded`). `terminateSubtree` leaves it too. Two
+  rules keep a running flow's kept record from showing or moving: the summary joins the stopped step only for a flow
+  not running (`summaryJoins`), so a running flow names none and matches no `StoppedTaskName` filter, and an interrupt
+  records its step only on a running flow that holds none (`handleInterrupt`), so a late interrupt under the mark
+  leaves the record the stamp found. Every other running flow records 0. Pinned by
+  `TestTerminating_ARunningFlowsKeptRecord` (each rule fails it when removed). A running flow records 0. `FlowSummary.StoppedTaskName` and `Query.StoppedTaskName` read it. **Do not advance it per step:** on
   PostgreSQL every UPDATE writes a full new copy of the row, and the flow row is ~1.2 KB with the graph held inline
   (TOAST moves a value out of line only past a ~2 KB row), so a per-step advance is a row version per step on the
   flow's hottest row - for a pointer the lists show and that is stale by the time anyone reads it.
@@ -1318,8 +1379,9 @@ not parallelism:
   `insertedID`. A pure resolving arrival is BEGIN, bump, two batches, COMMIT: 5 round trips on PostgreSQL. The
   deferred grab's terminal bail **returns nil, committing the bump**, which is sound because everything batched
   with the grab is a read (arrivals then equals size, never exceeds it); those reads still run before the bail, on
-  every driver. A Terminate never reaches the bail: it bumps the arriving step's lease generation, so the arrival
-  is fenced at the bump itself (see "Lease fencing"). The members' changes are decoded as each row is
+  every driver. `terminateSubtree` never reaches the bail: it bumps the arriving step's lease generation, so the
+  arrival is fenced at the bump itself (see "Lease fencing"). Under a terminate mark the arrival goes through and the
+  cohort's resolution closes the flow (the drain, under "Cancel"). The members' changes are decoded as each row is
   read, and only a completed member's. On PostgreSQL the pipelined batch reads every member's raw row when it is
   sent, and releases each one as the reader moves past it (sequel v1.12.1+), so a wide cohort is held raw and
   decoded only one row at a time - the peak is about the larger of the two, not their sum. A reduced field that arrived as a ref is
@@ -1368,7 +1430,7 @@ Fan-in accounting issues no sibling/subgraph COUNT queries at all - it reads the
 **Transaction constraint (do not reintroduce parallelism here):** a function receiving a `sequel.Executor` - which may
 be a `*sequel.Tx` - must not run concurrent statements on it, because a SQL transaction is not safe for concurrent
 use. This is exactly what forbids wrapping an errgroup around, say, the flow read and `resolveStateRefs` (which takes
-a `sequel.Executor`). It applies to `computeFinalState` and code inside `failStep`/`Terminate` transactions.
+a `sequel.Executor`). It applies to `computeFinalState` and code inside `failStep`/`terminateSubtree` transactions.
 
 ### Fan-Out and Fan-In
 
@@ -1515,8 +1577,8 @@ completion order; `step_id` breaks ties. The firing gate is
 filter cannot deadlock fan-in. At a convergence every member completed.
 
 **A fan-out that never converged folds every member's stored changes, whatever its status** (`cohortContributions`,
-for a failed or cancelled cohort's final state and for `Terminate`'s), as a lost step on the trunk keeps its own in
-the tail's. An error voids a run's writes where the run ends - a failing run stores none - so a lost member holds
+for a failed or cancelled cohort's final state; a terminated flow has none), as a lost step on the trunk keeps its own
+in the tail's. An error voids a run's writes where the run ends - a failing run stores none - so a lost member holds
 only what its runs left as facts: a retry's earlier attempts, the run that interrupted, a run a Cancel covered.
 **Do not filter by status at the fold**: it voids those writes a second time, and the same work then counts on the
 trunk and vanishes in a branch. Pinned by `fixtures/lostbranchflow_test.go` (each case fails with the filter) and
@@ -1539,8 +1601,7 @@ its own task's writes. Everything its cohort added sits in its `state`. So:
 - **The outer fold takes an inner fan-in's part ⊕ its own `changes`** (`memberContribution`). The part counts
   WHATEVER the inner fan-in's own status: its row exists only because its cohort converged, and every step of
   that cohort completed. Its own stored writes count whatever its status, as any member's do. Gating the part on
-  completion lost a converged cohort whole when the fan-in task itself failed, or when a `Terminate` landed before
-  it ran.
+  completion lost a converged cohort whole when the fan-in task itself failed.
 - **The cost is one extra query per resolving fan-in that HAS inner fan-in members** (`cohortParts`, by primary
   key, padded to one of a few lengths so the statement text takes few forms), and it never reads a row below an
   inner fan-in, at any depth: each fan-in's state already holds its whole subtree. Each row is projected as it
@@ -1581,14 +1642,15 @@ storage classifier would page an operator for a type mistake after a minute of p
 that is a pure function of stored data; a database error from the same computation is transient. The failed flow's `final_state` is `{}` - `computeFinalState` folds the
 same values and hits the same error, and `failFlowTx` falls back. (An unknown reducer name never gets this far:
 `Graph.Validate` rejects it at `Create`.) Pinned by `TestFanIn_ReducerErrorFailsTheFlow`, which also asserts neither
-write metric moves. `mergeCohortState`'s member fold - a failed fan-out's final state - is wrapped the same way, and
-a path that terminalizes a flow whatever it holds - `terminateSubtree` (Terminate and the orphan
-sweep) - reads the final state through `terminalFinalState`, which takes a `permanentError` as `{}`; propagating it would leave the flow impossible to stop (`TestTerminate_ReducerErrorDoesNotBlockTerminate`).
+write metric moves. `mergeCohortState`'s member fold - a failed fan-out's final state - is wrapped the same way. A
+terminated flow computes no final state - closed under the terminate mark (`terminateLostFlowTx`) or by
+`terminateSubtree` - so a flow whose state cannot be folded still stops: propagating the fold's error would leave it
+impossible to stop (`TestTerminate_ReducerErrorDoesNotBlockTerminate`).
 `isPermanentError` also counts a state ref the stored rows cannot satisfy (`staterefs.IsUnresolvable`: a ref to a
 missing step, a field or element not where it says, an unreadable refs or state column), raised from resolves no
 engine wrapper reaches, and a stored graph that cannot be parsed (`internGraph`). A failed READ is neither, and
 stays transient. Pinned by `TestTerminate_UnresolvableRefDoesNotBlockTerminate` (Terminate of a flow whose
-tail refs a missing step) and `TestInternGraph_UnreadableGraphIsPermanent`.
+tail refs a missing step: the preemption reads no state) and `TestInternGraph_UnreadableGraphIsPermanent`.
 
 **Escalation is counter-based (`cohort_failures`), not status-based, and happens *before* `fanInRow`.**
 `fanInRow` itself never marks the flow terminal - but it is only reached when the cohort resolves with
@@ -1601,13 +1663,14 @@ The signal is a *counter* incremented only by a genuine `failStep`. **Do not esc
 read in the merge** (fail on any `failed`/`cancelled` member): that races with OnError recovery, and made the
 fanouterrorflow fixture flaky. A branch that errored but has an `onError` handler
 does **not** bump `cohort_failures` - its step is marked `completed` and routed to the handler, so the cohort still
-converges and the flow recovers via the handler -> fan-in path. A `terminated` member (from an external
-`Terminate`) does not escalate: `Terminate` has already made the flow terminal. A **`cancelled` member DOES
-escalate**: a cancellation reaches the branch through `failStep`, which settles it `cancelled` and bumps both
-`cohort_failures` and `cohort_cancellations` - so a new cancellation path must go through `failStep` too, or it
-skips the bump and lets the cohort fan in on a cancelled flow. So the invariant is precise: escalate on every
-unhandled branch loss that reaches `failStep` with no `onError` (a failure or a cancellation), never on an
-onError-handled error or an externally terminated sibling.
+converges and the flow recovers via the handler -> fan-in path. A **`cancelled` member DOES escalate**: a
+cancellation reaches the branch through `failStep`, which settles it `cancelled` and bumps both `cohort_failures` and
+`cohort_cancellations` - so a new cancellation path must go through `failStep` too, or it skips the bump and lets the
+cohort fan in on a cancelled flow. **A member preempted under the terminate mark escalates the same way**, as a
+failure, and the resolution closes the flow `terminated` (the drain). A member `terminateSubtree` terminated does not:
+it closes the flow in the same transaction. So the invariant is precise: escalate on every unhandled branch loss that
+reaches `failStep` with no `onError` (a failure, a cancellation or a preemption under the mark), never on an
+onError-handled error or a sibling the orphan sweep terminated.
 
 **Retry rejoins its cohort naturally.** `flow.Retry` rewinds the failed step in place - same `step_id`, `lineage_id`,
 `fan_out_ordinal`, just `status='pending'` and the prior error/park slot cleared. The merge query sees one row per
@@ -2028,11 +2091,11 @@ format" is decided once, at the claim, and holds for everything the dispatch rea
   on Postgres, the flow read on the other dialects - free on both), and a newer flow sends the step to
   `deferNewerPayload`: back to `pending` with a doubling backoff (1s to 1min), fenced on `lease_seq` and guarded
   to `running`, before anything decodes it. The reads of a flow's steps that are not one of its dispatches -
-  `Snapshot` (interrupted), `Step`, `Fork` and the final-state tails (Terminate, the wedge sweep, a `failStep` past
-  the bound) - cannot wait and return a `permanentError` via `checkPayloadVer`. Fork checks twice: the fork step's
+  `Snapshot` (interrupted), `Step`, `Fork` and the final-state tails (the wedge sweep, a `failStep` past the bound) -
+  cannot wait and return a `permanentError` via `checkPayloadVer`. Fork checks twice: the fork step's
   flow at the leaf read in `forkSource`, before the leaf is decoded, and every cloned flow in `cloneOneFlow`, since a
-  tree can mix formats. Permanent is load-bearing: `terminalFinalState` and `failFlowTx` take it as `{}`, so a
-  newer flow can still be stopped. The tails query joins the flow row for its version rather than paying a read.
+  tree can mix formats. Permanent is load-bearing: `failFlowTx` takes it as `{}`, so a newer flow can still fail
+  closed, and a terminated flow computes no final state, so one can still be stopped. The tails query joins the flow row for its version rather than paying a read.
 - **Nothing routes a deferred step to a newer replica.** It keeps its `step_id`, so it stays in this replica's
   residue class, and stealing never fires because its owner keeps taking it. It moves only when the fleet does:
   the old replica leaves `dwarf_peers` and the classes re-divide. So the bound is sized to a rolling upgrade
@@ -2090,7 +2153,8 @@ defer anything is a release after the one that shipped the column.
 
 Pinned by `engine/payloadver_test.go`: the deferral (task unrun, `attempt` untouched, backed off, then run once a
 reader is in place), the bound (failing with an empty final state), `Snapshot`/`Step`/`Fork` refusing (a newer
-subgraph in the tree included), `Terminate` still stopping the flow, Create stamping and Fork copying the version,
+subgraph in the tree included), `Terminate` still stopping the flow - its preemption comes before the format check
+and reads no payload - Create stamping and Fork copying the version,
 and the schedule's arithmetic. The deferral write's `lease_seq` fence and `running` guard are not pinned
 separately; they are the same predicate as the retry rewind's.
 
@@ -2167,8 +2231,7 @@ any graph where a `flow.Goto` self-loop sits inside a fan-out: each loop iterati
 the dangling loop step (empty state). The tail-step merge is depth-agnostic: loop iterations carry
 `successor_id = <fan-in step>` (set by the cohort-exit UPDATE), so only the real terminal step qualifies. Two-tier
 and depth-free: the completed tail (`successor_id = 0 AND status = completed`) for a normal finish; if none, the
-non-completed tail (`successor_id = 0`, any status) for a flow force-terminated by `Terminate`/`failStep` before any
-step completed. An empty map is returned for a flow with no steps.
+non-completed tail (`successor_id = 0`, any status) for a flow `failStep` closed before any step completed. An empty map is returned for a flow with no steps.
 
 ### Time Budgets
 
@@ -2233,7 +2296,8 @@ the completion write.
   rejected after ~25-70s, against the completion write's 30 s). It is cut off on every attempt and handed back (a
   deadline is never classified), its task runs again, and the next run repeats it. That is a payload far past any sensible size on a link too slow for it;
   it shows as `dwarf_steps_recovered` climbing and a `logLostLease` warning (a warning, because a write that landed
-  with its acknowledgement lost, or a racing Terminate, also loses the step and nothing runs again). Do not predict a
+  with its acknowledgement lost, or a step a Terminate's drain took back, also loses the step and nothing runs
+  again). Do not predict a
   retry's duration to stop the ladder early instead: it fails a step that a later retry would have landed, and it
   needs per-dispatch timing carried through `processStep`.
 - **Drain aborts it.** A worker asleep in the backoff selects on `drainStop` (closed at the top of `drainRuntime` -
@@ -2341,10 +2405,12 @@ changes nothing, reads "fenced", and returns without failing the flow - a perman
 alone, invisible to the SQLite suite. Keep every fenced step write moving a value (in practice: the status), and
 run anything touching these writes against a MySQL-family server (`fixtures/CLAUDE.md`).
 
-**`lease_seq` is bumped where a lease is *granted* — the claim CAS — and where a `completed` step still
-`advancing` is taken from its worker: the orphan sweep's rewind and Terminate.** The sweep's rewind (`recoverOrphanedFlows`, `completed`→`pending`) must bump it: the
+**`lease_seq` is bumped where a lease is *granted* — the claim CAS — where a running step is taken from a worker whose
+lease is live (`takeBack`: lease recovery's from a gone owner, the stops job's under a terminate mark), and where a
+`completed` step still `advancing` is taken from its worker: the orphan repair's rewind and `terminateSubtree`.** The
+repair's rewind (`recoverOrphanedFlows`, `completed`→`pending`) must bump it: the
 worker it takes the step from is already past its completion gate, so without a new generation nothing would
-stop a slow worker's transition committing beside the re-dispatch's. Terminate's bump (`terminateSubtree`, on the
+stop a slow worker's transition committing beside the re-dispatch's. `terminateSubtree`'s bump (on the
 tree's `completed` steps still `advancing`) is for the writes such a worker still makes: the Cancel-covered reroute,
 the cohort bump, and after a failed transition failStep, the recovery reset and `releaseLease`. Each
 matches only `lease_seq` and a status the row still has, so without the bump it rewrites a step of a closed tree -
@@ -2528,11 +2594,12 @@ the completion.** A crash between the two leaves the caller parked on a closed c
 the wedge sweep recovers - after `parkWedgeThreshold`, on a pass every `wedgeSweepEvery` recovery intervals, 5 to 10
 minutes at the defaults - and counts in `dwarf_steps_unwedged` as a latent bug. A failed child's delivery to its
 caller (`failFlowTx`) commits with the child's failure the same way. Both take the caller's step lock after the child's flow
-row, and Terminate takes every live step of the tree, the parked caller's included, before the flow rows, so the two
-can deadlock. `Transact` retries whichever the database ends, and either outcome settles: the completion ended, its
-retry finds the child terminated and is a no-op; Terminate ended, the completion commits and Terminate's retry
-terminates the `pending` caller. The cost, only when a Terminate overlaps a child's completion, is a stall until the
-database detects the deadlock: up to `deadlock_timeout` on PostgreSQL (1 s by default), up to the lock monitor's
+row, and `terminateSubtree` (the orphan sweep's) takes every live step of the tree, the parked caller's included,
+before the flow rows, so the two can deadlock. `Transact` retries whichever the database ends, and either outcome
+settles: the completion ended, its retry finds the child terminated and is a no-op; the termination ended, the
+completion commits and the termination's retry terminates the `pending` caller. A Terminate meets neither: its mark
+writes the root's row alone (`TestTerminate_TakesNoStepLock`). The cost, only when the orphan sweep's termination
+overlaps a child's completion, is a stall until the database detects the deadlock: up to `deadlock_timeout` on PostgreSQL (1 s by default), up to the lock monitor's
 interval on SQL Server (5 s by default, shorter while deadlocks are frequent), and none on MySQL and MariaDB with
 InnoDB's deadlock detection on, the default. Pinned by `TestReviveVsTerminate_Overlapping` (both wait orders held on
 PostgreSQL, each requiring the database to see a deadlock), `TestDeadline_ACompletionCutOffAtItsCallerLeavesTheChildOpen`,
@@ -2579,7 +2646,7 @@ completing last-arriver; both call `deliverFlowFailureToParent` when `failFlow` 
 eager terminalization on the first branch error. **Do not fail the child eagerly** (a `failStep` short-circuit
 straight into `deliverSubgraphError`, bypassing cohort accounting): it strands the child's *other* live branches
 and any subgraph descendants they parked on, because every tree walk skips a closed flow (`Resume`'s down-walk
-descends only `interrupted` children; `Terminate`/`allSubgraphFlows` stop at terminal nodes; the parked-caller
+descends only `interrupted` children; `terminateSubtree`/`allSubgraphFlows` stop at terminal nodes; the parked-caller
 wedge sweep sees a *terminal* caller step, not `running`+`parkedSubgraph`), so the stranded sub-tree has no path
 out but `Delete`. Deferring the child's failure to cohort resolution means every branch has settled (completed or failed)
 before the child terminalizes, so there is no live sibling to strand - and a sibling parked on a grandchild that
@@ -2916,7 +2983,8 @@ is already local and free, at the price of a write per await.
   and `completeFlow` take the flow row first; `failStep` is steps-first, but its transaction still opens with a write
   (its step UPDATE). A high-volume soak (`fixtures/soakflow_test.go`) and `fixtures/completionraceflow_test.go`
   reproduce the wedge without write-first. This write-first rule governs the flow-*advancing*/*terminating* transactions only; the
-  lifecycle mutations (`Resume`/`Terminate`/`failStep`) run the **opposite** (steps-first) order on purpose, so
+  lifecycle mutations (`Resume`/`terminateSubtree`/`failStep`) run the **opposite** (steps-first) order on purpose
+  (Terminate's mark writes the root's row alone, so it takes no side), so
   the two disciplines cross on row-locking engines - see "Transactions" for why that crossing is tolerated (retry-
   recovered) rather than reconciled, and do not "fix" one side into matching the other.
 - **Busy timeout** - `sequel` applies `_pragma=busy_timeout(2000)` to SQLite DSNs without one, so concurrent workers
@@ -3543,8 +3611,8 @@ the step is held:
 **Terminal status implies `parked=parkedNone`.** The park value is meaningful only while a step is actively waiting.
 Once terminal (`completed`/`failed`/`terminated`/`cancelled`), the park slot is gone, and the column must read
 `parkedNone`. Every
-terminal-transition code path resets `parked` in the same UPDATE (the `failStep` write, the `Terminate` cascade, the
-`processStep` terminal-flow guard). Without this, a step that was parked
+terminal-transition code path resets `parked` in the same UPDATE (the `failStep` write, the `terminateSubtree`
+cascade, the `processStep` terminal-flow guard). Without this, a step that was parked
 when its flow reached a terminal status would sit terminal with non-zero `parked` - invisible to the selection index but never
 re-leased. A `Fork` clone writes each step's `parked` explicitly (the re-parked ancestor callers to `parkedSubgraph`,
 all other cloned steps to `parkedNone`), so cloned rows never inherit a stale non-zero `parked`.
@@ -3826,13 +3894,14 @@ them reported a mark that never occurred.
 
 **Fidelity choices:** `dwarf_flows_closed` counts every terminal status it is called with - completed
 (`completeFlow`), failed (`failStep`, and the cohort-resolution path in `processStep` that fails a flow
-without going through it), and terminated (`terminateSubtree`, per flow of the tree it terminalized). Do not
+without going through it), and terminated (those same paths and `completeFlow` under the terminate mark, each counting
+the status it closed the flow with, and `terminateSubtree`, per flow of the tree it terminalized). Do not
 narrow it to `completed`: that breaks it in two ways at once - the `status` attribute has a single value, so
 `sum by (status)` silently answers a completed/failed/terminated question with completions alone, and the
 in-flight panel this metric exists for - `flows_started` minus this - drifts upward permanently by every flow
 that did not finish cleanly. Both halves are pinned by `TestMetrics_ClosedCountsEveryTerminalStatus`, which
 fails on all three of its assertions against a completions-only counter (it exercises the
-completed/failed/terminated shape). The terminate path counts only the flows whose own UPDATE matched (the
+completed/failed/terminated shape). `terminateSubtree` counts only the flows whose own UPDATE matched (the
 batch reads each flow's `RowsAffected`), so a flow that completed between the tree scan and the lock is counted
 once, by its own path (`TestMetrics_TerminateCountsOnlyTheFlowsItClosed`).
 `cancelled` (a graceful `Cancel` whose every loss was a cancellation) is tallied the same way, from both
@@ -3848,7 +3917,7 @@ slice root-vs-subgraph. `TestMetrics_EmittedOnRun` pins emission with an in-memo
 Both lifecycle counters carry the flow's `priority`, which is immutable for the flow's life, so the panel
 subtracts per band. **Every end path must label with it too**, and each reads it from a flow-row read it
 already makes rather than a query of its own: `completeFlow`'s lock grab, `dynamicSubgraphParent` (failStep),
-`allSubgraphFlows`' tree scan (terminate), and `processStep`'s flow read (the cohort-fail path). An end counted
+`allSubgraphFlows`' tree scan (`terminateSubtree`), and `processStep`'s flow read (the cohort-fail path). An end counted
 under a different priority than its start leaves both bands drifting.
 
 ## Tracing (`engine/tracing.go`)
@@ -4002,7 +4071,14 @@ For operator-driven removal:
 Both remove **only closed flows**. An open flow is the caller's to `Terminate` first: deleting it would hide a
 terminate inside a delete, and nothing either operation does can then race a `Resume`.
 
-- **`Delete(flowKey)`** authenticates the key and rejects a child (400) or open root (409). It then locks the live
+- **A `Delete` of a root being terminated asks for its deletion once it closes** (`deleteFlow`): the
+  delete-once-stopped bit beside its terminate bit, guarded on the bit it adds, so a repeat matches no row and is a
+  nil no-op, and a root that closed meanwhile takes a closed root's deletion below. The root's closing write stamps it
+  (`closedUnpark`), so a terminating tree is deleted, not archived, once it stops. Any other open root is a 409: a
+  flow that is only cancelling may recover and never close. Pinned by `TestTerminating_TheOperationsOnAStoppingRoot`
+  and `TestTerminateDrain_StepsClosingAfterTheMark`'s `deleted_once_stopped`.
+- **`Delete(flowKey)`** authenticates the key and rejects a child (400) or an open root not being terminated (409). It
+  then locks the live
   root (`lockFlowRows`, waiting rather than skipping a held root) and **decides on the locked row**, since a
   publication or the live copy's cleanup can run between the checks and the lock: an unstamped root is stamped
   (`unpark_after_ms=1`) with its archive attempt cleared, abandoning a staged copy in progress; a root in
@@ -4100,18 +4176,20 @@ drain (`reapDueFlows`), and a test of the background removal sets `janitorManual
 deletion from racing a lifecycle op is **a deletion stamp ⟹ terminal status** (`unpark_after_ms > 0` with no stop
 bit in `parked`: on an open root asked to stop, the column is when the janitor's work on it is due), and the janitor
 reaps only terminal-rooted trees. Every stamp holds it by stamping only a closed root: DeleteOnCompletion stamps the
-root it completes, expiration the root it terminates in the same UPDATE, and `Delete` refuses an open one. A closed
+root it completes, the closing write of a root asked to delete once stopped (by expiration, or a Delete of a
+terminating root) stamps it as it closes, and `Delete` stamps no open root. A closed
 flow never changes status again, so a live deletion stamp never coexists with a resumable flow.
 
-**`Resume` still carries a root-flow gate, against `Terminate`.** A `Terminate` that commits between `resume`'s
-pre-transaction status read and its transaction has terminated the tree's steps, so `resume`'s step writes
-(`WHERE status='interrupted'`) match nothing and its `→running` flow update matches nothing too; left ungated,
-`resume` would return success for a resume that did not take effect. So `resume`'s transaction takes a **gate
-lock** on the root flow (`lockFlowRows` on `flow_id=<root> AND status='interrupted'`) after its step writes: a
-zero-row match rolls the transaction back and `resume` returns 409. The lock is placed *after* the step writes to
-preserve `resume`'s steps-first lock order (shared with `Terminate`). This gate is distinct from the `→running`
-chain-flow update, which legitimately matches 0 rows when a *sibling* interrupt still holds the flow (fan-out
-resume-one-at-a-time), so it cannot serve as the race gate. Pinned by `TestResumeLosesToTerminate_Deterministic`.
+**`Resume` tests the terminate bit under the root's lock, against `Terminate`.** Terminate's mark leaves an interrupted
+root `interrupted`, so a status gate alone would resume a tree being terminated: Resume's read 409s a root already
+marked ("flow is being terminated"), and a mark landing between that read and the transaction is caught by the
+wake's root lock (`wakeChain`'s `rootWhere`: `status='interrupted'` and the bit clear), whose zero-row match rolls the
+transaction back with a 409, its step writes with it. The lock is taken after the chain's step writes, keeping
+Resume's steps-first order (shared with `handleInterrupt`). The same lock catches a tree a closing write ended since
+the read. This gate is distinct from the `→running` chain-flow update, which legitimately matches 0 rows when a
+*sibling* interrupt still holds the flow (fan-out resume-one-at-a-time), so it cannot serve as the race gate. Pinned
+by `TestResumeLosesToTerminate_Deterministic` (Resume held between its read and its transaction while the mark lands)
+and `TestTerminating_TheOperationsOnAStoppingRoot`.
 
 **Reads/derivations of a flow stamped for deletion.** `Snapshot`/`Await` serve the outcome (the observability win);
 The lists and `History` exclude it; `Continue` and `Fork` **409** (each names a specific doomed flow); `Resume` 409s and `Terminate` is a nil no-op
@@ -4144,15 +4222,17 @@ Each shard keeps a pair of archive tables per UTC day (the mechanism and its tra
   invisible until published, and a published tree is read from the archive
   (`TestStaged_ATreeArchivedInStagesReadsAsOne`).
 - **`SetFlowExpiration(d)`, construction-time, default off** (`expiration.go`): a root still `running` or `interrupted`
-  `d` after its creation is terminated by `terminateSubtree` with a fixed reason (`expirationReason`) and **deleted,
-  not archived** (user): the UPDATE that terminates the root also marks it for deletion, due at once
-  (`deleteTree`), and the deletion jobs delete the tree - mostly sweep deletion, within its window: an expired root is
-  old, so it is behind its fast deletion job's position once any newer root of its share has been stamped since the resume, as well as when
-  it is larger than a batch. **The mark goes
-  in that UPDATE, not a statement after it:** only a closed root is ever marked, and a terminated root left unmarked
-  for a moment - a crash between the two, or fast archiving at a short grace - would be archived instead. Until the
-  deletion, `Snapshot` and `Await` report the terminated outcome; the lists and `History` leave the tree out at once,
-  as for any marked tree. **The pass reads no index of its own: it walks the primary key oldest first** and stops at
+  `d` after its creation is asked to terminate and to be deleted once it closes, with a fixed reason
+  (`expirationReason`): its terminate and delete-once-stopped bits set together (`expireRoot`), so the tree drains as
+  a Terminate's does and is **deleted, not archived** (user) - its closing write stamps it for deletion, due at once,
+  and the deletion jobs delete the tree, mostly sweep deletion, within its window: an expired root is old, so it is
+  behind its fast deletion job's position once any newer root of its share has been stamped since the resume, as well
+  as when it is larger than a batch. **The delete bit goes on with the terminate bit, never in a write after the
+  close:** a closed root left unstamped for a moment - a crash between the two, or fast archiving at a short grace -
+  would be archived instead. A root a caller already terminated takes the delete bit too, and keeps the caller's
+  reason (the mark's `CASE`, assigned before `parked`: MySQL evaluates `SET` left to right). Until the deletion,
+  `Snapshot` and `Await` report the terminated outcome; the lists and `History` leave the tree out once it is stamped,
+as for any marked tree. **The pass reads no index of its own: it walks the primary key oldest first** and stops at
   the first row that has not expired, which works because `flow_id` follows creation order and every flow row's
   `created_at` is the column default - Fork's clone writes none (it lists its columns), and `Continue` is a Create.
   Keep it so: a flow insert that copied an older `created_at` would sit past a young row and never expire. **Do not
@@ -4161,25 +4241,28 @@ Each shard keeps a pair of archive tables per UTC day (the mechanism and its tra
   root), a page (`expirePage`, 256) at a time. It is the janitor's expiration job's pass (`internal/janitor/CLAUDE.md`),
   every hour or every half of the expiration when that is shorter, at least a minute apart (user), per shard on its
   dispatchers, on the job's turn;
-  **its time budget** (`expireBudget`, 30 s, checked before every page after the first and every termination after
+  **its time budget** (`expireBudget`, 30 s, checked before every page after the first and every mark after
   the first, so a pass always progresses) is what keeps a first-time backlog - expiration turned on over months of
-  abandoned flows, thousands of tree transactions - from holding the turn unbounded: the rest waits for the next pass,
+  abandoned flows, thousands of marks - from holding the turn unbounded: the rest waits for the next pass,
   which logs once per pass that hits it, and reports progress, so the job runs the next at once on a turn of its own.
-  **The budget binds a pass that terminates nothing**, and **each pass resumes where the shard's
+  **The budget binds a pass that marks nothing**, and **each pass resumes where the shard's
   last one stopped** (the job's position, in memory, forgotten on a restart or a resume): a prefix of closed flows held
   in the live tables (an archive outage) longer than one budget would otherwise either hold the turn unbounded
   or, walked from the oldest every pass, cost each pass its whole budget and never reach an expired root behind it. A
   stop before a root leaves the position just short of it, never past the rest of its page. A walk that reaches a row
   that has not expired, or a short page, has swept the shard; the next pass starts from the oldest again. `dwarf_flows_expired` counts
-  the roots `terminateSubtree` reports it ended (`ended`), so two dispatchers meeting on a root count it once; every
-  dispatcher of a shard walks the same rows, which a duplicate termination makes harmless (the later one is a no-op),
-  and the budget counts attempts, so a dispatcher losing every race to a peer is still cut off. **A root that fails to
-  terminate is logged, counted (`dwarf_flows_expire_failed`, attempts, not under a cancelled ctx) and passed over**,
+  the roots whose mark set a bit (`marked`), so two dispatchers meeting on a root count it once; every
+  dispatcher of a shard walks the same rows, which a duplicate mark makes harmless (the later one matches nothing),
+  and the budget counts attempts, so a dispatcher losing every race to a peer is still cut off. **A root already
+  carrying both bits is passed over by the page read** (`expiredPage`): marked by an earlier pass and still draining,
+  its mark would match nothing, for a transaction of its own, every sweep until it closes. **A root that fails to be
+  marked is logged, counted (`dwarf_flows_expire_failed`, attempts, not under a cancelled ctx) and passed over**,
   never ends the pass, and is retried by the next sweep: a root failing every time would otherwise stop expiration on
   the shard for good. **The first pass runs as the janitor resumes**, not an
   interval in, for archive retention's reason: a replica living shorter than the interval would never expire anything.
-  Pinned by `engine/expiration_test.go` (the marked roots and their deletion in
-  `TestExpiration_TerminatesTheOldOpenRoots`, the pass at a resume in `TestExpiration_TheJobPassesAsItsJanitorResumes`).
+  Pinned by `engine/expiration_test.go` (the marked roots, their drain and their deletion in
+  `TestExpiration_TerminatesTheOldOpenRoots`, a root counted once in `TestExpiration_TheMarkCountsARootOnce`, the pass
+  at a resume in `TestExpiration_TheJobPassesAsItsJanitorResumes`).
 - **Startup does not serve before today's tables exist on every shard**, whatever the retention (`startArchives`, right after the shards
   open and before the fleet join, so a failure has only the shards to close), and those of the days ahead. It
   takes no turn: no worker exists yet. The same pass brings the retained days up to the archive migrations
@@ -4272,7 +4355,7 @@ Each shard keeps a pair of archive tables per UTC day (the mechanism and its tra
     mark itself** (`AND status IN (terminal) AND unpark_after_ms=0` on the locked row): on MySQL a plain read after
     it sees the snapshot taken when the lock statement began, before a Delete that committed while it waited, so a
     post-lock check would miss it. A root that has not closed is never locked, so a refused Fork crosses no lock order
-    with `Terminate`. The fork's root span is minted once across the two passes. Fork does not use
+    with a Terminate's mark. The fork's root span is minted once across the two passes. Fork does not use
     `queryLiveOrArchive`: its read is under a lock, so it cannot straddle the move, and it is a write.
   Pinned by `archivedreads_test.go`: every read the same before and after the move, for every way a flow ends and for
   a subgraph child's key; `Fingerprint`, `History` and `Step` straddling the move reading one side; a parked `Await`
@@ -4506,7 +4589,7 @@ The trap for anyone re-deriving this: raw `database/sql` behaves differently, an
 broken. On MySQL and SQLite a failed statement does *not* poison a plain `sql.Tx` - the commit succeeds with that write
 silently missing (measured). It is `sequel.Tx`, not the driver, that closes the hole. Any analysis that reasons about
 driver semantics without accounting for the `autoErr` latch will "discover" a partial-commit bug that does not exist -
-in `Terminate`, in the `cohort_arrivals` bump, in the resume leaf reset, in the janitor's deletes.
+in `terminateSubtree`, in the `cohort_arrivals` bump, in the resume leaf reset, in the janitor's deletes.
 
 What is **not** delegated to the latch, and is still checked explicitly at each site: **`RowsAffected()==0`** - a
 zero-row match is a *semantic* outcome (a lost CAS, a terminal-status guard, the resume race gate), not an error, and
@@ -4529,13 +4612,14 @@ ordering:
   after the bump - still write-first, and grabbing for every arrival would serialize the whole cohort on one row
   (the rationale is at `pureArrival` in `dispatch.go`). Mandatory - the failure modes are under "Write-ordering &
   lock contention" above. Do not reorder these to read-first.
-- **Steps-first.** The lifecycle mutations update `dwarf_steps` before `dwarf_flows`: `Resume`, `Terminate`,
-  `failStep` and `handleInterrupt`. (The janitor locks a batch's roots first, then moves their steps before their
-  flows.)
+- **Steps-first.** The lifecycle mutations update `dwarf_steps` before `dwarf_flows`: `Resume`, `terminateSubtree`
+  (the orphan sweep's), `failStep` and `handleInterrupt`. (The janitor locks a batch's roots first, then moves their
+  steps before their flows.) Terminate's mark is in neither: it writes the root's row alone, so it waits behind
+  either kind on that row and cycles with none.
   `handleInterrupt` belongs here despite advancing the flow (running→interrupted): interrupt is
   **non-terminating** and marks no step `completed` in a prior standalone UPDATE, so it carries **no** orphan-strand
   obligation - its only write-first requirement is that the *first* statement be a write (the `UPDATE dwarf_steps`
-  satisfies it, keeping the SQLite deadlock closed). It is deliberately steps-first to match `Resume`/`Terminate`,
+  satisfies it, keeping the SQLite deadlock closed). It is deliberately steps-first to match `Resume`/`terminateSubtree`,
   which walk the *same* surgraph chain, so the two never lock that chain's flow+step rows in opposite order (a
   flow-first `handleInterrupt` forms a deadlock cycle with `Resume` - see below).
 
@@ -4557,55 +4641,56 @@ origin after Fork was called is a 409, and an origin the janitor removed is a 40
 **The two disciplines still cross on row-locking engines, and each cross is tolerated, not eliminated.**
 On MySQL `REPEATABLE READ` and SQL Server without RCSI, a flow-row-first transaction and a steps-first one can
 acquire the same flow and step rows in opposite orders and form a genuine lock cycle - the surviving case is
-`Terminate` (steps + gap locks, then the flow row) vs the transition tx (flow row, then step insert/`successor_id`)
-on one flow. It is **recoverable**: both paths run under `db.Transact`, whose lock-contention retry rolls the
+`terminateSubtree` (steps + gap locks, then the flow row) vs the transition tx (flow row, then step
+insert/`successor_id`) on one flow. It is **recoverable**: both paths run under `db.Transact`, whose lock-contention retry rolls the
 loser back and re-runs the closure, so the cycle degrades to a transient rollback visible only on retry
 exhaustion - and the transition side is further backstopped by the `processStep` lock-contention defer (rewinds
 the leased step and re-polls) and, last-resort, lease recovery. The recommended `READ COMMITTED` (MySQL) / `RCSI`
 (SQL Server) settings drop the gap locks and remove it outright. This last cross is *not* cheaply reconcilable:
 forcing the flow-terminating transactions steps-first would reintroduce the SQLite deadlock and the orphan-strand,
-and forcing `Terminate` flow-first buys nothing on SQLite (it serializes writes, so its only exposed deadlock is the
-read-first-upgrade one the write-first rule already closes) while giving `Terminate` a wider flow-row lock hold.
-`Terminate`'s flow-row lock (below) widens this same cross: on MySQL at `REPEATABLE READ` a transition holding the
-flow row and waiting on `Terminate`'s gap lock cycles with `Terminate` waiting on that flow row - observed in
+and forcing `terminateSubtree` flow-first buys nothing on SQLite (it serializes writes, so its only exposed deadlock
+is the read-first-upgrade one the write-first rule already closes) while giving it a wider flow-row lock hold.
+Its flow-row lock (below) widens this same cross: on MySQL at `REPEATABLE READ` a transition holding the
+flow row and waiting on its gap lock cycles with it waiting on that flow row - observed in
 `TestTerminateVsSubgraphSpawn_Deterministic`, retry-recovered like the rest.
 
-**`Terminate` takes steps, then flows, then steps AGAIN** (why, under the orphaned-child rules in "Background
+**`terminateSubtree` takes steps, then flows, then steps AGAIN** (why, under the orphaned-child rules in "Background
 Recovery"), **and two writes after the flow rows are the exceptions to steps-first.** The second step pass can only reach a step created after the first one - every older step is already locked by it - so it crosses
 only a transaction that took such a just-created step first and then wants the flow row: a worker that claimed it
 and is already in `failStep` or `handleInterrupt` (both steps, then flows). That needs the step inserted, claimed,
-executed and failed or interrupted inside `Terminate`'s own transaction; the cycle is retry-recovered by
+executed and failed or interrupted inside the termination's own transaction; the cycle is retry-recovered by
 `db.Transact` like the cross above. Do not drop the second pass to remove it - it is what keeps a step created
-mid-terminate from running on, and spawning, under a terminated flow.
+mid-termination from running on, and spawning, under a terminated flow.
 
 The other is the lease-generation bump on the tree's `completed` steps still `advancing` (see "Lease fencing"),
 which the first pass never touched. It crosses, on every row-locking engine at any isolation, the two steps-first
 writers of such a step: the arrival that resolves a cohort (its bump locks its own row and the spawn's, then its
 deferred grab wants the flow row) and failStep (its own row, then the flow or the spawn row). Tolerated, and
-retried by `db.Transact` either way: a late writer that loses is fenced on its retry, and a `Terminate` that loses
+retried by `db.Transact` either way: a late writer that loses is fenced on its retry, and a termination that loses
 re-runs after the late writer committed, or finds the tree closed. On PostgreSQL a cycle costs `deadlock_timeout`
 (1s by default) before either side moves. **Do not move the bump before the flow-row locks**: it would then cycle
 with every ordinary transition (flow row, then its own row), the hot path, instead of these two.
 
-**A subgraph child's completion crosses `Terminate`'s first step pass, on every row-locking engine at any
+**A subgraph child's completion crosses `terminateSubtree`'s first step pass, on every row-locking engine at any
 isolation.** `completeFlow` revives the parked caller after it locks the child's flow row, and `failFlowTx` delivers a
-failed child's error to it in the same place, while `Terminate` locks the caller's step before the tree's flow rows.
+failed child's error to it in the same place, while `terminateSubtree` locks the caller's step before the tree's flow
+rows.
 Tolerated, and retried by `db.Transact`; the outcomes, the cost and the pinning tests are under "Back to the parent".
 
 **Do not make `handleInterrupt` flow-first.** A flow-first `handleInterrupt` against steps-first `Resume` on a
 shared interrupt chain is the more dangerous cross, because it locks *two* overlapping resources (chain flow rows
-**and** chain step rows) in opposite order. With `handleInterrupt`, `Resume`, and `Terminate` all acquiring that
-chain's existing steps before its flows, none can cycle against another over them (`Terminate`'s second step pass,
-above, reaches only steps created after its first). Steps-first is safe for `handleInterrupt`
+**and** chain step rows) in opposite order. With `handleInterrupt`, `Resume`, and `terminateSubtree` all acquiring that
+chain's existing steps before its flows, none can cycle against another over them (`terminateSubtree`'s second step
+pass, above, reaches only steps created after its first). Steps-first is safe for `handleInterrupt`
 precisely because interrupt is non-terminating (no orphan-strand obligation), and it shares only the *single* flow
 row with the flow-first cluster (whose step writes - its own row, new successors, a cohort's spawn and exit rows -
 land on completed or new steps, and a child's completion's revive on a caller no interrupt chain holds then, since
 nothing below a caller whose child is completing is interrupted), which cannot form a cycle - the same reason steps-first `Resume` already coexisted with them.
 
 Orthogonal to that tolerated cross (the deadlock stays retry-recovered; the lock order is **unchanged** - the
-transition tx still takes the flow row write-first), the transition must not *extend* a flow `Terminate` already
-terminalized. Whenever the race resolves in `Terminate`'s favor - or the transition simply re-runs after a
-contention rollback against a since-terminated flow - its opening flow-row lock grab (`lockFlowRows`) is **guarded on
+transition tx still takes the flow row write-first), the transition must not *extend* a flow already closed - by
+`terminateSubtree`, or by a loss or completion that committed first. Whenever the race resolves against it - or the
+transition simply re-runs after a contention rollback against a since-closed flow - its opening flow-row lock grab (`lockFlowRows`) is **guarded on
 non-terminal status** (`AND status NOT IN (completed, failed, terminated, cancelled)`) and bails on zero rows. Without the
 guard it would insert `pending` successors (and bump `cohort_arrivals` / write a fan-in step) into the terminal
 flow - orphan work reaped only later by the claim-time closed-flow check. The already-`completed` step is left
@@ -4694,7 +4779,7 @@ sized in the claim CAS - see "Time Budgets") lapses, and `recoverExpiredLeases` 
    *A slow worker is excluded, then fenced.* The repair skips each flagged step whose lease has not expired;
    another expired step in that flow can still be repaired. The rewind bumps `lease_seq`, so a worker that outlived
    its lease rolls its transition back at its fenced step-row write. The rewind runs behind a write-first flow-row
-   lock guarded on `running` or `interrupted`, so a `Terminate` between the scan and the rewind wins. Rewinds count
+   lock guarded on `running` or `interrupted`, so a close between the scan and the rewind wins. Rewinds count
    in `dwarf_steps_recovered` (a dead worker's step, like lease recovery). A stranded flow with **no** flagged step is a bug signal: logged at
    error level and counted by `dwarf_flows_orphaned{workflow}`, the flow-level sibling of `dwarf_steps_unwedged`,
    and not repaired. That verdict is re-taken under the flow-row lock - still running, every step terminal, none
@@ -4749,7 +4834,7 @@ sized in the claim CAS - see "Time Budgets") lapses, and `recoverExpiredLeases` 
    detector carries a `parkWedgeThreshold` (5m) age guard so steady-state operation never trips a false positive.
    Like the orphan-flow repair,
    this auto-recovers because each recovery re-invokes a *normal, status-guarded* mechanism (the
-   `parkedSubgraph` revive CAS, or a subtree `Terminate` guarded by `status NOT IN (terminal)`) rather than duplicating
+   `parkedSubgraph` revive CAS, or a subtree termination guarded by `status NOT IN (terminal)`) rather than duplicating
    transition logic, so it is idempotent and harmless under a concurrent resolution, a false positive, or a peer
    replica sweeping the same shard. It runs **two mirror-image detectors** - a wedged caller (child gone) and an
    orphaned child (caller/parent gone):
@@ -4772,8 +4857,9 @@ sized in the claim CAS - see "Time Budgets") lapses, and `recoverExpiredLeases` 
      (`completed`/`failed`/`terminated`/`cancelled`). Where the `parkedSubgraph` case is a live caller whose child
      vanished,
      this is an open child whose caller/parent vanished. **Nothing in the engine leaves one, and the sweep is
-     defense in depth for a bug that would.** A `Terminate` racing a subgraph spawn cannot, and four rules hold
-     that up:
+     defense in depth for a bug that would.** A Terminate racing a subgraph spawn cannot: a child spawned under the
+     root's mark is preempted at its first claim, and closes into its caller as any child does. The sweep's own
+     termination (`terminateSubtree`) racing a spawn cannot either, and four rules hold that up:
      - **The spawn parks its caller in the transaction that inserts the child.** A park committed on its own
        leaves a window in which the child is inserted under a parent the teardown already finished.
      - **`terminateSubtree` terminates the steps, locks the flow rows, then terminates the steps AGAIN.** A
@@ -4790,12 +4876,12 @@ sized in the claim CAS - see "Time Budgets") lapses, and `recoverExpiredLeases` 
      `TestTerminateVsSubgraphSpawn_Deterministic` has a subtest that fails with each rule removed. (A fan-out sibling's
      `failStep` does not produce an orphan either: a subgraph child fails via cohort accounting after every branch
      settles, never eagerly while a sibling is live - see "Failure back to the parent".) The orphan has no path out on its
-     own: the closed root 409s `Resume` and makes `Terminate` a no-op, the child's own key is read-only (400), and
+     own: the closed root 409s `Resume` and makes `Terminate` a no-op - its mark is guarded on the root open - the
+     child's own key is read-only (400), and
      `recoverWedgedSubgraphParks` is blind because the caller step is *terminal*, not `running`+`parkedSubgraph`.
-     The sweep terminates the orphan's whole subtree (`terminateOrphanedSubtree`, which *shares* `Terminate`'s
-     transaction via `terminateSubtree` rather than cloning it - no surgraph up-walk is wanted or exists, since the
-     ancestor chain is already terminal; it differs only in taking a zero-row flow UPDATE as a benign no-op rather
-     than a 409), sharing the parent's terminal fate. An **`interrupted`** parent is deliberately *excluded* (not
+     The sweep terminates the orphan's whole subtree (`terminateOrphanedSubtree`, through `terminateSubtree` - no
+     surgraph up-walk is wanted or exists, since the ancestor chain is already terminal; a zero-row flow UPDATE is a
+     benign no-op), sharing the parent's terminal fate. An **`interrupted`** parent is deliberately *excluded* (not
      terminal - a `Resume` of the root
      revives that branch and a sibling child under it is healthy); the `parkWedgeThreshold` age guard excludes the
      sub-second window where a just-terminalized parent's sibling child is still being cleaned up by the normal
@@ -4880,8 +4966,11 @@ engine's own, an operator session, a host query or a replication slot can each s
   the leaf fork step held `created` until the mapping completes, then enqueue. A pre-commit crash rolls back entirely
   (no partial clone); after a post-commit crash before the doorbell, the next piston cycle selects the `pending` leaf. The original flow is
   read-only throughout, so it is never at risk. Self-healing.
-- **Terminate / failStep** - one transaction over the whole surgraph chain. A pre-commit crash rolls back; a post-commit
-  crash leaves correct terminal state, `Await` callers discover it on the next poll. Self-healing.
+- **Terminate** - one statement on the root's row. A crash before it commits leaves the tree untouched; after it, the
+  mark is durable and the drain is dispatch's and the stops job's, both of which start over from the rows after a
+  restart (the job's walk positions are memory only). Self-healing.
+- **failStep / terminateSubtree** - one transaction over the whole surgraph chain. A pre-commit crash rolls back; a
+  post-commit crash leaves correct terminal state, `Await` callers discover it on the next poll. Self-healing.
 - **processStep - Interrupt** - one transaction. A pre-commit crash rolls back and re-execution produces the interrupt
   again (interrupt-producing tasks should be idempotent). Self-healing.
 - **processStep - Normal Completion (with next steps)** - step -> `completed` (a standalone UPDATE), then a separate

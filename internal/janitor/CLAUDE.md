@@ -515,27 +515,29 @@ pass interval (`PassInterval`): hourly for a day of a day or longer, a twenty-fo
 ## Expiration (`expiration.go`)
 
 The job that ends the flows still open past the flow expiration (`JobExpiration`), added only while the expiration is
-on. **The pass is the engine's** (`ExpirePass`, the engine's `expirePass`): ending a tree is the engine's termination,
-the one Terminate uses, and the job holds no copy of it. What the job owns is the position - the `flow_id` the next
+on. **The pass is the engine's** (`ExpirePass`, the engine's `expirePass`): it asks each expired root to terminate,
+with Terminate's mark and the delete-once-stopped bit beside it, and the tree drains as a Terminate's does - through
+dispatch and the stops job. The job holds no copy of either. What the job owns is the position - the `flow_id` the next
 pass goes on after, forgotten at a resume - and the pace; the counters (`dwarf_flows_expired`,
 `dwarf_flows_expire_failed`) stay the pass's. The walk, the budget and the mark are in `engine/CLAUDE.md`.
 
 - **Every hour, or every half of the expiration when that is shorter, and at least a minute apart** (user): a flow
   expires up to that long after it is due. Expiring a flow within seconds makes little sense, and the setter accepts a
   millisecond, which would otherwise poll a shard every half of one (`TestExpiration_ThePace`).
-- **Its progress is the pass's**: ended a root, or stopped at its budget with more to read. A pass stopped at its
+- **Its progress is the pass's**: marked a root, or stopped at its budget with more to read. A pass stopped at its
   budget is followed at once by the next, on a turn of its own, so a backlog drains a budget at a time without holding
   one turn. **But a sweep from the oldest starts only an idle wait past the last one's end** (`swept`, forgotten at a
-  resume), whatever that one ended: a sweep that ended a root would otherwise start the next at once, so a steady
+  resume), whatever that one marked: a sweep that marked a root would otherwise start the next at once, so a steady
   trickle of expiring flows - one per sweep, a sweep lengthened by an archive outage's closed backlog - would keep
   every dispatcher of the shard sweeping back to back, and a drain would never return
   (`TestExpiration_TheRoundReportsThePassProgress`).
-- **A pass is one batch**, as archive retention's: under its turn, each tree ends in a transaction of its own on the
-  shard's DB (`TestExpiration_ThePassRunsUnderATurn`).
+- **A pass is one batch**, as archive retention's: under its turn, each root is marked in a transaction of its own on
+  the shard's DB (`TestExpiration_ThePassRunsUnderATurn`).
 - **No residue class**: every dispatcher of a shard walks the same rows, and the later of two on one root finds it
-  ended and does nothing.
-- **What it ends is marked for deletion**, and the deletion jobs delete it: mostly sweep deletion, within its window,
-  since an expired root is old and so behind fast deletion's position once a newer root has been stamped.
+  marked and does nothing; a root marked by an earlier pass and still draining is passed over by the page read.
+- **What it ends is deleted, not archived**: the root's closing write stamps it, and the deletion jobs delete it:
+  mostly sweep deletion, within its window, since an expired root is old and so behind fast deletion's position once
+  a newer root has been stamped.
 
 ## Stops (`stops.go`)
 
