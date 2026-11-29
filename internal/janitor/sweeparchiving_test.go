@@ -454,6 +454,7 @@ func TestSweep_PassingAStuckAttemptIsNoProgress(t *testing.T) {
 	}
 	assert.Zero(r.sweepRounds(ctx), "a sweep makes no progress on the root")
 	assert.Zero(r.sweep().w.held(), "a root with an attempt is not the sweep's to hold")
+	assert.True(r.seams.Trips(fault) > 0, "the copy never failed: the attempt was not stuck")
 }
 
 // TestSweep_NothingMovesWhileTomorrowIsNotWhole pins the day's gate on the sweep: with tomorrow's tables missing, the

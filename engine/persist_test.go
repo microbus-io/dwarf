@@ -86,6 +86,7 @@ func TestPersist_TransientWriteErrorIsAbsorbedWithoutReExecution(t *testing.T) {
 	assert.Equal(workflow.StatusCompleted, outcome.Status, "a transient write error must not fail the flow")
 	assert.Equal("done", stateVal(outcome.State, "out"))
 	assert.Equal(int32(1), runs.Load(), "the WRITE is retried, never the task - the task must run exactly once")
+	assertTripped(t, e, diagnostics.Join(diagnostics.FaultPersistErr, "A"))
 }
 
 // TestPersist_CompletionWriteContentionIsAbsorbedWithoutReExecution pins the contention half of the same rule.
@@ -125,6 +126,7 @@ func TestPersist_CompletionWriteContentionIsAbsorbedWithoutReExecution(t *testin
 		assert.Equal("done", stateVal(outcome.State, "out"))
 	}
 	assert.Equal(int32(1), runs.Load(), "contention on the completion write must retry the write, never the task")
+	assert.Equal(3, e.diags.Seams().Trips(diagnostics.Join(diagnostics.FaultCompletionContention, "A")), "every armed deadlock tripped")
 }
 
 // TestPersist_PermanentWriteErrorFailsTheStepInsteadOfLoopingForever pins that a write that will NEVER land (an
@@ -518,16 +520,18 @@ func TestPersist_DrainReleasesTheLeaseInsteadOfSleepingItOut(t *testing.T) {
 	// select on drainStop, Shutdown would block for this long.
 	e.persistBackoff = []time.Duration{30 * time.Second}
 	assert.Must(assert.NoError(e.Startup(ctx)))
-	e.diags.Seams().InjectN(diagnostics.Join(diagnostics.FaultPersistErr, "A"), 1000)
+	fault := diagnostics.Join(diagnostics.FaultPersistErr, "A")
+	e.diags.Seams().InjectN(fault, 1000)
 
 	_, err := e.Create(ctx, "p/drain/wf", nil, nil)
 	assert.NoError(err)
 
-	// Wait until the task has run and the worker is therefore inside the retry backoff.
+	// Wait until the write has failed once and the worker is therefore inside the retry backoff.
 	deadline := time.Now().Add(5 * time.Second * enginetest.TimeoutScale())
-	for runs.Load() == 0 && time.Now().Before(deadline) {
+	for e.diags.Seams().Trips(fault) == 0 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
+	assertTripped(t, e, fault)
 	assert.Equal(int32(1), runs.Load())
 
 	start := time.Now()
@@ -561,6 +565,7 @@ func TestPersist_LandedWriteReportingAnErrorIsNotFailed(t *testing.T) {
 	assert.Equal(workflow.StatusCompleted, outcome.Status, outcome.Error)
 	assert.Equal("done", stateVal(outcome.State, "out"))
 	assert.Equal(int32(1), runs.Load(), "a landed completion is replayed, never re-run")
+	assert.Equal(1+len(shortPersistBackoff), e.diags.Seams().Trips(diagnostics.Join(diagnostics.FaultPersistLandedErr, "A")), "every attempt of the ladder reported an error")
 }
 
 // TestPersist_RecoveryAfterTheLadderLandsTheWrite pins that a database which comes back after the last retry of the
@@ -590,6 +595,7 @@ func TestPersist_RecoveryAfterTheLadderLandsTheWrite(t *testing.T) {
 	assert.NoError(reader.Collect(ctx, &rm))
 	failed, _ := sumCounter(rm, "dwarf_steps_write_failed", "", "")
 	assert.Zero(failed, "a write that landed is no payload fault")
+	assert.Equal(1+len(shortPersistBackoff), e.diags.Seams().Trips(diagnostics.Join(diagnostics.FaultPersistErr, "A")), "the ladder ran out before recovery landed the write")
 }
 
 // TestPersist_UnreachableAfterTheLadderIsNotClassified pins the other half of the bracket: when the database still
@@ -652,6 +658,7 @@ func TestPersist_LostConnectionInTheBracketRunsItAgain(t *testing.T) {
 	assert.NoError(reader.Collect(ctx, &rm))
 	failed, _ := sumCounter(rm, "dwarf_steps_write_failed", "", "")
 	assert.Zero(failed, "a write that landed is no payload fault")
+	assert.Equal(1+len(shortPersistBackoff)+1, e.diags.Seams().Trips(diagnostics.Join(diagnostics.FaultPersistConnErr, "A")), "every armed lost connection tripped")
 }
 
 // TestPersist_ConnectionLostEveryTimeIsClassified pins the bracket's bound. A payload can end its own connection

@@ -391,7 +391,7 @@ func TestPeerLoss_ExpiredAdvancingStepIsRewoundWhenThePeerReadFails(t *testing.T
 	turnCtx, release := r.e.dbTurn(ctx, r.shard)
 	_ = r.e.recoverOrphanedFlows(turnCtx, r.db, r.shard)
 	release()
-	assert.False(seams.IsFault(fault), "orphan repair did not attempt the registry read")
+	assert.True(seams.Trips(fault) > 0, "orphan repair did not attempt the registry read")
 	var after int
 	assert.Must(assert.NoError(r.db.QueryRowContext(ctx, "SELECT lease_seq FROM dwarf_steps WHERE step_id=?", r.stepID).Scan(&after)))
 	assert.True(after > before, "the peer read failure blocked the expired step's rewind")

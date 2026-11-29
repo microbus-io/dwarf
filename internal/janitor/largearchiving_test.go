@@ -1034,6 +1034,7 @@ func TestStage_SizingCountsOnlyWhatItDecides(t *testing.T) {
 	assert.NoError(err)
 	assert.Zero(len(cut), "only a root with an attempt: passed")
 	assert.Equal(routePass, via)
+	assert.Zero(r.seams.Trips(fault), "the root with an attempt was sized")
 }
 
 // TestStage_TheOldestUnpublishedAttemptIsObserved pins dwarf_archive_oldest_attempt_seconds: a probe that finds an
@@ -1086,6 +1087,7 @@ func TestStage_OldestAttemptDuringDayOutage(t *testing.T) {
 	r.pass(ctx)
 	age, ok := r.oldestAttempt()
 	assert.True(ok && age >= time.Minute, "an unpublished minute-old attempt: %v", age)
+	assert.True(r.seams.Trips(diagnostics.Join(diagnostics.FaultReapStageChunk, strconv.Itoa(root))) > 0, "the copy never ran a chunk")
 }
 
 // TestStage_TheCopiedRowsAreCounted pins dwarf_archive_staged_rows: every flow and step a staged copy writes is counted

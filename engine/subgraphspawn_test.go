@@ -77,6 +77,7 @@ func TestSpawnResolve_ContentionIsAbsorbedWithoutReExecution(t *testing.T) {
 		assert.Equal(float64(http.StatusNotFound), stateVal(out.State, "code"))
 	}
 	assert.Equal(int32(1), firstRuns.Load(), "contention on the resolve write must retry the write, never the task")
+	assert.Equal(3, e.diags.Seams().Trips(diagnostics.Join(diagnostics.FaultSpawnResolveContention, "Call")), "every armed contention tripped")
 }
 
 // TestSpawnResolveVsTerminate_Deterministic pins the resolve write's status='running' guard: a termination

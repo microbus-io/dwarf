@@ -351,4 +351,5 @@ func TestLatch_StalledShardHoldsOnlyItsOwnAwaiters(t *testing.T) {
 		t.Fatalf("shard 2's Await returned while its flow sleeps: %v, %v", r.outcome, r.err)
 	default:
 	}
+	assertTripped(t, e, diagnostics.FaultDropSignalStop)
 }

@@ -422,19 +422,18 @@ func readsWhileTreesMove(t *testing.T, day time.Duration) {
 	before := enginetest.CaptureOutcomes(t, e)
 
 	seams := e.diags.Seams()
-	armed := []string{
-		diagnostics.Join(diagnostics.FaultJanitorLostResponse, strconv.Itoa(trees[0].rootID)), // a move commits, its reply lost
-		diagnostics.Join(diagnostics.FaultJanitorLostResponse, strconv.Itoa(trees[5].rootID)), // a published live copy's deletion
-		diagnostics.Join(diagnostics.FaultReapMidTree, strconv.Itoa(trees[2].rootID)),         // a move fails before it commits
-		diagnostics.Join(diagnostics.FaultReapStageChunk, strconv.Itoa(trees[4].rootID)),      // a staging chunk fails before it writes
-		diagnostics.Join(diagnostics.FaultReapStageLost, strconv.Itoa(trees[7].rootID)),       // a staging chunk commits, its reply lost
+	armed := map[string]int{ // each fault and how many times it trips
+		diagnostics.Join(diagnostics.FaultJanitorLostResponse, strconv.Itoa(trees[0].rootID)): 1, // a move commits, its reply lost
+		diagnostics.Join(diagnostics.FaultJanitorLostResponse, strconv.Itoa(trees[5].rootID)): 1, // a published live copy's deletion
+		diagnostics.Join(diagnostics.FaultReapMidTree, strconv.Itoa(trees[2].rootID)):         1, // a move fails before it commits
+		diagnostics.Join(diagnostics.FaultReapStageChunk, strconv.Itoa(trees[4].rootID)):      1, // a staging chunk fails before it writes
+		diagnostics.Join(diagnostics.FaultReapStageLost, strconv.Itoa(trees[7].rootID)):       1, // a staging chunk commits, its reply lost
+		diagnostics.FaultReapContention: 2,
+		diagnostics.FaultReapArchiveErr: 2,
 	}
-	for _, f := range armed {
-		seams.Inject(f)
+	for f, n := range armed {
+		seams.InjectN(f, n)
 	}
-	seams.InjectN(diagnostics.FaultReapContention, 2)
-	seams.InjectN(diagnostics.FaultReapArchiveErr, 2)
-	armed = append(armed, diagnostics.FaultReapContention, diagnostics.FaultReapArchiveErr)
 	deletedLive, deletedMoving, deletedArchived := trees[8], trees[13], trees[11]
 
 	log := &reachLog{t: t, gone: map[string]int64{}}
@@ -517,8 +516,8 @@ func readsWhileTreesMove(t *testing.T, day time.Duration) {
 	t.Logf("reads: %d snapshot, %d fingerprint, %d history, %d step, %d await; %d inside a drain, %d not found",
 		log.reads[0].Load(), log.reads[1].Load(), log.reads[2].Load(), log.reads[3].Load(), log.reads[4].Load(),
 		log.during.Load(), log.notFound.Load())
-	for _, f := range armed {
-		assert.False(seams.IsFault(f), "fault %s never fired", f)
+	for f, n := range armed {
+		assert.Equal(n, seams.Trips(f), "fault %s tripped as often as it was armed", f)
 	}
 	assert.True(seams.Visits(diagnostics.CheckpointReapStageChunkDone) > 0, "no tree was staged")
 

@@ -94,6 +94,7 @@ func TestCrossReplica_LostTerminalWake_AwaiterPolls(t *testing.T) {
 		assert.Equal(workflow.StatusCompleted, out.Status)
 	}
 	assert.Equal(int64(1), workerRuns.Load()) // the worker replica executed it exactly once
+	assertTripped(t, worker, diagnostics.FaultDropSignalStop)
 }
 
 // TestCrossReplica_ClaimedStepRecoveredByPeer pins cross-replica lease recovery: replica A claims and runs a

@@ -456,7 +456,7 @@ func loseDeliveryUnderTheMark(t *testing.T, fault, childStatus string) {
 		e.drainJanitorKinds(ctx, janitor.JobStops)
 		return childClosed()
 	}), "the child never closed"))
-	assertFired(t, e, fault)
+	assertTripped(t, e, fault)
 
 	// Walked again past the backstop, the caller is still left parked on its closed child.
 	time.Sleep(2 * e.stopBackstop)

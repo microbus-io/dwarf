@@ -665,14 +665,22 @@ func (r *hRunner) step(ev hEvent) {
 	r.keep()
 }
 
+// assertTrippedSince fails the history when fault has not tripped since its count was before: a history can lose the
+// reply to one operation on one flow more than once, and a fault's trips count up for the engine's life.
+func (r *hRunner) assertTrippedSince(fault string, before int) {
+	r.t.Helper()
+	testarossa.For(r.t).True(r.e.diags.Seams().Trips(fault) > before, "the fault %s never tripped", fault)
+}
+
 // restOp applies an operation between executions.
 func (r *hRunner) restOp(ev hEvent) {
 	r.t.Helper()
 	r.ensureAtDoor(r.m.atDoor())
-	fault := ""
+	fault, tripped := "", 0
 	if ev.Lost {
 		fault = map[hOp]string{hResume: diagnostics.FaultResumeCommitLost, hTerminate: diagnostics.FaultTerminateCommitLost}[ev.Op]
 		fault = diagnostics.Join(fault, strconv.Itoa(r.flowID))
+		tripped = r.e.diags.Seams().Trips(fault)
 		r.e.diags.Seams().Inject(fault)
 	}
 	refused, err := r.m.apply(ev)
@@ -681,7 +689,7 @@ func (r *hRunner) restOp(ev hEvent) {
 	}
 	r.checkAnswer(ev.Op, refused, ev.Lost, r.callOp(r.t.Context(), ev.Op))
 	if ev.Lost {
-		assertFired(r.t, r.e, fault)
+		r.assertTrippedSince(fault, tripped)
 	}
 	r.afterOp(ev.Op)
 	r.wakeSleepers(false)
@@ -719,9 +727,10 @@ func (r *hRunner) runOne(ev hEvent) {
 		r.t.Cleanup(func() { seams.Resume(hold) })
 	}
 	var l *lostReply
-	fault := ""
+	fault, tripped := "", 0
 	if lost != "" {
 		l, fault = r.lostReplyOf(lost, ev.Task, a, d.child)
+		tripped = r.e.diags.Seams().Trips(fault) // armed, not yet tripped: the execution runs below
 	}
 	refused, err := r.m.apply(ev)
 	if err != nil {
@@ -782,7 +791,7 @@ func (r *hRunner) runOne(ev hEvent) {
 	}
 	r.awaitDispatches(s)
 	if fault != "" {
-		assertFired(r.t, r.e, fault)
+		r.assertTrippedSince(fault, tripped)
 	}
 	r.awaitPreempted()
 	r.awaitReleased()

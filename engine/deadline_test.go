@@ -136,6 +136,7 @@ func TestDeadline_AStateRefsDeadlineSendsTheStepBack(t *testing.T) {
 	}
 	assert.Equal(workflow.StatusCompleted, outcome.Status, outcome.Error)
 	assert.Equal(int32(1), runs.Load(), "the task runs once, on the dispatch after the one the deadline sent back")
+	assertTripped(t, e, diagnostics.FaultStateRefsDeadline)
 }
 
 // TestDeadline_ACompletionCutOffAtItsCallerLeavesTheChildOpen pins that a child's completion and its caller's revive

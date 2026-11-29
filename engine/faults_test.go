@@ -282,6 +282,7 @@ func TestFault_TransitionCommit(t *testing.T) {
 	}
 	assert.Equal(1, *calls["a"]) // the WRITE was retried, not the task
 	assert.Equal(1, *calls["b"])
+	assertTripped(t, e, diagnostics.Join(diagnostics.FaultTransitionCommit, "A"))
 }
 
 func TestFault_Contention(t *testing.T) {
@@ -304,6 +305,7 @@ func TestFault_Contention(t *testing.T) {
 	}
 	assert.Equal(1, *calls["a"])
 	assert.Equal(1, *calls["b"])
+	assertTripped(t, e, diagnostics.Join(diagnostics.FaultContention, "A"))
 }
 
 func TestFault_CompleteFlowCommit(t *testing.T) {
@@ -331,6 +333,7 @@ func TestFault_CompleteFlowCommit(t *testing.T) {
 		assert.Equal(workflow.StatusCompleted, out.Status)
 	}
 	assert.Equal(1, runs) // the WRITE was retried, not the task
+	assertTripped(t, e, diagnostics.FaultCompleteFlowCommit)
 }
 
 func TestFault_LeaseStaleWrite(t *testing.T) {
@@ -400,6 +403,7 @@ func TestFault_DropSignalStop(t *testing.T) {
 	if out := enginetest.BoundedRun(t, e, "fsig/g"); assert.NotNil(out) {
 		assert.Equal(workflow.StatusCompleted, out.Status)
 	}
+	assertTripped(t, e, diagnostics.FaultDropSignalStop)
 }
 
 func TestFault_DropDoorbell(t *testing.T) {
@@ -426,6 +430,7 @@ func TestFault_DropDoorbell(t *testing.T) {
 	fk, err := e.Create(ctx, "fdoor/g", nil, nil)
 	assert.NoError(err)
 	enginetest.AwaitFlowStatus(t, e, fk, workflow.StatusCompleted, 10*time.Second)
+	assertTripped(t, e, diagnostics.FaultDropDoorbell)
 }
 
 // --- Background-recovery faults ---
@@ -475,7 +480,7 @@ func TestFault_SubgraphReviveLost(t *testing.T) {
 
 	// The child has now gone terminal; its revive is (faultily) lost, so the caller is wedged.
 	waitChild()
-	assertFired(t, e, diagnostics.FaultSubgraphReviveLost)
+	assertTripped(t, e, diagnostics.FaultSubgraphReviveLost)
 	// Rendezvous on the parent's completion after the sweep re-drives the release (armed before the sweep).
 	waitParent := awaitNextStop(t, e)
 	e.recoverWedgedSubgraphParks(ctx, db, shard, 0) // the sweep, no age guard
@@ -543,6 +548,7 @@ func TestFault_RefillScanErr(t *testing.T) {
 	if out := enginetest.BoundedRun(t, e, "frefill/g"); assert.NotNil(out) {
 		assert.Equal(workflow.StatusCompleted, out.Status)
 	}
+	assertTripped(t, e, diagnostics.FaultRefillScanErr)
 }
 
 // TestFault_RefillScanErrPreservesCache pins the scan-error policy THROUGH THE ENGINE'S WIRING: the fault

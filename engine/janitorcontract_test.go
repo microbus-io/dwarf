@@ -173,6 +173,10 @@ func TestArchiveDeletion_DeleteAndPurgeOnlyMark(t *testing.T) {
 		flows, steps := treeCount(t, e, migrations.FlowsTable(today), migrations.StepsTable(today), root)
 		assert.Zero(flows+steps, "tree %d", root)
 	}
+	assert.Zero(e.diags.Seams().Trips(diagnostics.FaultReapSizeErr), "Delete and Purge sized nothing")
+	for _, root := range roots {
+		assert.Zero(e.diags.Seams().Trips(diagnostics.Join(diagnostics.FaultReapSizeErr, strconv.Itoa(root))), "tree %d was sized", root)
+	}
 }
 
 // TestArchiveDeletion_TheSweepTakesTheRowBudget pins Purge's transactions to the janitor's row budget: trees of four

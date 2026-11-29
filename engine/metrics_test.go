@@ -1457,7 +1457,7 @@ func TestMetrics_IngressOperations(t *testing.T) {
 	fault := diagnostics.Join(diagnostics.FaultCreateCommitLost, flowURL)
 	e.diags.Seams().Inject(fault)
 	_, err = e.Create(ctx, flowURL, nil, nil)
-	assertFired(t, e, fault)
+	assertTripped(t, e, fault)
 	assert.Equal(http.StatusInternalServerError, errors.StatusCode(err))
 	called("create", 500)
 	// A bad request is the caller's 400, and an unknown flow its 404.

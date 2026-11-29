@@ -224,7 +224,7 @@ func TestCohortBatch_FiredFaultLeavesTheBatch(t *testing.T) {
 	c.await(t)
 	<-b.done
 	assert := testarossa.For(t)
-	assert.False(c.e.diags.Seams().IsFault(fault), "the fault never fired")
+	assert.True(c.e.diags.Seams().Trips(fault) > 0, "the fault never tripped")
 	solo := 0
 	for _, o := range b.outcomes {
 		if o == arrivalSolo {

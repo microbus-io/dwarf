@@ -577,6 +577,7 @@ func TestFaultSite_RetryRewindErr(t *testing.T) {
 	assert.Equal(workflow.StatusCompleted, out.Status)
 	assert.Equal(int32(2), calls.Load(), "one attempt that retried, one that completed")
 	assertFaultRecoveryClean(t, e, reader)
+	assertTripped(t, e, diagnostics.Join(diagnostics.FaultRetryRewindErr, "Work"))
 }
 
 // TestFaultSite_InterruptWriteRetried pins that an interrupt whose write fails once is retried in place by
@@ -615,6 +616,7 @@ func TestFaultSite_InterruptWriteRetried(t *testing.T) {
 	}
 	assert.Equal(int32(1), calls.Load())
 	enginetest.AssertInvariants(t, e)
+	assertTripped(t, e, diagnostics.FaultInterruptChainWrite)
 }
 
 // TestFaultSite_InitRuntimeFailureLeavesTheFleet pins what a Startup that fails after joining the fleet undoes:

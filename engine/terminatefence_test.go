@@ -109,13 +109,16 @@ func TestTerminate_FencesAFailedTransition(t *testing.T) {
 func TestTerminate_FencesAnErroredTransition(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
+	fault := diagnostics.Join(diagnostics.FaultContention, "A")
+	var armed *Engine
 	status, errText, bSteps := terminateBeforeTransition(t,
 		func(ctx context.Context, f *workflow.Flow) error { return nil },
-		func(e *Engine) { e.diags.Seams().InjectN(diagnostics.Join(diagnostics.FaultContention, "A"), 1000) },
+		func(e *Engine) { armed = e; e.diags.Seams().InjectN(fault, 1000) },
 	)
 	assert.Equal(workflow.StatusCompleted, status, "the terminated flow's completed step was reset")
 	assert.Equal("", errText)
 	assert.Zero(bSteps)
+	assertTripped(t, armed, fault)
 }
 
 // TestTerminate_FencesACancelRoute pins that a step Cancel marked while it ran, whose completion write landed before

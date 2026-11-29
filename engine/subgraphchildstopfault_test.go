@@ -162,4 +162,5 @@ func TestSubgraphChildStopSignal_DroppedThenBackstopped(t *testing.T) {
 		return
 	}
 	enginetest.AssertInvariants(t, e)
+	assertTripped(t, e, diagnostics.FaultDropSignalStop)
 }

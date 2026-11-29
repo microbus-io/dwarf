@@ -65,11 +65,12 @@ func newLostCommitEngine(t *testing.T, mux *hosts.Mux) (*Engine, sdkmetric.Reade
 	return e, reader
 }
 
-// assertFired fails the test when an armed fault was never consulted, so a test cannot pass without exercising the
-// lost acknowledgement it is named for. It consumes the fault if it is still armed.
-func assertFired(t *testing.T, e *Engine, fault string) {
+// assertTripped fails the test when an armed fault never tripped, so a test cannot pass without exercising the path
+// it armed the fault for. A fault's trips count up for the engine's life, so a test that arms one name more than once
+// compares against the count it read when it armed it.
+func assertTripped(t *testing.T, e *Engine, fault string) {
 	t.Helper()
-	testarossa.For(t).False(e.diags.Seams().IsFault(fault), "the fault %s never fired", fault)
+	testarossa.For(t).True(e.diags.Seams().Trips(fault) > 0, "the fault %s never tripped", fault)
 }
 
 // sweepEveryDetector runs every background recovery detector once on every shard, the park detectors without their
@@ -600,7 +601,7 @@ func TestLostCommit_Revive(t *testing.T) {
 	assert.True(enginetest.WaitUntil(t, 10*time.Second, func() bool {
 		return enginetest.CountRows(t, e, shard, "SELECT COUNT(*) FROM dwarf_flows WHERE flow_id=? AND status='"+workflow.StatusCompleted+"'", childID) == 1
 	}), "the child never completed")
-	assertFired(t, e, diagnostics.FaultSubgraphReviveLost)
+	assertTripped(t, e, diagnostics.FaultSubgraphReviveLost)
 
 	sh, err := e.db.Shard(shard)
 	assert.Must(assert.NoError(err))
@@ -641,7 +642,7 @@ func TestLostCommit_DeliverError(t *testing.T) {
 	assert.True(enginetest.WaitUntil(t, 10*time.Second, func() bool {
 		return enginetest.CountRows(t, e, shard, "SELECT COUNT(*) FROM dwarf_flows WHERE flow_id=? AND status='"+workflow.StatusFailed+"'", childID) == 1
 	}), "the child never failed")
-	assertFired(t, e, diagnostics.FaultDeliverFailureErr)
+	assertTripped(t, e, diagnostics.FaultDeliverFailureErr)
 
 	sh, err := e.db.Shard(shard)
 	assert.Must(assert.NoError(err))
@@ -677,7 +678,7 @@ func TestLostCommit_Create(t *testing.T) {
 	fault := diagnostics.Join(diagnostics.FaultCreateCommitLost, "lccreate/g")
 	e.diags.Seams().Inject(fault)
 	_, err := e.Create(ctx, "lccreate/g", nil, nil)
-	assertFired(t, e, fault)
+	assertTripped(t, e, fault)
 	assert.Error(err)
 	assert.True(sequel.IsConnectionError(err), "a lost acknowledgement reads as a lost connection: %v", err)
 	committed := enginetest.CaptureOutcomes(t, e)
@@ -729,7 +730,7 @@ func TestLostCommit_Resume(t *testing.T) {
 	fault := diagnostics.Join(diagnostics.FaultResumeCommitLost, strconv.Itoa(flowID))
 	e.diags.Seams().Inject(fault)
 	err := e.Resume(ctx, fk, map[string]any{"Answer": "yes"})
-	assertFired(t, e, fault)
+	assertTripped(t, e, fault)
 	assert.True(sequel.IsConnectionError(err), "a lost acknowledgement reads as a lost connection: %v", err)
 	committed := enginetest.CaptureOutcomes(t, e)
 	out := awaitBounded(t, e, fk)
@@ -763,7 +764,7 @@ func TestLostCommit_Terminate(t *testing.T) {
 	fault := diagnostics.Join(diagnostics.FaultTerminateCommitLost, strconv.Itoa(flowID))
 	e.diags.Seams().Inject(fault)
 	err = e.Terminate(ctx, fk, "stop")
-	assertFired(t, e, fault)
+	assertTripped(t, e, fault)
 	assert.True(sequel.IsConnectionError(err), "a lost acknowledgement reads as a lost connection: %v", err)
 	out, err := e.Snapshot(ctx, fk)
 	assert.Must(assert.NoError(err))
@@ -809,7 +810,7 @@ func TestLostCommit_Fork(t *testing.T) {
 	e.diags.Seams().Inject(fault)
 	committed := enginetest.CaptureOutcomes(t, e) // the source's: a Fork never changes it
 	_, err = e.Fork(ctx, stepB, nil)
-	assertFired(t, e, fault)
+	assertTripped(t, e, fault)
 	assert.True(sequel.IsConnectionError(err), "a lost acknowledgement reads as a lost connection: %v", err)
 
 	sh, err := e.db.Shard(shard)

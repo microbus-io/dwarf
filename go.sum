@@ -58,8 +58,8 @@ github.com/microbus-io/copyrighter v1.4.0 h1:EucSuHMyUO1fb+0eVOAz9ORpygTfaQxz/LK
 github.com/microbus-io/copyrighter v1.4.0/go.mod h1:zk1Tt0nD2cI3NA1i6SHOCRgj7n02TZLyq6uHAMqLmXs=
 github.com/microbus-io/errors v1.1.0 h1:YiPr0osXDU76LFtFAj/yv8q9XNLseXgDC34vdFxJ5S4=
 github.com/microbus-io/errors v1.1.0/go.mod h1:NZTmmm+wxKQ8JFCeOMWWj+oqGylYsMKmS1YXysHZASM=
-github.com/microbus-io/seamster v0.4.1 h1:ISimdKG2YM+ARfndzf8AOqaYHLyt+IJPm8755clvSTY=
-github.com/microbus-io/seamster v0.4.1/go.mod h1:IlCTdnLEOqfaFXd+ctNVC7tmn2GFQquQVcUYljbzZjw=
+github.com/microbus-io/seamster v0.5.0 h1:ByM09K8dwD/OmbHSdC6IvdQ4gpLzYAh6uHckZbgwRYI=
+github.com/microbus-io/seamster v0.5.0/go.mod h1:IlCTdnLEOqfaFXd+ctNVC7tmn2GFQquQVcUYljbzZjw=
 github.com/microbus-io/sequel v1.21.0 h1:19e01nFpQid1l7mVl4T02m1HBA8Z9HKr+OUQfKLkY4k=
 github.com/microbus-io/sequel v1.21.0/go.mod h1:HhlohPzcWEbbBcGQm3a0l5NqO1FkaOTOAWtP+PJiiwI=
 github.com/microbus-io/testarossa v0.7.4 h1:q0gM+4mIY3EGDRe3TFcm1+Z0D3QQGmidpE6wqK7J78s=

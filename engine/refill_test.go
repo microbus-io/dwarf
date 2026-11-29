@@ -110,6 +110,7 @@ func TestRefillInterval_OneCyclePerPistonNoTrigger(t *testing.T) {
 	if assert.NoError(err) {
 		assert.Equal(workflow.StatusCompleted, outcome.Status, "a cycle must find work no doorbell announced")
 	}
+	assertTripped(t, e, diagnostics.FaultDropDoorbell)
 }
 
 // TestRefillInterval_OverridePinsAndRestores pins the benchmarking override (setRefillInterval): a

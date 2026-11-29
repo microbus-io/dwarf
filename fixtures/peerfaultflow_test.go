@@ -162,6 +162,9 @@ func TestPeerRegistryBlindflow(t *testing.T) {
 	drainFlows(t, 60*time.Second, creator, name, 20)
 	assert.Equal(before+40, ran["1"].Load()+ran["2"].Load(), "every step of every flow ran exactly once")
 	assert.Equal(int64(0), ran["0"].Load(), "and the await-only replica ran none of them")
+	for _, e := range []*engine.Engine{creator, eng1, eng2} {
+		assert.True(accessors.Seams(e).Trips(diagnostics.FaultPeerReadErr) > 0, "a replica never read the registry")
+	}
 }
 
 // TestPeerStalledDispatcherflow pins the takeover, which is the failure the work divisor exists to survive:

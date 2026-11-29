@@ -524,6 +524,11 @@ func TestChaosSoak_Faults(t *testing.T) {
 
 	// Disarm every fault before draining, so termination is deterministic (no leftover fault fires mid-drain).
 	armedMu.Lock()
+	tripped := 0
+	for name := range armed {
+		tripped += eng.diags.Seams().Trips(name)
+	}
+	assert.True(tripped > 0, "no armed fault tripped: the soak ran fault-free")
 	for name := range armed {
 		eng.diags.Seams().Withdraw(name)
 	}

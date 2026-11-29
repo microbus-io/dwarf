@@ -86,6 +86,15 @@ race-free.
 needs a helper, because a flow key is not known until `Create` returns; its arm-FIRST-then-read-`Visits` order is
 load-bearing (`fixtures/CLAUDE.md`).
 
+**A test that arms a fault asserts that it tripped** (`Trips`; `assertTripped` in package engine) - or, for a fault
+armed as a tripwire on a path that must not run, that it did not. A recovery test's outcome is often the same whether
+its fault tripped or not - a write retried in place, a backstop covering a dropped wake - so without the count it
+passes once the site stops consulting the fault. Measured: of the 144 tests that armed a fault, 31 passed with no
+fault able to trip. Assert the exact count where the count is the point (`InjectN(name, n)` for n failed attempts),
+and the trips since the arming where one name is armed twice: a fault's trips count up for the engine's life, so a
+second arming is satisfied by the first one's trip. Do not test a fault by consulting it (`IsFault` from the test):
+that reads only "no longer armed", and when the fault never tripped it uses up the trip itself.
+
 **A targeted seam name is built by `diagnostics.Join`**, which joins a base name with the entity it
 targets. A consult site and the test that arms it both call it, which is what keeps the two from spelling the
 join differently - the seam itself keys on a plain string and knows nothing about the parts. `signalStop` fires

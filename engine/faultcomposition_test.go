@@ -130,6 +130,7 @@ func TestFaultComposition_FanOutBranch(t *testing.T) {
 	assert.Equal(1, jSteps)
 
 	assertFaultRecoveryClean(t, e, reader)
+	assertTripped(t, e, diagnostics.Join(diagnostics.FaultTransitionCommit, "X"))
 }
 
 // TestFaultComposition_SubgraphChild pins that a transition-commit fault *inside a subgraph child* recovers
@@ -173,6 +174,7 @@ func TestFaultComposition_SubgraphChild(t *testing.T) {
 	assert.Equal(int64(1), yCalls.Load())
 
 	assertFaultRecoveryClean(t, e, reader)
+	assertTripped(t, e, diagnostics.Join(diagnostics.FaultTransitionCommit, "X"))
 }
 
 // TestFaultComposition_RepeatedFault pins that a fault firing repeatedly on the same step still converges: a
@@ -205,6 +207,7 @@ func TestFaultComposition_RepeatedFault(t *testing.T) {
 	assert.Equal(1, *calls["a"]) // 3 failed writes, all retried in place; the task ran once
 	assert.Equal(1, *calls["b"])
 	assertFaultRecoveryClean(t, e, reader)
+	assert.Equal(3, e.diags.Seams().Trips(diagnostics.Join(diagnostics.FaultTransitionCommit, "A")), "every armed failure tripped")
 }
 
 // TestFaultComposition_CompoundWakeLoss pins that when BOTH the dispatch wake (doorbell) and the terminal wake
@@ -256,6 +259,8 @@ func TestFaultComposition_CompoundWakeLoss(t *testing.T) {
 	}
 
 	assertFaultRecoveryClean(t, e, reader)
+	assertTripped(t, e, diagnostics.FaultDropDoorbell)
+	assertTripped(t, e, diagnostics.FaultDropSignalStop)
 }
 
 // TestFaultComposition_DeepSubgraphReviveLoss pins that a revive lost three subgraph levels down is backstopped
