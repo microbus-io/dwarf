@@ -485,6 +485,7 @@ func TestChanges_UnreadableColumnIsAnErrorNotNoChanges(t *testing.T) {
 
 	flowKey, _ = interrupted()
 	assert.NoError(e.Terminate(ctx, flowKey, "stop"))
+	enginetest.AwaitDrained(t, e, flowKey, workflow.StatusTerminated, time.Minute)
 	outcome, err = e.Snapshot(ctx, flowKey)
 	if assert.NoError(err) {
 		assert.Equal(workflow.StatusTerminated, outcome.Status)

@@ -915,6 +915,7 @@ func TestMetrics_ClosedCountsEveryTerminalStatus(t *testing.T) {
 	}
 	assert.Equal(workflow.StatusInterrupted, parked.Status)
 	assert.NoError(eng.Terminate(ctx, terminateKey, "test"))
+	enginetest.AwaitDrained(t, eng, terminateKey, workflow.StatusTerminated, time.Minute)
 
 	var rm metricdata.ResourceMetrics
 	if !assert.NoError(reader.Collect(ctx, &rm)) {
@@ -936,9 +937,9 @@ func TestMetrics_ClosedCountsEveryTerminalStatus(t *testing.T) {
 	assert.Equal(started, allEnded, "started minus ended must not drift when flows fail or terminate")
 }
 
-// TestMetrics_TerminateCountsOnlyTheFlowsItClosed pins that Terminate counts and signals a flow only when its own
-// UPDATE ended it. The root of the tree is kept in the set whatever its status, so a root that terminalized after
-// Terminate's scan - here written straight to the row, standing in for the root's own path - matches nothing in
+// TestMetrics_TerminateCountsOnlyTheFlowsItClosed pins that the tree's termination (terminateSubtree, the orphan
+// sweep's) counts and signals a flow only when its own UPDATE ended it. The root of the tree is kept in the set
+// whatever its status, so a root that terminalized after the termination's scan - here written straight to the row, standing in for the root's own path - matches nothing in
 // the batch, and counting it anyway would end it a second time.
 func TestMetrics_TerminateCountsOnlyTheFlowsItClosed(t *testing.T) {
 	t.Parallel()
@@ -994,7 +995,7 @@ func TestMetrics_TerminateCountsOnlyTheFlowsItClosed(t *testing.T) {
 
 	eng.diags.Seams().Break(diagnostics.CheckpointTerminateAfterScan)
 	terminated := make(chan error, 1)
-	go func() { terminated <- eng.Terminate(ctx, fk, "test") }()
+	go func() { terminated <- terminateTree(ctx, eng, fk, "test") }()
 	if !assert.True(eng.diags.Seams().WaitTimeout(ctx, diagnostics.CheckpointTerminateAfterScan, 10*time.Second), "Terminate never finished its scan") {
 		return
 	}
@@ -1094,6 +1095,7 @@ func TestMetrics_StartedAndClosedBalanceAcrossTrees(t *testing.T) {
 		assert := testarossa.For(t)
 		flowKey := parkedTree(t)
 		assert.NoError(eng.Terminate(ctx, flowKey, "stop"))
+		enginetest.AwaitDrained(t, eng, flowKey, workflow.StatusTerminated, time.Minute)
 		balanced(t)
 		// Deleting the closed tree counts nothing more.
 		assert.NoError(eng.Delete(ctx, flowKey))

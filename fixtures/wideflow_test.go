@@ -111,11 +111,10 @@ func TestWideflow(t *testing.T) {
 		// so the tree stays interrupted here.
 		assert.NoError(eng.Cancel(ctx, flowKey, "too wide"))
 
+		// Terminate's stops job wakes every interrupted leaf, each preempted at its claim, and the tree closes from
+		// the leaves up.
 		assert.NoError(eng.Terminate(ctx, flowKey, "too wide"))
-		out, err := eng.Await(ctx, flowKey)
-		if assert.NoError(err) {
-			assert.Equal(workflow.StatusTerminated, out.Status)
-		}
+		enginetest.AwaitDrained(t, eng, flowKey, workflow.StatusTerminated, 2*time.Minute)
 		terminated, err := enginetest.ListAll(ctx, eng, workflow.Query{WorkflowURL: "wideflow.verify:428/pause", IncludeSubgraphs: true, Status: workflow.StatusTerminated, Limit: 2 * width})
 		if assert.NoError(err) {
 			assert.Len(terminated, width)

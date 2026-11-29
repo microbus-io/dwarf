@@ -249,8 +249,8 @@ func registerGate(mux *hosts.Mux, prefix string) {
 	})
 }
 
-// TestFaultSite_TerminateCommit pins that a Terminate whose transaction fails once rolls back atomically (the
-// tree is untouched, flow still interrupted) and a retry then terminates cleanly.
+// TestFaultSite_TerminateCommit pins that a Terminate whose mark fails once rolls back atomically (the root is
+// untouched, still interrupted and asked nothing) and a retry then marks it, and the tree drains to terminated.
 func TestFaultSite_TerminateCommit(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
@@ -272,10 +272,11 @@ func TestFaultSite_TerminateCommit(t *testing.T) {
 	e.diags.Seams().Inject(diagnostics.FaultTerminateCommit)
 	err = e.Terminate(ctx, fk, "boom")
 	assert.Error(err)
-	assert.Equal(1, enginetest.CountRows(t, e, shard, "SELECT COUNT(*) FROM dwarf_flows WHERE flow_id=? AND status='"+workflow.StatusInterrupted+"'", flowID))
+	assert.Equal(1, enginetest.CountRows(t, e, shard, "SELECT COUNT(*) FROM dwarf_flows WHERE flow_id=? AND status='"+workflow.StatusInterrupted+"' AND parked=0", flowID))
 
-	// Retry (fault consumed): Terminate succeeds.
+	// Retry (fault consumed): Terminate marks the root, and the tree drains.
 	assert.NoError(e.Terminate(ctx, fk, "boom"))
+	enginetest.AwaitDrained(t, e, fk, workflow.StatusTerminated, time.Minute)
 	assert.Equal(1, enginetest.CountRows(t, e, shard, "SELECT COUNT(*) FROM dwarf_flows WHERE flow_id=? AND status='"+workflow.StatusTerminated+"'", flowID))
 	assertFaultRecoveryClean(t, e, reader)
 }

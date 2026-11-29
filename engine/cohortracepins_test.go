@@ -169,9 +169,9 @@ func (r *cohortRaceRig) stepCount(t *testing.T) int {
 	return enginetest.CountRows(t, r.e, r.shard, "SELECT COUNT(*) FROM dwarf_steps WHERE flow_id=?", r.flowID)
 }
 
-// TestTerminateVsNonFinalCohortArrival_Deterministic pins a non-final arrival landing on a flow that Terminate
-// stopped after the arriving step was marked completed. The arrival takes no flow-row lock, so the flow's status
-// does not guard it; Terminate's bump of its lease generation does. It must write nothing: not the spawn's counter,
+// TestTerminateVsNonFinalCohortArrival_Deterministic pins a non-final arrival landing on a flow that the tree's
+// termination (terminateSubtree, the orphan sweep's) stopped after the arriving step was marked completed. The arrival
+// takes no flow-row lock, so the flow's status does not guard it; the termination's bump of its lease generation does. It must write nothing: not the spawn's counter,
 // not the terminated flow's row, not a step.
 func TestTerminateVsNonFinalCohortArrival_Deterministic(t *testing.T) {
 	t.Parallel()
@@ -184,7 +184,7 @@ func TestTerminateVsNonFinalCohortArrival_Deterministic(t *testing.T) {
 	r.releaseX()
 	assert.True(r.e.diags.Seams().WaitTimeout(ctx, diagnostics.CheckpointBeforeTransitionTx, 10*time.Second), "X never reached checkpoint diagnostics.CheckpointBeforeTransitionTx")
 
-	assert.NoError(r.e.Terminate(ctx, r.fk, "test"))
+	assert.NoError(terminateTree(ctx, r.e, r.fk, "test"))
 	before, stepsBefore := r.flowRow(t), r.stepCount(t)
 	assert.Equal(workflow.StatusTerminated, before.status)
 
@@ -201,8 +201,8 @@ func TestTerminateVsNonFinalCohortArrival_Deterministic(t *testing.T) {
 }
 
 // TestTerminateVsLastCohortArrival_Deterministic pins the arrival that would resolve the cohort, landing on a flow
-// Terminate stopped after the last branch was marked completed but before its transition. Terminate's bump of its
-// lease generation fences it at the bump, before the deferred terminal-status guard: no counter moves, no fan-in
+// the tree's termination (terminateSubtree) stopped after the last branch was marked completed but before its
+// transition. The termination's bump of its lease generation fences it at the bump, before the deferred terminal-status guard: no counter moves, no fan-in
 // step is inserted, and the flow row is not written.
 func TestTerminateVsLastCohortArrival_Deterministic(t *testing.T) {
 	t.Parallel()
@@ -218,7 +218,7 @@ func TestTerminateVsLastCohortArrival_Deterministic(t *testing.T) {
 	r.releaseY()
 	assert.True(r.e.diags.Seams().WaitTimeout(ctx, diagnostics.CheckpointBeforeTransitionTx, 10*time.Second), "Y never reached checkpoint diagnostics.CheckpointBeforeTransitionTx")
 
-	assert.NoError(r.e.Terminate(ctx, r.fk, "test"))
+	assert.NoError(terminateTree(ctx, r.e, r.fk, "test"))
 	before, stepsBefore := r.flowRow(t), r.stepCount(t)
 	assert.Equal(workflow.StatusTerminated, before.status)
 

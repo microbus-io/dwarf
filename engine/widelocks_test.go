@@ -151,7 +151,8 @@ func tableLocks(t *testing.T, db *sequel.DB) (locks []string) {
 	return locks
 }
 
-// TestTerminate_AWideOpenFanOutLeavesTheTablesUnlocked terminates a flow of 8,192 steps Terminate writes - open
+// TestTerminate_AWideOpenFanOutLeavesTheTablesUnlocked terminates, by terminateSubtree (the orphan sweep's
+// termination, called "Terminate" below), a flow of 8,192 steps it writes - open
 // steps, or completed steps still advancing, whose lease it bumps - and holds the Terminate's transaction open once it
 // has written them, locked the flow rows and rescanned the tree, while a flow runs beside it. The flow's writes to
 // dwarf_flows and dwarf_steps must not wait for the Terminate. On SQL Server the Terminate's locks are also read: a
@@ -176,7 +177,7 @@ func testTerminateLeavesTheTablesUnlocked(t *testing.T, advancing bool) {
 	seams.Break(diagnostics.CheckpointTerminateAfterRescan)
 	defer seams.Resume(diagnostics.CheckpointTerminateAfterRescan) // below the Shutdown cleanup, so it runs first
 	terminated := make(chan error, 1)
-	go func() { terminated <- e.Terminate(context.Background(), wideKey, "wide") }()
+	go func() { terminated <- terminateTree(context.Background(), e, wideKey, "wide") }()
 	assert.Must(assert.True(seams.WaitTimeout(ctx, diagnostics.CheckpointTerminateAfterRescan, 60*time.Second*enginetest.TimeoutScale()),
 		"the Terminate locked the tree"))
 

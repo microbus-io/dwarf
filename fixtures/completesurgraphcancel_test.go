@@ -39,10 +39,11 @@ import (
 // (reviving the caller with it) when a Terminate(root) arrives.
 //
 //   - completion_first: the child completes and revives the (running+parkedSubgraph) caller to pending in one
-//     transaction, and the caller re-dispatches; the later Terminate then tears the now-running caller down cleanly.
-//   - terminate_first: Terminate terminalizes the whole tree (caller + still-running child) first; on release the
-//     child's completeFlow status-gate matches zero rows (child already terminated), so it no-ops - it does NOT
-//     complete the child and never reaches the revive, so the terminated caller is not resurrected.
+//     transaction, and the caller re-dispatches; the later Terminate's stops job then takes the now-running caller
+//     back from its worker, and its claim preempts it.
+//   - terminate_first: Terminate marks the tree first, which leaves the caller parked; on release the child's last
+//     step has completed under the mark, so completeFlow closes the child terminated, not completed, and delivers
+//     the termination to its caller - which its claim preempts, so the caller's task never runs again.
 //
 // Each order runs one transaction after the other; TestReviveVsTerminate_Overlapping holds the two overlapped.
 func TestCompleteSurgraph_vs_TerminateRoot_BothOrders(t *testing.T) {
@@ -131,9 +132,9 @@ func TestCompleteSurgraph_vs_TerminateRoot_BothOrders(t *testing.T) {
 		}
 		assert.Equal(workflow.StatusRunning, callStatus(t, e, fk)) // caller revived and running
 
-		// Terminate now tears the running caller (and its root flow) down cleanly.
+		// Terminate now tears the running caller (and its root flow) down cleanly, once the stops job takes it back.
 		assert.NoError(e.Terminate(ctx, fk, "test"))
-		enginetest.AwaitFlowStatus(t, e, fk, workflow.StatusTerminated, 10*time.Second)
+		enginetest.AwaitDrained(t, e, fk, workflow.StatusTerminated, time.Minute)
 		assert.Equal(workflow.StatusTerminated, enginetest.FlowStatus(t, e, fk))
 		assert.Equal(workflow.StatusTerminated, callStatus(t, e, fk))
 		enginetest.AssertInvariants(t, e)
@@ -142,7 +143,7 @@ func TestCompleteSurgraph_vs_TerminateRoot_BothOrders(t *testing.T) {
 	t.Run("terminate_first", func(t *testing.T) {
 		assert := testarossa.For(t)
 		ctx := context.Background()
-		e, url, _, callBlock := newEngine(t, "csvc2")
+		e, url, callResumed, callBlock := newEngine(t, "csvc2")
 		defer e.Shutdown(ctx)
 		// Unblock the held Call task BEFORE the engine drains: defers unwind LIFO, so this close runs
 		// first and Shutdown never waits out a worker parked in the task body.
@@ -154,23 +155,24 @@ func TestCompleteSurgraph_vs_TerminateRoot_BothOrders(t *testing.T) {
 		assert.NoError(err)
 		assert.True(accessors.Seams(e).WaitTimeout(ctx, diagnostics.CheckpointBeforeCompleteFlowWrite, 10*time.Second), "engine never reached checkpoint diagnostics.CheckpointBeforeCompleteFlowWrite")
 
-		// Terminate wins while the child's completion is held: the whole tree (root, its parked Call caller, and the
-		// still-running child) is terminalized under the terminate transaction.
+		// Terminate marks the tree while the child's completion is held: the caller stays parked.
 		assert.NoError(e.Terminate(ctx, fk, "test"))
-		assert.Equal(workflow.StatusTerminated, callStatus(t, e, fk)) // caller terminated, not parked/revived
+		assert.Equal(workflow.StatusRunning, callStatus(t, e, fk))
 
-		// Release completion: the child's status-gate (status NOT IN terminal) matches zero rows - a clean no-op.
-		// completeFlow returns completed=false before the revive, so the terminated caller is not resurrected to
-		// pending.
+		// Release completion: the child closes terminated, its caller is preempted at its claim, and the root closes
+		// terminated - the caller's task never resumed.
 		accessors.Seams(e).Resume(diagnostics.CheckpointBeforeCompleteFlowWrite)
-
-		// Confirm nothing revived the caller: the flow stays terminated, the caller stays terminated, and no
-		// orphan/wedge shape was created. Two pushing cycles close the window rather than a duration - a
-		// wrongly revived caller is a PENDING step, and a cycle is the dispatcher looking for exactly those,
-		// so a slow piston makes this wait longer rather than weaker.
-		enginetest.AwaitShardCycles(t, e, 2)
-		assert.Equal(workflow.StatusTerminated, enginetest.FlowStatus(t, e, fk))
+		enginetest.AwaitDrained(t, e, fk, workflow.StatusTerminated, time.Minute)
 		assert.Equal(workflow.StatusTerminated, callStatus(t, e, fk))
+		shard, _, flowID, _, err := keys.ParseFlowKey(fk)
+		assert.NoError(err)
+		assert.Equal(1, enginetest.CountRows(t, e, shard, "SELECT COUNT(*) FROM dwarf_flows WHERE root_flow_id=? AND flow_id<>? AND status='"+workflow.StatusTerminated+"'", flowID, flowID),
+			"the child closed terminated")
+		select {
+		case <-callResumed:
+			assert.True(false, "the caller ran after its child")
+		default:
+		}
 		enginetest.AssertInvariants(t, e)
 	})
 }

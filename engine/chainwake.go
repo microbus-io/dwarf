@@ -49,17 +49,26 @@ type interruptChain struct {
 // A caller left interrupted keeps the prompt the next Resume addresses: its interrupt_payload is set to the payload of
 // the step its child flow now records it stopped at, bottom-up, so Snapshot of the root reports the interrupt still
 // waiting, never the one this wake answered.
-func (e *Engine) wakeChain(ctx context.Context, tx *sequel.Tx, chain interruptChain, leafStepID, leafLeaseSeq int, resumeData []byte, rootWhere string) error {
+//
+// keepStopped is a terminating tree's wake, which no Resume follows: every flow keeps the step it records it stopped
+// at, and every caller its prompt, so a flow the drain closes still names the interrupt it waited at
+// (FlowSummary.StoppedTaskName), and Snapshot shows the prompt until the close.
+func (e *Engine) wakeChain(ctx context.Context, tx *sequel.Tx, chain interruptChain, leafStepID, leafLeaseSeq int, resumeData []byte, rootWhere string, keepStopped bool) error {
 	root := chain.flows[len(chain.flows)-1]
 	stepIDs := make([]any, 0, len(chain.callers)+1)
 	stepIDs = append(stepIDs, leafStepID)
 	for _, c := range chain.callers {
 		stepIDs = append(stepIDs, c)
 	}
-	// One statement over the whole chain, at most maxDepth+1 steps, ids ascending, as handleInterrupt's.
+	// One statement over the whole chain, at most maxDepth+1 steps, ids ascending, as handleInterrupt's: it locks
+	// every step of the chain before the root's row, whether or not it clears the prompts.
 	ph, ids := inList(lockOrder(stepIDs))
-	tx.ExecContext(ctx, "UPDATE dwarf_steps SET interrupt_payload=?, interrupt_payload_bytes=? SEEK_FROM(dwarf_steps, 1(step_id)) WHERE step_id IN ("+ph+")",
-		append([]any{emptyJSON, len(emptyJSON)}, ids...)...)
+	clear, clearArgs := "interrupt_payload=?, interrupt_payload_bytes=?", []any{emptyJSON, len(emptyJSON)}
+	if keepStopped {
+		clear, clearArgs = "interrupt_payload_bytes=interrupt_payload_bytes", nil
+	}
+	tx.ExecContext(ctx, "UPDATE dwarf_steps SET "+clear+" SEEK_FROM(dwarf_steps, 1(step_id)) WHERE step_id IN ("+ph+")",
+		append(clearArgs, ids...)...)
 
 	// The leaf flip is the wake's claim on the interrupt it selected. The status alone does not name the interrupt: a
 	// flow.Retry re-runs the same row and can interrupt it again, and an unfenced flip would hand this wake's data to
@@ -97,13 +106,20 @@ func (e *Engine) wakeChain(ctx context.Context, tx *sequel.Tx, chain interruptCh
 			return errors.Trace(err)
 		}
 		if next != 0 {
+			if keepStopped {
+				return nil
+			}
 			if _, err := tx.ExecContext(ctx, "UPDATE dwarf_flows SET stopped_step_id=?, touch=1-touch WHERE flow_id=? AND status='"+workflow.StatusInterrupted+"'",
 				next, flowID); err != nil {
 				return errors.Trace(err)
 			}
 			return errors.Trace(e.repointPrompts(ctx, tx, chain, i))
 		}
-		if _, err := tx.ExecContext(ctx, "UPDATE dwarf_flows SET status=?, stopped_step_id=0, updated_at=NOW_UTC(), touch=1-touch WHERE flow_id=? AND status='"+workflow.StatusInterrupted+"'",
+		stopped := ", stopped_step_id=0"
+		if keepStopped {
+			stopped = ""
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE dwarf_flows SET status=?"+stopped+", updated_at=NOW_UTC(), touch=1-touch WHERE flow_id=? AND status='"+workflow.StatusInterrupted+"'",
 			workflow.StatusRunning, flowID); err != nil {
 			return errors.Trace(err)
 		}

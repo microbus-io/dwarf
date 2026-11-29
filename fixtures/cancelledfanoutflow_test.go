@@ -67,6 +67,8 @@ func TestCancelledfanoutflow(t *testing.T) {
 	var executedOnce sync.Once
 	inFlight := make(chan struct{})
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	letGo := func() { releaseOnce.Do(func() { close(release) }) }
 
 	branch := func(ctx context.Context, f *workflow.Flow) error {
 		executed.Add(1)
@@ -94,7 +96,7 @@ func TestCancelledfanoutflow(t *testing.T) {
 	defer eng.Shutdown(ctx)
 	// Released here, after the Shutdown defer, so it unwinds FIRST: Shutdown drains the workers, and
 	// one still holding this would never return.
-	defer close(release)
+	defer letGo()
 	eng.SetHost(mux)
 	eng.SetWorkers(1)
 	assert.Must(assert.NoError(eng.Startup(t.Context())))
@@ -115,7 +117,10 @@ func TestCancelledfanoutflow(t *testing.T) {
 		if !assert.NoError(err) {
 			return
 		}
-		outcome, err := eng.Await(ctx, flowKey)
+		// Let the held branch go: it finishes under the mark, and the worker it frees claims the other two branches,
+		// each preempted at its claim without running, so the cohort resolves and the flow closes terminated.
+		letGo()
+		outcome, err := enginetest.BoundedAwait(t, eng, flowKey)
 		if !assert.NoError(err) {
 			return
 		}

@@ -115,6 +115,92 @@ func TestStoppedTask_FanOutInterrupts(t *testing.T) {
 	assert.Equal("J", listedTask(t, eng, flowKey))
 }
 
+// TestStoppedTask_TerminateKeepsWhatWasRecorded pins the task a terminated flow names: the one it recorded when the
+// Terminate landed, not a step the drain woke or preempted. A fan-out interrupted at A, then at B, still names A once
+// closed - the stops job's wake of A would otherwise move the record to B, and the close name the last branch it
+// preempted - and a flow terminated while its task runs names none.
+func TestStoppedTask_TerminateKeepsWhatWasRecorded(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx := context.Background()
+
+	mux := hosts.NewMux()
+	fan := workflow.NewGraph("StoppedFanTerm")
+	fan.SetURL("Src", "stoppedterm.verify:428/src")
+	fan.SetURL("A", "stoppedterm.verify:428/a")
+	fan.SetURL("B", "stoppedterm.verify:428/b")
+	fan.SetURL("J", "stoppedterm.verify:428/j")
+	fan.SetFanIn("J")
+	fan.AddTransition("Src", "A")
+	fan.AddTransition("Src", "B")
+	fan.AddTransition("A", "J")
+	fan.AddTransition("B", "J")
+	fan.AddTransition("J", workflow.End)
+	mux.HandleGraph("stoppedterm.verify:428/fan", fan)
+	linear := workflow.NewGraph("StoppedRunTerm")
+	linear.SetURL("Hold", "stoppedterm.verify:428/hold")
+	linear.AddTransition("Hold", workflow.End)
+	mux.HandleGraph("stoppedterm.verify:428/linear", linear)
+
+	gateB := make(chan struct{})
+	interrupt := func(ctx context.Context, f *workflow.Flow) error {
+		yield, err := f.Interrupt(nil, nil)
+		if yield || err != nil {
+			return err
+		}
+		return nil
+	}
+	mux.HandleTask("stoppedterm.verify:428/src", func(ctx context.Context, f *workflow.Flow) error { return nil })
+	mux.HandleTask("stoppedterm.verify:428/a", interrupt)
+	mux.HandleTask("stoppedterm.verify:428/b", func(ctx context.Context, f *workflow.Flow) error {
+		select {
+		case <-gateB:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		return interrupt(ctx, f)
+	})
+	mux.HandleTask("stoppedterm.verify:428/j", func(ctx context.Context, f *workflow.Flow) error { return nil })
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	mux.HandleTask("stoppedterm.verify:428/hold", func(ctx context.Context, f *workflow.Flow) error {
+		started <- struct{}{}
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return nil
+	})
+
+	eng := engine.NewEngineUnderTest(t.Name())
+	defer eng.Shutdown(ctx)
+	defer close(release) // declared after Shutdown, so it unwinds first
+	assert.NoError(eng.SetWorkers(4))
+	eng.SetHost(mux)
+	assert.Must(assert.NoError(eng.Startup(t.Context())))
+
+	fanKey, err := eng.Create(ctx, "stoppedterm.verify:428/fan", nil, nil)
+	assert.Must(assert.NoError(err))
+	awaitPropagatedInterrupts(t, eng, fanKey, 1, time.Minute)
+	close(gateB)
+	awaitPropagatedInterrupts(t, eng, fanKey, 2, time.Minute)
+	assert.Equal("A", listedTask(t, eng, fanKey))
+	assert.NoError(eng.Terminate(ctx, fanKey, "stop"))
+	enginetest.AwaitDrained(t, eng, fanKey, workflow.StatusTerminated, time.Minute)
+	assert.Equal("A", listedTask(t, eng, fanKey), "closed, it names the interrupt recorded when it was terminated")
+
+	runKey, err := eng.Create(ctx, "stoppedterm.verify:428/linear", nil, nil)
+	assert.Must(assert.NoError(err))
+	select {
+	case <-started:
+	case <-time.After(30 * time.Second * enginetest.TimeoutScale()):
+		t.Fatal("the task never ran")
+	}
+	assert.NoError(eng.Terminate(ctx, runKey, "stop"))
+	enginetest.AwaitDrained(t, eng, runKey, workflow.StatusTerminated, time.Minute)
+	assert.Equal("", listedTask(t, eng, runKey), "a flow terminated while it ran names none")
+}
+
 // TestStoppedTask_Linear pins the task recorded on a single path: none while the flow runs, the failing step on
 // a failure (and the List filter finds the flow by it), and the interrupted step, which Terminate leaves in place.
 func TestStoppedTask_Linear(t *testing.T) {
@@ -197,6 +283,7 @@ func TestStoppedTask_Linear(t *testing.T) {
 		assert.Equal(workflow.StatusInterrupted, out.Status)
 		assert.Equal("First", listedTask(t, eng, flowKey))
 		assert.NoError(eng.Terminate(ctx, flowKey, "test"))
-		assert.Equal("First", listedTask(t, eng, flowKey))
+		enginetest.AwaitDrained(t, eng, flowKey, workflow.StatusTerminated, time.Minute)
+		assert.Equal("First", listedTask(t, eng, flowKey), "closed, it still names the interrupt it waited at")
 	})
 }

@@ -134,6 +134,7 @@ func init() {
 		e := eng.(*Engine)
 		e.drainJanitors(ctx, 0)
 	}
+	accessors.DrainJanitors = func(eng any, ctx context.Context) { eng.(*Engine).reapDueFlows(ctx) }
 	accessors.FlowsClosed = func(eng any) int64 { return eng.(*Engine).flowsClosedCount.Load() }
 	accessors.ArchiveDays = func(eng any, ctx context.Context, shard int) ([]int, error) {
 		a := eng.(*Engine).archiveOn(shard)

@@ -162,7 +162,11 @@ func TestPayloadBytes_EveryWriterCountsWhatItWrites(t *testing.T) {
 	assert.Must(assert.NoError(err))
 	enginetest.AwaitFlowStatus(t, e, stopped, workflow.StatusInterrupted, timeout)
 	assert.Must(assert.NoError(e.Terminate(ctx, stopped, "stopped by the test")))
-	enginetest.AwaitFlowStatus(t, e, stopped, workflow.StatusTerminated, timeout)
+	enginetest.AwaitDrained(t, e, stopped, workflow.StatusTerminated, timeout)
+	// An interrupt left waiting, whose prompt stays on its rows: a Resume and a Terminate's wake both clear it.
+	waiting, err := e.Create(ctx, "bytes/parent", nil, nil)
+	assert.Must(assert.NoError(err))
+	enginetest.AwaitFlowStatus(t, e, waiting, workflow.StatusInterrupted, timeout)
 
 	// A Fork at the child's step: the tree is cloned, the leaf reset and the caller re-parked.
 	history, err := e.History(ctx, done)

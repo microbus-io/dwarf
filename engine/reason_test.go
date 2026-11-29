@@ -21,8 +21,10 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/microbus-io/dwarf/hosts"
+	"github.com/microbus-io/dwarf/internal/enginetest"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/errors"
 	"github.com/microbus-io/testarossa"
@@ -80,6 +82,7 @@ func TestReason_TerminateAndCancelRefuseAnUnstorableReason(t *testing.T) {
 		longest := strings.Repeat("é", maxReasonBytes/2)
 		assert.NoError(call(longest), op)
 		if op == "terminate" {
+			enginetest.AwaitDrained(t, e, fk, workflow.StatusTerminated, time.Minute)
 			out, err = e.Snapshot(ctx, fk)
 			assert.NoError(err)
 			assert.Equal(workflow.StatusTerminated, out.Status)

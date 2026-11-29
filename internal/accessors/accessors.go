@@ -51,6 +51,11 @@ var ListLive func(eng any, ctx context.Context, query workflow.Query) ([]workflo
 // purges what it just closed.
 var ArchiveNow func(eng any, ctx context.Context)
 
+// DrainJanitors runs the janitors' jobs until they make no progress, with the engine's own settings - a closed root
+// waits its archive grace - for a test whose janitors run only when it drives them: the stops job's work on a tree a
+// Terminate asked to stop, among the rest.
+var DrainJanitors func(eng any, ctx context.Context)
+
 // ArchiveDays reads the archive days whose tables exist on a shard, ascending, for a benchmark that counts or sizes
 // the archive.
 var ArchiveDays func(eng any, ctx context.Context, shard int) ([]int, error)

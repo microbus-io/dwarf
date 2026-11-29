@@ -53,7 +53,7 @@ func TestWakeChain_ACallerIsNeverWokenAsALeaf(t *testing.T) {
 	assert.Must(assert.True(child != 0, "the caller owns its park"))
 
 	err = db.Transact(ctx, func(tx *sequel.Tx) error {
-		return e.wakeChain(ctx, tx, interruptChain{flows: []int{rootID}}, caller, leaseSeq, emptyJSON, "status='"+workflow.StatusInterrupted+"'")
+		return e.wakeChain(ctx, tx, interruptChain{flows: []int{rootID}}, caller, leaseSeq, emptyJSON, "status='"+workflow.StatusInterrupted+"'", false)
 	})
 	assert.True(errors.Is(err, errResumeLost), "the stale selection rolls back")
 	assert.Equal(1, enginetest.CountRows(t, e, 1, "SELECT COUNT(*) FROM dwarf_steps WHERE step_id=? AND status='interrupted'", caller), "the caller still waits on its child")

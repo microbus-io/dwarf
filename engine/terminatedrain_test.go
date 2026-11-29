@@ -380,3 +380,93 @@ func TestTerminateDrain_TheBackstopWalksTheTreeAgain(t *testing.T) {
 	e.reapDueFlows(ctx)
 	assert.Equal(0, treeRows(t, e, rootKey, true, "s.task_name='After' AND s.not_before>NOW_UTC()"), "the walk again from the start made it due")
 }
+
+// TestTerminateDrain_ALostDeliveryIsTheWedgeSweeps pins who repairs a caller parked on a child that closed without
+// settling it, under a terminating root - which only a bug leaves, since a child's close settles its caller in the
+// same transaction. Two ways in: the child completes before the Terminate with its revive lost, or its executing step
+// is taken back and preempted under the mark, the child closing terminated with its delivery lost. Either way the
+// stops job leaves a parked caller to its child, walk after walk, so the root stays open; the wedge sweep settles the
+// caller, its claim preempts it, and the root closes - the caller's task never run again.
+func TestTerminateDrain_ALostDeliveryIsTheWedgeSweeps(t *testing.T) {
+	t.Parallel()
+	t.Run("a_revive_lost_before_the_mark", func(t *testing.T) {
+		t.Parallel()
+		loseDeliveryUnderTheMark(t, diagnostics.FaultSubgraphReviveLost, workflow.StatusCompleted)
+	})
+	t.Run("a_delivery_lost_under_the_mark", func(t *testing.T) {
+		t.Parallel()
+		loseDeliveryUnderTheMark(t, diagnostics.FaultDeliverFailureErr, workflow.StatusTerminated)
+	})
+}
+
+// loseDeliveryUnderTheMark runs one arm of TestTerminateDrain_ALostDeliveryIsTheWedgeSweeps: fault loses the child's
+// settling of its caller, and childStatus is how the child closes. A child that completes is let go before the
+// Terminate; one that closes terminated is held executing until the drain takes it back.
+func loseDeliveryUnderTheMark(t *testing.T, fault, childStatus string) {
+	assert := testarossa.For(t)
+	ctx := t.Context()
+	mux := hosts.NewMux()
+	root := workflow.NewGraph("Lost")
+	root.SetURL("Call", "lostdelivery/call")
+	root.AddTransition("Call", workflow.End)
+	mux.HandleGraph("lostdelivery/root", root)
+	child := workflow.NewGraph("LostChild")
+	child.SetURL("Work", "lostdelivery/work")
+	child.AddTransition("Work", workflow.End)
+	mux.HandleGraph("lostdelivery/child", child)
+	var calls atomic.Int32
+	mux.HandleTask("lostdelivery/call", func(ctx context.Context, f *workflow.Flow) error {
+		calls.Add(1)
+		_, err := f.Subgraph("lostdelivery/child", nil, nil)
+		return err
+	})
+	hold := make(chan struct{})
+	var holdOnce sync.Once
+	letGo := func() { holdOnce.Do(func() { close(hold) }) }
+	working := make(chan struct{}, 1)
+	mux.HandleTask("lostdelivery/work", func(ctx context.Context, f *workflow.Flow) error {
+		working <- struct{}{}
+		select {
+		case <-hold:
+		case <-ctx.Done():
+		}
+		return nil
+	})
+	e := drainEngine(t, mux, true)
+	defer letGo() // a defer runs before drainEngine's Shutdown cleanup, so the held task is let go first
+
+	e.diags.Seams().Inject(fault)
+	rootKey, err := e.Create(ctx, "lostdelivery/root", nil, nil)
+	assert.Must(assert.NoError(err))
+	select {
+	case <-working:
+	case <-time.After(30 * time.Second * enginetest.TimeoutScale()):
+		t.Fatal("the child's task never ran")
+	}
+	childClosed := func() bool {
+		return treeRows(t, e, rootKey, false, "f.flow_id<>f.root_flow_id AND f.status='"+childStatus+"'") == 1
+	}
+	if childStatus == workflow.StatusCompleted {
+		letGo()
+		assert.Must(assert.True(enginetest.WaitUntil(t, time.Minute, childClosed), "the child never completed"))
+	}
+	assert.Must(assert.NoError(e.Terminate(ctx, rootKey, "stop")))
+	assert.Must(assert.True(enginetest.WaitUntil(t, time.Minute, func() bool {
+		e.reapDueFlows(ctx)
+		return childClosed()
+	}), "the child never closed"))
+	assertFired(t, e, fault)
+
+	// Walked again past the backstop, the caller is still left parked on its closed child.
+	time.Sleep(2 * e.stopBackstop)
+	e.reapDueFlows(ctx)
+	enginetest.AwaitShardCycles(t, e, 2)
+	assert.Equal(1, treeRows(t, e, rootKey, true, "s.task_name='Call' AND s.status='"+workflow.StatusRunning+"' AND s.parked<>0"), "the caller is parked")
+	assert.Equal(1, treeRows(t, e, rootKey, false, "f.flow_id=f.root_flow_id AND f.status='"+workflow.StatusRunning+"'"), "the root is open")
+
+	assert.NoError(e.recoverWedgedSubgraphParks(ctx, firstShard(e).DB(), 1, 0))
+	enginetest.AwaitDrained(t, e, rootKey, workflow.StatusTerminated, time.Minute)
+	assert.Equal(int32(1), calls.Load(), "the caller ran once, to its spawn")
+	assert.Equal(1, treeRows(t, e, rootKey, true, "s.task_name='Call' AND s.status='"+workflow.StatusTerminated+"'"), "the caller was preempted")
+	enginetest.AssertInvariants(t, e)
+}

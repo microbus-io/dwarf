@@ -186,7 +186,7 @@ func (e *Engine) failStep(ctx context.Context, d *dispatch, taskErr error, held 
 		// task error, or the step-completion write itself failing) or `completed` (a transition/eval failure that
 		// failOnPersistError fails the already-completed step for, to escape the re-execution loop). The lease fence
 		// alone guards the zombie "late error → healthy-flow kill" hazard; the status guard, which every sibling
-		// post-execution write also carries, closes the rest. Without it a step a racing Terminate just
+		// post-execution write also carries, closes the rest. Without it a step a racing termination just
 		// terminated (terminateSubtree terminates a running step without bumping lease_seq, so it still matches our
 		// generation; it bumps only a completed step still advancing) is rewritten
 		// terminated→failed, violating step immutability and seeding a phantom branch failure a later Fork re-derives
@@ -258,7 +258,8 @@ type flowLoss struct {
 // the loss.
 //
 // Under a terminating root the flow closes terminated, whatever its losses, with the root's reason, no error and no
-// final state, and a child delivers the termination to its caller, which is preempted at its claim. The root decides
+// final state, keeping the step it recorded, not stoppedStepID, and a child delivers the termination to its caller,
+// which is preempted at its claim. The root decides
 // that under its own row's lock (lockRootStops), and its closing write clears every stop bit: a stop's mark can land
 // any time before the lock, and a closing write that decided from an earlier read would close the root failed with
 // its bit still set - never archived, never deleted. A child reads its root's bits with a plain read: one that closes
@@ -284,7 +285,7 @@ func (e *Engine) failFlowTx(ctx context.Context, tx sequel.Executor, shardNum, f
 		return flowLoss{}, errors.Trace(err)
 	}
 	if stops&stopTerminate != 0 {
-		return e.terminateLostFlowTx(ctx, tx, flowID, stops, reason, parentStepID, stoppedStepID)
+		return e.terminateLostFlowTx(ctx, tx, flowID, stops, reason, parentStepID)
 	}
 	lossErr := e.flowLossError(ctx, tx, flowID, cancelled, lastLoss)
 	finalStateJSON, _, err := e.computeFinalState(ctx, tx, shardNum, flowID, flowToken)
@@ -324,12 +325,14 @@ func (e *Engine) failFlowTx(ctx context.Context, tx sequel.Executor, shardNum, f
 // terminateLostFlowTx closes, in tx, a flow of a terminating tree that resolved as a loss: terminated, with the root's
 // reason, no error and no final state - a terminated flow computes none. On the root it clears the stop bits and makes
 // the tree due for deletion if it was asked to be deleted once stopped; a child delivers the termination to its caller.
-func (e *Engine) terminateLostFlowTx(ctx context.Context, tx sequel.Executor, flowID, stops int, reason string, parentStepID, stoppedStepID int) (flowLoss, error) {
+// The flow keeps the step it records it stopped at: the interrupt it waited at when the tree was asked to stop, which
+// the stops job's wake leaves as it is, or none for a flow that was running (FlowSummary.StoppedTaskName).
+func (e *Engine) terminateLostFlowTx(ctx context.Context, tx sequel.Executor, flowID, stops int, reason string, parentStepID int) (flowLoss, error) {
 	loss := flowLoss{status: workflow.StatusTerminated, parentStepID: parentStepID}
 	res, err := tx.ExecContext(ctx,
-		"UPDATE dwarf_flows SET final_state=?, final_state_bytes=?, status=?, error='', cancel_reason=?, stopped_step_id=?, unpark_after_ms=?, updated_at=NOW_UTC(), touch=1-touch, parked=0"+
+		"UPDATE dwarf_flows SET final_state=?, final_state_bytes=?, status=?, error='', cancel_reason=?, unpark_after_ms=?, updated_at=NOW_UTC(), touch=1-touch, parked=0"+
 			" WHERE flow_id=? AND status NOT IN ("+database.TerminalStatusesSQL+")",
-		emptyJSON, len(emptyJSON), loss.status, reason, stoppedStepID, rootUnpark(parentStepID, stops), flowID,
+		emptyJSON, len(emptyJSON), loss.status, reason, rootUnpark(parentStepID, stops), flowID,
 	)
 	if err != nil {
 		return flowLoss{}, errors.Trace(err)
@@ -452,7 +455,7 @@ func (e *Engine) flowLossError(ctx context.Context, tx sequel.Executor, flowID i
 	sample = strings.TrimSpace(sample)
 	if sample == "" {
 		// No step failed. In a fork, a branch a Terminate stopped in the origin is a loss of its own (Fork's
-		// recount), and an open flow never fails from one: its Terminate already ended it.
+		// recount), and an open flow never fails from one: under a terminate mark it closes terminated instead.
 		var terminated int
 		tx.QueryRowContext(ctx,
 			"SELECT 1 FROM dwarf_steps WHERE flow_id=? AND status='"+workflow.StatusTerminated+"' ORDER BY step_id LIMIT_OFFSET(1, 0)", // ORDER BY: SQL Server's OFFSET/FETCH requires one

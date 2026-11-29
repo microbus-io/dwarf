@@ -378,8 +378,8 @@ func (p *permanentError) Unwrap() error { return p.err }
 
 // isPermanentError reports whether err carries a permanentError, or is a state ref the stored rows cannot satisfy
 // (staterefs.IsUnresolvable) - the same kind of failure, raised where the engine's own wrapping does not reach: a
-// final-state merge, a fan-in fold, a Fork leaf. Left transient, Terminate, Delete and Purge of a flow with such a
-// row would retry it forever, and nothing could stop the flow.
+// final-state merge, a fan-in fold, a Fork leaf. Left transient, a failStep, Delete and Purge of a flow with such a
+// row would retry it forever, and nothing could close the flow.
 func isPermanentError(err error) bool {
 	var pe *permanentError
 	return errors.As(err, &pe) || staterefs.IsUnresolvable(err)

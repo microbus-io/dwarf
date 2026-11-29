@@ -45,7 +45,8 @@ import (
 //     subgraph child starts empty.
 //   - A closed flow's final state is frozen at the close: its tail's state followed by its changes, or, while a
 //     cohort is open, the fan-out source's followed by every branch's changes - a branch that failed, was
-//     cancelled, terminated or is interrupted contributes what its runs stored, as a lost tail does.
+//     cancelled, terminated or is interrupted contributes what its runs stored, as a lost tail does. A flow closed
+//     terminated has none.
 //   - A trunk step's loss closes its flow. A branch's loss is an arrival that counts against the cohort, which
 //     resolves once every branch arrived: into the fan-in with no loss, else the flow closes cancelled when every
 //     loss was a cancellation and failed otherwise. A flow with an interrupted step and no close rests interrupted.
@@ -69,7 +70,13 @@ import (
 //     child's watermark is its entry step and that step is marked, so it is preempted - its child's handler, if it
 //     has one, carries the child on. A successor of a step at or under its flow's watermark that was not itself
 //     covered is inserted marked.
-//   - Terminate closes every open step and flow of the tree; a running step's later writes are fenced.
+//   - Terminate marks the tree, and the stops job walks it at once. Under the mark every pending step - awake, asleep,
+//     a caller revived after its child - is preempted at its claim and terminated, routed to no handler; an executing
+//     step is taken back from its worker and preempted, its later writes fenced; an interrupted leaf is woken, each
+//     caller above it re-parked, and preempted; a parked caller waits for its child, and a step that completed for its
+//     transition, which inserts its successors to be preempted. A loss under the mark counts as any loss does, and every
+//     flow closed under it - by a loss, a cohort or a completion - closes terminated; a child's close is delivered to its
+//     caller, which is preempted, so the tree closes from the bottom up.
 //   - Interrupted steps are addressed in the order they interrupted. Resume re-pends the first with the resume
 //     data, which its next execution receives; a flow runs again once none of its steps is interrupted. Resume of a
 //     tree that is not interrupted is refused. Cancel and Terminate of a closed tree change nothing.
@@ -80,8 +87,9 @@ import (
 //   - A lost reply to a commit changes nothing the model holds: the outcome, and each task run as often, as without
 //     it. A Resume or Terminate whose reply was lost has landed; its caller is told the connection was lost.
 //   - An operation held midway around an execution: Cancel's watermark is set before it and its mark applied after
-//     it, so a successor the execution inserts is marked by the watermark alone; Terminate's scan runs before it and
-//     its transaction after, and still closes a child the execution spawned in between.
+//     it, so a successor the execution inserts is marked by the watermark alone; Terminate's mark lands before it and
+//     the stops job's walk after it, so the execution runs to its end under the mark - what it inserts and the child
+//     it spawns are preempted, and what it leaves interrupted or asleep the walk wakes.
 //   - Two executions admitted together are ordered by the model in the history's order. Racing, the generator admits
 //     together only combinations that lead to the same place in either order: two interrupts do not (the first to
 //     commit is the one Resume addresses first), nor a sleep (the fan-in takes the last arrival's). Two interrupts
@@ -251,20 +259,21 @@ func (s *mStep) merged() []string {
 
 // hModel is the model of one tree of flows.
 type hModel struct {
-	shape      hShape
-	root       *mFlow
-	flows      []*mFlow // every flow of the tree, in creation order
-	steps      []*mStep // every step of the tree, in insertion order
-	inserted   int      // steps inserted, deleted ones included: the next step's index
-	resumes    int
-	reaped     int      // children deleted by their caller's retry
-	ops        int      // Cancel and Terminate events applied
-	interrupts []*mStep // interrupted steps, in the order they are addressed
-	recoveries int      // lease expiries and orphan repairs applied
-	preempted  []*mStep // the steps the last event preempted, which the engine does in a dispatch of their own
-	routes     []string // how each step the last event routed to its handler got there, for coverage
-	midDoor    []*mStep // for an event across an operation: the steps at the door once the execution ran, before the operation's second half
-	midPreempt []*mStep // and the steps the execution itself preempted, before the operation's second half
+	shape       hShape
+	root        *mFlow
+	flows       []*mFlow // every flow of the tree, in creation order
+	steps       []*mStep // every step of the tree, in insertion order
+	inserted    int      // steps inserted, deleted ones included: the next step's index
+	resumes     int
+	reaped      int      // children deleted by their caller's retry
+	ops         int      // Cancel and Terminate events applied
+	terminating bool     // the root carries the terminate bit: the tree drains
+	interrupts  []*mStep // interrupted steps, in the order they are addressed
+	recoveries  int      // lease expiries and orphan repairs applied
+	preempted   []*mStep // the steps the last event preempted, which the engine does in a dispatch of their own
+	routes      []string // how each step the last event routed to its handler got there, for coverage
+	midDoor     []*mStep // for an event across an operation: the steps at the door once the execution ran, before the operation's second half
+	midPreempt  []*mStep // and the steps the execution itself preempted, before the operation's second half
 }
 
 func newHModel(shape hShape) *hModel {
@@ -350,21 +359,24 @@ func (m *hModel) settleStatus() {
 	}
 }
 
-// close closes flow f with status, freezing its final state. A child's close revives its caller, unless the whole
-// tree is closing.
+// close closes flow f with status, freezing its final state - under the terminate mark, terminated with none,
+// whatever closed it. A child's close revives its caller, which the mark preempts.
 func (m *hModel) close(f *mFlow, status, by string) {
+	if m.terminating {
+		status, by = workflow.StatusTerminated, "terminate"
+	}
 	f.status = status
 	f.closedBy = by
-	if f.spawn != nil && !slices.ContainsFunc(f.steps, func(s *mStep) bool { return s.task == f.g.fanIn }) {
+	switch {
+	case status == workflow.StatusTerminated:
+		f.final = nil
+	case f.spawn != nil && !slices.ContainsFunc(f.steps, func(s *mStep) bool { return s.task == f.g.fanIn }):
 		f.final = cohortFold(f)
-	} else {
+	default:
 		f.final = f.steps[len(f.steps)-1].merged()
 	}
 	if f == m.root {
 		m.interrupts = nil
-		return
-	}
-	if status == workflow.StatusTerminated {
 		return
 	}
 	c := f.caller
@@ -379,6 +391,7 @@ func (m *hModel) close(f *mFlow, status, by string) {
 		c.childOutcome = status
 	}
 	m.settleStatus()
+	m.preempt(c)
 }
 
 // cohortFold is the fan-out source's state and changes followed by every branch's changes, in declaration order.
@@ -437,16 +450,19 @@ func (m *hModel) apply(ev hEvent) (refused bool, err error) {
 	}
 	if ev.At == hAcross {
 		m.ops++
-		if ev.Op == hCancel {
+		switch ev.Op {
+		case hCancel:
 			m.cancelWatermark()
+		case hTerminate:
+			m.terminating = true // the mark lands first, and the execution runs under it
 		}
 		m.run(s, ev.Behavior)
 		m.midDoor, m.midPreempt = m.atDoor(), slices.Clone(m.preempted)
-		if ev.Op == hCancel {
+		switch ev.Op {
+		case hCancel:
 			m.cancelMark()
-		} else {
-			m.ops--
-			m.op(ev.Op)
+		case hTerminate:
+			m.drain() // the stops job's walk, once the execution is done
 		}
 		return false, nil
 	}
@@ -802,8 +818,18 @@ func reaches(s *mStep, b hBehavior, p hPoint) bool {
 	return false
 }
 
-// preempt cancels a marked step at its claim, without running it.
+// preempt cancels a marked step at its claim, without running it - or, under the terminate mark, terminates any
+// pending step there.
 func (m *hModel) preempt(s *mStep) {
+	if m.terminating {
+		if s.status != workflow.StatusPending || s.flow.closed() {
+			return
+		}
+		s.sleeping = false
+		s.status = workflow.StatusTerminated
+		m.lose(s, false)
+		return
+	}
 	if s.status != workflow.StatusPending || !s.cancelling || s.claimed || s.subgraphDone || s.flow.closed() {
 		return // a caller resuming after its child runs once more, marked or not
 	}
@@ -824,7 +850,7 @@ func (m *hModel) op(op hOp) (refused bool) {
 	switch op {
 	case hCancel:
 		m.ops++
-		if m.closed() {
+		if m.closed() || m.terminating {
 			return false
 		}
 		m.cancelWatermark()
@@ -836,26 +862,14 @@ func (m *hModel) op(op hOp) (refused bool) {
 		return false
 	case hTerminate:
 		m.ops++
-		if m.closed() {
+		if m.closed() || m.terminating {
 			return false
 		}
-		for _, s := range m.steps {
-			switch s.status {
-			case workflow.StatusPending, workflow.StatusRunning, workflow.StatusInterrupted:
-				if !s.flow.closed() {
-					s.status = workflow.StatusTerminated
-					s.sleeping = false
-				}
-			}
-		}
-		for i := len(m.flows) - 1; i >= 0; i-- {
-			if f := m.flows[i]; !f.closed() {
-				m.close(f, workflow.StatusTerminated, "terminate")
-			}
-		}
+		m.terminating = true
+		m.drain()
 		return false
 	case hResume:
-		if m.root.status != workflow.StatusInterrupted {
+		if m.root.status != workflow.StatusInterrupted || m.terminating {
 			return true
 		}
 		m.resumes++
@@ -871,6 +885,39 @@ func (m *hModel) op(op hOp) (refused bool) {
 		return false
 	}
 	return false
+}
+
+// drain is the stops job's walk of the terminating tree, and the claims it leads to: every pending step, awake or
+// asleep, is preempted; an executing step is taken back from its worker and preempted, its later writes fenced; an
+// interrupted leaf is woken and preempted, each caller above it re-parked once its child holds no interrupted step. A
+// parked caller is left to its child, whose close preempts it, and a completed step to its transition.
+func (m *hModel) drain() {
+	for {
+		i := slices.IndexFunc(m.steps, func(s *mStep) bool {
+			if s.flow.closed() || s.child != nil && !s.child.closed() {
+				return false
+			}
+			switch s.status {
+			case workflow.StatusPending, workflow.StatusRunning, workflow.StatusInterrupted:
+				return true
+			}
+			return false
+		})
+		if i < 0 {
+			return
+		}
+		s := m.steps[i]
+		if s.status == workflow.StatusInterrupted {
+			m.interrupts = slices.DeleteFunc(m.interrupts, func(t *mStep) bool { return t == s })
+			s.status = workflow.StatusPending
+			for f := s.flow; f.caller != nil && !slices.ContainsFunc(f.steps, func(t *mStep) bool { return t.status == workflow.StatusInterrupted }); f = f.caller.flow {
+				f.caller.status = workflow.StatusRunning // parked again
+			}
+			m.settleStatus()
+		}
+		s.status = workflow.StatusPending
+		m.preempt(s)
+	}
 }
 
 // url is the workflow URL flow f runs.
@@ -1084,7 +1131,7 @@ func (m *hModel) choices(postClose int, mustClose bool) []hChoice {
 					}
 					cancel, terminate := b.weight, (b.weight+1)/2
 					if b.ev.Behavior == hSpawn {
-						cancel, terminate = 2*b.weight, 2*b.weight // the child born cancelled; the rescan for a child
+						cancel, terminate = 2*b.weight, 2*b.weight // the child born cancelled, or under the mark
 					}
 					out = append(out,
 						hChoice{hEvent{Task: s.task, Behavior: b.ev.Behavior, At: at, Op: hCancel}, cancel},

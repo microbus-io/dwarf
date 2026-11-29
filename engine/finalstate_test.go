@@ -27,11 +27,11 @@ import (
 	"github.com/microbus-io/testarossa"
 )
 
-// TestFinalState_AMissingSpawnIsLoggedAndTheFlowStops pins what a final state's rebuild does when a cohort member's
-// spawn step is gone while its flow is present: the flow still stops, and the error names the missing step rather
-// than a missing flow. A fan-out rests interrupted with one branch completed - a tail inside the cohort - and its
-// spawn's row is deleted, as only a bug or a hand edit would, before Terminate computes the final state.
-func TestFinalState_AMissingSpawnIsLoggedAndTheFlowStops(t *testing.T) {
+// TestFinalState_AMissingSpawnIsLogged pins what a final state's rebuild does when a cohort member's spawn step is
+// gone while its flow is present: the merge still returns, and the log names the missing step rather than a missing
+// flow. A fan-out rests interrupted with one branch completed - a tail inside the cohort - and its spawn's row is
+// deleted, as only a bug or a hand edit would, before the final state is computed.
+func TestFinalState_AMissingSpawnIsLogged(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
 	ctx := context.Background()
@@ -73,7 +73,7 @@ func TestFinalState_AMissingSpawnIsLoggedAndTheFlowStops(t *testing.T) {
 	}
 	assert.Must(assert.Equal(workflow.StatusInterrupted, outcome.Status))
 
-	shard, _, flowID, _, err := keys.ParseFlowKey(flowKey)
+	shard, _, flowID, flowToken, err := keys.ParseFlowKey(flowKey)
 	assert.Must(assert.NoError(err))
 	sh, err := eng.db.Shard(shard)
 	assert.Must(assert.NoError(err))
@@ -82,11 +82,7 @@ func TestFinalState_AMissingSpawnIsLoggedAndTheFlowStops(t *testing.T) {
 	n, _ := res.RowsAffected()
 	assert.Must(assert.Equal(int64(1), n))
 
-	assert.NoError(eng.Terminate(ctx, flowKey, "stop"))
-	outcome, err = eng.Snapshot(ctx, flowKey)
-	if assert.NoError(err) {
-		assert.Equal(workflow.StatusTerminated, outcome.Status)
-	}
+	_, _, err = eng.computeFinalState(ctx, sh.DB(), shard, flowID, flowToken)
+	assert.NoError(err, "the merge returns")
 	assert.Equal(1, logs.count(missingSpawnLog), "the missing spawn is logged")
-	assert.Equal(0, logs.count("Computing final_state while terminalizing a flow found no row"), "the flow's row was there")
 }

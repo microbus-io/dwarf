@@ -459,8 +459,10 @@ func splitTerminateCancelReason(status, reason string) (terminateReason, cancelR
 	return "", ""
 }
 
-// snapshot returns the current outcome of a flow.
-func (e *Engine) snapshot(ctx context.Context, flowKey string) (_ *workflow.FlowOutcome, err error) {
+// snapshot returns the current outcome of a flow. A wait reads it for its stop alone, so for a wait (waiting) an
+// interrupted flow of a terminating tree is not read past its row: it is no stop, and a wait releases on every stop
+// of the tree's flows, reading again each time.
+func (e *Engine) snapshot(ctx context.Context, flowKey string, waiting bool) (_ *workflow.FlowOutcome, err error) {
 	shardNum, flowHour, flowID, flowToken, err := keys.ParseFlowKey(flowKey)
 	if err != nil {
 		return nil, errors.Trace(err)
@@ -485,13 +487,18 @@ func (e *Engine) snapshot(ctx context.Context, flowKey string) (_ *workflow.Flow
 	// cancel_reason is the one column both Terminate and Cancel write their reason into. Which FlowOutcome
 	// field it surfaces as is decided below, by status.
 	var flowCancelReason string
-	var flowPayloadVer int
+	var flowPayloadVer, rootStops int
 	var archived bool
 	found, err := e.queryLiveOrArchive(ctx, db, shardNum, flowID, flowHour, closeNone, func(t flowTables) (bool, error) {
+		// The root's stops ride the read of an open flow, joined as the lists join the root (summaryJoins): a root
+		// looks none up, nor does a closed flow, which is never terminating. Joined for a closed child, its read would
+		// wait behind a lock on its root on SQL Server without READ_COMMITTED_SNAPSHOT.
 		err := db.QueryRowContext(ctx,
-			"SELECT status, final_state, error, cancel_reason, payload_ver FROM "+t.flows+" WHERE flow_id=? AND flow_token=? AND created_hour=?",
+			"SELECT f.status, f.final_state, f.error, f.cancel_reason, f.payload_ver, COALESCE(r.parked, f.parked) FROM "+t.flows+" f"+
+				" LEFT JOIN "+t.flows+" r ON f.status NOT IN ("+database.TerminalStatusesSQL+") AND r.flow_id=NULLIF(f.root_flow_id, f.flow_id)"+
+				" WHERE f.flow_id=? AND f.flow_token=? AND f.created_hour=?",
 			flowID, flowToken, flowHour,
-		).Scan(&flowStatus, &finalStateJSON, &flowErrorMsg, &flowCancelReason, &flowPayloadVer)
+		).Scan(&flowStatus, &finalStateJSON, &flowErrorMsg, &flowCancelReason, &flowPayloadVer, &rootStops)
 		if err == sql.ErrNoRows {
 			return false, nil
 		}
@@ -513,7 +520,8 @@ func (e *Engine) snapshot(ctx context.Context, flowKey string) (_ *workflow.Flow
 	flowCancelReason = strings.TrimSpace(flowCancelReason)
 
 	out := &workflow.FlowOutcome{
-		Status: flowStatus,
+		Status:      flowStatus,
+		Terminating: !workflow.IsTerminalStatus(flowStatus) && rootStops&stopTerminate != 0,
 	}
 
 	// A column that does not decode is an error, never an empty State: the caller would read it as the flow's
@@ -529,6 +537,12 @@ func (e *Engine) snapshot(ctx context.Context, flowKey string) (_ *workflow.Flow
 		out.State, decodeErr = workflow.NewState(finalStateJSON)
 		out.TerminateReason, out.CancelReason = splitTerminateCancelReason(flowStatus, flowCancelReason)
 	case workflow.StatusInterrupted:
+		if out.Terminating && waiting {
+			// Waiting for no one: the tree is on its way to terminated, and no Resume is taken. A wait reads this
+			// outcome on every release until the close, so the prompt is not rebuilt for it: a step state it cannot
+			// read would fail a wait for a tree the drain closes whatever its state holds. Snapshot still shows it.
+			break
+		}
 		// For interrupted, query the leaf step's state and interrupt payload, from the live tables: an interrupted
 		// flow is never archived. One terminated between these reads stays live for archiveGrace after it ends,
 		// and its leaf no longer interrupted reads as an empty state.
@@ -628,7 +642,7 @@ func (e *Engine) await(ctx context.Context, flowKey string) (*workflow.FlowOutco
 	// Registering AFTER the first read is safe for the same reason parking at all is: the board is POLLED,
 	// so a stop landing in the gap is reported by the next sweep rather than being an event the caller
 	// arrived too late to hear. A signal-driven board would have to arm first and read second.
-	outcome, err := e.snapshot(ctx, flowKey)
+	outcome, err := e.snapshot(ctx, flowKey, true)
 	if err != nil {
 		// A read that failed because the CALLER's ctx ended is the deadline this call is allowed to hit,
 		// not an infrastructure failure - so it degrades to the same not-stopped answer the park below
@@ -640,7 +654,7 @@ func (e *Engine) await(ctx context.Context, flowKey string) (*workflow.FlowOutco
 		}
 		return nil, errors.Trace(err)
 	}
-	if isStoppedStatus(outcome.Status) {
+	if outcome.Stopped() {
 		return outcome, nil
 	}
 	board := e.latchBoard(flowKey)
@@ -668,7 +682,7 @@ func (e *Engine) await(ctx context.Context, flowKey string) (*workflow.FlowOutco
 		if e.diags.Seams().Enabled() { // Enabled gates the assembled name in production
 			e.diags.Seams().Checkpoint(ctx, diagnostics.Join(diagnostics.CheckpointAwaitReleased, flowKey))
 		}
-		next, err := e.snapshot(ctx, flowKey)
+		next, err := e.snapshot(ctx, flowKey, true)
 		if err != nil {
 			// The caller's deadline, as at the first read. The read takes a turn, so a release landing just
 			// before the deadline on a saturated shard can straddle it; hand back the outcome in hand, as an
@@ -679,7 +693,7 @@ func (e *Engine) await(ctx context.Context, flowKey string) (*workflow.FlowOutco
 			return nil, errors.Trace(err)
 		}
 		outcome = next
-		if isStoppedStatus(outcome.Status) || ctx.Err() != nil {
+		if outcome.Stopped() || ctx.Err() != nil {
 			return outcome, nil
 		}
 	}
@@ -827,9 +841,17 @@ func checkReason(reason string) error {
 	return nil
 }
 
-// terminate forcefully stops a flow and its whole subgraph subtree, unconditionally. Root-only: a subgraph
-// child is not an independently terminable unit (its parent is parked on it, and the unit of any lifecycle
-// change is the tree), so a child key is rejected rather than silently widened into a tree-wide terminate.
+// terminate asks a flow and its whole subgraph subtree to stop, forcefully and unconditionally, and returns: the root
+// is marked - the terminate bit in its parked, the reason in cancel_reason, and the stops job's work due at once - and
+// nothing else is written. The tree drains through dispatch (stops.go) and the root closes terminated once everything
+// beneath it has. Root-only: a subgraph child is not an independently terminable unit (its parent is parked on it,
+// and the unit of any lifecycle change is the tree), so a child key is rejected rather than silently widened into a
+// tree-wide terminate. A root already terminating, or closed, is a no-op: the mark is guarded on both, so a repeat
+// keeps the first reason, and one whose reply was lost is retried harmlessly.
+//
+// The mark is one statement in a write-first transaction of its own, for Transact's retry of a lock wait: it waits for
+// the root's lock behind any transaction holding the root's row, which can run to the medium deadline. Its cost is
+// independent of the tree.
 func (e *Engine) terminate(ctx context.Context, flowKey string, reason string) (err error) {
 	if err := checkReason(reason); err != nil {
 		return errors.Trace(err)
@@ -871,10 +893,22 @@ func (e *Engine) terminate(ctx context.Context, flowKey string, reason string) (
 	if workflow.IsTerminalStatus(flowStatus) {
 		return nil // already closed: terminating a closed flow is a no-op, as for Cancel
 	}
-
-	// The root has no ancestors by construction, so this walks DOWN only - see terminateSubtree, which the orphan
-	// sweep shares.
-	_, err = e.terminateSubtree(ctx, shardNum, flowID, flowHour, flowToken, reason, diagnostics.FaultTerminateCommit, false)
+	err = db.Transact(ctx, func(tx *sequel.Tx) error {
+		if e.diags.Seams().IsFault(diagnostics.FaultTerminateCommit) {
+			return errors.New("injected fault: " + diagnostics.FaultTerminateCommit)
+		}
+		// cancel_reason is the one reason column Terminate and Cancel write into; the two are told apart by status at
+		// the Go API level (FlowOutcome's TerminateReason vs CancelReason). parked is assigned last: MySQL evaluates
+		// SET assignments left to right.
+		_, err := tx.ExecContext(ctx,
+			"UPDATE dwarf_flows SET cancel_reason=?, unpark_after_ms=1, touch=1-touch, parked=parked|"+strconv.Itoa(stopTerminate)+
+				" WHERE flow_id=? AND surgraph_flow_id=0 AND status NOT IN ("+database.TerminalStatusesSQL+") AND (parked&"+strconv.Itoa(stopTerminate)+")=0",
+			strings.TrimSpace(reason), flowID)
+		return errors.Trace(err)
+	})
+	if err == nil && e.diags.Seams().Enabled() && e.diags.Seams().IsFault(diagnostics.Join(diagnostics.FaultTerminateCommitLost, strconv.Itoa(flowID))) {
+		err = e.commitLostErr(ctx, diagnostics.FaultTerminateCommitLost, strconv.Itoa(flowID))
+	}
 	return errors.Trace(err)
 }
 
@@ -927,12 +961,12 @@ func (e *Engine) cancel(ctx context.Context, flowKey string, reason string) (err
 	ctx, endDeadline := e.opDeadline(ctx, shardNum, (*database.Shard).DeadlineMedium)
 	defer endDeadline(&err)
 
-	var surgraphFlowID, watermark int
+	var surgraphFlowID, watermark, stops int
 	var status string
 	err = db.QueryRowContext(ctx,
-		"SELECT surgraph_flow_id, cancel_watermark, status FROM dwarf_flows WHERE flow_id=? AND flow_token=? AND created_hour=?",
+		"SELECT surgraph_flow_id, cancel_watermark, status, parked FROM dwarf_flows WHERE flow_id=? AND flow_token=? AND created_hour=?",
 		flowID, flowToken, flowHour,
-	).Scan(&surgraphFlowID, &watermark, &status)
+	).Scan(&surgraphFlowID, &watermark, &status, &stops)
 	if err == sql.ErrNoRows {
 		// An archived flow is closed, so it answers below as any closed flow does: a no-op.
 		_, status, surgraphFlowID, err = e.archivedFlowRow(ctx, db, shardNum, flowID, flowToken, flowHour)
@@ -946,8 +980,14 @@ func (e *Engine) cancel(ctx context.Context, flowKey string, reason string) (err
 	if workflow.IsTerminalStatus(status) {
 		return nil // already closed - see above. The writes below re-guard it.
 	}
+	if stops&stopTerminate != 0 {
+		// Being terminated: a no-op, as on a closed flow. A Terminate landing after this read finds the marks this
+		// Cancel writes harmless - a step under the terminate bit is preempted terminated at its claim, whatever its
+		// mark.
+		return nil
+	}
 
-	// Same tree-membership shape Terminate's descendant walk uses (root_flow_id scan, non-terminal nodes
+	// Same tree-membership shape terminateSubtree's descendant walk uses (root_flow_id scan, non-terminal nodes
 	// only) - a terminal descendant's steps are already all-terminal (step immutability), so it would
 	// contribute nothing to the mark below even if included; excluding it here is just one fewer flow_id
 	// in the IN-list.
@@ -955,7 +995,7 @@ func (e *Engine) cancel(ctx context.Context, flowKey string, reason string) (err
 	if err != nil {
 		return errors.Trace(err)
 	}
-	// Ascending, so the chunked lock passes below take their rows in the order Terminate's do (lockOrder).
+	// Ascending, so the chunked lock passes below take their rows in the order terminateSubtree's do (lockOrder).
 	allFlowIDs := lockOrder(append([]any{flowID}, descendantFlowIDs...))
 	if e.diags.Seams().Enabled() {
 		e.diags.Seams().Variable(diagnostics.Join(diagnostics.VariableLockOrder, "cancel"), slices.Clone(allFlowIDs))
@@ -971,15 +1011,36 @@ func (e *Engine) cancel(ctx context.Context, flowKey string, reason string) (err
 	//
 	// The watermarks are read by a plain SELECT and bound into the UPDATE, not computed by a subquery inside it:
 	// on MySQL a subquery inside DML takes shared locks on the steps it reads, after this transaction's flow-row
-	// locks - the reverse of Terminate's steps-then-flows order, a deadlock (measured against a held Terminate).
+	// locks - the reverse of the steps-then-flows order of Resume's wake and terminateSubtree, a deadlock (measured
+	// against a held terminateSubtree).
 	// A plain SELECT is a consistent read there and takes none. It is also this transaction's first
 	// consistent read, after the locking reads, so its snapshot postdates every lock and sees every successor
 	// a transition committed before the lock was granted.
+	settled := false
 	if watermark == 0 {
+		descendants := slices.DeleteFunc(slices.Clone(allFlowIDs), func(id any) bool { return id.(int) == flowID })
+		e.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointCancelBeforeWatermark)
 		err = db.Transact(ctx, func(tx *sequel.Tx) error {
-			for chunk := range slices.Chunk(allFlowIDs, inListChunk) {
+			settled = false
+			// The root first, alone, and only while it is open and not being terminated: one that closed since the read
+			// above, or left the live tables - archived, deleted - has nothing left to cancel, as a closed flow has
+			// not. A Terminate that marked it since has its reason in cancel_reason, which the watermark write below
+			// would overwrite, so the tree would close terminated with this Cancel's reason. The lock tests the bit on
+			// the row it waited for, so a Terminate either committed first and is seen, or waits for this transaction
+			// and writes its reason after. The root is the tree's lowest id, so the locks keep their ascending order.
+			locked, err := lockFlowRows(ctx, tx, "flow_id=? AND status NOT IN ("+database.TerminalStatusesSQL+") AND (parked&"+strconv.Itoa(stopTerminate)+")=0", flowID)
+			if err != nil {
+				return errors.Trace(err)
+			}
+			if locked == 0 {
+				settled = true
+				return nil
+			}
+			for chunk := range slices.Chunk(descendants, inListChunk) {
 				ph, ids := inList(chunk)
-				lockFlowRows(ctx, tx, "flow_id IN ("+ph+") AND status NOT IN ("+database.TerminalStatusesSQL+")", ids...)
+				if _, err := lockFlowRows(ctx, tx, "flow_id IN ("+ph+") AND status NOT IN ("+database.TerminalStatusesSQL+")", ids...); err != nil {
+					return errors.Trace(err)
+				}
 			}
 			for chunk := range slices.Chunk(allFlowIDs, inListChunk) {
 				ph, ids := inList(chunk)
@@ -1019,6 +1080,9 @@ func (e *Engine) cancel(ctx context.Context, flowKey string, reason string) (err
 		if err != nil {
 			return errors.Trace(err)
 		}
+		if settled {
+			return nil // being terminated, closed or gone, as above
+		}
 	}
 	e.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointCancelBeforeMark)
 	// The mark reaches only steps at or below their flow's watermark. A step above it was inserted after the
@@ -1052,8 +1116,10 @@ func (e *Engine) cancel(ctx context.Context, flowKey string, reason string) (err
 
 // deleteFlow removes a closed flow and its subgraph subtree. A live one is marked for deletion - its rows are not
 // deleted inline: it stamps unpark_after_ms=1 (due at once) on the root, and the janitor's deletion jobs remove the
-// whole tree. An archived one is marked in its day (deleteArchivedFlow). An open flow is a 409: the caller terminates
-// it first, so Delete cannot race a Resume.
+// whole tree. An archived one is marked in its day (deleteArchivedFlow). A root being terminated is asked to be
+// deleted once it closes: the delete-once-stopped bit beside its terminate bit, so the write that closes it stamps it.
+// Any other open flow is a 409: the caller terminates it first, so Delete cannot race a Resume - and a flow that is
+// only cancelling may recover and never close.
 func (e *Engine) deleteFlow(ctx context.Context, flowKey string) (err error) {
 	shardNum, flowHour, flowID, flowToken, err := keys.ParseFlowKey(flowKey)
 	if err != nil {
@@ -1074,11 +1140,11 @@ func (e *Engine) deleteFlow(ctx context.Context, flowKey string) (err error) {
 	defer endDeadline(&err)
 
 	var flowStatus string
-	var surgraphFlowID int
+	var surgraphFlowID, stops int
 	err = db.QueryRowContext(ctx,
-		"SELECT status, surgraph_flow_id FROM dwarf_flows WHERE flow_id=? AND flow_token=? AND created_hour=?",
+		"SELECT status, surgraph_flow_id, parked FROM dwarf_flows WHERE flow_id=? AND flow_token=? AND created_hour=?",
 		flowID, flowToken, flowHour,
-	).Scan(&flowStatus, &surgraphFlowID)
+	).Scan(&flowStatus, &surgraphFlowID, &stops)
 	if err == sql.ErrNoRows {
 		return e.deleteArchivedFlow(ctx, db, shardNum, flowID, flowToken, flowHour)
 	}
@@ -1095,6 +1161,39 @@ func (e *Engine) deleteFlow(ctx context.Context, flowKey string) (err error) {
 	// the only running descendant a terminal-rooted tree can hold is a live orphan (which only a bug leaves) the
 	// wedge sweep would terminate anyway, and a worker mid-dispatch on it no-ops via the lease fence (see
 	// reapDueFlows).
+	if !workflow.IsTerminalStatus(flowStatus) && stops&stopTerminate != 0 {
+		var marked int64
+		err = db.Transact(ctx, func(tx *sequel.Tx) error {
+			// Guarded on the bit it adds, so a repeat matches no row and is told apart below from a root that closed
+			// meanwhile. The touch flip keeps RowsAffected honest on MySQL.
+			res, err := tx.ExecContext(ctx, "UPDATE dwarf_flows SET touch=1-touch, parked=parked|"+strconv.Itoa(stopDelete)+
+				" WHERE flow_id=? AND surgraph_flow_id=0 AND status NOT IN ("+database.TerminalStatusesSQL+")"+
+				" AND (parked&"+strconv.Itoa(stopTerminate)+")<>0 AND (parked&"+strconv.Itoa(stopDelete)+")=0", flowID)
+			if err != nil {
+				return errors.Trace(err)
+			}
+			marked, _ = res.RowsAffected()
+			return nil
+		})
+		if err != nil {
+			return errors.Trace(err)
+		}
+		if marked > 0 {
+			e.metricFlowsRemoved(ctx, shardNum, removedFromLive, "delete", 1)
+			return nil
+		}
+		// Asked already, or closed since the read - which the closed root's deletion below takes.
+		err = db.QueryRowContext(ctx, "SELECT status, parked FROM dwarf_flows WHERE flow_id=?", flowID).Scan(&flowStatus, &stops)
+		if err == sql.ErrNoRows {
+			return e.deleteArchivedFlow(ctx, db, shardNum, flowID, flowToken, flowHour)
+		}
+		if err != nil {
+			return errors.Trace(err)
+		}
+		if !workflow.IsTerminalStatus(flowStatus) && stops&stopDelete != 0 {
+			return nil
+		}
+	}
 	if !workflow.IsTerminalStatus(flowStatus) {
 		return errors.New("flow is open (status: %s); terminate it first", flowStatus, http.StatusConflict)
 	}
@@ -1262,9 +1361,9 @@ func (e *Engine) awaitStopped(ctx context.Context, flowKey string) (*workflow.Fl
 	return outcome, nil
 }
 
-// errResumeLost is an in-transaction sentinel: the root flow was terminalized by a concurrent
-// Terminate between resume's pre-tx status read and its own writes, so the transaction must roll
-// back (undoing the step re-park/leaf-reset) and the caller must 409 rather than falsely report success.
+// errResumeLost is an in-transaction sentinel: between resume's pre-tx read and its own writes the leaf moved on, or
+// the root closed or was asked to terminate, so the transaction must roll back (undoing the step re-park/leaf-reset)
+// and the caller must 409 rather than falsely report success.
 var errResumeLost = errors.New("resume lost to a concurrent terminalization")
 
 // resume continues a flow paused by flow.Interrupt, delivering resume data to the leaf interrupt park.
@@ -1304,8 +1403,8 @@ func (e *Engine) resume(ctx context.Context, flowKey string, data any) (err erro
 	defer endDeadline(&err)
 
 	var flowStatus string
-	var surgraphFlowID int
-	err = db.QueryRowContext(ctx, "SELECT status, surgraph_flow_id FROM dwarf_flows WHERE flow_id=? AND flow_token=? AND created_hour=?", flowID, flowToken, flowHour).Scan(&flowStatus, &surgraphFlowID)
+	var surgraphFlowID, stops int
+	err = db.QueryRowContext(ctx, "SELECT status, surgraph_flow_id, parked FROM dwarf_flows WHERE flow_id=? AND flow_token=? AND created_hour=?", flowID, flowToken, flowHour).Scan(&flowStatus, &surgraphFlowID, &stops)
 	if err == sql.ErrNoRows {
 		// An archived flow is closed, so it answers below as any closed flow does: not interrupted.
 		_, flowStatus, surgraphFlowID, err = e.archivedFlowRow(ctx, db, shardNum, flowID, flowToken, flowHour)
@@ -1320,6 +1419,9 @@ func (e *Engine) resume(ctx context.Context, flowKey string, data any) (err erro
 	}
 	if flowStatus != workflow.StatusInterrupted {
 		return errors.New("flow is not interrupted (status: %s)", flowStatus, http.StatusConflict)
+	}
+	if stops&stopTerminate != 0 {
+		return errors.New("flow is being terminated", http.StatusConflict)
 	}
 
 	// Resume is addressed by the root, so the chain is the walk down from it to the leaf it selects.
@@ -1357,8 +1459,8 @@ func (e *Engine) resume(ctx context.Context, flowKey string, data any) (err erro
 	}
 
 	// Test-only checkpoint: a breakpoint here lets a test freeze resume before its transaction so a racing
-	// Terminate can commit its interrupted->terminated flip deterministically, then confirm the gate
-	// write below rolls this transaction back (409) instead of falsely succeeding. Placed *before* the
+	// Terminate can commit its mark deterministically, then confirm the gate below rolls this transaction back
+	// (409) instead of falsely succeeding. Placed *before* the
 	// transaction, not mid-tx: on SQLite the racing Terminate would deadlock against this transaction's write
 	// lock if frozen inside it. No-op in production.
 	e.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointResumeBeforeFlowWrite)
@@ -1373,12 +1475,14 @@ func (e *Engine) resume(ctx context.Context, flowKey string, data any) (err erro
 		if e.diags.Seams().IsFault(diagnostics.FaultResumeCommit) {
 			return errors.New("injected fault: " + diagnostics.FaultResumeCommit)
 		}
-		// A zero-row leaf flip means a concurrent Resume (or Terminate) resolved that leaf first, so this one's payload
-		// would be discarded; a root no longer interrupted means Terminate won. Either rolls back with a 409. The root
-		// gate cannot stand in for the leaf's: a sibling leaf still interrupted keeps the root interrupted, and both
-		// Resumes would pass it. flowID is always the root here (subgraph-child keys were rejected above), which is
-		// exactly the row Terminate terminalizes.
-		if err := e.wakeChain(ctx, tx, chain, leafStepID.(int), leafLeaseSeq, resumeDataJSON, "status='"+workflow.StatusInterrupted+"'"); err != nil {
+		// A zero-row leaf flip means a concurrent Resume resolved that leaf first, so this one's payload would be
+		// discarded; a root no longer interrupted, or asked to terminate, means a Terminate won. Either rolls back with
+		// a 409. The root gate cannot stand in for the leaf's: a sibling leaf still interrupted keeps the root
+		// interrupted, and both Resumes would pass it. The terminate bit is tested here, under the root's lock, and
+		// not only on the read above: a Terminate's mark leaves an interrupted root interrupted, so one landing between
+		// the two would be resumed past. flowID is always the root here (subgraph-child keys were rejected above).
+		if err := e.wakeChain(ctx, tx, chain, leafStepID.(int), leafLeaseSeq, resumeDataJSON,
+			"status='"+workflow.StatusInterrupted+"' AND (parked&"+strconv.Itoa(stopTerminate)+")=0", false); err != nil {
 			lost = errors.Is(err, errResumeLost)
 			return err
 		}

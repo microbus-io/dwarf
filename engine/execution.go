@@ -111,7 +111,7 @@ func (e *Engine) handleInterrupt(ctx context.Context, d *dispatch, interruptPayl
 	dbCtx, dbCancel = d.sh.DeadlineShort(ctx)
 	err = db.Transact(dbCtx, func(tx *sequel.Tx) error {
 		payloadLen = 0
-		// Steps-first-then-flow lock ordering, matching resume and Terminate (which walk this same surgraph
+		// Steps-first-then-flow lock ordering, matching resume and terminateSubtree (which walk this same surgraph
 		// chain). Interrupt is non-terminating, so it carries no write-first orphan obligation; the only
 		// requirement is that the first statement be a write (satisfied here, keeping SQLite's shared-lock
 		// upgrade deadlock closed). Ordering steps before flows removes the cycle with a concurrent
@@ -216,8 +216,10 @@ func (e *Engine) handleInterrupt(ctx context.Context, d *dispatch, interruptPayl
 
 		// Each chain flow records the step it stopped at - the leaf in the leaf's flow, the parked caller in each
 		// ancestor (stoppedAt pairs each chain flow with its step) - unless it is already interrupted, where the first
-		// interrupt keeps its record. stopped_step_id is assigned BEFORE status: MySQL evaluates SET assignments left to
-		// right, so a CASE placed after status=? would read the new status.
+		// interrupt keeps its record, or it holds a record while running: a terminating tree's wake sets a flow running
+		// and keeps the step it stopped at (wakeChain's keepStopped), which a late interrupt under the mark must not
+		// replace. Every other running flow records 0. stopped_step_id is assigned BEFORE status: MySQL evaluates SET
+		// assignments left to right, so a CASE placed after status=? would read the new status.
 		// chainFlowIDs[0] is the leaf's flow and chainFlowIDs[i] the flow of the caller chainStepIDs[i-1].
 		stoppedAt := make(map[int]any, len(chainFlowIDs))
 		for i, chainFlowID := range chainFlowIDs {
@@ -236,7 +238,7 @@ func (e *Engine) handleInterrupt(ctx context.Context, d *dispatch, interruptPayl
 		args = append(args, workflow.StatusInterrupted)
 		args = append(args, ids...)
 		tx.ExecContext(dbCtx,
-			"UPDATE dwarf_flows SET stopped_step_id=CASE WHEN status='"+workflow.StatusRunning+"' THEN CASE flow_id"+strings.Repeat(" WHEN ? THEN ?", len(flowIDs))+" ELSE stopped_step_id END ELSE stopped_step_id END, status=?, updated_at=NOW_UTC(), touch=1-touch"+
+			"UPDATE dwarf_flows SET stopped_step_id=CASE WHEN status='"+workflow.StatusRunning+"' AND stopped_step_id=0 THEN CASE flow_id"+strings.Repeat(" WHEN ? THEN ?", len(flowIDs))+" ELSE stopped_step_id END ELSE stopped_step_id END, status=?, updated_at=NOW_UTC(), touch=1-touch"+
 				" SEEK_FROM(dwarf_flows, 1(flow_id)) WHERE flow_id IN ("+ph+") AND status IN ('"+workflow.StatusRunning+"', '"+workflow.StatusInterrupted+"')",
 			args...,
 		)

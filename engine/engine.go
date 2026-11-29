@@ -1322,9 +1322,10 @@ func (e *Engine) Create(ctx context.Context, workflowURL string, initialState an
 }
 
 // Snapshot returns a flow's outcome as it stands: its status, and for a closed flow its final state and its error or
-// reason. For an interrupted flow, State is the state at the interrupt and InterruptPayload what flow.Interrupt was
-// passed - of the interrupt the next Resume resolves, when several are pending. A running flow has an empty State:
-// the state of work in progress is not assembled. Any flow key works, a subgraph child's included, and so does an
+// reason - a terminated flow has no final state, and its State is empty. For an interrupted flow, State is the state at
+// the interrupt and InterruptPayload what flow.Interrupt was passed - of the interrupt the next Resume resolves, when
+// several are pending. A running flow has an empty State: the state of work in progress is not assembled. An open flow
+// whose tree is being terminated reports Terminating. Any flow key works, a subgraph child's included, and so does an
 // archived flow's, or one marked for deletion until it is removed. Returns 404 for an unknown key, including a
 // deleted flow, and 400 for a malformed one.
 func (e *Engine) Snapshot(ctx context.Context, flowKey string) (outcome *workflow.FlowOutcome, err error) {
@@ -1333,12 +1334,12 @@ func (e *Engine) Snapshot(ctx context.Context, flowKey string) (outcome *workflo
 		return nil, errors.Trace(err)
 	}
 	defer release(&err)
-	return e.snapshot(ctx, flowKey)
+	return e.snapshot(ctx, flowKey, false)
 }
 
 // Fingerprint returns a short digest of a flow's progress and its status, for a caller polling for change: the
-// fingerprint differs whenever the flow's status does, or a step of the flow or of any subgraph beneath it is created
-// or changes, and is the same while nothing does, so a caller can poll it and read Snapshot or History only when it
+// fingerprint differs whenever the flow's status does, its tree is asked to terminate, or a step of the flow or of any
+// subgraph beneath it is created or changes, and is the same while nothing does, so a caller can poll it and read Snapshot or History only when it
 // moves. Errors as Snapshot.
 func (e *Engine) Fingerprint(ctx context.Context, flowKey string) (fingerprint string, status string, err error) {
 	ctx, release, err := e.admitIngress(ctx, "fingerprint")
@@ -1354,7 +1355,8 @@ func (e *Engine) Fingerprint(ctx context.Context, flowKey string) (fingerprint s
 // it is not written to the flow's state, so a task that needs it there sets it. Each call resolves one interrupt -
 // the one Snapshot reports - and the flow runs again once none is left. Returns 404 for an unknown key, 400 for a
 // malformed key or a subgraph child's, or resume data that is not JSON-marshalable or holds text the database
-// cannot store, 413 for resume data over the size limit, and 409 for a flow that is not interrupted, including one a Terminate stopped first.
+// cannot store, 413 for resume data over the size limit, and 409 for a flow that is not interrupted or is being
+// terminated, including one a Terminate asked to stop first.
 // A 504 means the database did not confirm the commit in time and it may have landed: check the flow before resuming
 // again, since a second Resume resolves the next interrupt.
 func (e *Engine) Resume(ctx context.Context, flowKey string, resumeData any) (err error) {
@@ -1366,10 +1368,22 @@ func (e *Engine) Resume(ctx context.Context, flowKey string, resumeData any) (er
 	return e.resume(ctx, flowKey, resumeData)
 }
 
-// Terminate forcefully, unconditionally stops a flow. In-flight work is abandoned immediately - it is not
-// awaited, and no handler runs. The flow reads "terminated" as soon as this returns. Terminating a flow that
-// has already closed is a no-op that returns nil and leaves its outcome as it was, archived or not; an unknown or
-// deleted flow is a 404. The reason is a human-readable note of at most 4,096 bytes of UTF-8 text with no NUL; any other reason is refused with a 400.
+// Terminate forcefully, unconditionally stops a flow and every subgraph beneath it, addressed by its root flow key. It
+// returns once the request is recorded, not when the flow stops; use Await for that. From then on each step of the
+// tree that a dispatch claims is failed "terminated" without running, and no onError transition is taken; a claim
+// made just before the request, reading the tree as it was, can still start its task as Terminate returns. A step
+// sleeping, backing off or interrupted is woken by a replica that dispatches the flow's shard - within about a second
+// when it is idle, later behind a backlog of stopping trees - and stopped the same way. A task already running when
+// Terminate is called either finishes first, its result recorded and every step after it stopped, or is taken from
+// its worker, which runs on until the task returns or its time budget ends, with nothing it writes recorded: what the
+// task did outside the engine stands, as with any task the engine runs again. The flows close from the bottom of the tree
+// up, the root last, each "terminated" with the reason given and no final state. Until the root closes, the flow
+// reports Terminating, and an interrupted one waits for no Resume.
+//
+// Terminating a flow already being terminated, or one that has already closed, is a no-op that returns nil: the first
+// reason stands, and a closed flow's outcome is left as it was, archived or not. So a Terminate whose response was
+// lost is safe to retry. An unknown or deleted flow is a 404, and a subgraph child's key a 400. The reason is a
+// human-readable note of at most 4,096 bytes of UTF-8 text with no NUL; any other reason is refused with a 400.
 func (e *Engine) Terminate(ctx context.Context, flowKey string, reason string) (err error) {
 	ctx, release, err := e.admitIngress(ctx, "terminate")
 	if err != nil {
@@ -1394,7 +1408,8 @@ func (e *Engine) Terminate(ctx context.Context, flowKey string, reason string) (
 // once more when its child returns, so it sees the child's result - a cancelled child's error is one
 // workflow.IsCancelled recognizes - before its own cancellation is delivered. An interrupted step is cancelled
 // when it is next resumed, and its resume data is not acted on. Cancel returns once the request is recorded,
-// not when the flow stops; use Await for that. Terminate is the unconditional, immediate alternative.
+// not when the flow stops; use Await for that. Terminate is the unconditional alternative, and a Cancel of a flow
+// being terminated is a no-op that returns nil: the flow ends terminated, with Terminate's reason.
 //
 // A flow is cancelled once. Calling Cancel again on a flow already cancelled records nothing new: the first
 // reason stands, and a flow whose handler caught the first cancellation and carried on is left alone. It does
@@ -1550,7 +1565,9 @@ func (e *Engine) ListRecentlyClosed(ctx context.Context, query workflow.Query) (
 // still report its outcome until it is removed, and calling Delete on it again is success. The same holds for
 // a flow archived so recently that its copy in the live tables is still being removed. Returns 404 for an unknown key,
 // including a flow already deleted from the archive; 400 for a subgraph-child key (address the root instead); and 409
-// for an open flow: Terminate it first. Deleting many flows this way costs the database what Purge does: see Purge.
+// for an open flow: Terminate it first. A flow being terminated is deleted once it closes, not archived: Delete records
+// that and returns, and calling it again before the close is success. Deleting many flows this way costs the database
+// what Purge does: see Purge.
 func (e *Engine) Delete(ctx context.Context, flowKey string) (err error) {
 	ctx, release, err := e.admitIngress(ctx, "delete")
 	if err != nil {
@@ -1607,8 +1624,10 @@ func (e *Engine) ShardInfo(ctx context.Context) (shards []ShardSummary, err erro
 	return shards, err
 }
 
-// Await blocks until a flow stops, then returns its outcome. Running out of time is an error; the flow is
-// unaffected and keeps running, and the caller still holds the key to Await/Snapshot/Terminate it later.
+// Await blocks until a flow stops, then returns its outcome: it closes, or it is interrupted and waits for a Resume
+// (FlowOutcome.Stopped). An interrupted flow being terminated waits for no Resume, so Await waits for it to close.
+// Running out of time is an error; the flow is unaffected and keeps running, and the caller still holds the key to
+// Await/Snapshot/Terminate it later.
 //
 // Pass a ctx with a deadline. It is the only bound on the wait - a flow can run for as long as its work
 // takes, and there is no notification the engine could time out on instead. A ctx without one is honored
@@ -1629,7 +1648,8 @@ func (e *Engine) Await(ctx context.Context, flowKey string) (outcome *workflow.F
 // Poll returns a flow's current outcome, blocking up to the ctx deadline for it to stop. Unlike Await, a ctx
 // timeout is not an error: it returns the current outcome, which has not stopped (Stopped() reports false), so a
 // caller bridging a long-running flow to a bounded request (e.g. an HTTP poll) can answer within its budget and
-// re-poll. A real failure still returns an error.
+// re-poll. An interrupted flow being terminated comes back that way without its State and InterruptPayload, which no
+// Resume will answer; Snapshot reads them. A real failure still returns an error.
 //
 // The ctx deadline IS the budget, so pass one; without it Poll blocks on the same long fallback budget as
 // Await before answering, which is rarely what a polling caller wants.

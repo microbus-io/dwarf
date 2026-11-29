@@ -25,9 +25,11 @@ package fixtures
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/microbus-io/dwarf/engine"
 	"github.com/microbus-io/dwarf/hosts"
+	"github.com/microbus-io/dwarf/internal/enginetest"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/testarossa"
 )
@@ -79,11 +81,12 @@ func TestCancelinterruptedflow(t *testing.T) {
 		}
 		assert.Equal(workflow.StatusInterrupted, outcome.Status)
 
-		// Terminate the parked flow with a reason.
+		// Terminate the parked flow with a reason: its tree drains once the stops job wakes the interrupted step.
 		if !assert.NoError(eng.Terminate(ctx, flowKey, "no longer needed")) {
 			return
 		}
-		outcome, err = eng.Await(ctx, flowKey)
+		enginetest.AwaitDrained(t, eng, flowKey, workflow.StatusTerminated, time.Minute)
+		outcome, err = eng.Snapshot(ctx, flowKey)
 		if !assert.NoError(err) {
 			return
 		}

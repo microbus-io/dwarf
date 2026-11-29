@@ -742,9 +742,10 @@ func TestLostCommit_Resume(t *testing.T) {
 	assertSettledClean(t, e, reader, committed)
 }
 
-// TestLostCommit_Terminate loses the acknowledgement of a Terminate: the flow and its running step are terminated, and
-// Terminate reports the lost connection. An Await must still see the flow terminated, a retried Terminate must find it
-// closed, and the step's late completion must change nothing.
+// TestLostCommit_Terminate loses the acknowledgement of a Terminate: the root is marked to terminate while its step is
+// running, and Terminate reports the lost connection. A retried Terminate finds the mark and keeps the first reason;
+// the running step's completion goes through, its successor is preempted at its claim, and the flow closes
+// terminated, once, with nothing after the mark run.
 func TestLostCommit_Terminate(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
@@ -764,20 +765,20 @@ func TestLostCommit_Terminate(t *testing.T) {
 	err = e.Terminate(ctx, fk, "stop")
 	assertFired(t, e, fault)
 	assert.True(sequel.IsConnectionError(err), "a lost acknowledgement reads as a lost connection: %v", err)
+	out, err := e.Snapshot(ctx, fk)
+	assert.Must(assert.NoError(err))
+	assert.True(out.Terminating, "the mark committed")
 	committed := enginetest.CaptureOutcomes(t, e)
-	out := awaitBounded(t, e, fk)
-	assert.Equal(workflow.StatusTerminated, out.Status)
-	assert.Equal("stop", out.TerminateReason)
-	assert.NoError(e.Terminate(ctx, fk, "again"), "a retried Terminate of a terminated flow")
+	assert.NoError(e.Terminate(ctx, fk, "again"), "a retried Terminate of a terminating flow")
 
 	dispatched := e.diags.Seams().Visits(diagnostics.CheckpointClaimedDispatchDone)
 	hold.open()
 	enginetest.AwaitVisitCount(t, e.diags.Seams(), dispatched+1, 10*time.Second, diagnostics.CheckpointClaimedDispatchDone)
-	assert.Equal(int32(1), a.Load())
-	assert.Equal(int32(0), b.Load(), "a terminated flow advanced")
 	out = awaitBounded(t, e, fk)
 	assert.Equal(workflow.StatusTerminated, out.Status)
-	assert.Equal("stop", out.TerminateReason, "the retried Terminate rewrote the closed flow's reason")
+	assert.Equal("stop", out.TerminateReason, "the retried Terminate rewrote the reason")
+	assert.Equal(int32(1), a.Load())
+	assert.Equal(int32(0), b.Load(), "a step after the mark ran")
 	assertSettledClean(t, e, reader, committed)
 }
 

@@ -496,7 +496,10 @@ func TestForkCohort_TerminatedBranchIsALoss(t *testing.T) {
 	assert.True(enginetest.WaitUntil(t, 30*time.Second, func() bool {
 		return completed("Line") == 7 && completed("JoinLines") == 3 && completed("JoinPages") == 1
 	}), "the origin never converged everywhere but c2/p2/l2")
+	// The stops job takes the held Line back and its claim preempts it, so the tree closes with that Line terminated;
+	// the task let go after is fenced.
 	assert.NoError(e.Terminate(ctx, flowKey, "stop"))
+	enginetest.AwaitDrained(t, e, flowKey, workflow.StatusTerminated, time.Minute)
 	release.Do(func() { close(hold) })
 
 	// stepAt finds the origin step of a task whose state names the given chapter, and for a Line its page and line.

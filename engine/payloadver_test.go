@@ -173,8 +173,8 @@ func TestPayloadVer_DeferralBoundFailsTheStep(t *testing.T) {
 }
 
 // TestPayloadVer_ReadersRefuseNewerFlows pins the reads that are not a dispatch: Snapshot and Step of a newer flow
-// error rather than decode its rows, and a Terminate still stops it - with an empty final state, since the merge
-// refuses the rows rather than misreading them.
+// error rather than decode its rows, and a Terminate still stops it - its steps preempted before the format check,
+// and with an empty final state, as every terminated flow has.
 func TestPayloadVer_ReadersRefuseNewerFlows(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -212,6 +212,7 @@ func TestPayloadVer_ReadersRefuseNewerFlows(t *testing.T) {
 	}
 
 	assert.NoError(e.Terminate(ctx, fk, "upgrade pending"))
+	enginetest.AwaitDrained(t, e, fk, workflow.StatusTerminated, time.Minute)
 	out, err = e.Snapshot(ctx, fk)
 	assert.NoError(err)
 	if assert.NotNil(out) {

@@ -487,9 +487,10 @@ func (e *Engine) recoverWedgedSubgraphParks(ctx context.Context, db *sequel.DB, 
 // its completion or interrupt, and no lifecycle op reaches it - the root key 409s (the root is terminal), the
 // child's own key is read-only (Resume/Terminate 400), and recoverWedgedSubgraphParks is blind to it (the caller
 // step is terminal, not running+parked). Nothing in the engine leaves one: a spawn parks its caller and inserts
-// the child in one transaction, and Terminate re-scans the tree inside its own after locking the tree's steps
-// (terminateSubtree), so a Terminate racing a spawn either prevents the child or terminates it; and a subgraph
-// child fails via cohort accounting after every branch settles, never eagerly while a sibling is live. This is
+// the child in one transaction; a child spawned under a terminate mark is preempted at its first claim and closes
+// into its caller; this sweep's own terminateSubtree re-scans the tree inside its transaction after locking the
+// tree's steps, so it either prevents a racing child or terminates it; and a subgraph child fails via cohort
+// accounting after every branch settles, never eagerly while a sibling is live. This is
 // defense in depth for a bug that would. The sweep tears the
 // orphan down by terminating its subtree, sharing the parent's terminal fate. In steady state a parent goes
 // terminal only after its live subgraphs resolve, so a non-terminal child under a parent terminal for longer
@@ -555,14 +556,14 @@ func (e *Engine) recoverOrphanedSubgraphChildren(ctx context.Context, db *sequel
 	return failed
 }
 
-// terminateOrphanedSubtree terminates an orphaned subgraph child and its own non-terminal descendants, sharing
-// the public Terminate's transaction (terminateSubtree). No surgraph up-walk is needed - and none exists: the
+// terminateOrphanedSubtree terminates an orphaned subgraph child and its own non-terminal descendants in one
+// transaction (terminateSubtree). No surgraph up-walk is needed - and none exists: the
 // ancestor chain is already terminal, which is precisely why the child is orphaned. A child that terminalized
 // concurrently between the sweep's SELECT and this write - another dispatcher's sweep ended it - is a no-op, the
 // outcome the sweep wanted anyway, and ended reports false so the sweep does not count it.
 func (e *Engine) terminateOrphanedSubtree(ctx context.Context, shard int, childFlowID, childFlowHour int, childFlowToken string) (ended bool, err error) {
 	const reason = "parent flow terminated (orphan recovery)"
-	ended, err = e.terminateSubtree(ctx, shard, childFlowID, childFlowHour, childFlowToken, reason, "", false)
+	ended, err = e.terminateSubtree(ctx, shard, childFlowID, childFlowHour, childFlowToken, reason, "")
 	return ended, errors.Trace(err)
 }
 
@@ -598,7 +599,7 @@ func (e *Engine) terminateOrphanedSubtree(ctx context.Context, shard int, childF
 // completion write leaves the lease as the claim set it, so a task that returns within its budget reaches its
 // transition with leaseMargin left, and the two waits that can outlast that - persist's retry backoff and the cohort
 // stripe - end with the lease, leaving the step here. The rewind runs behind a write-first lock on the flow row, guarded on the flow
-// being open, so a Terminate landing between the scan and the rewind wins and the closed flow is left as it is.
+// being open, so a close landing between the scan and the rewind wins and the closed flow is left as it is.
 //
 // A flow stranded some other way, with no step flagged, is not repaired: alarmStrandedFlows reports it.
 //

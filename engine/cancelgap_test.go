@@ -382,10 +382,10 @@ func TestCancelPreempt_ReasonReadErrorReleasesTheInFlightGauges(t *testing.T) {
 }
 
 // TestCancelWatermark_TakesNoStepLocks pins that Cancel's watermark transaction reads the steps without locking
-// them. Terminate locks steps, then flows; the watermark transaction locks flows, so a read of the steps that took
-// shared locks there - as a subquery inside MySQL DML does - waits on Terminate while holding the flow rows
-// Terminate wants next: a deadlock. Here Terminate is held after locking its steps, and Cancel's watermark
-// transaction must still commit. Meaningful on MySQL and Postgres; SQLite serializes the two writers outright,
+// them. The orphan sweep's termination (terminateSubtree) locks steps, then flows; the watermark transaction locks
+// flows, so a read of the steps that took shared locks there - as a subquery inside MySQL DML does - waits on the
+// termination while holding the flow rows it wants next: a deadlock. Here the termination is held after locking its
+// steps, and Cancel's watermark transaction must still commit. Meaningful on MySQL and Postgres; SQLite serializes the two writers outright,
 // and SQL Server's plain reads take shared locks without READ_COMMITTED_SNAPSHOT.
 func TestCancelWatermark_TakesNoStepLocks(t *testing.T) {
 	t.Parallel()
@@ -425,9 +425,9 @@ func TestCancelWatermark_TakesNoStepLocks(t *testing.T) {
 
 	e.diags.Seams().Break(diagnostics.CheckpointTerminateAfterStepsLocked)
 	terminated := make(chan error, 1)
-	go func() { terminated <- e.Terminate(ctx, fk, "test") }()
+	go func() { terminated <- terminateTree(ctx, e, fk, "test") }()
 	assert.True(e.diags.Seams().WaitTimeout(ctx, diagnostics.CheckpointTerminateAfterStepsLocked, 10*time.Second*enginetest.TimeoutScale()),
-		"Terminate never locked the steps")
+		"the termination never locked the steps")
 
 	marking := e.diags.Seams().Waiter(diagnostics.CheckpointCancelBeforeMark)
 	cancelled := make(chan error, 1)

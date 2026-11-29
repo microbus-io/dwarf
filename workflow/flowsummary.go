@@ -41,6 +41,10 @@ type FlowSummary struct {
 	TerminateReason string `json:"terminateReason,omitzero"`
 	// CancelReason is the reason string passed to Cancel(flowKey, reason). Populated when Status is "cancelled".
 	CancelReason string `json:"cancelReason,omitzero"`
+	// Terminating is true while the flow's tree is being terminated: Terminate was called on its root, or its
+	// expiration passed, and the tree has not finished stopping. The flow is still running or interrupted; it closes
+	// terminated once everything beneath it has.
+	Terminating bool `json:"terminating,omitzero"`
 	// CreatedAt is when the flow was created, by the database's clock.
 	CreatedAt time.Time `json:"createdAt,omitzero"`
 	// StartedAt is when the flow began running: the same as CreatedAt for a flow Create, Continue or a subgraph made,

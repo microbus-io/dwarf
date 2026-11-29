@@ -30,9 +30,11 @@ import (
 	"context"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/microbus-io/dwarf/engine"
 	"github.com/microbus-io/dwarf/hosts"
+	"github.com/microbus-io/dwarf/internal/enginetest"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/testarossa"
 )
@@ -132,11 +134,13 @@ func TestDeepsubgraphflow(t *testing.T) {
 		}
 		assert.Equal(workflow.StatusInterrupted, outcome.Status)
 
-		// Terminate from the root tears down the whole interrupted tree (surgraphChain + allSubgraphFlows).
+		// Terminate from the root tears down the whole interrupted tree: the stops job wakes the deepest leaf, its
+		// claim preempts it, and each level closes and delivers the termination to its caller in turn.
 		if !assert.NoError(eng.Terminate(ctx, flowKey, "stop")) {
 			return
 		}
-		outcome, err = eng.Await(ctx, flowKey)
+		enginetest.AwaitDrained(t, eng, flowKey, workflow.StatusTerminated, time.Minute)
+		outcome, err = eng.Snapshot(ctx, flowKey)
 		if !assert.NoError(err) {
 			return
 		}

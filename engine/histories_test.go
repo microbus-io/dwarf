@@ -34,6 +34,7 @@ import (
 	"github.com/microbus-io/dwarf/hosts"
 	"github.com/microbus-io/dwarf/internal/diagnostics"
 	"github.com/microbus-io/dwarf/internal/enginetest"
+	"github.com/microbus-io/dwarf/internal/janitor"
 	"github.com/microbus-io/dwarf/internal/keys"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/errors"
@@ -87,7 +88,9 @@ import (
 //     a targeted checkpoint - after the completion write, before a retry's rewind, before an interrupt's transaction
 //     - armed for that step alone (holdAt). Two branches can be held at once and released in the event's order.
 //   - Across. An operation is held at its own midpoint while a whole execution runs inside it: Cancel between its
-//     watermark's commit and its mark, Terminate between its scan and its transaction (runAcross).
+//     watermark's commit and its mark, Terminate between its mark and the stops job's walk (runAcross).
+//   - The stops job by hand. A Terminate only marks the tree; the driver runs the stops job's walk itself, at once
+//     after the mark - or, across, after the execution - and again while it waits for the tree to close (walkStops).
 //   - Claimed before an operation lands. A pending step that is awake is claimed within moments, and an operation
 //     racing that claim finds it pending or running, which the model cannot predict; so every such step is pulled
 //     to the door first (ensureAtDoor), and the operation finds it running.
@@ -95,7 +98,7 @@ import (
 //     (wakeSleepers); a lost lease is a backdated lease_expires and a recovery pass the driver runs itself
 //     (recover). Neither races a clock.
 //   - Every dispatch awaited. An event's checks wait for each dispatch it set going - the execution it admitted, each
-//     preemption (a dispatch of its own), each execution a Terminate let go - by counting ClaimedDispatchDone.
+//     preemption (a dispatch of its own), each execution a Terminate's walk took back - by counting ClaimedDispatchDone.
 //
 // # Coverage, the floor, replay and minimizing
 //
@@ -140,7 +143,7 @@ type hDirective struct {
 	child    string        // the workflow URL of the child it runs: spawned, or read back once it closed
 	reentry  bool          // the child closed: it reads what the child returned
 	onErr    bool          // it is an error handler: it reads what routed its source
-	abandon  bool          // it returns at once: its flow was terminated while it waited
+	abandon  bool          // it returns at once: a Terminate's walk took its step back while it waited
 	inside   chan struct{} // closed by the task once it contributed, when an operation lands mid-task
 	hold     chan struct{} // closed by the driver once that operation is done
 }
@@ -161,7 +164,7 @@ type hRunner struct {
 	claims   map[*mStep]int       // the dispatches of each step that won their claim
 	awaited  map[*mStep]bool      // the preempted steps whose preempting dispatch was awaited
 	done     chan struct{}
-	released []*mStep // executions let go from the door by a Terminate, whose dispatches the event awaits
+	released []*mStep // executions at the door a Terminate's walk took back, whose dispatches the event awaits
 
 	kept       enginetest.Outcomes // the closed outcomes, recorded when a flow last closed
 	keptFlows  map[*mFlow]bool     // the flows closed when they were recorded
@@ -496,22 +499,43 @@ func (r *hRunner) lostReplyOf(kind, task string, a *hArrival, child string) (l *
 	return l, l.fault
 }
 
-// afterOp follows an operation that just landed. A Terminate that closed the tree records the closed outcomes
-// there, before a held execution goes on: what it writes next must not move them, and a record taken after it
-// would hold whatever it wrote. The executions still waiting at the door are then let go; their writes are fenced,
-// and the event awaits their dispatches before it checks anything.
-func (r *hRunner) afterOp(op hOp) {
+// afterOp follows an operation that just landed. Once a Terminate marked the tree, the stops job walks it, as the
+// janitor would at once: every executing step - each of held, the executions held inside their runs, and each at the
+// door - is taken back from its worker and preempted, a dispatch of its own beside the one its worker returns from.
+// The executions at the door are then let go, their writes fenced; the event awaits their dispatches before it checks
+// anything.
+func (r *hRunner) afterOp(op hOp, held ...*mStep) {
 	r.t.Helper()
-	if op != hTerminate || r.m.root.status != workflow.StatusTerminated {
+	if op != hTerminate || !r.m.terminating {
 		return
 	}
-	r.checkKept()
-	r.keep()
+	r.walkStops()
+	for _, s := range held {
+		r.claims[s]++ // its preemption
+	}
 	for task, a := range r.waiting {
 		s := r.m.step(task)
 		r.admit(s, a, hDirective{abandon: true})
+		r.claims[s]++ // its preemption
 		r.released = append(r.released, s)
 		delete(r.waiting, task)
+	}
+}
+
+// walkStops runs the stops job's walk of the tree once, from its start to its end, as the janitor does for a root it
+// found marked.
+func (r *hRunner) walkStops() {
+	r.t.Helper()
+	_, hour, _, token, err := keys.ParseFlowKey(r.flowKey)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	pass := r.e.stopPass(r.shard)
+	root := janitor.StoppingRoot{FlowID: r.flowID, CreatedHour: hour, Parked: stopTerminate, Token: token}
+	for walk := (&janitor.StopWalk{}); walk.Done.IsZero(); {
+		if _, err := pass(r.t.Context(), root, walk, 4096); err != nil {
+			r.t.Fatal(err)
+		}
 	}
 }
 
@@ -530,7 +554,7 @@ func (r *hRunner) awaitDispatches(s *mStep) {
 	enginetest.AwaitVisitCount(r.t, r.e.diags.Seams(), r.claims[s], r.timeout(), name)
 }
 
-// awaitReleased waits for the dispatches of the executions a Terminate let go from the door.
+// awaitReleased waits for the dispatches of the executions at the door a Terminate's walk took back.
 func (r *hRunner) awaitReleased() {
 	r.t.Helper()
 	for _, s := range r.released {
@@ -736,13 +760,17 @@ func (r *hRunner) runOne(ev hEvent) {
 		r.awaitInside(ev, d)
 		r.ensureAtDoor(others)
 		r.applyOp(ev.Op, refused)
-		r.afterOp(ev.Op)
+		r.afterOp(ev.Op, s)
 		close(d.hold)
 	case hold != "":
 		r.awaitHold(ev, hold)
 		r.ensureAtDoor(others)
 		r.applyOp(ev.Op, refused)
-		r.afterOp(ev.Op)
+		if ev.At == hBeforeTransition {
+			r.afterOp(ev.Op) // its completion is written: no walk takes it back
+		} else {
+			r.afterOp(ev.Op, s)
+		}
 		seams.Resume(hold)
 	case l != nil:
 		// The commit landed and its reply is lost: the outcomes it left are checked against the model before the
@@ -780,9 +808,10 @@ func (r *hRunner) awaitHold(ev hEvent, hold string) {
 }
 
 // runAcross runs one execution while an operation is held midway: Cancel between its watermark's commit and its
-// mark, Terminate between its scan of the tree and its transaction. The execution starts after the operation's
-// first half and ends before its second, which is the overlap neither half alone produces: a successor inserted
-// after the watermark, a child spawned after the scan.
+// mark, Terminate between its mark and the stops job's walk. The execution starts after the operation's first half
+// and ends before its second, which is the overlap neither half alone produces: a successor inserted after the
+// watermark; under the terminate mark, an execution claimed before it that runs to its end, its successors and its
+// child preempted.
 func (r *hRunner) runAcross(ev hEvent) {
 	r.t.Helper()
 	seams := r.e.diags.Seams()
@@ -796,7 +825,21 @@ func (r *hRunner) runAcross(ev hEvent) {
 	others := r.others(ev.Task)
 	a := r.takeArrival(ev.Task)
 	r.ensureAtDoor(others)
-	hold := map[hOp]string{hCancel: diagnostics.CheckpointCancelBeforeMark, hTerminate: diagnostics.CheckpointTerminateAfterScan}[ev.Op]
+	if ev.Op == hTerminate {
+		// The mark is one statement, so nothing holds it: it lands with the execution claimed at the door, and the
+		// walk follows the execution's dispatch.
+		if _, err := r.m.apply(ev); err != nil {
+			r.t.Fatal(err)
+		}
+		r.applyOp(ev.Op, false)
+		r.admit(s, a, d)
+		r.awaitDispatches(s)
+		r.afterOp(ev.Op)
+		r.awaitReleased()
+		r.settle()
+		return
+	}
+	hold := diagnostics.CheckpointCancelBeforeMark
 	seams.Break(hold)
 	r.t.Cleanup(func() { seams.Resume(hold) })
 	if _, err := r.m.apply(ev); err != nil {
@@ -866,7 +909,11 @@ func (r *hRunner) runTogether(ev hEvent) {
 		r.ensureAtDoor(others)
 		if ev.Op != "" {
 			r.applyOp(ev.Op, refused)
-			r.afterOp(ev.Op)
+			if ev.At == hBeforeInterrupt {
+				r.afterOp(ev.Op, sa, sb)
+			} else {
+				r.afterOp(ev.Op)
+			}
 		}
 		seams.Resume(holdA)
 		r.awaitDispatches(sa)
@@ -902,12 +949,20 @@ func (r *hRunner) settle() {
 	}()
 	var outcome *workflow.FlowOutcome
 	for outcome == nil {
+		// A terminating tree closes once the stops job has woken what dispatch alone would not reach: a step the
+		// walk after the mark could not see yet, slept or interrupted since.
+		var walk <-chan time.Time
+		if r.m.terminating {
+			walk = time.After(20 * time.Millisecond)
+		}
 		select {
 		case a := <-r.arrivals:
 			if !r.expected(a.task) {
 				r.t.Fatalf("an execution of %s arrived, the model has the flow %s", a.task, r.m.root.status)
 			}
 			r.waiting[a.task] = a
+		case <-walk:
+			r.walkStops()
 		case got := <-stopped:
 			if got.err != nil {
 				r.t.Fatalf("the flow did not stop as %s: %v", r.m.root.status, got.err)

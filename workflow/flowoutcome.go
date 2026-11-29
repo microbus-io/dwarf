@@ -23,8 +23,9 @@ type FlowOutcome struct {
 	// Status is the flow's current lifecycle status: running, interrupted, completed, failed, terminated, or
 	// cancelled.
 	Status string `json:"status,omitzero"`
-	// State is the flow's accumulated state. For a closed flow this is the flow's final state; for an
-	// interrupted flow it is the merged snapshot of the interrupted step. For a running flow it is empty.
+	// State is the flow's accumulated state. For a closed flow this is the flow's final state, which a terminated
+	// flow does not have; for an interrupted flow it is the merged snapshot of the interrupted step. For a running
+	// flow, and a terminated one, it is empty.
 	State State `json:"state,omitzero"`
 	// Error is the task error string. Populated when Status is "failed". A message over 16 KB is cut to that
 	// size and ends with " ... [truncated]".
@@ -36,10 +37,16 @@ type FlowOutcome struct {
 	TerminateReason string `json:"terminateReason,omitzero"`
 	// CancelReason is the reason string passed to Cancel(flowKey, reason). Populated when Status is "cancelled".
 	CancelReason string `json:"cancelReason,omitzero"`
+	// Terminating is true while the flow's tree is being terminated: Terminate was called on its root, or its
+	// expiration passed, and the tree has not finished stopping. The flow is still running or interrupted; it closes
+	// terminated once everything beneath it has. An interrupted flow that is terminating waits for no one: Snapshot
+	// still reports its State and InterruptPayload, and an outcome Poll returns at its deadline carries neither.
+	Terminating bool `json:"terminating,omitzero"`
 }
 
 // Stopped reports whether the flow has stopped: it is closed (completed, failed, terminated or cancelled) or
-// interrupted, waiting for Resume - the statuses Await returns on. A running outcome returned by Poll
+// interrupted, waiting for Resume - the outcomes Await returns on. An interrupted flow that is Terminating has not
+// stopped: it is on its way to terminated, and no Resume will be taken. A running outcome returned by Poll
 // (Stopped() == false) means the flow has not stopped yet and the caller should poll again.
 func (o *FlowOutcome) Stopped() bool {
 	if o == nil {
@@ -48,6 +55,8 @@ func (o *FlowOutcome) Stopped() bool {
 	switch o.Status {
 	case "", StatusCreated, StatusPending, StatusRunning:
 		return false
+	case StatusInterrupted:
+		return !o.Terminating
 	default:
 		return true
 	}

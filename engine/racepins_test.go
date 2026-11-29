@@ -23,6 +23,7 @@ package engine
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -35,11 +36,24 @@ import (
 	"github.com/microbus-io/testarossa"
 )
 
-// TestResumeLosesToTerminate_Deterministic pins the Resume-vs-Terminate race: when a Terminate terminalizes an
-// interrupted flow in the window after Resume's status check but before its transaction, Resume's in-transaction
-// gate write matches zero rows and the whole transaction rolls back - so Resume returns 409 (never a false success)
-// and leaves no trace of its step writes (no step flipped to `pending`). The checkpoint makes the Terminate-wins
-// ordering deterministic instead of relying on goroutine timing.
+// terminateTree ends rootKey's tree in one transaction (terminateSubtree), as the orphan sweep ends an orphaned subtree:
+// the races these pins hold are that transaction's against each write that meets a tree it closed, whatever starts
+// it. The public Terminate marks the root and lets the tree drain (stops.go), pinned by the TestTerminateDrain_ tests.
+func terminateTree(ctx context.Context, e *Engine, rootKey, reason string) error {
+	shard, hour, id, token, err := keys.ParseFlowKey(rootKey)
+	if err != nil {
+		return err
+	}
+	_, err = e.terminateSubtree(ctx, shard, id, hour, token, reason, "")
+	return err
+}
+
+// TestResumeLosesToTerminate_Deterministic pins the Resume-vs-Terminate race: when a Terminate's mark lands on an
+// interrupted root in the window after Resume's read but before its transaction, Resume's gate under the root's
+// lock finds the terminate bit and the whole transaction rolls back - so Resume returns 409 (never a false success)
+// and leaves no trace of its step writes: the leaf stays interrupted, is woken by the stops job, and is preempted
+// without running again. The mark leaves the root interrupted, so the read alone could not refuse it. The
+// checkpoint makes the Terminate-first ordering deterministic instead of relying on goroutine timing.
 func TestResumeLosesToTerminate_Deterministic(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
@@ -52,7 +66,9 @@ func TestResumeLosesToTerminate_Deterministic(t *testing.T) {
 	assert.NoError(g.Validate())
 	mux.HandleGraph("rld/g", g)
 	// Gate interrupts on its first dispatch (yield=true) and rests the flow interrupted.
+	var runs atomic.Int32
 	mux.HandleTask("rld/gate", func(ctx context.Context, f *workflow.Flow) error {
+		runs.Add(1)
 		yield, err := f.Interrupt(nil, nil)
 		if yield || err != nil {
 			return err
@@ -88,11 +104,10 @@ func TestResumeLosesToTerminate_Deterministic(t *testing.T) {
 
 	assert.True(e.diags.Seams().WaitTimeout(ctx, diagnostics.CheckpointResumeBeforeFlowWrite, 10*time.Second), "Resume never reached the checkpoint")
 
-	// Resume is frozen before its flow-status gate write. Drive a Terminate to completion: it flips the flow
-	// interrupted->terminated under the flow-row lock.
+	// Resume is frozen before its transaction. Terminate marks the root, which stays interrupted.
 	assert.NoError(e.Terminate(ctx, fk, "test"))
 
-	// Release Resume: its transaction now runs, the gate write finds the flow no longer interrupted, and the
+	// Release Resume: its transaction now runs, the gate under the root's lock finds the terminate bit, and the
 	// whole transaction rolls back.
 	e.diags.Seams().Resume(diagnostics.CheckpointResumeBeforeFlowWrite)
 	select {
@@ -104,20 +119,19 @@ func TestResumeLosesToTerminate_Deterministic(t *testing.T) {
 		return
 	}
 
-	// The flow is terminated (Terminate won).
-	var status string
-	assert.NoError(db.QueryRowContext(ctx, "SELECT status FROM dwarf_flows WHERE flow_id=?", flowID).Scan(&status))
-	assert.Equal(workflow.StatusTerminated, status)
+	// Resume's step writes rolled back: the leaf is still interrupted, not flipped to `pending`. A Resume that ignored
+	// its gate would have left the leaf `pending` and returned nil.
+	var interrupted int
+	assert.NoError(db.QueryRowContext(ctx, "SELECT COUNT(*) FROM dwarf_steps WHERE flow_id=? AND status='"+workflow.StatusInterrupted+"'", flowID).Scan(&interrupted))
+	assert.Equal(1, interrupted)
 
-	// Resume's step writes rolled back: no step was flipped to `pending`, and the leaf is `terminated` - Resume
-	// added nothing to the tree Terminate stopped. A Resume that ignored its gate
-	// would have left the leaf `pending` and returned nil.
-	var pending, terminated int
-	assert.NoError(db.QueryRowContext(ctx, "SELECT COUNT(*) FROM dwarf_steps WHERE flow_id=? AND status='"+workflow.StatusPending+"'", flowID).Scan(&pending))
+	// The tree drains: the stops job wakes the leaf, its claim preempts it, and the flow closes terminated with the
+	// leaf terminated, its task never run again.
+	enginetest.AwaitDrained(t, e, fk, workflow.StatusTerminated, time.Minute)
+	var terminated int
 	assert.NoError(db.QueryRowContext(ctx, "SELECT COUNT(*) FROM dwarf_steps WHERE flow_id=? AND status='"+workflow.StatusTerminated+"'", flowID).Scan(&terminated))
-	assert.Equal(0, pending)
 	assert.Equal(1, terminated)
-
+	assert.Equal(int32(1), runs.Load(), "the task ran once, to its interrupt")
 }
 
 // TestReaperDeletesRunningDescendant pins the janitor's tree-delete: it removes the whole root_flow_id tree regardless of
@@ -190,8 +204,8 @@ func TestReaperDeletesRunningDescendant(t *testing.T) {
 }
 
 // TestTerminateVsTransition_Deterministic pins the transition tx's write-first terminal-status guard: a
-// Terminate that terminalizes a flow after its step was marked completed but before the transition
-// transaction runs must make the transition a clean no-op - no successor step is inserted into the
+// termination (terminateSubtree) that terminalizes a flow after its step was marked completed but before the
+// transition transaction runs must make the transition a clean no-op - no successor step is inserted into the
 // terminated flow, and no orphan results. The checkpoint makes the Terminate-wins ordering deterministic.
 func TestTerminateVsTransition_Deterministic(t *testing.T) {
 	t.Parallel()
@@ -222,7 +236,7 @@ func TestTerminateVsTransition_Deterministic(t *testing.T) {
 	assert.True(e.diags.Seams().WaitTimeout(ctx, diagnostics.CheckpointBeforeTransitionTx, 10*time.Second), "engine never reached checkpoint diagnostics.CheckpointBeforeTransitionTx")
 
 	// Terminate wins while A's transition is held: the flow goes terminated under the flow-row lock.
-	assert.NoError(e.Terminate(ctx, fk, "test"))
+	assert.NoError(terminateTree(ctx, e, fk, "test"))
 
 	// Release A: its transition tx's guard (status NOT IN terminal) matches zero rows and inserts nothing.
 	e.diags.Seams().Resume(diagnostics.CheckpointBeforeTransitionTx)
@@ -240,9 +254,9 @@ func TestTerminateVsTransition_Deterministic(t *testing.T) {
 	enginetest.AssertInvariants(t, e) // no orphan
 }
 
-// TestTerminateVsSubgraphSpawn_Deterministic pins that a Terminate racing a subgraph spawn never leaves a live
-// flow, or a live step, under a closed parent. A spawn parks its caller step in the transaction that inserts the
-// child; Terminate terminates the tree's steps, locks its flow rows, terminates the steps again, scans for children
+// TestTerminateVsSubgraphSpawn_Deterministic pins that the tree's termination (terminateSubtree, the orphan sweep's,
+// called "Terminate" below) racing a subgraph spawn never leaves a live flow, or a live step, under a closed parent. A
+// spawn parks its caller step in the transaction that inserts the child; Terminate terminates the tree's steps, locks its flow rows, terminates the steps again, scans for children
 // once, and re-runs over the larger set if the scan found any. Each subtest drives one ordering:
 //
 //   - terminate_first: the spawn finds its caller terminated and rolls back, creating no child.
@@ -364,7 +378,7 @@ func TestTerminateVsSubgraphSpawn_Deterministic(t *testing.T) {
 		fk, err := r.e.Create(ctx, "cvs/parent", nil, nil)
 		assert.NoError(err)
 		assert.True(r.e.diags.Seams().WaitTimeout(ctx, diagnostics.CheckpointBeforeSubgraphSpawn, 10*time.Second), "engine never reached the spawn")
-		assert.NoError(r.e.Terminate(ctx, fk, "test"))
+		assert.NoError(terminateTree(ctx, r.e, fk, "test"))
 		abandoned := r.e.diags.Seams().Waiter(diagnostics.CheckpointSubgraphSpawnAbandoned)
 		r.e.diags.Seams().Resume(diagnostics.CheckpointBeforeSubgraphSpawn)
 		select {
@@ -393,7 +407,7 @@ func TestTerminateVsSubgraphSpawn_Deterministic(t *testing.T) {
 		// Terminate must wait for the spawn: the parked caller is locked by the spawn's open transaction. Had the
 		// park committed on its own, Terminate would finish here and the child would be inserted after it.
 		terminated := make(chan error, 1)
-		go func() { terminated <- r.e.Terminate(ctx, fk, "test") }()
+		go func() { terminated <- terminateTree(ctx, r.e, fk, "test") }()
 		select {
 		case err := <-terminated:
 			assert.True(false, "Terminate finished while the spawn was mid-transaction")
@@ -422,7 +436,7 @@ func TestTerminateVsSubgraphSpawn_Deterministic(t *testing.T) {
 		// Terminate scans the tree (no child yet) and freezes before its transaction.
 		r.e.diags.Seams().Break(diagnostics.CheckpointTerminateAfterScan)
 		terminated := make(chan error, 1)
-		go func() { terminated <- r.e.Terminate(ctx, fk, "test") }()
+		go func() { terminated <- terminateTree(ctx, r.e, fk, "test") }()
 		assert.True(r.e.diags.Seams().WaitTimeout(ctx, diagnostics.CheckpointTerminateAfterScan, 10*time.Second), "Terminate never finished its scan")
 
 		// The spawn commits its child under a tree Terminate scanned without it.
@@ -467,7 +481,7 @@ func TestTerminateVsSubgraphSpawn_Deterministic(t *testing.T) {
 		r.e.diags.Seams().Break(diagnostics.CheckpointTerminateAfterScan)
 		r.e.diags.Seams().Break(diagnostics.CheckpointTerminateAfterRescan)
 		terminated := make(chan error, 1)
-		go func() { terminated <- r.e.Terminate(ctx, fk, "test") }()
+		go func() { terminated <- terminateTree(ctx, r.e, fk, "test") }()
 		assert.True(r.e.diags.Seams().WaitTimeout(ctx, diagnostics.CheckpointTerminateAfterScan, 10*time.Second), "Terminate never finished its scan")
 		r.e.diags.Seams().Resume(diagnostics.CheckpointBeforeSubgraphSpawn)
 		select {
@@ -513,7 +527,7 @@ func TestTerminateVsSubgraphSpawn_Deterministic(t *testing.T) {
 		// on its caller would remove them. Terminate must drop the vanished flow, not fail looking for it.
 		r.e.diags.Seams().Break(diagnostics.CheckpointTerminateAfterScan)
 		terminated := make(chan error, 1)
-		go func() { terminated <- r.e.Terminate(ctx, fk, "test") }()
+		go func() { terminated <- terminateTree(ctx, r.e, fk, "test") }()
 		assert.True(r.e.diags.Seams().WaitTimeout(ctx, diagnostics.CheckpointTerminateAfterScan, 10*time.Second), "Terminate never finished its scan")
 		shardNum, _, parentFlowID, _, _ := keys.ParseFlowKey(fk)
 		sh, err := r.e.db.Shard(shardNum)
@@ -560,7 +574,7 @@ func TestTerminateVsSubgraphSpawn_Deterministic(t *testing.T) {
 		// Terminate terminates the steps that exist, and freezes before it locks the flow rows.
 		r.e.diags.Seams().Break(diagnostics.CheckpointTerminateAfterStepsLocked)
 		terminated := make(chan error, 1)
-		go func() { terminated <- r.e.Terminate(ctx, fk, "test") }()
+		go func() { terminated <- terminateTree(ctx, r.e, fk, "test") }()
 		assert.True(r.e.diags.Seams().WaitTimeout(ctx, diagnostics.CheckpointTerminateAfterStepsLocked, 10*time.Second), "Terminate never locked the steps")
 
 		// The transition creates Call, which Terminate's step UPDATE never saw, and Call is claimed. (Where
@@ -599,8 +613,8 @@ func TestTerminateVsSubgraphSpawn_Deterministic(t *testing.T) {
 	})
 }
 
-// TestRedeliverRewindVsTerminate_Deterministic pins the flow.Redeliver rewind's status='running' guard: a Terminate
-// that terminalizes the running step before the rewind must stop the rewind from reviving the terminated step to
+// TestRedeliverRewindVsTerminate_Deterministic pins the flow.Redeliver rewind's status='running' guard: a termination
+// (terminateSubtree) that terminalizes the running step before the rewind must stop the rewind from reviving the terminated step to
 // pending.
 func TestRedeliverRewindVsTerminate_Deterministic(t *testing.T) {
 	t.Parallel()
@@ -629,7 +643,7 @@ func TestRedeliverRewindVsTerminate_Deterministic(t *testing.T) {
 	assert.NoError(err)
 	assert.True(e.diags.Seams().WaitTimeout(ctx, diagnostics.CheckpointBeforeRedeliverRewind, 10*time.Second), "engine never reached checkpoint diagnostics.CheckpointBeforeRedeliverRewind")
 
-	assert.NoError(e.Terminate(ctx, fk, "test"))
+	assert.NoError(terminateTree(ctx, e, fk, "test"))
 
 	// The flow is terminal already, so wait for A's dispatch itself to end before reading its row.
 	dispatched := e.diags.Seams().Visits(diagnostics.CheckpointClaimedDispatchDone)
@@ -650,8 +664,8 @@ func TestRedeliverRewindVsTerminate_Deterministic(t *testing.T) {
 	enginetest.AssertInvariants(t, e)
 }
 
-// TestRetryRewindVsTerminate_Deterministic pins the flow.Retry rewind's status='running' guard: a Terminate
-// that terminalizes the running step before the rewind must stop the rewind from reviving the terminated
+// TestRetryRewindVsTerminate_Deterministic pins the flow.Retry rewind's status='running' guard: a termination
+// (terminateSubtree) that terminalizes the running step before the rewind must stop the rewind from reviving the terminated
 // (immutable) step to pending and from reaping the terminated tree's children. The checkpoint makes the
 // Terminate-wins ordering deterministic.
 func TestRetryRewindVsTerminate_Deterministic(t *testing.T) {
@@ -684,7 +698,7 @@ func TestRetryRewindVsTerminate_Deterministic(t *testing.T) {
 	assert.True(e.diags.Seams().WaitTimeout(ctx, diagnostics.CheckpointBeforeRetryRewind, 10*time.Second), "engine never reached checkpoint diagnostics.CheckpointBeforeRetryRewind")
 
 	// Terminate wins: A's running step is flipped terminated under the terminate transaction.
-	assert.NoError(e.Terminate(ctx, fk, "test"))
+	assert.NoError(terminateTree(ctx, e, fk, "test"))
 
 	// Release A: the rewind's status='running' guard matches zero rows, so the terminated step is not revived. The
 	// flow is terminal already, so wait for A's dispatch itself to end before reading its row.

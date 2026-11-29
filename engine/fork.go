@@ -538,7 +538,7 @@ func (e *Engine) cloneOneFlow(ctx context.Context, tx *sequel.Tx, cc *forkClone,
 	}
 
 	// A kept non-rewind step that is still non-terminal (running/pending) is a straggler: a fan-out sibling
-	// that had not settled when the origin terminalized, or a step of a Terminate that raced. Unlike an
+	// that had not settled when the origin terminalized, or a step a termination raced. Unlike an
 	// interrupted step (an invariant violation, rejected above), this is a legitimate window - but the origin
 	// froze its outcome with that branch in flight, so the fork must freeze it too. Copied verbatim it would
 	// (a) let lease recovery reset its stale-leased `running` row to pending and re-dispatch it in the running

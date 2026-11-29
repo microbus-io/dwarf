@@ -79,8 +79,8 @@ func TestSpawnResolve_ContentionIsAbsorbedWithoutReExecution(t *testing.T) {
 	assert.Equal(int32(1), firstRuns.Load(), "contention on the resolve write must retry the write, never the task")
 }
 
-// TestSpawnResolveVsTerminate_Deterministic pins the resolve write's status='running' guard: a Terminate that
-// terminalizes the caller step first must leave it terminated, not re-pended for a re-run on a closed flow.
+// TestSpawnResolveVsTerminate_Deterministic pins the resolve write's status='running' guard: a termination
+// (terminateSubtree) that terminalizes the caller step first must leave it terminated, not re-pended for a re-run on a closed flow.
 func TestSpawnResolveVsTerminate_Deterministic(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
@@ -95,7 +95,7 @@ func TestSpawnResolveVsTerminate_Deterministic(t *testing.T) {
 	assert.Must(assert.NoError(err))
 	assert.True(e.diags.Seams().WaitTimeout(ctx, diagnostics.CheckpointBeforeSpawnResolve, 10*time.Second), "engine never reached checkpoint diagnostics.CheckpointBeforeSpawnResolve")
 
-	assert.NoError(e.Terminate(ctx, fk, "test"))
+	assert.NoError(terminateTree(ctx, e, fk, "test"))
 	e.diags.Seams().Resume(diagnostics.CheckpointBeforeSpawnResolve)
 	enginetest.AwaitFlowStatus(t, e, fk, workflow.StatusTerminated, 10*time.Second)
 

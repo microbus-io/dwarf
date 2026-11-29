@@ -76,7 +76,7 @@ func TestLostbranchflow(t *testing.T) {
 			}
 			return nil
 		},
-		// L contributes and interrupts; the flow is terminated while it waits.
+		// L contributes and interrupts; a Cancel lands while it waits, and the Resume after it is preempted.
 		"interrupted": func(ctx context.Context, f *workflow.Flow) error {
 			f.Set("trail", []string{"L asked"})
 			yield, err := f.Interrupt(map[string]any{"question": "?"}, nil)
@@ -134,12 +134,12 @@ func TestLostbranchflow(t *testing.T) {
 		assert.Equal(workflow.StatusCancelled, outcome.Status)
 		assert.Equal([]string{"L ran", "R ran"}, outcome.State.GetStrings("trail"))
 	})
-	t.Run("interrupted_then_terminated", func(t *testing.T) {
+	t.Run("interrupted_then_cancelled", func(t *testing.T) {
 		assert := testarossa.For(t)
 		flowKey, err := eng.Create(ctx, "lostbranchflow.verify:428/interrupted/flow", nil, nil)
 		assert.Must(assert.NoError(err))
 		<-rDone
-		// R's run is stored before the Terminate lands, which would fence its completion write.
+		// R's run is stored before the Cancel lands, which would cover its completion write.
 		shard, _, flowID, _, err := keys.ParseFlowKey(flowKey)
 		assert.Must(assert.NoError(err))
 		assert.Must(assert.True(enginetest.WaitUntil(t, 10*time.Second, func() bool {
@@ -148,10 +148,11 @@ func TestLostbranchflow(t *testing.T) {
 		outcome, err := eng.Await(ctx, flowKey)
 		assert.Must(assert.NoError(err))
 		assert.Must(assert.Equal(workflow.StatusInterrupted, outcome.Status))
-		assert.Must(assert.NoError(eng.Terminate(ctx, flowKey, "stop")))
-		outcome, err = eng.Snapshot(ctx, flowKey)
+		assert.Must(assert.NoError(eng.Cancel(ctx, flowKey, "stop")))
+		assert.Must(assert.NoError(eng.Resume(ctx, flowKey, nil)))
+		outcome, err = enginetest.BoundedAwait(t, eng, flowKey)
 		assert.Must(assert.NoError(err))
-		assert.Equal(workflow.StatusTerminated, outcome.Status)
+		assert.Equal(workflow.StatusCancelled, outcome.Status)
 		assert.Equal([]string{"L asked", "R ran"}, outcome.State.GetStrings("trail"))
 	})
 }

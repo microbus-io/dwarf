@@ -20,14 +20,10 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
-	"sync"
 	"testing"
-	"time"
 
 	"github.com/microbus-io/dwarf/engine"
 	"github.com/microbus-io/dwarf/hosts"
-	"github.com/microbus-io/dwarf/internal/enginetest"
-	"github.com/microbus-io/dwarf/internal/keys"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/errors"
 	"github.com/microbus-io/testarossa"
@@ -538,79 +534,6 @@ func TestForEachStrip_FailedNestedFanOutMatchesConvergenceForEveryReducer(t *tes
 			assert.Equal(decode(converged.State), decode(failed.State), "a failed nested fan-out's final_state is what its fan-ins would have built")
 		})
 	}
-}
-
-// TestForEachStrip_TerminatedNestedFanOutKeepsCompletedBranches pins the other way a nested cohort is left
-// unconverged: a Terminate while one of its branches is still running, so the cohort has arrived short of its
-// size with no failure. The final state is the same simulated fold - every completed Line's append, the trunk's
-// own `pageCount`, and the Lines' own writes to `lineCount` projected as a delete.
-func TestForEachStrip_TerminatedNestedFanOutKeepsCompletedBranches(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	assert := testarossa.For(t)
-
-	e := engine.NewEngineUnderTest(t.Name())
-	defer e.Shutdown(ctx)
-	mux := hosts.NewMux()
-	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
-
-	g := bookGraph(map[string]workflow.Reducer{"collection": workflow.ReducerAppend})
-	assert.NoError(g.Validate())
-	mux.HandleGraph("book/wf", g)
-	nop := func(ctx context.Context, f *workflow.Flow) error { return nil }
-	for _, n := range []string{"Seed", "JoinLines", "JoinPages", "JoinChapters"} {
-		mux.HandleTask("book/"+n, nop)
-	}
-	mux.HandleTask("book/Chapter", func(ctx context.Context, f *workflow.Flow) error {
-		f.Set("pages", []string{"p1", "p2"})
-		return nil
-	})
-	mux.HandleTask("book/Page", func(ctx context.Context, f *workflow.Flow) error {
-		f.Set("lines", []string{"l1", "l2"})
-		return nil
-	})
-	hold := make(chan struct{})
-	var release sync.Once
-	defer release.Do(func() { close(hold) }) // after the Shutdown defer, so it unwinds first
-	mux.HandleTask("book/Line", func(ctx context.Context, f *workflow.Flow) error {
-		at := f.GetString("chapter") + "/" + f.GetString("page") + "/" + f.GetString("line")
-		if at == "c2/p2/l2" {
-			select {
-			case <-hold:
-			case <-ctx.Done():
-			}
-			return nil
-		}
-		f.Set("collection", []string{at})
-		f.Set("lineCount", 1)
-		return nil
-	})
-
-	flowKey, err := e.Create(ctx, "book/wf", map[string]any{"chapters": []string{"c1", "c2"}, "pageCount": 635, "lineCount": 9000}, nil)
-	if !assert.NoError(err) {
-		return
-	}
-	// Every Line but the held one has committed its completion.
-	shard, _, _, _, err := keys.ParseFlowKey(flowKey)
-	assert.NoError(err)
-	assert.True(enginetest.WaitUntil(t, 30*time.Second, func() bool {
-		return enginetest.CountRows(t, e, shard,
-			"SELECT COUNT(*) FROM dwarf_steps WHERE task_name='Line' AND status='"+workflow.StatusCompleted+"'") == 7
-	}), "seven Lines never completed")
-
-	assert.NoError(e.Terminate(ctx, flowKey, "stop"))
-	release.Do(func() { close(hold) })
-	out, err := e.Snapshot(ctx, flowKey)
-	if !assert.NoError(err) {
-		return
-	}
-	assert.Equal(workflow.StatusTerminated, out.Status)
-	assert.Equal([]string{
-		"c1/p1/l1", "c1/p1/l2", "c1/p2/l1", "c1/p2/l2", "c2/p1/l1", "c2/p1/l2", "c2/p2/l1",
-	}, out.State.GetStrings("collection"))
-	assert.Equal(635, out.State.GetInt("pageCount"))
-	assert.False(out.State.Has("lineCount"), "the Lines' own writes to lineCount project as a delete, as at their fan-in")
 }
 
 // TestForEachStrip_JSONGraphWithoutAlias pins that a graph decoded from JSON with no forEach `as` strips the default

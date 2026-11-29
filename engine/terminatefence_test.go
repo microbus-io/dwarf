@@ -71,7 +71,7 @@ func terminateBeforeTransition(t *testing.T, task func(ctx context.Context, f *w
 	aDone := diagnostics.Join(diagnostics.CheckpointClaimedDispatchDone, strconv.Itoa(shard), strconv.Itoa(aStepID))
 	aDoneBase := e.diags.Seams().Visits(aDone)
 
-	assert.NoError(e.Terminate(ctx, fk, "test"))
+	assert.NoError(terminateTree(ctx, e, fk, "test"))
 	arm(e)
 	e.diags.Seams().Resume(diagnostics.CheckpointBeforeTransitionTx)
 	enginetest.AwaitVisitCount(t, e.diags.Seams(), aDoneBase+1, 15*time.Second, aDone)
@@ -119,7 +119,7 @@ func TestTerminate_FencesAnErroredTransition(t *testing.T) {
 }
 
 // TestTerminate_FencesACancelRoute pins that a step Cancel marked while it ran, whose completion write landed before
-// a Terminate, keeps its recorded outcome when its worker goes on to route the cancellation. With an onError
+// a termination of its tree (terminateSubtree), keeps its recorded outcome when its worker goes on to route the cancellation. With an onError
 // handler the route adds onErr to the step's changes; without one it fails the step as cancelled. Both are fenced,
 // so the closed tree's step stays completed with the changes its task wrote.
 func TestTerminate_FencesACancelRoute(t *testing.T) {
@@ -189,7 +189,7 @@ func TestTerminate_FencesACancelRoute(t *testing.T) {
 			aDone := diagnostics.Join(diagnostics.CheckpointClaimedDispatchDone, strconv.Itoa(shard), strconv.Itoa(aStepID))
 			aDoneBase := e.diags.Seams().Visits(aDone)
 
-			assert.NoError(e.Terminate(ctx, fk, "test"))
+			assert.NoError(terminateTree(ctx, e, fk, "test"))
 			e.diags.Seams().Resume(diagnostics.CheckpointBeforeCancelRoute)
 			enginetest.AwaitVisitCount(t, e.diags.Seams(), aDoneBase+1, 15*time.Second, aDone)
 

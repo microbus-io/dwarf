@@ -96,8 +96,8 @@ const (
 
 	// Cancel, Terminate, Resume and Fork:
 	FaultCancelMarkErr   = "cancelMarkErr"   // per attempt: a chunk of Cancel's step mark errors before it runs, after the watermark committed
-	FaultTerminateCommit = "terminateCommit" // the Terminate transaction errors
-	FaultExpireTerminate = "expireTerminate" // the expiration pass's termination of a root fails, rolled back
+	FaultTerminateCommit = "terminateCommit" // Terminate's mark transaction errors
+	FaultExpireTerminate = "expireTerminate" // the expiration pass's mark of a root fails, rolled back
 	FaultResumeCommit    = "resumeCommit"    // the Resume transaction errors
 	FaultForkCommit      = "forkCommit"      // the Fork clone transaction errors
 
@@ -114,7 +114,7 @@ const (
 	FaultDeliverErrorCommitLost = "deliverErrorCommitLost" // by the child's flow id: the wedge sweep's delivery of a closed child's error to its parked caller
 	FaultCreateCommitLost       = "createCommitLost"       // by workflow URL: the transaction inserting a flow and its entry step (Create, Run, a subgraph spawn)
 	FaultResumeCommitLost       = "resumeCommitLost"       // by flow id: the Resume transaction
-	FaultTerminateCommitLost    = "terminateCommitLost"    // by the flow id of the subtree's top: the Terminate transaction, from Terminate, expiration or the orphaned-child sweep
+	FaultTerminateCommitLost    = "terminateCommitLost"    // by the root's flow id: Terminate's mark; by the subtree's top: the orphaned-child sweep's termination (terminateSubtree)
 	FaultForkCommitLost         = "forkCommitLost"         // by the fork step's flow id: the Fork clone transaction
 	// CheckpointCommitLost, by the fault's name (not its target): one of the faults above fired - its transaction
 	// committed - and the operation is about to see the lost connection and retry. A test holds it there to record
@@ -224,11 +224,12 @@ const (
 	// Resume, Cancel, Terminate, Fork, Continue and Delete:
 	CheckpointResumeLeafSelected        = "resumeLeafSelected"        // Resume, after it selected the leaf interrupt and before it reads the leaf's park record
 	CheckpointResumeBeforeFlowWrite     = "resumeBeforeFlowWrite"     // Resume, just before its transaction's flow-status gate write
+	CheckpointCancelBeforeWatermark     = "cancelBeforeWatermark"     // Cancel, after its read of the tree, before its watermark transaction
 	CheckpointCancelBeforeMark          = "cancelBeforeMark"          // Cancel, after its watermark transaction commits, before it marks the steps
 	CheckpointCancelMarkAttempt         = "cancelMarkAttempt"         // Cancel, at each attempt of a chunk's step mark, its contention retries included; counted with Visits
-	CheckpointTerminateAfterScan        = "terminateAfterScan"        // Terminate, after its pre-transaction scan of the tree, before its transaction
-	CheckpointTerminateAfterStepsLocked = "terminateAfterStepsLocked" // Terminate, in its transaction, after its first step UPDATE and before it locks the flow rows
-	CheckpointTerminateAfterRescan      = "terminateAfterRescan"      // Terminate, in its transaction, after its scan for children spawned since the first scan
+	CheckpointTerminateAfterScan        = "terminateAfterScan"        // terminateSubtree, after its pre-transaction scan of the tree, before its transaction
+	CheckpointTerminateAfterStepsLocked = "terminateAfterStepsLocked" // terminateSubtree, in its transaction, after its first step UPDATE and before it locks the flow rows
+	CheckpointTerminateAfterRescan      = "terminateAfterRescan"      // terminateSubtree, in its transaction, after its scan for children spawned since the first scan
 	CheckpointForkBeforeClone           = "forkBeforeClone"           // Fork, before its first clone transaction
 	CheckpointForkRootLocked            = "forkRootLocked"            // Fork, in a clone transaction, after it locked the source root and before it reads the source
 	CheckpointForkPublished             = "forkPublished"             // Fork classified a published live source; its archive pass follows

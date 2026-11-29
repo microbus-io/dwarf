@@ -49,7 +49,7 @@ func (e *Engine) completeFlowSequential(ctx context.Context, shardNum int, flowI
 
 // completedTailsSQL selects a flow's completed tail steps (successor_id=0) for its final state; anyTailsSQL is the
 // fallback when it finds none. Each carries the flow's payload_ver, because the final state is computed for flows
-// this replica did not check at a claim (Terminate, the wedge sweep, a failStep past the deferral bound); the join
+// this replica did not check at a claim (the wedge sweep, a failStep past the deferral bound); the join
 // puts the check on a read it makes anyway. Snapshot, Step and Fork check on their own reads.
 //
 // firstCompletedTailSQL and firstAnyTailSQL read only the first tail's lineage, which decides whether the tail rows
@@ -114,8 +114,7 @@ func queueCompletedTails(b *txBatch, flowID int, t *terminalTails) {
 
 // readTerminalTails reads a flow's tails into t - its completed tails, or with all set every tail. It reads the
 // first tail's lineage first: a cohort member means the final state is rebuilt from its cohort, so no tail row is
-// read, which on a failed or terminated fan-out is every branch's full state and changes, under Terminate's and
-// failStep's locks. Otherwise it reads the rows.
+// read, which on a failed fan-out is every branch's full state and changes, under failStep's locks. Otherwise it reads the rows.
 func readTerminalTails(ctx context.Context, db sequel.Executor, all bool, flowID int, t *terminalTails) error {
 	firstSQL, rowsSQL := firstCompletedTailSQL, completedTailsSQL
 	if all {
@@ -235,8 +234,8 @@ func (e *Engine) flowGraphIn(ctx context.Context, db sequel.Executor, t flowTabl
 }
 
 // internGraph is graphcache's Intern with its parse failure made a permanentError: the stored bytes will not parse
-// on a retry either, and a flow whose graph cannot be read must still be stoppable (terminalFinalState takes a
-// permanentError as an empty final state). Every intern goes through here.
+// on a retry either, and a flow whose graph cannot be read must still close (failFlowTx takes a permanentError as an
+// empty final state; a terminated flow computes none). Every intern goes through here.
 func (e *Engine) internGraph(graphJSON []byte, workflowURL, graphHash string) (*graphcache.Entry, error) {
 	cg, err := e.graphs.Intern(graphJSON, workflowURL, graphHash)
 	if err != nil {
@@ -254,33 +253,6 @@ func (e *Engine) computeFinalState(ctx context.Context, db sequel.Executor, shar
 	return e.computeFinalStateFrom(ctx, db, shardNum, flowID, flowToken, &completed)
 }
 
-// terminalFinalState is computeFinalState for a path that terminalizes a flow whatever its state holds -
-// Terminate, Delete, Purge and the wedge sweep. A merge that cannot fold (a permanentError) yields an empty
-// final_state rather than an error: the merge would fail identically on every attempt, so propagating it would
-// leave the flow impossible to stop. A flow whose row is gone needs no final state either: the terminalizing
-// UPDATE's guard will match nothing. terminateSubtree's rescan already drops a flow removed before its transaction,
-// so this is a backstop. A database error still propagates.
-//
-// sql.ErrNoRows reaches here only from flowGraph's read of the flow row. Every single-row read of a step under
-// computeFinalState takes a missing row as nothing to read - readTerminalTails, and with an error logged
-// outermostSpawn, mergeCohortState and simulatedFanInPart - and the other reads are multi-row queries. Keep it so: a
-// step read returning a bare sql.ErrNoRows would terminalize a flow that is present with an empty final state,
-// logged as a flow whose row was not found.
-func (e *Engine) terminalFinalState(ctx context.Context, db sequel.Executor, shardNum, flowID, flowHour int, flowToken string) ([]byte, error) {
-	fs, _, err := e.computeFinalState(ctx, db, shardNum, flowID, flowToken)
-	if errors.Is(err, sql.ErrNoRows) {
-		e.diags.Logger().WarnContext(ctx, "Computing final_state while terminalizing a flow found no row; terminalizing with empty state",
-			"flow", keys.CorrelationID(shardNum, flowHour, flowID), "error", err)
-		return []byte("{}"), nil
-	}
-	if isPermanentError(err) {
-		e.diags.Logger().ErrorContext(ctx, "Computing final_state while terminalizing a flow; terminalizing with empty state",
-			"flow", keys.CorrelationID(shardNum, flowHour, flowID), "error", err)
-		return []byte("{}"), nil
-	}
-	return fs, errors.Trace(err)
-}
-
 // computeFinalStateFrom is computeFinalState from the flow's completed tails, already read (queueCompletedTails).
 func (e *Engine) computeFinalStateFrom(ctx context.Context, db sequel.Executor, shardNum, flowID int, flowToken string, completed *terminalTails) ([]byte, string, error) {
 	graph, workflowURL, err := e.flowGraph(ctx, db, shardNum, flowID, flowToken)
@@ -296,7 +268,7 @@ func (e *Engine) computeFinalStateFrom(ctx context.Context, db sequel.Executor, 
 	// When the tails are COHORT MEMBERS (lineage_id != 0), a fan-out resolved with failures and so never reached
 	// its fan-in. Rebuild the state the way the convergence would have, rather than from the tail rows - and
 	// decide that from the first tail's lineage alone, before decoding, resolving or folding any tail: on a wide
-	// failed fan-out that is every branch's row and the forEach array, under Terminate's and failStep's locks.
+	// failed fan-out that is every branch's row and the forEach array, under failStep's locks.
 	//
 	// Do not merge the tails here: mergeTerminalSteps bases on the FIRST tail's `state` and folds in every tail's
 	// `changes`, which loses the intermediate output of every branch but one. In a multi-step branch
@@ -341,7 +313,7 @@ func (e *Engine) computeFinalStateFrom(ctx context.Context, db sequel.Executor, 
 	}
 	// The final state is flattened - every ref resolved - so it holds the whole state, which can exceed what one
 	// column stores though no step's row did. A permanentError, so the flow fails with an empty final state
-	// (failFlowTx), and Terminate still stops it (terminalFinalState).
+	// (failFlowTx); a terminated flow computes none.
 	if err := e.checkPayload("final state", data); err != nil {
 		return nil, "", err
 	}
@@ -741,7 +713,7 @@ func (e *Engine) completeFlow(ctx context.Context, shardNum int, flowID int, ste
 			if surgraphFlowID != 0 {
 				parentStepID = surgraphStepID
 			}
-			loss, err := e.terminateLostFlowTx(dbCtx, tx, flowID, rootStopsRead, reason, parentStepID, stepID)
+			loss, err := e.terminateLostFlowTx(dbCtx, tx, flowID, rootStopsRead, reason, parentStepID)
 			if err != nil {
 				return errors.Trace(err)
 			}
@@ -771,8 +743,8 @@ func (e *Engine) completeFlow(ctx context.Context, shardNum int, flowID int, ste
 			return errors.Trace(err)
 		}
 		if n, _ := res.RowsAffected(); n == 0 {
-			// Already closed at the lock: by this transaction's own earlier commit, whose reply was lost, or by a
-			// Terminate. Whichever closed it settled its caller in the same transaction.
+			// Already closed at the lock: by this transaction's own earlier commit, whose reply was lost, or by
+			// terminateSubtree. Whichever closed it settled its caller in the same transaction.
 			return nil
 		}
 		completed = true
@@ -780,7 +752,7 @@ func (e *Engine) completeFlow(ctx context.Context, shardNum int, flowID int, ste
 			return nil
 		}
 		// The caller's revive commits with its child's completion, never after it. Its lock comes after the child's
-		// flow row and step, the order Terminate and Cancel's mark cross; Transact retries the deadlock
+		// flow row and step, the order terminateSubtree and Cancel's mark cross; Transact retries the deadlock
 		// (TestReviveVsTerminate_Overlapping), and the mark retries its own (TestCancelMarkVsChildEnd_Overlapping).
 		if !reviveLostRead {
 			reviveLostRead = true
@@ -790,7 +762,7 @@ func (e *Engine) completeFlow(ctx context.Context, shardNum int, flowID int, ste
 			return nil // the child completes without reviving its caller, the shape the wedge sweep repairs
 		}
 		// Test checkpoint: a breakpoint here holds the child's flow row with the caller not yet locked, so a test can
-		// have a Terminate wait on the row before the revive waits on the Terminate. On SQLite a hold here holds the
+		// have the orphan sweep's termination wait on the row before the revive waits on it. On SQLite a hold here holds the
 		// database's write lock, so a test holding it makes no database call until it lets go.
 		e.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointBeforeCallerRevive)
 		revived, err = e.reviveCaller(dbCtx, tx, surgraphStepID, flowID, finalStateJSON)

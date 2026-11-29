@@ -370,7 +370,8 @@ func (e *Engine) claim(ctx context.Context, d *dispatch) (done bool, err error) 
 	case "pgx":
 		// The joined flow row is READ, not locked: Postgres locks only an UPDATE's target rows, so the claim
 		// takes no lock on dwarf_flows and cannot deadlock with a transaction that locks the flow row before
-		// its steps (Cancel, Terminate). Do not extend this to SQL Server without READ_COMMITTED_SNAPSHOT:
+		// its steps (Cancel), nor wait on the root's row it joins for the stop bits. Do not extend this to SQL Server
+		// without READ_COMMITTED_SNAPSHOT:
 		// there the join takes a shared lock on the flow row while holding the step row - the reverse order.
 		// Every claim-side column is qualified, because dwarf_flows shares several names with dwarf_steps
 		// (status, created_at, updated_at, time_budget_ms).
@@ -524,14 +525,16 @@ func (e *Engine) claim(ctx context.Context, d *dispatch) (done bool, err error) 
 		return true, errors.Trace(err)
 	}
 
+	// A step of a terminating tree is preempted before the format check: the preemption reads no payload and writes
+	// none - the step's status, and a terminated flow's empty final state - so a replica stops a flow it cannot read.
+	if d.row.rootStops&stopTerminate != 0 {
+		return true, errors.Trace(e.preemptTerminated(ctx, d))
+	}
 	// A flow a newer build created is in a format this replica does not read, and so is every row of it. Defer the
 	// step, before anything decodes it, for a replica that can. Past this check, every row the step reaches - its
 	// own, its anchors, its cohort, the flow's tails - is readable here.
 	if d.row.flowPayloadVer > payloadVer {
 		return true, errors.Trace(e.deferNewerPayload(ctx, d))
-	}
-	if d.row.rootStops&stopTerminate != 0 {
-		return true, errors.Trace(e.preemptTerminated(ctx, d))
 	}
 	return false, nil
 }
@@ -1024,10 +1027,11 @@ func (e *Engine) parkSubgraph(ctx context.Context, d *dispatch, subgraphURL stri
 	//     only WHERE parked=parkedSubgraph, and a parkedSubgraph step is excluded from lease recovery, so a
 	//     revive that ran before the park landed would lose the wakeup and strand the caller - its fan-in
 	//     then never fires and the flow hangs. One transaction makes the two visible together.
-	//   - A Terminate must not miss the child. Terminate locks every live step of the tree, this caller
-	//     included, before scanning for children inside its own transaction (terminateSubtree). So this
-	//     spawn either commits first, and Terminate's scan sees the child, or it waits on that lock and its
-	//     park then matches no row, rolling back so no child is created.
+	//   - The orphan sweep's termination must not miss the child. terminateSubtree locks every live step of the
+	//     tree, this caller included, before scanning for children inside its own transaction. So this spawn
+	//     either commits first, and its scan sees the child, or it waits on that lock and its park then matches
+	//     no row, rolling back so no child is created. A Terminate's mark needs none of it: the child's first
+	//     claim reads the root's bits and preempts it.
 	//
 	// The park is guarded on status=running and the lease, so a terminated or re-claimed caller rolls the
 	// spawn back too, and this worker returns quietly.
@@ -1071,7 +1075,7 @@ func (e *Engine) parkSubgraph(ctx context.Context, d *dispatch, subgraphURL stri
 		// which MySQL counts as no row; the park above is the fenced write. A spawn that reads the watermark before
 		// Cancel writes it and commits after Cancel listed the tree's flows is missed by both, as without this:
 		// closing that needs the spawn to lock the parent's flow row before the caller's step, the reverse of
-		// Terminate's order, and Cancel to scan again under its locks.
+		// the lifecycle mutations' order, and Cancel to scan again under its locks.
 		if watermark > 0 && d.stepID <= watermark {
 			if _, err := tx.ExecContext(ctx, "UPDATE dwarf_steps SET cancelling=1 WHERE step_id=?", d.stepID); err != nil {
 				return errors.Trace(err)
@@ -1127,7 +1131,7 @@ func (e *Engine) resolveFailedSpawn(ctx context.Context, d *dispatch, subgraphUR
 	if err != nil {
 		return errors.Trace(e.failAndReturn(ctx, d, err))
 	}
-	// Test checkpoint: freezes the worker before the write, so a test can Terminate the flow in the window the
+	// Test checkpoint: freezes the worker before the write, so a test can terminate the flow in the window the
 	// status='running' guard protects.
 	e.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointBeforeSpawnResolve)
 	var resolved bool
@@ -1189,12 +1193,13 @@ func (e *Engine) retry(ctx context.Context, d *dispatch) error {
 	// single-path, and lets history attach the discarded child's subtree to this caller.
 	// The reap is step-scoped (only this caller's children), so a retrying fan-out sibling's
 	// cohort is untouched.
-	// The rewind is guarded to status='running': a Terminate landing mid-task flips this step terminal
-	// (terminated), and an unguarded rewind would both revive an immutable terminal step and, via the reap,
-	// delete the now-closed tree's subgraph children. So rewind first under the guard and reap (and
-	// re-dispatch) only when it actually rewound a still-running step; a lost guard (n==0) leaves the step
-	// terminal - Terminate already terminated its children - and returns without reaping or re-dispatching.
-	// Test checkpoint: a breakpoint here freezes the worker before the rewind, so a test can Terminate the
+	// The rewind is guarded to status='running' and fenced on the lease: a termination landing mid-task - the
+	// stops job taking the step back, a new generation, and its claim preempting it, or terminateSubtree flipping it
+	// terminated outright - leaves this step terminal, and an unguarded rewind would both revive an immutable
+	// terminal step and, via the reap, delete the now-closed tree's subgraph children. So rewind first under the
+	// guard and reap (and re-dispatch) only when it actually rewound a still-running step; a lost guard (n==0)
+	// leaves the step terminal and returns without reaping or re-dispatching.
+	// Test checkpoint: a breakpoint here freezes the worker before the rewind, so a test can terminate the
 	// flow (terminalizing this running step) in exactly the window the status='running' rewind guard protects.
 	e.diags.CheckpointBy(ctx, diagnostics.CheckpointBeforeRetryRewind, d.shard, d.stepID)
 	var rewound bool
@@ -1424,7 +1429,7 @@ func (e *Engine) complete(ctx context.Context, d *dispatch) (done bool, err erro
 	// way to its handler and needs nothing more.
 	if d.completedCancelling && !d.errorRouted {
 		// Test checkpoint: a breakpoint here freezes the worker with the step completed and still advancing,
-		// before the write that routes it or the failure, so a test can Terminate the flow in between.
+		// before the write that routes it or the failure, so a test can terminate the flow in between.
 		e.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointBeforeCancelRoute)
 		// The flow row was read at claim time, which for a step already running when Cancel landed predates
 		// the reason. Cancel writes the reason before the mark, so a step that sees the mark finds the reason
@@ -1534,7 +1539,7 @@ func (e *Engine) transition(ctx context.Context, d *dispatch) error {
 	taskName, lineageID, graph := d.row.taskName, d.row.lineageID, d.graph
 	// Test checkpoint: a breakpoint here freezes the worker after the step is marked completed but before
 	// whichever transaction transitions it - the transition transaction, fireFanInDirect, or the flow's
-	// completion - so a test can Terminate the flow in exactly the window the write-first terminal-status guard
+	// completion - so a test can terminate the flow in exactly the window the write-first terminal-status guard
 	// exists to survive (the transition must become a no-op, inserting no successors into the terminated flow), or
 	// take the step back from under a worker that has stalled there.
 	e.diags.CheckpointBy(ctx, diagnostics.CheckpointBeforeTransitionTx, d.shard, d.stepID)
@@ -1876,8 +1881,8 @@ func (e *Engine) transitionTx(ctx context.Context, d *dispatch, tx *sequel.Tx) e
 	//     SHARED->EXCLUSIVE upgrade deadlock stays closed (the same argument that makes handleInterrupt
 	//     legitimately steps-first).
 	//   - The terminal-status guard sits in front of every write that can extend or terminalize the flow.
-	//     A non-final arrival is not guarded by it: on a flow Terminate already stopped, the arrival is fenced
-	//     instead, since Terminate bumped its lease generation and the bump's own-row fence matches nothing - so
+	//     A non-final arrival is not guarded by it: on a flow terminateSubtree already closed, the arrival is fenced
+	//     instead, since the termination bumped its lease generation and the bump's own-row fence matches nothing - so
 	//     it rolls back and abandons, and the closed flow's counters do not move. Pinned by
 	//     TestTerminateVsNonFinalCohortArrival_Deterministic and TestTerminateVsLastCohortArrival_Deterministic.
 	//   - Exactly-one-resolver comes from the spawn row's write lock, held across the bump and the re-read
@@ -2048,8 +2053,9 @@ func (e *Engine) transitionFault(taskName string) error {
 }
 
 // queueFlowGrab queues the transition's write-first grab of the flow row's lock, before any step is written (except
-// the deferred grab of a cohort arrival), guarded on non-terminal status, so a transition racing a Terminate or
-// failStep inserts nothing into a closed flow. It is batched with what follows it, so its guard is read only after
+// the deferred grab of a cohort arrival), guarded on non-terminal status, so a transition racing a close -
+// terminateSubtree, failStep - inserts nothing into a closed flow. Under a terminate mark the flow is open, and the
+// transition goes through: its successors are preempted at their claims. It is batched with what follows it, so its guard is read only after
 // those statements ran: a closed flow matches no row, and its reader returns bail and leaves d.flowRowLocked false.
 func (e *Engine) queueFlowGrab(ctx context.Context, d *dispatch, batch *txBatch, bail error) {
 	if e.diags.Seams().Enabled() { // counting checkpoint; Enabled gates the assembled name in production
@@ -2119,7 +2125,7 @@ func (e *Engine) resolveCohort(ctx context.Context, d *dispatch, tx *sequel.Tx, 
 	// The cohort resolves here, so this arrival is about to extend (fan-in step) or terminalize
 	// (cohort failure) the flow - exactly the writes the terminal guard protects - so a deferred grab is
 	// taken now, before either. A zero-row match means the flow closed first: bail as a clean no-op, which still
-	// commits the bump (arrivals then equals size, never exceeds it). Terminate never reaches it, as it fences
+	// commits the bump (arrivals then equals size, never exceeds it). terminateSubtree never reaches it, as it fences
 	// the arrival before the bump; the bail covers any other close. A graceful Cancel
 	// that landed while this step sat between its completion write and here marked nothing - every
 	// member is already completed - so it reaches the flow only through the mark the fan-in insert

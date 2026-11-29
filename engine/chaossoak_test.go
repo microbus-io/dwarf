@@ -19,6 +19,7 @@ package engine
 import (
 	"context"
 	"math/rand"
+	"net/http"
 	"os"
 	"strconv"
 	"sync"
@@ -170,7 +171,8 @@ func TestChaosSoak(t *testing.T) {
 	close(stop)
 	chaosWG.Wait()
 
-	// Drive every known flow to terminal: Terminate terminalizes anything still running/interrupted, then Await must return for each - a timeout is a
+	// Drive every known flow to terminal: Terminate stops anything still running/interrupted, its tree drained by the
+	// janitors, then Await must return for each - a timeout is a
 	// wedge and fails the test. Errors (404 on a genuinely-gone flow, 400 on a fork's subgraph step key that
 	// never became a root) are legitimate.
 	mu.Lock()
@@ -188,12 +190,13 @@ func TestChaosSoak(t *testing.T) {
 			}
 		}
 	}
+	drainSoak(t, eng, all)
 	for _, k := range all {
 		awaitCtx, cancel := context.WithTimeout(ctx, 60*time.Second*enginetest.TimeoutScale())
 		_, err := eng.Await(awaitCtx, k)
 		cancel()
-		if err != nil && errors.StatusCode(err) == 0 {
-			// A non-HTTP error (e.g. context deadline exceeded) means the flow never stopped: a wedge.
+		if err != nil && !soakKeyGone(err) {
+			// A 408 is an Await that ran out of time: the flow never stopped, a wedge.
 			t.Errorf("Await(%s) did not return a stopped flow: %v", k, err)
 		}
 	}
@@ -318,16 +321,16 @@ func registerChaosGraphs(t *testing.T, mux *hosts.Mux) {
 // TestChaosSoak_Faults layers random test-only fault injection over the chaos soak: alongside the
 // random lifecycle operations (Terminate/Resume/Fork/Delete/doorbell) a fault goroutine continuously arms
 // random recovery faults - transition/completion-commit failures, lock contention, stale-lease zombie writes,
-// dropped wakes, a lost subgraph revive, a refiller scan error (and, under longsoak, a mid-tree janitor abort)
+// dropped wakes, a refiller scan error (and, under longsoak, a mid-tree janitor abort)
 // - scoped to random live task names. This exercises *recovery interacting with chaos*, the surface where the
 // sharpest residue bugs hide (deferred-deletion and lease-fence races).
 //
 // The faults are all cleared before the drain, so termination is deterministic: after draining every flow to
 // terminal, the same asserts as the fault-free soak must hold - every Await returns (no permanent wedge), the
 // structural invariants are clean, and the always-on dwarf_steps_unwedged alarm reads zero. The alarm stays a
-// meaningful zero because the wedge sweep keeps its default 5m cadence/age-guard, so a fault that wedges a step
-// (e.g. subgraphReviveLost, leaseStaleWrite) is terminalized by the drain Terminate, never papered over by the
-// sweep within the window. Seed is logged (DWARF_TESTING_SOAK_SEED overrides); DWARF_TESTING_LONGSOAK=1 lengthens the window
+// meaningful zero because the wedge sweep keeps its default 5m age guard through the window, and no fault here
+// wedges a park: a lost revive or delivery leaves a caller parked on its closed child, which a Terminate's drain
+// leaves to the wedge sweep, and TestTerminateDrain_ALostDeliveryIsTheWedgeSweeps pins that repair. Seed is logged (DWARF_TESTING_SOAK_SEED overrides); DWARF_TESTING_LONGSOAK=1 lengthens the window
 // and raises fault density.
 func TestChaosSoak_Faults(t *testing.T) {
 	t.Parallel()
@@ -433,7 +436,6 @@ func TestChaosSoak_Faults(t *testing.T) {
 		{diagnostics.FaultCompleteFlowCommit, false},
 		{diagnostics.FaultDropSignalStop, false},
 		{diagnostics.FaultDropDoorbell, false},
-		{diagnostics.FaultSubgraphReviveLost, false},
 		{diagnostics.FaultRefillScanErr, false},
 	}
 	if longsoak {
@@ -443,17 +445,16 @@ func TestChaosSoak_Faults(t *testing.T) {
 	taskNodes := []string{"A", "B", "C", "D", "S", "P", "Q", "R", "J", "P0", "CA", "CB", "CC"}
 
 	var armedMu sync.Mutex
-	armed := map[string]string{}
+	armed := map[string]bool{} // every name armed, scope joined, so the drain withdraws each
 	armRandomFault := func() {
 		fs := faultSpecs[rng.intn(len(faultSpecs))]
-		armedMu.Lock()
+		name := fs.name
 		if fs.scoped {
-			eng.diags.Seams().Inject(diagnostics.Join(fs.name, taskNodes[rng.intn(len(taskNodes))]))
-			armed[fs.name] = taskNodes[rng.intn(len(taskNodes))]
-		} else {
-			eng.diags.Seams().Inject(fs.name)
-			armed[fs.name] = ""
+			name = diagnostics.Join(fs.name, taskNodes[rng.intn(len(taskNodes))])
 		}
+		armedMu.Lock()
+		eng.diags.Seams().Inject(name)
+		armed[name] = true
 		armedMu.Unlock()
 	}
 
@@ -523,12 +524,8 @@ func TestChaosSoak_Faults(t *testing.T) {
 
 	// Disarm every fault before draining, so termination is deterministic (no leftover fault fires mid-drain).
 	armedMu.Lock()
-	for name, scope := range armed {
-		if scope != "" {
-			eng.diags.Seams().Withdraw(diagnostics.Join(name, scope))
-		} else {
-			eng.diags.Seams().Withdraw(name)
-		}
+	for name := range armed {
+		eng.diags.Seams().Withdraw(name)
 	}
 	armedMu.Unlock()
 
@@ -548,17 +545,17 @@ func TestChaosSoak_Faults(t *testing.T) {
 			}
 		}
 	}
+	drainSoak(t, eng, all)
 	for _, k := range all {
 		awaitCtx, cancel := context.WithTimeout(ctx, 60*time.Second*enginetest.TimeoutScale())
 		_, err := eng.Await(awaitCtx, k)
 		cancel()
-		if err != nil && errors.StatusCode(err) == 0 {
+		if err != nil && !soakKeyGone(err) {
 			t.Errorf("Await(%s) did not return a stopped flow: %v", k, err)
 		}
 	}
 
-	// The workload has quiesced: structural invariants clean and the wedge alarm silent (armed wedges were
-	// terminalized by the drain Terminate, not papered over by the still-5m-cadence sweep).
+	// The workload has quiesced: structural invariants clean and the wedge alarm silent.
 	enginetest.AssertInvariants(t, eng)
 	var rm metricdata.ResourceMetrics
 	if assert.NoError(reader.Collect(ctx, &rm)) {
@@ -566,6 +563,49 @@ func TestChaosSoak_Faults(t *testing.T) {
 			assert.Equal(int64(0), unwedged, "dwarf_steps_unwedged fired: a fault drove a step into a genuinely-wedged state the drain missed")
 		}
 	}
+}
+
+// drainSoak drives the janitors until every flow of keys has stopped, and ends the test naming the flows still open
+// once a minute has passed - each Await after it would otherwise wait out its own minute on them: a Terminate's tree closes once the stops job has woken what dispatch would not reach, and
+// the soak's janitors run only when driven, each drain within the minute. It runs the wedge sweep with no age guard as
+// well, so a wedged park - which no fault here makes - is repaired and counted by the alarm the soak reads, where its
+// 5m guard would hold the drain past its minute. A caller parked on a closed child is never a passing state: the
+// child's close settles its caller in the same transaction.
+func drainSoak(t *testing.T, eng *Engine, keys []string) {
+	t.Helper()
+	deadline := time.Now().Add(time.Minute * enginetest.TimeoutScale())
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	for {
+		eng.reapDueFlows(ctx)
+		for _, shard := range eng.db.Indices() {
+			if sh, err := eng.db.Shard(shard); err == nil {
+				_ = eng.recoverWedgedSubgraphParks(ctx, sh.DB(), shard, 0)
+			}
+		}
+		var open []string
+		for _, k := range keys {
+			out, err := eng.Snapshot(ctx, k)
+			if err != nil && soakKeyGone(err) || err == nil && out.Stopped() {
+				continue
+			}
+			open = append(open, k) // open, or not read: a read the deadline ended, or one that failed
+		}
+		if len(open) == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d flows never drained, among them %v", len(open), open[:min(len(open), 8)])
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// soakKeyGone reports whether an Await's error is one a drained soak expects: a 404 for a flow a Delete removed, a 400
+// for a key that names no root.
+func soakKeyGone(err error) bool {
+	code := errors.StatusCode(err)
+	return code == http.StatusNotFound || code == http.StatusBadRequest
 }
 
 // lockedRNG is a tiny mutex-guarded RNG so the lifecycle- and fault-chaos goroutines share one seeded stream

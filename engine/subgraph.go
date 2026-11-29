@@ -100,21 +100,20 @@ var errTreeGrew = errors.New("tree grew during terminate")
 const maxTerminateRuns = 16
 
 // terminateSubtree forcefully stops a flow and every open flow beneath it, in one transaction, and signals
-// every flow it stopped. Inside the transaction it terminates the tree's steps (write-first, per the
-// flow-terminating-transaction rule), locks the tree's flow rows, terminates the steps again, scans for flows its
-// set does not cover, and only then writes each flow's `final_state` and terminal status. A scan that finds new
-// flows rolls back and re-runs over the larger set, at most maxTerminateRuns times.
+// every flow it stopped: the orphaned-child sweep's termination of an open child under a closed parent, which no
+// root's stop reaches, since its root closed or the child is what only a bug leaves. Inside the transaction it
+// terminates the tree's steps (write-first, per the flow-terminating-transaction rule), locks the tree's flow rows,
+// terminates the steps again, scans for flows its set does not cover, and only then writes each flow's terminal
+// status, with no final state - a terminated flow computes none. A scan that finds new flows rolls back and re-runs
+// over the larger set, at most maxTerminateRuns times.
 //
-// It walks DOWN only. Termination is always initiated at a flow that has no live ancestor to reconcile with - the
-// public Terminate is root-only (a subgraph-child key is rejected, not silently widened), and the internal orphan
-// sweep starts at a child whose whole ancestor chain is already terminal.
+// It walks DOWN only: the sweep starts at a child whose whole ancestor chain is already terminal.
 //
-// A tree that went terminal concurrently is a no-op, for every caller: the transaction rolls back so the step
-// writes never touch a frozen tree, and nothing is counted or signalled. ended reports whether this call ended the
-// flow at flowID. commitFault is a test-only seam name, checked before any write so a fired fault proves the whole
-// transaction rolls back atomically; pass "" for none. With deleteTree, the UPDATE that terminates the flow at flowID
-// also marks it for deletion, due at once, so the tree is deleted rather than archived.
-func (e *Engine) terminateSubtree(ctx context.Context, shardNum, flowID, flowHour int, flowToken, reason, commitFault string, deleteTree bool) (ended bool, err error) {
+// A tree that went terminal concurrently is a no-op: the transaction rolls back so the step writes never touch a
+// frozen tree, and nothing is counted or signalled. ended reports whether this call ended the flow at flowID.
+// commitFault is a test-only seam name, checked before any write so a fired fault proves the whole transaction rolls
+// back atomically; pass "" for none.
+func (e *Engine) terminateSubtree(ctx context.Context, shardNum, flowID, flowHour int, flowToken, reason, commitFault string) (ended bool, err error) {
 	sh, err := e.db.Shard(shardNum)
 	if err != nil {
 		return false, errors.Trace(err)
@@ -216,8 +215,7 @@ func (e *Engine) terminateSubtree(ctx context.Context, shardNum, flowID, flowHou
 			e.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointTerminateAfterRescan)
 			// The scan returns the tree's open flows. A flow of the set that is missing from it ended or was
 			// removed after the first scan - a flow.Retry on a subgraph caller deletes its old child - and is
-			// dropped, so the final-state reads below do not look for a row that is gone. The root stays: its own
-			// status is what the flow UPDATE's guard settles.
+			// dropped. The flow at flowID stays: its own status is what the flow UPDATE's guard settles.
 			live := make(map[int]bool, len(rescannedIDs)+1)
 			live[flowID] = true
 			for _, fid := range rescannedIDs {
@@ -248,37 +246,19 @@ func (e *Engine) terminateSubtree(ctx context.Context, shardNum, flowID, flowHou
 				return errTreeGrew
 			}
 
-			finalStates := make([][]byte, len(allFlowIDs))
-			for i, fid := range allFlowIDs {
-				_, fHour, _, fToken, err := keys.ParseFlowKey(allCompositeIDs[i])
-				if err != nil {
-					return errors.Trace(err)
-				}
-				fs, err := e.terminalFinalState(ctx, tx, shardNum, fid.(int), fHour, fToken)
-				if err != nil {
-					return errors.Trace(err)
-				}
-				finalStates[i] = fs
-			}
-
-			// One UPDATE per flow, each binding its own final state, sent as one batch. A single UPDATE choosing
-			// the state by a CASE binds two parameters per flow and overruns SQL Server's ceiling at ~700 flows.
-			// cancel_reason is the one reason column both Terminate and Cancel write into; the two are told apart
-			// by status at the Go API level (FlowOutcome's TerminateReason vs CancelReason, in snapshot()).
+			// One UPDATE per flow, sent as one batch. cancel_reason is the one reason column both Terminate and Cancel
+			// write into; the two are told apart by status at the Go API level (FlowOutcome's TerminateReason vs
+			// CancelReason, in snapshot()).
 			batch := newTxBatch(ctx, tx)
 			var ended int64
 			terminalized = make([]bool, len(allFlowIDs))
 			for i, fid := range allFlowIDs {
-				// The mark is the root's, as every deletion mark is. An open root has no archive attempt - an attempt
-				// begins only on a closed root, and Fork's clone does not copy one - so the mark writes none. The
-				// closing write clears the root's stop bits, parked last, since MySQL evaluates SET assignments left to
-				// right, and makes the tree due for deletion when it was asked to be deleted once stopped.
+				// A root the sweep ends - one whose tree a bug left open - closes as a stopping root does: its stop bits
+				// cleared, parked last, since MySQL evaluates SET assignments left to right, and due for deletion when
+				// it was asked to be deleted once stopped. A child's are clear, so the write changes nothing there.
 				mark, clear := "", ""
 				if fid.(int) == flowID {
 					mark, clear = "unpark_after_ms=CASE WHEN (parked & "+strconv.Itoa(stopDelete)+")<>0 THEN 1 ELSE 0 END, ", ", parked=0"
-					if deleteTree {
-						mark = "unpark_after_ms=1, "
-					}
 				}
 				batch.queue(func(res *sequel.BatchResults) error {
 					r, err := res.Exec()
@@ -291,7 +271,7 @@ func (e *Engine) terminateSubtree(ctx context.Context, shardNum, flowID, flowHou
 					return nil
 				},
 					"UPDATE dwarf_flows SET final_state=?, final_state_bytes=?, status=?, cancel_reason=?, "+mark+"updated_at=NOW_UTC(), touch=1-touch"+clear+" WHERE flow_id=? AND status NOT IN ("+database.TerminalStatusesSQL+")",
-					finalStates[i], len(finalStates[i]), workflow.StatusTerminated, reason, fid,
+					emptyJSON, len(emptyJSON), workflow.StatusTerminated, reason, fid,
 				)
 			}
 			if err := batch.flush(); err != nil {

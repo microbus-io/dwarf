@@ -282,7 +282,7 @@ func (e *Engine) wakeStoppingLeaf(ctx context.Context, db *sequel.DB, shard int,
 		chain.callers = append(chain.callers, id.(int))
 	}
 	err = db.Transact(ctx, func(tx *sequel.Tx) error {
-		return e.wakeChain(ctx, tx, chain, s.stepID, s.leaseSeq, emptyJSON, "status NOT IN ("+database.TerminalStatusesSQL+")")
+		return e.wakeChain(ctx, tx, chain, s.stepID, s.leaseSeq, emptyJSON, "status NOT IN ("+database.TerminalStatusesSQL+")", true)
 	})
 	if errors.Is(err, errResumeLost) {
 		return false, nil

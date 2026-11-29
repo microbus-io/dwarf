@@ -29,11 +29,13 @@ import (
 	"github.com/microbus-io/testarossa"
 )
 
-// TestRetryCancelRaceflow pins the retry rewind's status guard. A Terminate landing mid-task terminalizes the
-// running step (terminated); if the task then arms flow.Retry, an unguarded rewind would flip the immutable
-// terminated step back to `pending` (with a backoff not_before minutes out) and reap the now-closed tree's
-// subgraph children - a transient zombie plus an immutability violation. With the guard, the rewind is a
-// no-op against the terminated step: it stays terminated and is never re-dispatched.
+// TestRetryCancelRaceflow pins that a Retry armed by a task whose step a Terminate took back changes nothing. The
+// stops job takes the running step back from its worker - a new lease generation - and its next claim preempts it
+// terminated; if the task then arms flow.Retry, a rewind that landed would flip the immutable terminated step back to
+// `pending` (with a backoff not_before minutes out) and reap the now-closed tree's subgraph children - a transient
+// zombie plus an immutability violation. The rewind is fenced on the generation and guarded on `status='running'`,
+// so the step stays terminated and is never re-dispatched. Here the take-back's generation fences it;
+// TestRetryRewindVsTerminate_Deterministic pins the status guard, against a termination that writes no generation.
 func TestRetryCancelRaceflow(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
@@ -80,19 +82,15 @@ func TestRetryCancelRaceflow(t *testing.T) {
 		return
 	}
 
-	// Terminate mid-task: the running step and the flow go terminated.
+	// Terminate mid-task: the stops job takes the running step back from its worker, its claim preempts it, and the
+	// flow closes terminated while the task is still held.
 	if !assert.NoError(eng.Terminate(ctx, flowKey, "abort mid-task")) {
 		return
 	}
+	enginetest.AwaitDrained(t, eng, flowKey, workflow.StatusTerminated, time.Minute)
 
-	// Release the task; it now arms flow.Retry, and the worker runs the retry-rewind branch.
+	// Release the task; it now arms flow.Retry, and the worker runs the retry-rewind branch, fenced by the take-back.
 	close(release)
-
-	outcome, err := eng.Await(ctx, flowKey)
-	if !assert.NoError(err) {
-		return
-	}
-	assert.Equal(workflow.StatusTerminated, outcome.Status)
 
 	// Invariant: the terminated step is never revived. With the guard it stays `terminated` (attempt 0);
 	// without it the step flips to `pending` (attempt 1) and PERSISTS there for the ~10s retry backoff, so

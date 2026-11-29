@@ -64,7 +64,8 @@ type listRow struct {
 const summaryColumns = "f.flow_id, f.flow_token, f.created_hour, f.workflow_url, f.workflow_name, f.status, s.task_name," +
 	" f.error, f.cancel_reason, f.created_at, f.started_at, f.updated_at, f.priority, f.fairness_key, f.surgraph_flow_id," +
 	" f.trace_parent, f.archived_at, f.surgraph_step_id, ps.flow_created_hour AS parent_step_hour," +
-	" ps.step_token AS parent_step_token, f.root_flow_id, rf.created_hour AS root_flow_hour, rf.flow_token AS root_flow_token, f.depth"
+	" ps.step_token AS parent_step_token, f.root_flow_id, rf.created_hour AS root_flow_hour, rf.flow_token AS root_flow_token, f.depth," +
+	" COALESCE(rf.parked, f.parked) AS root_stops"
 
 // treeUnstamped is archiver.VisibleSQL over summaryJoins' f and rf: the flow's tree is not marked for deletion, and a
 // child's root is there. It reads the root's stamp, not the flow's: only a root is stamped, and a stamped tree's
@@ -73,7 +74,8 @@ const summaryColumns = "f.flow_id, f.flow_token, f.created_hour, f.workflow_url,
 var treeUnstamped = archiver.VisibleSQL("f", "rf")
 
 // summaryJoins joins what summaryColumns reads beside the flow row: the step it stopped at, a child's caller step and
-// a child's root flow. A tree lives in one table set - it is created on one shard and archived in one move - so the
+// a child's root flow. A running flow names no step it stopped at, and matches no StoppedTaskName filter, though a
+// flow a terminating tree's wake set running keeps its record until it closes (wakeChain's keepStopped). A tree lives in one table set - it is created on one shard and archived in one move - so the
 // caller and the root are in the tables the flow is. Each is a primary-key lookup.
 //
 // The caller and root joins compare with NULLIF, so a root - every row of a list without IncludeSubgraphs - looks
@@ -81,7 +83,7 @@ var treeUnstamped = archiver.VisibleSQL("f", "rf")
 // flow's own id (a root is its own root) is probed for each row. Measured on PostgreSQL 16, 100 archived roots: 446
 // buffers without the two joins, 1,153 with them keyed plainly.
 func summaryJoins(t flowTables) string {
-	return " LEFT JOIN " + t.steps + " s ON f.stopped_step_id=s.step_id" +
+	return " LEFT JOIN " + t.steps + " s ON f.stopped_step_id=s.step_id AND f.status<>'" + workflow.StatusRunning + "'" +
 		" LEFT JOIN " + t.steps + " ps ON ps.step_id=NULLIF(f.surgraph_step_id, 0)" +
 		" LEFT JOIN " + t.flows + " rf ON rf.flow_id=NULLIF(f.root_flow_id, f.flow_id)"
 }
@@ -91,14 +93,14 @@ func summaryJoins(t flowTables) string {
 func scanListRow(rows *sequel.Rows, shardIdx int, withDay bool) (listRow, error) {
 	lr := listRow{shard: shardIdx}
 	var flowToken, flowError, cancelReason, traceParent string
-	var flowHour, surgraphFlowID, surgraphStepID, rootFlowID int
+	var flowHour, surgraphFlowID, surgraphStepID, rootFlowID, rootStops int
 	var taskName, parentStepToken, rootFlowToken sql.NullString
 	var parentStepHour, rootFlowHour sql.NullInt64
 	var archivedAt time.Time
 	dest := []any{&lr.flowID, &flowToken, &flowHour, &lr.summary.WorkflowURL, &lr.summary.WorkflowName,
 		&lr.summary.Status, &taskName, &flowError, &cancelReason, &lr.summary.CreatedAt, &lr.summary.StartedAt,
 		&lr.summary.UpdatedAt, &lr.summary.Priority, &lr.summary.FairnessKey, &surgraphFlowID, &traceParent, &archivedAt,
-		&surgraphStepID, &parentStepHour, &parentStepToken, &rootFlowID, &rootFlowHour, &rootFlowToken, &lr.summary.Depth}
+		&surgraphStepID, &parentStepHour, &parentStepToken, &rootFlowID, &rootFlowHour, &rootFlowToken, &lr.summary.Depth, &rootStops}
 	if withDay {
 		dest = append(dest, &lr.day)
 	}
@@ -114,6 +116,7 @@ func scanListRow(rows *sequel.Rows, shardIdx int, withDay bool) (listRow, error)
 	// cancel_reason is the shared reason column both Terminate and Cancel write into; splitTerminateCancelReason is
 	// the one place that maps it onto the two reason fields, shared with snapshot()'s FlowOutcome.
 	lr.summary.TerminateReason, lr.summary.CancelReason = splitTerminateCancelReason(lr.summary.Status, strings.TrimSpace(cancelReason))
+	lr.summary.Terminating = !workflow.IsTerminalStatus(lr.summary.Status) && rootStops&stopTerminate != 0
 	if surgraphStepID != 0 && parentStepToken.Valid {
 		lr.summary.ParentStepKey = keys.NewStepKey(shardIdx, int(parentStepHour.Int64), surgraphFlowID, surgraphStepID,
 			parentStepToken.String)

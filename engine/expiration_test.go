@@ -174,6 +174,19 @@ func gone(t *testing.T, e *Engine, fk string) bool {
 	return err != nil
 }
 
+// expiring reports whether an expiration pass asked fk's root to terminate and to be deleted once it closes, with the
+// expiration's reason: the root still open, its tree draining.
+func expiring(t *testing.T, e *Engine, fk string) bool {
+	t.Helper()
+	_, _, id, _, err := keys.ParseFlowKey(fk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return enginetest.CountRows(t, e, 1, "SELECT COUNT(*) FROM dwarf_flows WHERE flow_id=? AND status IN ('"+workflow.StatusRunning+"', '"+
+		workflow.StatusInterrupted+"') AND (parked&?)=? AND cancel_reason=?", id, stopTerminate|stopDelete, stopTerminate|stopDelete,
+		expirationReason(e.flowExpiration)) == 1
+}
+
 // statusOf returns a flow's status, and its terminate reason.
 func statusOf(t *testing.T, e *Engine, fk string) (status, reason string) {
 	t.Helper()
@@ -185,9 +198,10 @@ func statusOf(t *testing.T, e *Engine, fk string) (status, reason string) {
 }
 
 // TestExpiration_TerminatesTheOldOpenRoots pins the pass: a running root and an interrupted one older than the
-// expiration are terminated with the expiration's reason, a root parked on a subgraph with its child, and a root
-// younger than it is left alone; the counter counts the roots. Each root it ends is marked for deletion, so the
-// janitor's deletion jobs delete the trees, children included, and archive none of them.
+// expiration are asked to terminate with the expiration's reason, and to be deleted once closed, a root parked on a
+// subgraph with its child, and a root younger than it is left alone; the counter counts the roots. Each tree drains,
+// and its close stamps it for deletion, so the janitor's deletion jobs delete the trees, children included, and
+// archive none of them.
 func TestExpiration_TerminatesTheOldOpenRoots(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
@@ -230,31 +244,32 @@ func TestExpiration_TerminatesTheOldOpenRoots(t *testing.T) {
 	assert.Equal(want, ids)
 
 	expireNow(ctx, e)
-	for _, fk := range []string{asking, napping, parent, child} {
-		status, reason := statusOf(t, e, fk)
-		assert.Equal(workflow.StatusTerminated, status, "%s", fk)
-		assert.Equal(expirationReason(time.Hour), reason, "%s", fk)
+	for _, fk := range []string{asking, napping, parent} {
+		assert.True(expiring(t, e, fk), "%s asked to terminate, and to be deleted once it closes", fk)
 	}
-	status, _ := statusOf(t, e, young)
-	assert.Equal(workflow.StatusInterrupted, status, "a younger flow is left alone")
+	assert.False(expiring(t, e, young), "a younger flow is left alone")
 	assert.Equal(int64(3), sumAt(collect(t, reader), "dwarf_flows_expired", map[string]string{"shard": "1"}), "roots, not their children")
 
-	assert.Equal(3, enginetest.CountRows(t, e, 1, "SELECT COUNT(*) FROM dwarf_flows WHERE unpark_after_ms=1"),
-		"each root marked for deletion with its termination, and only the roots")
-
-	// Nothing more to do: a second pass ends nothing and counts nothing.
-	next, progress := e.expirePass(ctx, 1, 0)
-	assert.Zero(next, "swept")
-	assert.False(progress)
-	assert.Equal(int64(3), sumAt(collect(t, reader), "dwarf_flows_expired", map[string]string{"shard": "1"}))
-
+	// The trees drain, each closing terminated and stamped for deletion by its close: deleted, children included, and
+	// archived nowhere.
+	for _, fk := range []string{asking, napping, parent} {
+		enginetest.AwaitDrained(t, e, fk, workflow.StatusTerminated, time.Minute)
+	}
+	// A stamp that came due behind fast deletion's position, its siblings deleted first, is sweep deletion's.
+	e.sweepOverdue = 0
 	markDue(t, e)
 	e.reapDueFlows(ctx)
 	for _, fk := range []string{asking, napping, parent, child} {
 		assert.True(gone(t, e, fk), "%s deleted, not archived", fk)
 	}
-	status, _ = statusOf(t, e, young)
-	assert.Equal(workflow.StatusInterrupted, status)
+	status, _ := statusOf(t, e, young)
+	assert.Equal(workflow.StatusInterrupted, status, "a younger flow is left alone")
+
+	// Nothing more to do: a pass marks nothing and counts nothing.
+	next, progress := e.expirePass(ctx, 1, 0)
+	assert.Zero(next, "swept")
+	assert.False(progress)
+	assert.Equal(int64(3), sumAt(collect(t, reader), "dwarf_flows_expired", map[string]string{"shard": "1"}))
 }
 
 // TestExpiration_TheWalkStopsAtTheFirstYoungFlow pins the walk's stop: flows are visited in creation order, so a flow
@@ -271,12 +286,9 @@ func TestExpiration_TheWalkStopsAtTheFirstYoungFlow(t *testing.T) {
 	age(t, e, beyond, 2*time.Hour)
 
 	expireNow(ctx, e)
-	status, _ := statusOf(t, e, old)
-	assert.Equal(workflow.StatusTerminated, status)
-	status, _ = statusOf(t, e, young)
-	assert.Equal(workflow.StatusInterrupted, status)
-	status, _ = statusOf(t, e, beyond)
-	assert.Equal(workflow.StatusInterrupted, status, "past the first young flow, the walk reads nothing")
+	assert.True(expiring(t, e, old))
+	assert.False(expiring(t, e, young))
+	assert.False(expiring(t, e, beyond), "past the first young flow, the walk reads nothing")
 }
 
 // TestExpiration_PagesPastWhatItDoesNotEnd pins the paging: a page that holds only flows the pass does not end - an
@@ -290,19 +302,18 @@ func TestExpiration_PagesPastWhatItDoesNotEnd(t *testing.T) {
 	parent := startOpen(t, e, "exp/parent", workflow.StatusInterrupted) // the root, then its child
 	ended := startOpen(t, e, "exp/ask", workflow.StatusInterrupted)
 	assert.NoError(e.Terminate(ctx, ended, "ended before the pass"))
+	enginetest.AwaitDrained(t, e, ended, workflow.StatusTerminated, time.Minute)
 	last := startOpen(t, e, "exp/nap", workflow.StatusRunning)
 	for _, fk := range []string{parent, ended, last} {
 		age(t, e, fk, 2*time.Hour)
 	}
 
 	expireNow(ctx, e)
-	status, _ := statusOf(t, e, parent)
-	assert.Equal(workflow.StatusTerminated, status)
+	assert.True(expiring(t, e, parent))
 	status, reason := statusOf(t, e, ended)
 	assert.Equal("ended before the pass", reason, "a closed flow keeps its outcome")
 	assert.Equal(workflow.StatusTerminated, status)
-	status, _ = statusOf(t, e, last)
-	assert.Equal(workflow.StatusTerminated, status, "reached past a page of a child and a page of a closed flow")
+	assert.True(expiring(t, e, last), "reached past a page of a child and a page of a closed flow")
 }
 
 // TestExpiration_ThePassKeepsToItsBudget pins the time budget: a pass past it starts no further termination, after
@@ -320,15 +331,12 @@ func TestExpiration_ThePassKeepsToItsBudget(t *testing.T) {
 
 	next, progress := e.expirePass(ctx, 1, 0)
 	assert.True(progress, "stopped at its budget")
-	status, _ := statusOf(t, e, first)
-	assert.Equal(workflow.StatusTerminated, status, "a pass always ends one")
-	status, _ = statusOf(t, e, second)
-	assert.Equal(workflow.StatusInterrupted, status, "past the budget, the rest waits")
+	assert.True(expiring(t, e, first), "a pass always marks one")
+	assert.False(expiring(t, e, second), "past the budget, the rest waits")
 	assert.Equal(1, logs.count("Expiring flows: the pass reached its time budget"))
 
 	e.expirePass(ctx, 1, next)
-	status, _ = statusOf(t, e, second)
-	assert.Equal(workflow.StatusTerminated, status)
+	assert.True(expiring(t, e, second))
 	assert.Equal(int64(2), sumAt(collect(t, reader), "dwarf_flows_expired", map[string]string{"shard": "1"}))
 }
 
@@ -384,22 +392,39 @@ func TestExpiration_SetterRules(t *testing.T) {
 	assert.True(err != nil && strings.Contains(err.Error(), "flow expiration"))
 }
 
-// TestExpiration_TerminateSubtreeReportsWhatItClosed pins what the pass counts by: terminateSubtree reports ending a
-// flow that was open, and not one that had closed already.
-func TestExpiration_TerminateSubtreeReportsWhatItClosed(t *testing.T) {
+// TestExpiration_TheMarkCountsARootOnce pins what the pass counts by and which reason stands: its mark reports
+// setting a root's stops, and a root an earlier pass marked, still draining, is not counted again, nor its reason
+// rewritten. A root a caller terminated first takes the delete bit, counted, and keeps the caller's reason.
+func TestExpiration_TheMarkCountsARootOnce(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
 	ctx := t.Context()
 	e, _, _ := expiryEngine(t, 0)
+	db := firstShard(e).DB()
+	marks := func(id int, reason string) int {
+		return enginetest.CountRows(t, e, 1, "SELECT COUNT(*) FROM dwarf_flows WHERE flow_id=? AND parked=? AND cancel_reason=?",
+			id, stopTerminate|stopDelete, reason)
+	}
+
 	fk := startOpen(t, e, "exp/ask", workflow.StatusInterrupted)
-	shard, hour, id, token, err := keys.ParseFlowKey(fk)
+	_, _, id, _, err := keys.ParseFlowKey(fk)
 	assert.NoError(err)
-	ended, err := e.terminateSubtree(ctx, shard, id, hour, token, "first", "", false)
+	marked, err := e.expireRoot(ctx, db, id, "first")
 	assert.NoError(err)
-	assert.True(ended)
-	ended, err = e.terminateSubtree(ctx, shard, id, hour, token, "again", "", false)
+	assert.True(marked)
+	marked, err = e.expireRoot(ctx, db, id, "again")
 	assert.NoError(err)
-	assert.False(ended)
+	assert.False(marked)
+	assert.Equal(1, marks(id, "first"), "the first mark's reason stands")
+
+	terminated := startOpen(t, e, "exp/ask", workflow.StatusInterrupted)
+	_, _, tid, _, err := keys.ParseFlowKey(terminated)
+	assert.NoError(err)
+	assert.NoError(e.Terminate(ctx, terminated, "the caller's"))
+	marked, err = e.expireRoot(ctx, db, tid, "expired")
+	assert.NoError(err)
+	assert.True(marked, "the delete bit is new")
+	assert.Equal(1, marks(tid, "the caller's"), "the caller's reason stands")
 }
 
 // TestExpiration_AFailingRootIsPassedOver pins that a root whose termination fails does not stop the pass, that the
@@ -420,20 +445,16 @@ func TestExpiration_AFailingRootIsPassedOver(t *testing.T) {
 	e.expireBudget = time.Nanosecond
 	e.diags.Seams().InjectN(diagnostics.FaultExpireTerminate, 1)
 	next, _ := e.expirePass(ctx, 1, 0)
-	status, _ := statusOf(t, e, second)
-	assert.Equal(workflow.StatusInterrupted, status, "a failed attempt counts against the budget")
+	assert.False(expiring(t, e, second), "a failed attempt counts against the budget")
 
 	// The next pass goes on after the failed root and sweeps the rest; the failed root waits for the next sweep.
 	e.expireBudget = time.Minute
 	e.diags.Seams().InjectN(diagnostics.FaultExpireTerminate, 1)
 	next, _ = e.expirePass(ctx, 1, next)
 	assert.Zero(next, "swept")
-	status, _ = statusOf(t, e, first)
-	assert.Equal(workflow.StatusInterrupted, status, "its termination failed, and a pass goes on from where the last stopped")
-	status, _ = statusOf(t, e, second)
-	assert.Equal(workflow.StatusInterrupted, status, "its termination failed too")
-	status, _ = statusOf(t, e, third)
-	assert.Equal(workflow.StatusTerminated, status, "the next root is reached all the same")
+	assert.False(expiring(t, e, first), "its mark failed, and a pass goes on from where the last stopped")
+	assert.False(expiring(t, e, second), "its mark failed too")
+	assert.True(expiring(t, e, third), "the next root is reached all the same")
 	assert.Equal(int64(1), sumAt(collect(t, reader), "dwarf_flows_expired", map[string]string{"shard": "1"}))
 	assert.Equal(int64(2), sumAt(collect(t, reader), "dwarf_flows_expire_failed", map[string]string{"shard": "1"}),
 		"one failed attempt per pass")
@@ -441,8 +462,7 @@ func TestExpiration_AFailingRootIsPassedOver(t *testing.T) {
 
 	expireNow(ctx, e)
 	for _, fk := range []string{first, second} {
-		status, _ = statusOf(t, e, fk)
-		assert.Equal(workflow.StatusTerminated, status, "the next sweep retries it")
+		assert.True(expiring(t, e, fk), "the next sweep retries it")
 	}
 	assert.Equal(int64(3), sumAt(collect(t, reader), "dwarf_flows_expired", map[string]string{"shard": "1"}))
 	assert.Equal(int64(2), sumAt(collect(t, reader), "dwarf_flows_expire_failed", map[string]string{"shard": "1"}))
@@ -463,6 +483,7 @@ func TestExpiration_AClosedPrefixDoesNotHoldBackAnExpiredRoot(t *testing.T) {
 	for range closed {
 		fk := startOpen(t, e, "exp/ask", workflow.StatusInterrupted)
 		assert.NoError(e.Terminate(ctx, fk, "ended before the pass"))
+		enginetest.AwaitDrained(t, e, fk, workflow.StatusTerminated, time.Minute)
 		age(t, e, fk, 2*time.Hour)
 	}
 	open := startOpen(t, e, "exp/ask", workflow.StatusInterrupted)
@@ -470,19 +491,15 @@ func TestExpiration_AClosedPrefixDoesNotHoldBackAnExpiredRoot(t *testing.T) {
 
 	next, progress := e.expirePass(ctx, 1, 0)
 	assert.True(progress, "stopped at its budget")
-	status, _ := statusOf(t, e, open)
-	assert.Equal(workflow.StatusInterrupted, status, "a pass that terminates nothing keeps to its budget")
+	assert.False(expiring(t, e, open), "a pass that marks nothing keeps to its budget")
 	assert.Equal(1, logs.count("Expiring flows: the pass reached its time budget"))
 
 	for range closed - 1 {
 		next, _ = e.expirePass(ctx, 1, next)
 	}
-	status, _ = statusOf(t, e, open)
-	assert.Equal(workflow.StatusInterrupted, status, "one page of closed flows per pass")
+	assert.False(expiring(t, e, open), "one page of closed flows per pass")
 	next, _ = e.expirePass(ctx, 1, next)
-	status, reason := statusOf(t, e, open)
-	assert.Equal(workflow.StatusTerminated, status, "reached by going on from where the last pass stopped")
-	assert.Equal(expirationReason(time.Hour), reason)
+	assert.True(expiring(t, e, open), "reached by going on from where the last pass stopped, with the expiration's reason")
 
 	// The next pass finds nothing after it, so the one after starts from the oldest again.
 	assert.NotEqual(0, next)

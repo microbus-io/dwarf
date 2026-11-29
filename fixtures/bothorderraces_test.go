@@ -43,7 +43,8 @@ import (
 // TestCompleteFlowVsTerminate_BothOrders pins the completeFlow-vs-Terminate race in both directions. The window:
 // the terminal step is already marked completed, and completeFlow is about to flip the flow to completed when
 // a Terminate arrives. Released completion-first the flow completes and the later Terminate is a no-op;
-// released Terminate-first the flow terminates and completeFlow's status-gate (status NOT IN terminal) no-ops.
+// released Terminate-first the mark is on the root when completeFlow grabs it, and the completion closes the flow
+// terminated rather than completed, from the bits the grab read back.
 func TestCompleteFlowVsTerminate_BothOrders(t *testing.T) {
 	t.Parallel()
 	newEngine := func(t *testing.T, prefix string) (*engine.Engine, string) {
@@ -73,11 +74,10 @@ func TestCompleteFlowVsTerminate_BothOrders(t *testing.T) {
 		assert.NoError(err)
 		assert.True(accessors.Seams(e).WaitTimeout(ctx, diagnostics.CheckpointBeforeCompleteFlowWrite, 10*time.Second), "engine never reached checkpoint diagnostics.CheckpointBeforeCompleteFlowWrite")
 
-		// Terminate wins while completion is held: the flow goes terminated under the flow-row lock.
+		// Terminate marks the root while the completion is held: the flow is still running.
 		assert.NoError(e.Terminate(ctx, fk, "test"))
 
-		// Release completion: its status-gate write (status NOT IN terminal) matches zero rows - a clean no-op,
-		// the flow stays terminated.
+		// Release completion: its grab reads the mark back, and it closes the flow terminated.
 		accessors.Seams(e).Resume(diagnostics.CheckpointBeforeCompleteFlowWrite)
 		enginetest.AwaitFlowStatus(t, e, fk, workflow.StatusTerminated, 10*time.Second)
 		assert.Equal(workflow.StatusTerminated, enginetest.FlowStatus(t, e, fk))

@@ -72,6 +72,33 @@ func AwaitFlowStatus(t *testing.T, e Engine, flowKey, want string, timeout time.
 	}
 }
 
+// AwaitDrained is AwaitFlowStatus for a stop the janitor's jobs must help reach, in a test whose janitors run only
+// when it drives them: between waits it drains them (accessors.DrainJanitors), so a Terminate's stops job wakes what
+// dispatch would not reach - a sleeper, an interrupt, a task still executing - and the tree closes from the bottom up.
+// Each drain runs within the wait's deadline: a drain goes on while any job makes progress.
+func AwaitDrained(t *testing.T, e Engine, flowKey, want string, timeout time.Duration) {
+	t.Helper()
+	stopped := diagnostics.Join(diagnostics.CheckpointFlowStopped, flowKey, want)
+	deadline := time.Now().Add(timeout * testTimeoutScale)
+	ctx, cancel := context.WithDeadline(t.Context(), deadline)
+	defer cancel()
+	for {
+		reached := accessors.Seams(e).Waiter(stopped) // arm first, as AwaitFlowStatus does
+		if accessors.Seams(e).Visits(stopped) > 0 {
+			return
+		}
+		accessors.DrainJanitors(e, ctx)
+		select {
+		case <-reached:
+			return
+		case <-time.After(20 * time.Millisecond):
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("flow %s never reached status %q within %s, the janitors drained", flowKey, want, timeout*testTimeoutScale)
+		}
+	}
+}
+
 // BoundedRun runs a flow with a generous ctx bound (scaled under -race) so a wedge fails the test instead of
 // hanging the suite.
 func BoundedRun(t *testing.T, e Engine, url string) *workflow.FlowOutcome {

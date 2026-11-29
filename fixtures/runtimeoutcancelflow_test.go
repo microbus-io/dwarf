@@ -86,19 +86,7 @@ func TestRuntimeoutcancelflow(t *testing.T) {
 	}
 
 	// The returned key is a live handle: the caller tears the flow down explicitly (the supported
-	// teardown-on-timeout path). Terminate commits synchronously, so the flow is terminated right after.
+	// teardown-on-timeout path). The tree drains once the stops job takes the blocked task's step back.
 	assert.NoError(eng.Terminate(ctx, flowKey, "caller gave up waiting"))
-	var status string
-	for range 100 {
-		flows, listErr := enginetest.ListAll(ctx, eng, workflow.Query{WorkflowURL: "runtimeoutcancelflow.verify:428/run-timeout-cancel"})
-		assert.NoError(listErr)
-		if len(flows) == 1 {
-			status = flows[0].Status
-			if status == workflow.StatusTerminated {
-				break
-			}
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	assert.Equal(workflow.StatusTerminated, status)
+	enginetest.AwaitDrained(t, eng, flowKey, workflow.StatusTerminated, time.Minute)
 }

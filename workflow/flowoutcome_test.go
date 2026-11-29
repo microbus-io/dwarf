@@ -36,6 +36,13 @@ func TestFlowOutcome_Stopped(t *testing.T) {
 			t.Errorf("FlowOutcome{Status: %q}.Stopped() = %v, want %v", status, got, want)
 		}
 	}
+	// An interrupted flow being terminated is on its way to terminated: not stopped.
+	if (&FlowOutcome{Status: StatusInterrupted, Terminating: true}).Stopped() {
+		t.Errorf("an interrupted, terminating outcome is stopped")
+	}
+	if !(&FlowOutcome{Status: StatusTerminated, Terminating: true}).Stopped() {
+		t.Errorf("a terminated outcome is not stopped")
+	}
 	// A nil outcome is not stopped.
 	var nilOutcome *FlowOutcome
 	if nilOutcome.Stopped() {

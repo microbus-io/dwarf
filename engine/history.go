@@ -531,8 +531,12 @@ func (e *Engine) fingerprint(ctx context.Context, flowKey string) (_, _ string, 
 	var status string
 	var digest []byte
 	found, err := e.queryLiveOrArchive(ctx, db, shardNum, flowID, flowHour, closeFlow, func(t flowTables) (bool, error) {
-		var rootFlowID int
-		err := db.QueryRowContext(ctx, "SELECT status, root_flow_id FROM "+t.flows+" WHERE flow_id=? AND flow_token=? AND created_hour=?", flowID, flowToken, flowHour).Scan(&status, &rootFlowID)
+		// The root's stops ride the read of an open flow, as Snapshot's: a flow asked to terminate is a change the
+		// mark makes to no step and to no column the digest reads otherwise.
+		var rootFlowID, rootStops int
+		err := db.QueryRowContext(ctx, "SELECT f.status, f.root_flow_id, COALESCE(r.parked, f.parked) FROM "+t.flows+" f"+
+			" LEFT JOIN "+t.flows+" r ON f.status NOT IN ("+database.TerminalStatusesSQL+") AND r.flow_id=NULLIF(f.root_flow_id, f.flow_id)"+
+			" WHERE f.flow_id=? AND f.flow_token=? AND f.created_hour=?", flowID, flowToken, flowHour).Scan(&status, &rootFlowID, &rootStops)
 		if err == sql.ErrNoRows {
 			return false, nil
 		}
@@ -565,6 +569,9 @@ func (e *Engine) fingerprint(ctx context.Context, flowKey string) (_, _ string, 
 			}
 		}
 		digest = fmt.Appendf(nil, "%s", status)
+		if !workflow.IsTerminalStatus(status) && rootStops&stopTerminate != 0 {
+			digest = append(digest, "|terminating"...)
+		}
 		for _, c := range chunks {
 			var count int
 			// MAX(updated_at) is an untyped aggregate expression; SQLite returns it as a

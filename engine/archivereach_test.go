@@ -403,6 +403,7 @@ func readsWhileTreesMove(t *testing.T, day time.Duration) {
 		case "terminate":
 			status = workflow.StatusTerminated
 			assert.NoError(e.Terminate(ctx, tr.key, "stopped"))
+			gates.open(tr.gate) // the held task's completion lands, and its successors are preempted at their claims
 		case "cancel":
 			status = workflow.StatusCancelled
 			assert.NoError(e.Cancel(ctx, tr.key, "called off"))

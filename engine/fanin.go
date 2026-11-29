@@ -125,7 +125,7 @@ func (e *Engine) fireFanInDirect(ctx context.Context, d *dispatch, fanInTarget s
 		fanInStepID = 0
 		txBytes = stateByteCount{}
 		// Write-first, guarded on non-terminal status - the same lock-grab the transition tx uses. If a
-		// concurrent Terminate/failStep terminalized this flow, the guard yields zero rows and this becomes a
+		// concurrent close (failStep, terminateSubtree) terminalized this flow, the guard yields zero rows and this becomes a
 		// clean no-op; without it we would insert a pending fan-in step and link the spawn to it on a terminal
 		// flow (orphan work reaped only later by the claim-time terminal-flow guard).
 		locked, flowErr := lockFlowRows(dbCtx, tx, liveFlowWhere, flowID)

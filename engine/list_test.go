@@ -469,6 +469,7 @@ func TestListOpen_NewestUpdatedFirstAcrossStatuses(t *testing.T) {
 	last := startOpen(t, e, "exp/ask", workflow.StatusInterrupted)
 	closed := startOpen(t, e, "exp/ask", workflow.StatusInterrupted)
 	assert.NoError(e.Terminate(ctx, closed, "closed"))
+	enginetest.AwaitDrained(t, e, closed, workflow.StatusTerminated, time.Minute)
 	sh, err := e.db.Shard(1)
 	assert.Must(assert.NoError(err))
 	db := sh.DB()
