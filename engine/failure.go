@@ -284,10 +284,19 @@ func (e *Engine) failFlowTx(ctx context.Context, tx sequel.Executor, shardNum, f
 	if err != nil {
 		return flowLoss{}, errors.Trace(err)
 	}
+	e.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointLossRootRead)
 	if stops&stopTerminate != 0 {
 		return e.terminateLostFlowTx(ctx, tx, flowID, stops, reason, parentStepID)
 	}
-	lossErr := e.flowLossError(ctx, tx, flowID, cancelled, lastLoss)
+	// Under the root's cancel bit a cancelled flow takes the root's reason, from the read this close decides by: a
+	// second read, after the flow chose cancelled, could find a Terminate's reason in its root's cancel_reason. It is
+	// written into the flow's own row with its close, so a child's outcome keeps it through a later Terminate.
+	underCancel := stops&stopCancel != 0
+	lossErr := e.flowLossError(ctx, tx, flowID, cancelled, lastLoss, underCancel, reason)
+	writeReason := 0
+	if cancelled && underCancel {
+		writeReason = 1
+	}
 	finalStateJSON, _, err := e.computeFinalState(ctx, tx, shardNum, flowID, flowToken)
 	if err == nil && e.diags.Seams().IsFault(diagnostics.FaultFailFlowFinalState) {
 		err = errors.New("injected fault: " + diagnostics.FaultFailFlowFinalState)
@@ -306,9 +315,10 @@ func (e *Engine) failFlowTx(ctx context.Context, tx sequel.Executor, shardNum, f
 	}
 	// The closing write clears a root's stop bits, parked last, since MySQL evaluates SET assignments left to right.
 	res, uerr := tx.ExecContext(ctx,
-		"UPDATE dwarf_flows SET final_state=?, final_state_bytes=?, status=?, error=?, stopped_step_id=?, unpark_after_ms=?, updated_at=NOW_UTC(), touch=1-touch, parked=0"+
+		"UPDATE dwarf_flows SET final_state=?, final_state_bytes=?, status=?, error=?, cancel_reason=CASE WHEN ?=1 THEN ? ELSE cancel_reason END,"+
+			" stopped_step_id=?, unpark_after_ms=?, updated_at=NOW_UTC(), touch=1-touch, parked=0"+
 			" WHERE flow_id=? AND status NOT IN ("+database.TerminalStatusesSQL+")",
-		finalStateJSON, len(finalStateJSON), loss.status, flowErrorText(cancelled, lossErr), stoppedStepID, rootUnpark(parentStepID, stops), flowID,
+		finalStateJSON, len(finalStateJSON), loss.status, flowErrorText(cancelled, lossErr), writeReason, strings.TrimSpace(reason), stoppedStepID, rootUnpark(parentStepID, stops), flowID,
 	)
 	if uerr == nil {
 		if n, _ := res.RowsAffected(); n == 0 {
@@ -434,9 +444,15 @@ func flowErrorText(cancelled bool, lossErr error) string {
 // cancelled flow reports the cancellation. A failed flow reports a real failure even when the loss that
 // resolved it was a cancellation - a real error was mixed into its cohort, and a cancellation on a failed flow
 // would have IsCancelled report true for it. lastLoss is the resolving step's own error, or nil when the
-// resolver is a completing arrival that has none.
-func (e *Engine) flowLossError(ctx context.Context, tx sequel.Executor, flowID int, cancelled bool, lastLoss error) error {
+// resolver is a completing arrival that has none. underCancel says the flow's root carries the cancel bit, and
+// rootReason is its reason as the close read it: a cancelled flow then delivers that reason, which it also records,
+// whatever cancellation its last loss carried - a task may return one it received from elsewhere. Without the bit
+// the flow's own reason is read.
+func (e *Engine) flowLossError(ctx context.Context, tx sequel.Executor, flowID int, cancelled bool, lastLoss error, underCancel bool, rootReason string) error {
 	if cancelled {
+		if underCancel {
+			return cancelmarker.New(strings.TrimSpace(rootReason))
+		}
 		if workflow.IsCancelled(lastLoss) {
 			return lastLoss
 		}

@@ -164,7 +164,7 @@ func (e *Engine) resolveStoppedFlows(ctx context.Context, shard int, flowKeys []
 	// only a root holds.
 	scanCtx, endScan := sh.DeadlineShort(ctx)
 	recent, err := db.QueryContext(scanCtx,
-		"SELECT f.flow_id, f.flow_token, f.created_hour, f.status, COALESCE(r.parked, f.parked) FROM dwarf_flows f"+
+		"SELECT f.flow_id, f.flow_token, f.created_hour, f.status, COALESCE(r.parked, f.parked), COALESCE(r.unpark_after_ms, f.unpark_after_ms) FROM dwarf_flows f"+
 			" LEFT JOIN dwarf_flows r ON f.status='"+workflow.StatusInterrupted+"' AND r.flow_id=NULLIF(f.root_flow_id, f.flow_id) WHERE f.status IN ('"+
 			workflow.StatusCompleted+"','"+workflow.StatusFailed+"','"+
 			workflow.StatusTerminated+"','"+workflow.StatusCancelled+"','"+workflow.StatusInterrupted+
@@ -174,9 +174,9 @@ func (e *Engine) resolveStoppedFlows(ctx context.Context, shard int, flowKeys []
 		fail(database.Deadlined(scanCtx, err)) // recorded, not fatal - the lookup still covers every key this shard holds
 	} else {
 		for recent.Next() {
-			var flowID, flowHour, rootStops int
+			var flowID, flowHour, rootStops, rootUnpark int
 			var flowToken, status string
-			if err := recent.Scan(&flowID, &flowToken, &flowHour, &status, &rootStops); err != nil {
+			if err := recent.Scan(&flowID, &flowToken, &flowHour, &status, &rootStops, &rootUnpark); err != nil {
 				fail(database.Deadlined(scanCtx, err))
 				break
 			}
@@ -184,7 +184,7 @@ func (e *Engine) resolveStoppedFlows(ctx context.Context, shard int, flowKeys []
 			// falls out of it: a forged key matches nothing here and is left to the IN lookup, which
 			// owns the absent-or-mismatched verdict.
 			flowKey := keys.NewFlowKey(shard, flowHour, flowID, flowToken)
-			if !wanted[flowKey] || !awaitStopped(status, rootStops) {
+			if !wanted[flowKey] || !awaitStopped(status, rootStops, rootUnpark) {
 				continue // nobody is parked on it, which is most of what a busy shard stops; or it has not stopped
 			}
 			delete(wanted, flowKey)
@@ -202,9 +202,9 @@ func (e *Engine) resolveStoppedFlows(ctx context.Context, shard int, flowKeys []
 	for chunk := range slices.Chunk(parked, latchResolveChunk) {
 		// Keyed the way the scan above keys its rows - by the key the row itself spells - so the token
 		// check is the lookup: a key absent from this map is a row that does not exist OR one whose
-		// token is not the caller's, which are the same verdict.
+		// token is not the caller's, which are the same verdict. A present key holds its status when the row
+		// has stopped as Await means it, and "" when it has not.
 		found := make(map[string]string, len(chunk))
-		stopsOf := make(map[string]int, len(chunk))
 		// Two keys naming one flow repeat its id, which IN treats as the set test it is - the same
 		// reason the padding may repeat one.
 		ids := make([]int, len(chunk))
@@ -216,7 +216,7 @@ func (e *Engine) resolveStoppedFlows(ctx context.Context, shard int, flowKeys []
 		// Deliberately UNFILTERED on status - the filter is applied in Go, see above. The root is joined for an
 		// interrupted row alone, as in the scan.
 		rows, err := db.QueryContext(ctx,
-			"SELECT f.flow_id, f.flow_token, f.created_hour, f.status, COALESCE(r.parked, f.parked) FROM dwarf_flows f"+
+			"SELECT f.flow_id, f.flow_token, f.created_hour, f.status, COALESCE(r.parked, f.parked), COALESCE(r.unpark_after_ms, f.unpark_after_ms) FROM dwarf_flows f"+
 				" LEFT JOIN dwarf_flows r ON f.status='"+workflow.StatusInterrupted+"' AND r.flow_id=NULLIF(f.root_flow_id, f.flow_id) WHERE f.flow_id IN ("+ph+")", binds...)
 		if err != nil {
 			fail(database.Deadlined(ctx, err))
@@ -224,15 +224,18 @@ func (e *Engine) resolveStoppedFlows(ctx context.Context, shard int, flowKeys []
 		}
 		complete := true
 		for rows.Next() {
-			var flowID, flowHour, rootStops int
+			var flowID, flowHour, rootStops, rootUnpark int
 			var flowToken, status string
-			if err := rows.Scan(&flowID, &flowToken, &flowHour, &status, &rootStops); err != nil {
+			if err := rows.Scan(&flowID, &flowToken, &flowHour, &status, &rootStops, &rootUnpark); err != nil {
 				fail(database.Deadlined(ctx, err))
 				complete = false
 				break
 			}
 			flowKey := keys.NewFlowKey(shard, flowHour, flowID, flowToken)
-			found[flowKey], stopsOf[flowKey] = status, rootStops
+			found[flowKey] = ""
+			if awaitStopped(status, rootStops, rootUnpark) {
+				found[flowKey] = status
+			}
 		}
 		if err := rows.Err(); err != nil {
 			fail(database.Deadlined(ctx, err))
@@ -247,7 +250,7 @@ func (e *Engine) resolveStoppedFlows(ctx context.Context, shard int, flowKeys []
 			switch {
 			case !ok:
 				settled[flowKey] = flowUnresolved
-			case awaitStopped(status, stopsOf[flowKey]):
+			case status != "":
 				settled[flowKey] = status
 			}
 		}
@@ -255,11 +258,13 @@ func (e *Engine) resolveStoppedFlows(ctx context.Context, shard int, flowKeys []
 	return settled, errors.Join(failures...)
 }
 
-// awaitStopped reports whether a flow of status, its root's stops given, has stopped as Await means it
-// (FlowOutcome.Stopped): a stop, but an interrupted flow of a tree being terminated, which is on its way to
-// terminated. Settled as a stop, its key would wake its callers at every sweep, each only to park again.
-func awaitStopped(status string, rootStops int) bool {
-	return isStoppedStatus(status) && !(status == workflow.StatusInterrupted && rootStops&stopTerminate != 0)
+// awaitStopped reports whether a flow of status, its root's stops and unpark_after_ms given, has stopped as Await
+// means it (FlowOutcome.Stopped): a stop, but an interrupted flow of a tree being terminated, which is on its way to
+// terminated, or of one Cancel's work is under way on (cancellingNow), whose prompt may be about to be withdrawn.
+// Settled as a stop, its key would wake its callers at every sweep, each only to park again.
+func awaitStopped(status string, rootStops, rootUnpark int) bool {
+	return isStoppedStatus(status) && !(status == workflow.StatusInterrupted &&
+		(rootStops&stopTerminate != 0 || cancellingNow(status, rootStops, rootUnpark)))
 }
 
 // isStoppedStatus reports whether a flow has reached a status Await returns on. `interrupted` counts: it

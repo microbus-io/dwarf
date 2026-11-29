@@ -531,12 +531,13 @@ func (e *Engine) fingerprint(ctx context.Context, flowKey string) (_, _ string, 
 	var status string
 	var digest []byte
 	found, err := e.queryLiveOrArchive(ctx, db, shardNum, flowID, flowHour, closeFlow, func(t flowTables) (bool, error) {
-		// The root's stops ride the read of an open flow, as Snapshot's: a flow asked to terminate is a change the
-		// mark makes to no step and to no column the digest reads otherwise.
-		var rootFlowID, rootStops int
-		err := db.QueryRowContext(ctx, "SELECT f.status, f.root_flow_id, COALESCE(r.parked, f.parked) FROM "+t.flows+" f"+
+		// The root's stops and due time ride the read of an open flow, as Snapshot's: a flow asked to terminate, or a
+		// Cancel's work under way or ended, is a change the mark makes to no step and to no column the digest reads
+		// otherwise.
+		var rootFlowID, rootStops, rootUnpark int
+		err := db.QueryRowContext(ctx, "SELECT f.status, f.root_flow_id, COALESCE(r.parked, f.parked), COALESCE(r.unpark_after_ms, f.unpark_after_ms) FROM "+t.flows+" f"+
 			" LEFT JOIN "+t.flows+" r ON f.status NOT IN ("+database.TerminalStatusesSQL+") AND r.flow_id=NULLIF(f.root_flow_id, f.flow_id)"+
-			" WHERE f.flow_id=? AND f.flow_token=? AND f.created_hour=?", flowID, flowToken, flowHour).Scan(&status, &rootFlowID, &rootStops)
+			" WHERE f.flow_id=? AND f.flow_token=? AND f.created_hour=?", flowID, flowToken, flowHour).Scan(&status, &rootFlowID, &rootStops, &rootUnpark)
 		if err == sql.ErrNoRows {
 			return false, nil
 		}
@@ -571,6 +572,9 @@ func (e *Engine) fingerprint(ctx context.Context, flowKey string) (_, _ string, 
 		digest = fmt.Appendf(nil, "%s", status)
 		if !workflow.IsTerminalStatus(status) && rootStops&stopTerminate != 0 {
 			digest = append(digest, "|terminating"...)
+		}
+		if cancellingNow(status, rootStops, rootUnpark) {
+			digest = append(digest, "|cancelling"...)
 		}
 		for _, c := range chunks {
 			var count int

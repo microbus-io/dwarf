@@ -16,7 +16,10 @@ limitations under the License.
 
 package workflow
 
-import "testing"
+import (
+	"encoding/json"
+	"testing"
+)
 
 func TestFlowOutcome_Stopped(t *testing.T) {
 	cases := map[string]bool{
@@ -42,6 +45,26 @@ func TestFlowOutcome_Stopped(t *testing.T) {
 	}
 	if !(&FlowOutcome{Status: StatusTerminated, Terminating: true}).Stopped() {
 		t.Errorf("a terminated outcome is not stopped")
+	}
+	// An interrupted flow whose tree Cancel is still reaching may be about to lose its prompt: not stopped, and so
+	// after the JSON round trip a Poll's outcome may take.
+	cancelling := &FlowOutcome{Status: StatusInterrupted, Cancelling: true}
+	if cancelling.Stopped() {
+		t.Errorf("an interrupted, cancelling outcome is stopped")
+	}
+	data, err := json.Marshal(cancelling)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded FlowOutcome
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.Stopped() || !decoded.Cancelling {
+		t.Errorf("a cancelling outcome decoded from %s is stopped", data)
+	}
+	if !(&FlowOutcome{Status: StatusCancelled, Cancelling: true}).Stopped() {
+		t.Errorf("a cancelled outcome is not stopped")
 	}
 	// A nil outcome is not stopped.
 	var nilOutcome *FlowOutcome

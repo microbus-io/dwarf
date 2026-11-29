@@ -45,6 +45,9 @@ type FlowSummary struct {
 	// expiration passed, and the tree has not finished stopping. The flow is still running or interrupted; it closes
 	// terminated once everything beneath it has.
 	Terminating bool `json:"terminating,omitzero"`
+	// Cancelling is true while Cancel's work on the flow's tree is under way, as FlowOutcome.Cancelling: the flow is
+	// still running or interrupted, and the engine has not yet reached every waiting step the Cancel covers.
+	Cancelling bool `json:"cancelling,omitzero"`
 	// CreatedAt is when the flow was created, by the database's clock.
 	CreatedAt time.Time `json:"createdAt,omitzero"`
 	// StartedAt is when the flow began running: the same as CreatedAt for a flow Create, Continue or a subgraph made,

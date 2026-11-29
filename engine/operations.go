@@ -463,8 +463,8 @@ func splitTerminateCancelReason(status, reason string) (terminateReason, cancelR
 }
 
 // snapshot returns the current outcome of a flow. A wait reads it for its stop alone, so for a wait (waiting) an
-// interrupted flow of a terminating tree is not read past its row: it is no stop, and a wait releases on every stop
-// of the tree's flows, reading again each time.
+// interrupted flow of a terminating tree, or of one Cancel's work is under way on, is not read past its row: it is no
+// stop, and a wait releases on every stop of the tree's flows, reading again each time.
 func (e *Engine) snapshot(ctx context.Context, flowKey string, waiting bool) (_ *workflow.FlowOutcome, err error) {
 	shardNum, flowHour, flowID, flowToken, err := keys.ParseFlowKey(flowKey)
 	if err != nil {
@@ -490,18 +490,18 @@ func (e *Engine) snapshot(ctx context.Context, flowKey string, waiting bool) (_ 
 	// cancel_reason is the one column both Terminate and Cancel write their reason into. Which FlowOutcome
 	// field it surfaces as is decided below, by status.
 	var flowCancelReason string
-	var flowPayloadVer, rootStops int
+	var flowPayloadVer, rootStops, rootUnpark int
 	var archived bool
 	found, err := e.queryLiveOrArchive(ctx, db, shardNum, flowID, flowHour, closeNone, func(t flowTables) (bool, error) {
-		// The root's stops ride the read of an open flow, joined as the lists join the root (summaryJoins): a root
-		// looks none up, nor does a closed flow, which is never terminating. Joined for a closed child, its read would
-		// wait behind a lock on its root on SQL Server without READ_COMMITTED_SNAPSHOT.
+		// The root's stops and due time ride the read of an open flow, joined as the lists join the root (summaryJoins):
+		// a root looks none up, nor does a closed flow, which is never stopping. Joined for a closed child, its read
+		// would wait behind a lock on its root on SQL Server without READ_COMMITTED_SNAPSHOT.
 		err := db.QueryRowContext(ctx,
-			"SELECT f.status, f.final_state, f.error, f.cancel_reason, f.payload_ver, COALESCE(r.parked, f.parked) FROM "+t.flows+" f"+
+			"SELECT f.status, f.final_state, f.error, f.cancel_reason, f.payload_ver, COALESCE(r.parked, f.parked), COALESCE(r.unpark_after_ms, f.unpark_after_ms) FROM "+t.flows+" f"+
 				" LEFT JOIN "+t.flows+" r ON f.status NOT IN ("+database.TerminalStatusesSQL+") AND r.flow_id=NULLIF(f.root_flow_id, f.flow_id)"+
 				" WHERE f.flow_id=? AND f.flow_token=? AND f.created_hour=?",
 			flowID, flowToken, flowHour,
-		).Scan(&flowStatus, &finalStateJSON, &flowErrorMsg, &flowCancelReason, &flowPayloadVer, &rootStops)
+		).Scan(&flowStatus, &finalStateJSON, &flowErrorMsg, &flowCancelReason, &flowPayloadVer, &rootStops, &rootUnpark)
 		if err == sql.ErrNoRows {
 			return false, nil
 		}
@@ -525,6 +525,7 @@ func (e *Engine) snapshot(ctx context.Context, flowKey string, waiting bool) (_ 
 	out := &workflow.FlowOutcome{
 		Status:      flowStatus,
 		Terminating: !workflow.IsTerminalStatus(flowStatus) && rootStops&stopTerminate != 0,
+		Cancelling:  cancellingNow(flowStatus, rootStops, rootUnpark),
 	}
 
 	// A column that does not decode is an error, never an empty State: the caller would read it as the flow's
@@ -540,10 +541,11 @@ func (e *Engine) snapshot(ctx context.Context, flowKey string, waiting bool) (_ 
 		out.State, decodeErr = workflow.NewState(finalStateJSON)
 		out.TerminateReason, out.CancelReason = splitTerminateCancelReason(flowStatus, flowCancelReason)
 	case workflow.StatusInterrupted:
-		if out.Terminating && waiting {
-			// Waiting for no one: the tree is on its way to terminated, and no Resume is taken. A wait reads this
-			// outcome on every release until the close, so the prompt is not rebuilt for it: a step state it cannot
-			// read would fail a wait for a tree the drain closes whatever its state holds. Snapshot still shows it.
+		if (out.Terminating || out.Cancelling) && waiting {
+			// No stop: a terminating tree is on its way to terminated, and no Resume is taken; a Cancel's work may yet
+			// withdraw this prompt. A wait reads this outcome on every release until it stops, so the prompt is not
+			// rebuilt for it: a step state it cannot read would fail a wait for a tree the drain closes whatever its
+			// state holds. Snapshot still shows it, and a wait rebuilds it once it stops.
 			break
 		}
 		// For interrupted, query the leaf step's state and interrupt payload, from the live tables: an interrupted

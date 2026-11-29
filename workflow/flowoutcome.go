@@ -42,11 +42,20 @@ type FlowOutcome struct {
 	// terminated once everything beneath it has. An interrupted flow that is terminating waits for no one: Snapshot
 	// still reports its State and InterruptPayload, and an outcome Poll returns at its deadline carries neither.
 	Terminating bool `json:"terminating,omitzero"`
+	// Cancelling is true while Cancel's work on the flow's tree is under way: Cancel was called on its root, and the
+	// engine has not yet reached every waiting step the Cancel covers - a sleep to cut short, a prompt to withdraw. The
+	// flow is still running or interrupted, and it goes back to false once that work is done, though a flow that
+	// recovers from the cancellation may run on long after. It can come back while the flow runs on, for a moment,
+	// when a step the Cancel covers parks on a prompt. An interrupted flow that is Cancelling may be waiting for no one:
+	// its prompt may be about to be withdrawn.
+	Cancelling bool `json:"cancelling,omitzero"`
 }
 
 // Stopped reports whether the flow has stopped: it is closed (completed, failed, terminated or cancelled) or
 // interrupted, waiting for Resume - the outcomes Await returns on. An interrupted flow that is Terminating has not
-// stopped: it is on its way to terminated, and no Resume will be taken. A running outcome returned by Poll
+// stopped: it is on its way to terminated, and no Resume will be taken. Nor has one that is Cancelling: its prompt
+// may be about to be withdrawn, and it stops once Cancel's work is done - closed, or interrupted on a prompt Cancel
+// leaves waiting. A running outcome returned by Poll
 // (Stopped() == false) means the flow has not stopped yet and the caller should poll again.
 func (o *FlowOutcome) Stopped() bool {
 	if o == nil {
@@ -56,7 +65,7 @@ func (o *FlowOutcome) Stopped() bool {
 	case "", StatusCreated, StatusPending, StatusRunning:
 		return false
 	case StatusInterrupted:
-		return !o.Terminating
+		return !o.Terminating && !o.Cancelling
 	default:
 		return true
 	}

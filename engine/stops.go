@@ -105,6 +105,14 @@ func rootStops(ctx context.Context, q sequel.Executor, flowID int) (stops int, r
 	return stops, reason, errors.Trace(err)
 }
 
+// cancellingNow reports whether Cancel's work on the tree of a flow of status is under way, from its root's stops and
+// unpark_after_ms: the flow open, its root carrying the cancel bit without the terminate bit - a Terminate's is its
+// own, and Terminating - and the stops job's work on it due. Its walk ends the work, and an interrupt it may need to
+// reach re-arms it.
+func cancellingNow(status string, rootStops, rootUnpark int) bool {
+	return !workflow.IsTerminalStatus(status) && rootStops&stopCancel != 0 && rootStops&stopTerminate == 0 && rootUnpark > 0
+}
+
 // highestID reads the shard's highest id in column of table - step_id of dwarf_steps, flow_id of dwarf_flows - or 0
 // for an empty table. Ids are allocated in increasing order on a shard, one writer per shard, so every id allocated
 // after the read is above what it returns (TestHighestID_AnIDAllocatedAfterTheReadIsAboveIt). On PostgreSQL that holds

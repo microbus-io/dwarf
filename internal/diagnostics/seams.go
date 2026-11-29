@@ -220,6 +220,7 @@ const (
 	CheckpointBeforeCallerRevive     = "beforeCallerRevive"     // inside a child's completion transaction, the child's flow row written, before its caller's revive
 	CheckpointCallerRevived          = "callerRevived"          // a child's completion committed with its caller's revive, before the caller's doorbell
 	CheckpointBeforeFailureDelivery  = "beforeFailureDelivery"  // inside a child's loss transaction, the child's flow row written, before its loss is delivered to its caller
+	CheckpointLossRootRead           = "lossRootRead"           // inside a flow's loss transaction, its root's stops and reason read, before its closing write
 
 	// Resume, Cancel, Terminate, Fork, Continue and Delete:
 	CheckpointResumeLeafSelected        = "resumeLeafSelected"        // Resume, after it selected the leaf interrupt and before it reads the leaf's park record
