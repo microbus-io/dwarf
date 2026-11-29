@@ -289,9 +289,9 @@ A batch of trees leaves the live tables in one transaction: moved into a day's a
 - **`archived_at` is the move's time, clamped to its filing day's last millisecond** (`archivedAtSQL`), so a day holds
   only rows archived on it. A quiet margin before the day's end (`quietMargin`: a minute, or an eighth of a short day)
   stops archive moves only; a test turns it off.
-- **Both tables move by name.** `archivedFlowColumns` names every flow column the day tables have, `archived_at`
-  apart, so not the live-only `archive_attempt_at`; `archivedStepColumns` names every step column, in the move and
-  in the staged copy alike. **Do not copy a row by position** (`RETURNING *` into `SELECT *`): PostgreSQL, SQL Server
+- **Both tables move by name.** `archivedFlowColumns` names every flow column, `archived_at` apart, which the move
+  stamps; `archivedStepColumns` names every step column, in the move and in the staged copy alike. **Do not copy a
+  row by position** (`RETURNING *` into `SELECT *`): PostgreSQL, SQL Server
   and SQLite add a column to an existing table at its end, so an upgraded live table and a day made with the column in
   place disagree on order - the copy fails on PostgreSQL and SQL Server, and on SQLite writes values into the wrong
   columns. Pinned by `TestMove_NamesEveryColumn` (each list against its tables) and `TestMove_StepsAreCopiedByName`

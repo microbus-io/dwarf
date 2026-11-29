@@ -18,6 +18,7 @@ package archiver_test
 
 import (
 	"context"
+	"fmt"
 	"io/fs"
 	"math"
 	"net/http"
@@ -126,8 +127,8 @@ func atHour(day, hour int) func() int64 {
 }
 
 // TestArchiver_EnsureMakesTheDayLikeTheLiveTables pins what a day is made of: both tables, with the live tables'
-// columns in the same order - but archive_attempt_at, a live root's archive attempt, which means nothing archived -
-// and an id that is written rather than drawn - an archived row keeps its live id, which state refs point at.
+// columns (TestArchiver_ADayHasTheLiveTablesColumns), an id that is written rather than drawn - an archived row keeps
+// its live id, which state refs point at - and the indexes its readers use.
 func TestArchiver_EnsureMakesTheDayLikeTheLiveTables(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
@@ -140,9 +141,6 @@ func TestArchiver_EnsureMakesTheDayLikeTheLiveTables(t *testing.T) {
 	days, err := archiver.Days(ctx, a)
 	assert.NoError(err)
 	assert.Equal([]int{today}, days)
-	assert.Equal(slices.DeleteFunc(columnsOf(t, db, "dwarf_flows"), func(c string) bool { return c == "archive_attempt_at" }),
-		columnsOf(t, db, migrations.FlowsTable(today)))
-	assert.Equal(columnsOf(t, db, "dwarf_steps"), columnsOf(t, db, migrations.StepsTable(today)))
 
 	_, err = db.ExecContext(ctx, "INSERT INTO "+migrations.StepsTable(today)+
 		" (step_id, flow_id, step_depth, step_token, task_name, task_url, status, time_budget_ms, flow_created_hour)"+
@@ -171,6 +169,56 @@ func TestArchiver_EnsureMakesTheDayLikeTheLiveTables(t *testing.T) {
 			migrations.FlowsTable(today)).Scan(&opts))
 		assert.Contains(opts, "autovacuum_freeze_min_age=0")
 	}
+}
+
+// TestArchiver_ADayHasTheLiveTablesColumns pins that a day's tables have the live tables' columns, both the flows' and
+// the steps': each one by name, in order, of the same type, length and nullability, as the driver reports them. A
+// column added in live/ without its archive/ counterpart, or with another definition there, fails here. The
+// indexes are each table's own, and not compared.
+func TestArchiver_ADayHasTheLiveTablesColumns(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	assert := testarossa.For(t)
+	db := openShard(t)
+	a := archiver.New(db, archiver.DefaultDayLength, migrations.Archive())
+	today, err := a.Today(ctx)
+	assert.Must(assert.NoError(err))
+	assert.Must(assert.NoError(archiver.Ensure(ctx, a, today)))
+	for live, day := range map[string]string{"dwarf_flows": migrations.FlowsTable(today), "dwarf_steps": migrations.StepsTable(today)} {
+		want := columnShapes(t, db, live)
+		assert.Equal(columnsOf(t, db, live), columnsOf(t, db, day), "%s's column order", live)
+		assert.Equal(want, columnShapes(t, db, day), "%s's columns", live)
+		assert.True(len(want) > 0)
+	}
+}
+
+// columnShapes describes each of a table's columns, in order, by what the driver reports of it: its name, its type,
+// and its length and nullability where the driver reports them.
+func columnShapes(t *testing.T, db *sequel.DB, table string) []string {
+	t.Helper()
+	rows, err := db.QueryContext(t.Context(), "SELECT * FROM "+table+" WHERE 1=0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	types, err := rows.ColumnTypes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	shapes := make([]string, len(types))
+	for i, ct := range types {
+		shapes[i] = ct.Name() + " " + ct.DatabaseTypeName()
+		if n, ok := ct.Length(); ok {
+			shapes[i] += fmt.Sprintf(" length %d", n)
+		}
+		if p, sc, ok := ct.DecimalSize(); ok {
+			shapes[i] += fmt.Sprintf(" decimal %d,%d", p, sc)
+		}
+		if null, ok := ct.Nullable(); ok {
+			shapes[i] += fmt.Sprintf(" nullable %t", null)
+		}
+	}
+	return shapes
 }
 
 // TestArchiver_EveryArchiveStatementIsIdempotent pins that a day's whole migration can run again over tables that

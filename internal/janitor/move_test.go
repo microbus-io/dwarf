@@ -425,7 +425,7 @@ func TestMove_AScanFailureAtRetentionZeroIsNoArchiveFailure(t *testing.T) {
 }
 
 // TestMove_NamesEveryColumn pins the copies' column lists against the tables: the flows' every live column but
-// archived_at and the live-only archive_attempt_at, the steps' every one, so a column added to a live table without
+// archived_at, the steps' every one, so a column added to a live table without
 // being added to its list fails here rather than being dropped from the archive. The day's tables have the same
 // columns.
 func TestMove_NamesEveryColumn(t *testing.T) {
@@ -437,7 +437,7 @@ func TestMove_NamesEveryColumn(t *testing.T) {
 	today, err := r.archive.Today(ctx)
 	assert.NoError(err)
 	want := append(strings.Split(archivedFlowColumns, ", "), "archived_at")
-	assert.Equal(want, slices.DeleteFunc(columnNames(t, db, "dwarf_flows"), func(c string) bool { return c == liveOnlyColumn }))
+	assert.Equal(want, columnNames(t, db, "dwarf_flows"))
 	assert.Equal(want, columnNames(t, db, migrations.FlowsTable(today)))
 	// The steps are copied by name, so only the set of columns matters.
 	steps := slices.Sorted(slices.Values(strings.Split(archivedStepColumns, ", ")))

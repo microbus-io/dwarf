@@ -50,6 +50,7 @@ CREATE TABLE IF NOT EXISTS dwarf_flows_archive (
     started_at           DATETIME(3)  NOT NULL DEFAULT NOW_UTC(),
     updated_at           DATETIME(3)  NOT NULL DEFAULT NOW_UTC(),
     touch                TINYINT      NOT NULL DEFAULT 0,
+    archive_attempt_at   DATETIME(3)  NOT NULL DEFAULT '2000-01-01 00:00:00',
     archived_at          DATETIME(3)  NOT NULL DEFAULT '9999-12-31 23:59:59',
     PRIMARY KEY (flow_id),
     INDEX idx_dwarf_flows_archive_status (status, archived_at),
@@ -103,6 +104,7 @@ CREATE TABLE IF NOT EXISTS dwarf_flows_archive (
     started_at           TIMESTAMP(3)     NOT NULL DEFAULT NOW_UTC(),
     updated_at           TIMESTAMP(3)     NOT NULL DEFAULT NOW_UTC(),
     touch                SMALLINT         NOT NULL DEFAULT 0,
+    archive_attempt_at   TIMESTAMP(3)     NOT NULL DEFAULT '2000-01-01 00:00:00',
     archived_at          TIMESTAMP(3)     NOT NULL DEFAULT '9999-12-31 23:59:59',
     PRIMARY KEY (flow_id)
 );
@@ -172,6 +174,7 @@ IF OBJECT_ID(N'dwarf_flows_archive', N'U') IS NULL CREATE TABLE dwarf_flows_arch
     started_at           DATETIME2(3)  NOT NULL DEFAULT NOW_UTC(),
     updated_at           DATETIME2(3)  NOT NULL DEFAULT NOW_UTC(),
     touch                TINYINT       NOT NULL DEFAULT 0,
+    archive_attempt_at   DATETIME2(3)  NOT NULL DEFAULT '2000-01-01 00:00:00',
     archived_at          DATETIME2(3)  NOT NULL DEFAULT '9999-12-31 23:59:59',
     PRIMARY KEY (flow_id)
 );
@@ -241,6 +244,7 @@ CREATE TABLE IF NOT EXISTS dwarf_flows_archive (
     started_at           DATETIME NOT NULL DEFAULT NOW_UTC(),
     updated_at           DATETIME NOT NULL DEFAULT NOW_UTC(),
     touch                INTEGER  NOT NULL DEFAULT 0,
+    archive_attempt_at   DATETIME NOT NULL DEFAULT '2000-01-01 00:00:00.000',
     archived_at          DATETIME NOT NULL DEFAULT '9999-12-31 23:59:59.000'
 );
 

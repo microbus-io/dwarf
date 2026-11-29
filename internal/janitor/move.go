@@ -228,10 +228,6 @@ func archiveStatements(ctx context.Context, tx *sequel.Tx, d *filingDay, ids str
 	return steps, idArgs, flows, idArgs
 }
 
-// liveOnlyColumn is the one column of dwarf_flows the day tables do not have: a live root's archive attempt, which
-// means nothing once the tree is archived.
-const liveOnlyColumn = "archive_attempt_at"
-
 // archivedStepColumns are the columns of dwarf_steps, every one, which the day's steps table has too. A move and a
 // staged copy name them, so a row is copied by name: an existing table whose added columns sit at its end - where
 // PostgreSQL, SQL Server and SQLite add a column - copies into a day made with them in place. A column added to
@@ -246,7 +242,7 @@ const archivedStepColumns = "step_id, flow_id, step_depth, step_token, task_name
 	" advance_goto, advance_sleep_until, advance_on_error, not_before, lease_expires, lease_seq, engine_id," +
 	" run_id, flow_created_hour, created_at, started_at, updated_at"
 
-// archivedFlowColumns are the columns of dwarf_flows but archived_at and liveOnlyColumn, in table order. A move names
+// archivedFlowColumns are the columns of dwarf_flows but archived_at, in table order. A move names
 // them, so the archive's row takes its archive time in place of the live row's "not archived" value. A column added
 // to dwarf_flows must be added here too, or the archive drops it: TestMove_NamesEveryColumn compares the list with
 // the table.
@@ -254,7 +250,7 @@ const archivedFlowColumns = "flow_id, flow_token, workflow_url, workflow_name, g
 	" baggage, baggage_bytes, status, stopped_step_id, surgraph_flow_id, surgraph_step_id, root_flow_id, depth, forked_from_step," +
 	" trace_parent, delete_on_completion, unpark_after_ms, parked, final_state, final_state_bytes, error, cancel_reason," +
 	" cancel_watermark, priority, fairness_key, fairness_weight, time_budget_ms, engine_id, created_hour, created_at," +
-	" started_at, updated_at, touch"
+	" started_at, updated_at, touch, archive_attempt_at"
 
 // archivedAtSQL returns the archive time a move into the day that ends at dayEnds stamps, and its arguments: the
 // database's now, or the day's last millisecond if the move commits after midnight - so a day holds only rows archived
