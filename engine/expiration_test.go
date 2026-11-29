@@ -362,7 +362,10 @@ func TestExpiration_OffByDefault(t *testing.T) {
 	setRole(e, 1, true)
 	status, _ = statusOf(t, e, old)
 	assert.Equal(workflow.StatusInterrupted, status, "a reader leaves the shard to its dispatchers")
-	e.drainJanitors(ctx) // the dispatcher's job expires and marks it; its deletion may wait for the mark to come due
+	// The dispatcher's job expires and marks it, and the tree closes through dispatch once the stops job wakes its
+	// step - on dispatch's clock, not the drain's, so the test waits for the close; its deletion may then wait for the
+	// mark to come due.
+	enginetest.AwaitDrained(t, e, old, workflow.StatusTerminated, time.Minute)
 	markDue(t, e)
 	e.drainJanitors(ctx)
 	assert.True(gone(t, e, old), "the dispatcher's job expires it, and the deletion jobs delete it")
