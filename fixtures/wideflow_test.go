@@ -25,6 +25,7 @@ import (
 	"github.com/microbus-io/dwarf/hosts"
 	"github.com/microbus-io/dwarf/internal/accessors"
 	"github.com/microbus-io/dwarf/internal/enginetest"
+	"github.com/microbus-io/dwarf/internal/janitor"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/testarossa"
 )
@@ -114,7 +115,7 @@ func TestWideflow(t *testing.T) {
 		// Terminate's stops job wakes every interrupted leaf, each preempted at its claim, and the tree closes from
 		// the leaves up.
 		assert.NoError(eng.Terminate(ctx, flowKey, "too wide"))
-		enginetest.AwaitDrained(t, eng, flowKey, workflow.StatusTerminated, 2*time.Minute)
+		enginetest.AwaitDrainedKinds(t, eng, flowKey, workflow.StatusTerminated, 2*time.Minute, janitor.JobStops)
 		terminated, err := enginetest.ListAll(ctx, eng, workflow.Query{WorkflowURL: "wideflow.verify:428/pause", IncludeSubgraphs: true, Status: workflow.StatusTerminated, Limit: 2 * width})
 		if assert.NoError(err) {
 			assert.Len(terminated, width)

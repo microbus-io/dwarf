@@ -31,6 +31,7 @@ import (
 	"github.com/microbus-io/dwarf/hosts"
 	"github.com/microbus-io/dwarf/internal/diagnostics"
 	"github.com/microbus-io/dwarf/internal/enginetest"
+	"github.com/microbus-io/dwarf/internal/janitor"
 	"github.com/microbus-io/dwarf/internal/keys"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/errors"
@@ -276,7 +277,7 @@ func TestFaultSite_TerminateCommit(t *testing.T) {
 
 	// Retry (fault consumed): Terminate marks the root, and the tree drains.
 	assert.NoError(e.Terminate(ctx, fk, "boom"))
-	enginetest.AwaitDrained(t, e, fk, workflow.StatusTerminated, time.Minute)
+	enginetest.AwaitDrainedKinds(t, e, fk, workflow.StatusTerminated, time.Minute, janitor.JobStops)
 	assert.Equal(1, enginetest.CountRows(t, e, shard, "SELECT COUNT(*) FROM dwarf_flows WHERE flow_id=? AND status='"+workflow.StatusTerminated+"'", flowID))
 	assertFaultRecoveryClean(t, e, reader)
 }
@@ -535,12 +536,12 @@ func TestFaultSite_ReapSelectErr(t *testing.T) {
 
 	// The due-root SELECT errors: the pass bails without deleting, so the flow is still present.
 	e.diags.Seams().InjectN(diagnostics.FaultReapSelectErr, 1000)
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	assert.Equal(1, shardFlowCount(t, e, shard)) // not deleted - the scan bailed
 
 	// The next pass after the fault clears reaps cleanly.
 	e.diags.Seams().Withdraw(diagnostics.FaultReapSelectErr)
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	assert.Equal(0, shardFlowCount(t, e, shard))
 }
 

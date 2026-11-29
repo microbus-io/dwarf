@@ -46,6 +46,7 @@ func TestPurge_EveryListFilterNarrows(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
+	e.archiveGrace = 0 // a drain archives what just closed, for the Purge to find
 	assert.Must(assert.NoError(e.Startup(t.Context())))
 
 	tenantA, outcome, err := e.Run(ctx, "pf/g", nil, &workflow.FlowOptions{FairnessKey: "tenantA"})
@@ -68,7 +69,7 @@ func TestPurge_EveryListFilterNarrows(t *testing.T) {
 
 	// The tenant erasure the docs describe: a FairnessKey alone removes that tenant's flows and no other's, once they
 	// are archived.
-	enginetest.ArchiveNow(ctx, e)
+	e.drainJanitors(ctx)
 	n, _, err := e.Purge(ctx, enginetest.Recent(workflow.Query{FairnessKey: "tenantA"}))
 	assert.NoError(err)
 	assert.Equal(1, n)

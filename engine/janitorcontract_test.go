@@ -49,7 +49,7 @@ func holdARoot(t *testing.T, e *Engine, db *sequel.DB) {
 	e.reapBatch = 1
 	e.diags.Seams().InjectN(diagnostics.FaultReapArchiveErr, 10000)
 	defer e.diags.Seams().Withdraw(diagnostics.FaultReapArchiveErr)
-	e.reapDueFlows(t.Context())
+	e.drainJanitors(t.Context())
 }
 
 // assertNoJanitorReadings asserts that the janitor's gauges on shard 1 report no reading of a previous run: every
@@ -143,7 +143,7 @@ func TestArchiveDeletion_DeleteAndPurgeOnlyMark(t *testing.T) {
 	today, err := e.archiveOn(1).Today(ctx)
 	assert.NoError(err)
 	roots := seedTrees(t, db, 4, callShape)
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	if now, _ := e.archiveOn(1).Today(ctx); now != today {
 		t.Skip("midnight passed during the pass")
 	}
@@ -168,7 +168,7 @@ func TestArchiveDeletion_DeleteAndPurgeOnlyMark(t *testing.T) {
 	for _, root := range roots {
 		e.diags.Seams().Withdraw(diagnostics.Join(diagnostics.FaultReapSizeErr, strconv.Itoa(root)))
 	}
-	e.reapDueFlows(ctx) // the archive deletion sweep deletes what the calls marked
+	e.drainJanitors(ctx) // the archive deletion sweep deletes what the calls marked
 	for _, root := range roots {
 		flows, steps := treeCount(t, e, migrations.FlowsTable(today), migrations.StepsTable(today), root)
 		assert.Zero(flows+steps, "tree %d", root)
@@ -197,7 +197,7 @@ func TestArchiveDeletion_TheSweepTakesTheRowBudget(t *testing.T) {
 			today, err := e.archiveOn(1).Today(ctx)
 			assert.NoError(err)
 			seedTrees(t, db, 4, callShape)
-			e.reapDueFlows(ctx)
+			e.drainJanitors(ctx)
 			if now, _ := e.archiveOn(1).Today(ctx); now != today {
 				t.Skip("midnight passed during the pass")
 			}
@@ -207,7 +207,7 @@ func TestArchiveDeletion_TheSweepTakesTheRowBudget(t *testing.T) {
 			assert.NoError(err)
 			assert.Equal(4, removed)
 			before := e.diags.Seams().Visits(diagnostics.CheckpointReapArchiveDeleted)
-			e.reapDueFlows(ctx)
+			e.drainJanitors(ctx)
 			assert.Equal(c.transactions, e.diags.Seams().Visits(diagnostics.CheckpointReapArchiveDeleted)-before,
 				"transactions deleting archived trees")
 		})
@@ -227,7 +227,7 @@ func TestJanitorContract_APartialPurgeCountsWhatItRemoved(t *testing.T) {
 	today, err := e.archiveOn(1).Today(ctx)
 	assert.NoError(err)
 	roots := seedTrees(t, db, 4, callShape)
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	if now, _ := e.archiveOn(1).Today(ctx); now != today {
 		t.Skip("midnight passed during the pass")
 	}
@@ -260,7 +260,7 @@ func TestJanitorContract_ANonDispatcherTakesNoTurn(t *testing.T) {
 
 	setRole(e, 1, false)
 	start := time.Now()
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	assert.True(time.Since(start) < time.Second, "a non-dispatcher's pass took %v", time.Since(start))
 
 	setRole(e, 1, true)
@@ -268,6 +268,6 @@ func TestJanitorContract_ANonDispatcherTakesNoTurn(t *testing.T) {
 	bounded, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
 	start = time.Now()
-	e.reapDueFlows(bounded)
+	e.drainJanitors(bounded)
 	assert.True(time.Since(start) >= wait, "a dispatcher's pass waits for a turn: %v", time.Since(start))
 }

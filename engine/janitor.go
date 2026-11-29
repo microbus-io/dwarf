@@ -47,10 +47,10 @@ type janitorSettings struct {
 	expiration                        time.Duration
 }
 
-// janitorSettingsFor returns the settings the engine's fields give, with grace for the archive grace.
-func (e *Engine) janitorSettingsFor(grace time.Duration) janitorSettings {
+// janitorSettingsNow returns the settings the engine's fields give.
+func (e *Engine) janitorSettingsNow() janitorSettings {
 	return janitorSettings{
-		grace: grace, overdue: e.sweepOverdue, backstop: e.stopBackstop,
+		grace: e.archiveGrace, overdue: e.sweepOverdue, backstop: e.stopBackstop,
 		batchRoots: e.reapBatch, batchRows: e.reapBatchRows, batchBytes: e.reapBatchBytes,
 		stageRows: e.reapStageRows, stageBytes: e.reapStageBytes,
 		noQuietMargin: e.noReapQuiet,
@@ -166,36 +166,38 @@ func (e *Engine) janitorOn(shard int) *janitor.Janitor {
 	return nil
 }
 
-// reapDueFlows is what a test drives to reap what is due: the janitors' jobs run until they make no progress.
-func (e *Engine) reapDueFlows(ctx context.Context) {
-	e.drainJanitors(ctx, e.archiveGrace)
+// drainJanitors runs every active janitor's jobs until they make no progress (janitor.Drain), shard by shard: what a
+// test drives to have the jobs do what is due.
+func (e *Engine) drainJanitors(ctx context.Context) {
+	e.drainEach(func(j *janitor.Janitor) { j.Drain(ctx) })
 }
 
-// drainJanitors runs every active janitor's jobs until they make no progress (janitor.Drain), shard by shard, with
-// grace for the archive grace and the engine's other settings as they stand: what a test drives to have the jobs do
-// what is due. A test changes the engine's fields on a running engine, so the jobs are rebuilt when the settings
-// differ from the ones they were built with, and rebuilt with the engine's own after a drain under another grace.
-func (e *Engine) drainJanitors(ctx context.Context, grace time.Duration) {
+// drainJanitorKinds is drainJanitors over the jobs of kinds alone (janitor.DrainKinds), for a test that pins what those
+// jobs do with no other job running. No kinds does nothing, the rebuild included: a rebuild starts every job over.
+func (e *Engine) drainJanitorKinds(ctx context.Context, kinds ...string) {
+	if len(kinds) == 0 {
+		return
+	}
+	e.drainEach(func(j *janitor.Janitor) { j.DrainKinds(ctx, kinds...) })
+}
+
+// drainEach runs drain on every shard's janitor in shard order, its jobs rebuilt first when the engine's settings
+// differ from the ones they were built with: a test changes the engine's fields on a running engine, and a drain is
+// where the jobs take them up.
+func (e *Engine) drainEach(drain func(j *janitor.Janitor)) {
 	e.janitorMu.Lock()
 	built := e.janitorJobsBuilt
 	e.janitorMu.Unlock()
 	actors := e.allActors()
-	shards := slices.Sorted(maps.Keys(actors))
-	want := e.janitorSettingsFor(grace)
-	for _, shard := range shards {
+	want := e.janitorSettingsNow()
+	for _, shard := range slices.Sorted(maps.Keys(actors)) {
 		a := actors[shard]
 		if want != built {
 			e.addJanitorJobs(a.janitor, shard, a.archive, want)
 		}
-		a.janitor.Drain(ctx)
-	}
-	restore := e.janitorSettingsFor(e.archiveGrace)
-	if restore != want {
-		for _, shard := range shards {
-			e.addJanitorJobs(actors[shard].janitor, shard, actors[shard].archive, restore)
-		}
+		drain(a.janitor)
 	}
 	e.janitorMu.Lock()
-	e.janitorJobsBuilt = restore
+	e.janitorJobsBuilt = want
 	e.janitorMu.Unlock()
 }

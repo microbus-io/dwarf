@@ -27,6 +27,7 @@ import (
 	"github.com/microbus-io/dwarf/hosts"
 	"github.com/microbus-io/dwarf/internal/diagnostics"
 	"github.com/microbus-io/dwarf/internal/enginetest"
+	"github.com/microbus-io/dwarf/internal/janitor"
 	"github.com/microbus-io/dwarf/internal/keys"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/errors"
@@ -331,7 +332,7 @@ func TestTerminateDrain_StepsClosingAfterTheMark(t *testing.T) {
 			assert.Equal(1, treeRows(t, e, rootKey, false, "f.surgraph_flow_id=0 AND f.parked=0 AND f.unpark_after_ms=?", wantUnpark), "the root's bits cleared")
 			enginetest.AssertInvariants(t, e)
 			if tc.stops&stopDelete != 0 {
-				e.reapDueFlows(ctx)
+				e.drainJanitors(ctx)
 				assert.Equal(0, treeRows(t, e, rootKey, false, "1=1"), "deleted once stopped")
 			}
 		})
@@ -372,12 +373,12 @@ func TestTerminateDrain_TheBackstopWalksTheTreeAgain(t *testing.T) {
 	}
 	forge(0) // pending and due, which the walk leaves to dispatch
 	markTerminating(t, e, rootKey, "", stopTerminate)
-	e.reapDueFlows(ctx)
+	e.drainJanitorKinds(ctx, janitor.JobStops)
 	forge(3600000) // a sleep behind the walk's position
-	e.reapDueFlows(ctx)
+	e.drainJanitorKinds(ctx, janitor.JobStops)
 	assert.Equal(1, treeRows(t, e, rootKey, true, "s.task_name='After' AND s.not_before>NOW_UTC()"), "behind the walk, the sleep waits for the backstop")
 	time.Sleep(2 * e.stopBackstop)
-	e.reapDueFlows(ctx)
+	e.drainJanitorKinds(ctx, janitor.JobStops)
 	assert.Equal(0, treeRows(t, e, rootKey, true, "s.task_name='After' AND s.not_before>NOW_UTC()"), "the walk again from the start made it due")
 }
 
@@ -452,20 +453,20 @@ func loseDeliveryUnderTheMark(t *testing.T, fault, childStatus string) {
 	}
 	assert.Must(assert.NoError(e.Terminate(ctx, rootKey, "stop")))
 	assert.Must(assert.True(enginetest.WaitUntil(t, time.Minute, func() bool {
-		e.reapDueFlows(ctx)
+		e.drainJanitorKinds(ctx, janitor.JobStops)
 		return childClosed()
 	}), "the child never closed"))
 	assertFired(t, e, fault)
 
 	// Walked again past the backstop, the caller is still left parked on its closed child.
 	time.Sleep(2 * e.stopBackstop)
-	e.reapDueFlows(ctx)
+	e.drainJanitorKinds(ctx, janitor.JobStops)
 	enginetest.AwaitShardCycles(t, e, 2)
 	assert.Equal(1, treeRows(t, e, rootKey, true, "s.task_name='Call' AND s.status='"+workflow.StatusRunning+"' AND s.parked<>0"), "the caller is parked")
 	assert.Equal(1, treeRows(t, e, rootKey, false, "f.flow_id=f.root_flow_id AND f.status='"+workflow.StatusRunning+"'"), "the root is open")
 
 	assert.NoError(e.recoverWedgedSubgraphParks(ctx, firstShard(e).DB(), 1, 0))
-	enginetest.AwaitDrained(t, e, rootKey, workflow.StatusTerminated, time.Minute)
+	enginetest.AwaitDrainedKinds(t, e, rootKey, workflow.StatusTerminated, time.Minute, janitor.JobStops)
 	assert.Equal(int32(1), calls.Load(), "the caller ran once, to its spawn")
 	assert.Equal(1, treeRows(t, e, rootKey, true, "s.task_name='Call' AND s.status='"+workflow.StatusTerminated+"'"), "the caller was preempted")
 	enginetest.AssertInvariants(t, e)

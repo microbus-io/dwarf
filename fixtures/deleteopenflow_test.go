@@ -25,6 +25,7 @@ import (
 
 	"github.com/microbus-io/dwarf/engine"
 	"github.com/microbus-io/dwarf/hosts"
+	"github.com/microbus-io/dwarf/internal/accessors"
 	"github.com/microbus-io/dwarf/internal/enginetest"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/errors"
@@ -66,6 +67,7 @@ func TestDeleteOpenflow(t *testing.T) {
 	releaseOnce := func() { once.Do(func() { close(release) }) }
 	defer releaseOnce() // declared after the Shutdown defer, so it unwinds first and the drain is not left waiting
 	eng.SetHost(mux)
+	assert.Must(assert.NoError(accessors.SetArchiveGrace(eng, 0))) // a drain archives what just closed, for the Purge to find
 	assert.Must(assert.NoError(eng.Startup(t.Context())))
 
 	parked, outcome, err := eng.Run(ctx, "deleteopenflow.verify:428/g", map[string]any{"mode": "park"}, nil)
@@ -98,7 +100,7 @@ func TestDeleteOpenflow(t *testing.T) {
 
 	// A Purge matching all three removes only the closed flow, once archived, and only closed flows count against its
 	// limit.
-	enginetest.ArchiveNow(ctx, eng)
+	accessors.DrainJanitors(eng, ctx)
 	marked, _, err := eng.Purge(ctx, enginetest.Recent(workflow.Query{WorkflowURL: "deleteopenflow.verify:428/g", Limit: 1}))
 	assert.NoError(err)
 	assert.Equal(1, marked)

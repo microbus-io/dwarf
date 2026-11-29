@@ -73,10 +73,24 @@ func AwaitFlowStatus(t *testing.T, e Engine, flowKey, want string, timeout time.
 }
 
 // AwaitDrained is AwaitFlowStatus for a stop the janitor's jobs must help reach, in a test whose janitors run only
-// when it drives them: between waits it drains them (accessors.DrainJanitors), so a Terminate's stops job wakes what
-// dispatch would not reach - a sleeper, an interrupt, a task still executing - and the tree closes from the bottom up.
-// Each drain runs within the wait's deadline: a drain goes on while any job makes progress.
+// when it drives them: between waits it drains every job (accessors.DrainJanitors), so a Terminate's stops job wakes
+// what dispatch would not reach - a sleeper, an interrupt, a task still executing - and the tree closes from the bottom
+// up. Each drain runs within the wait's deadline: a drain goes on while any job makes progress.
 func AwaitDrained(t *testing.T, e Engine, flowKey, want string, timeout time.Duration) {
+	t.Helper()
+	awaitDrained(t, e, flowKey, want, timeout, func(ctx context.Context) { accessors.DrainJanitors(e, ctx) })
+}
+
+// AwaitDrainedKinds is AwaitDrained draining only the jobs of kinds (accessors.DrainJanitorKinds), for a test that pins
+// how those jobs bring the flow to want with no other job running - janitor.JobStops for a Terminate's drain, so no
+// repair job closes a tree the stops job left. No kinds drains nothing.
+func AwaitDrainedKinds(t *testing.T, e Engine, flowKey, want string, timeout time.Duration, kinds ...string) {
+	t.Helper()
+	awaitDrained(t, e, flowKey, want, timeout, func(ctx context.Context) { accessors.DrainJanitorKinds(e, ctx, kinds...) })
+}
+
+// awaitDrained waits for flowKey to reach want, running drain between waits.
+func awaitDrained(t *testing.T, e Engine, flowKey, want string, timeout time.Duration, drain func(ctx context.Context)) {
 	t.Helper()
 	stopped := diagnostics.Join(diagnostics.CheckpointFlowStopped, flowKey, want)
 	deadline := time.Now().Add(timeout * testTimeoutScale)
@@ -87,7 +101,7 @@ func AwaitDrained(t *testing.T, e Engine, flowKey, want string, timeout time.Dur
 		if accessors.Seams(e).Visits(stopped) > 0 {
 			return
 		}
-		accessors.DrainJanitors(e, ctx)
+		drain(ctx)
 		select {
 		case <-reached:
 			return

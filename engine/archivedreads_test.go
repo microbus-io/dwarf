@@ -157,7 +157,7 @@ func TestArchivedReads_ArchivingChangesNoRead(t *testing.T) {
 		assert.Equal(status, before[fk].outcome.Status)
 	}
 
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	for fk := range ended {
 		_, _, rootID, _, err := keys.ParseFlowKey(fk)
 		assert.NoError(err)
@@ -196,7 +196,7 @@ func readAcrossTheMove(t *testing.T, e *Engine, flowKey, cp string, read func() 
 	assert.True(e.diags.Seams().WaitTimeout(ctx, cp, 10*time.Second))
 	reaped := make(chan struct{})
 	go func() {
-		e.reapDueFlows(ctx)
+		e.drainJanitors(ctx)
 		close(reaped)
 	}()
 	<-reaped
@@ -250,7 +250,7 @@ func TestArchivedReads_NotFound(t *testing.T) {
 			fk, err := e.Create(ctx, "arch/parent", nil, nil)
 			assert.NoError(err)
 			enginetest.AwaitFlowStatus(t, e, fk, workflow.StatusCompleted, time.Minute)
-			e.reapDueFlows(ctx)
+			e.drainJanitors(ctx)
 			shard, hour, id, _, err := keys.ParseFlowKey(fk)
 			assert.NoError(err)
 
@@ -316,7 +316,7 @@ func TestArchivedReads_AwaitParkedAcrossTheMoveGetsTheOutcome(t *testing.T) {
 	e.diags.Seams().InjectN(diagnostics.FaultDropSignalStop, 1<<20)
 	unblock()
 	enginetest.AwaitFlowStatus(t, e, fk, workflow.StatusCompleted, time.Minute)
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	_, _, rootID, _, err := keys.ParseFlowKey(fk)
 	assert.NoError(err)
 	flows, _ := treeCount(t, e, "dwarf_flows", "dwarf_steps", rootID)
@@ -435,7 +435,7 @@ func TestArchivedReads_HistoryAndStepReadTheArchive(t *testing.T) {
 	_, refs, _ := stepRefsOf(t, e, keyID(t, history[1].StepKey))
 	assert.True(len(refs) > 0, "Use carries the document by ref")
 
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	_, _, rootID, _, err := keys.ParseFlowKey(fk)
 	assert.NoError(err)
 	flows, _ := treeCount(t, e, "dwarf_flows", "dwarf_steps", rootID)
@@ -524,7 +524,7 @@ func TestArchivedReads_AnOpenArchivedFlowIsAnError(t *testing.T) {
 	assert.NoError(err)
 	enginetest.AwaitFlowStatus(t, e, fk, workflow.StatusCompleted, time.Minute)
 	child := childKey(t, e, fk)
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	tables := archivedDay(t, e, fk)
 	sh, err := e.db.Shard(1)
 	assert.Must(assert.NoError(err))
@@ -573,7 +573,7 @@ func TestArchivedReads_ADayDroppedMidReadIsNotFound(t *testing.T) {
 			enginetest.AwaitFlowStatus(t, e, fk, workflow.StatusCompleted, time.Minute)
 			history, err := e.History(ctx, fk)
 			assert.NoError(err)
-			e.reapDueFlows(ctx)
+			e.drainJanitors(ctx)
 			tables := archivedDay(t, e, fk)
 
 			// Fingerprint and History meet their checkpoint only on the side that holds the flow row, and Step only
@@ -602,7 +602,7 @@ func TestArchivedReads_ContinueFromAnArchivedFlow(t *testing.T) {
 	fk, err := e.Create(ctx, "read/ok", nil, nil)
 	assert.NoError(err)
 	enginetest.AwaitFlowStatus(t, e, fk, workflow.StatusCompleted, time.Minute)
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	_, _, rootID, _, err := keys.ParseFlowKey(fk)
 	assert.NoError(err)
 	flows, _ := treeCount(t, e, "dwarf_flows", "dwarf_steps", rootID)
@@ -629,7 +629,7 @@ func TestArchivedReads_ADirectoryDayDroppedIsNotFound(t *testing.T) {
 	fk, err := e.Create(ctx, "arch/parent", nil, nil)
 	assert.NoError(err)
 	enginetest.AwaitFlowStatus(t, e, fk, workflow.StatusCompleted, time.Minute)
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	tables := archivedDay(t, e, fk)
 	_, _, rootID, _, err := keys.ParseFlowKey(fk)
 	assert.NoError(err)
@@ -665,7 +665,7 @@ func TestArchivedReads_AnArchivedTreeRemovedMidReadIsNotFound(t *testing.T) {
 	fk, err := e.Create(ctx, "arch/parent", nil, nil)
 	assert.NoError(err)
 	enginetest.AwaitFlowStatus(t, e, fk, workflow.StatusCompleted, time.Minute)
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	tables := archivedDay(t, e, fk)
 	_, _, rootID, _, err := keys.ParseFlowKey(fk)
 	assert.NoError(err)
@@ -736,7 +736,7 @@ func TestArchivedReads_AChildsFingerprintCoversItsSubtree(t *testing.T) {
 	want, _, err := e.Fingerprint(ctx, child)
 	assert.NoError(err)
 
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	got, _, err := e.Fingerprint(ctx, child)
 	assert.NoError(err)
 	assert.Equal(want, got)
@@ -855,7 +855,7 @@ func TestArchivedReads_ForkFromAnArchivedSource(t *testing.T) {
 			out, names := forkOutcome(t, e, k, map[string]any{"forked": true})
 			live[k] = forked{out, names}
 		}
-		e.reapDueFlows(ctx)
+		e.drainJanitors(ctx)
 		_, _, rootID, _, err := keys.ParseFlowKey(fk)
 		assert.NoError(err)
 		flows, _ := treeCount(t, e, "dwarf_flows", "dwarf_steps", rootID)
@@ -892,7 +892,7 @@ func TestArchivedReads_ForkFromAnArchivedSource(t *testing.T) {
 			out, names := forkOutcome(t, e, k, nil)
 			live[k] = forked{out, names}
 		}
-		e.reapDueFlows(ctx)
+		e.drainJanitors(ctx)
 		for _, k := range stepKeys {
 			out, names := forkOutcome(t, e, k, nil)
 			assert.Equal(live[k].out, out, k)
@@ -925,7 +925,7 @@ func TestArchivedReads_ForkFromAnArchivedSource(t *testing.T) {
 		}
 		want, wantNames := forkOutcome(t, e, failed, map[string]any{"fix": true})
 		assert.Equal(workflow.StatusCompleted, want.Status)
-		e.reapDueFlows(ctx)
+		e.drainJanitors(ctx)
 		got, gotNames := forkOutcome(t, e, failed, map[string]any{"fix": true})
 		assert.Equal(want, got)
 		assert.Equal(wantNames, gotNames)
@@ -969,7 +969,7 @@ func TestArchivedReads_ForkWhoseSourceIsArchivedMeanwhile(t *testing.T) {
 		use := history[1].StepKey
 		want, wantNames := forkOutcome(t, e, use, nil)
 
-		forked, err := held(t, e, func() { e.reapDueFlows(ctx) }, func() (string, error) { return e.Fork(ctx, use, nil) })
+		forked, err := held(t, e, func() { e.drainJanitors(ctx) }, func() (string, error) { return e.Fork(ctx, use, nil) })
 		if !assert.NoError(err) {
 			return
 		}
@@ -992,7 +992,7 @@ func TestArchivedReads_ForkWhoseSourceIsArchivedMeanwhile(t *testing.T) {
 		enginetest.AwaitFlowStatus(t, e, fk, workflow.StatusCompleted, time.Minute)
 		history, err := e.History(ctx, fk)
 		assert.NoError(err)
-		e.reapDueFlows(ctx)
+		e.drainJanitors(ctx)
 		tables := archivedDay(t, e, fk)
 		sh, err := e.db.Shard(1)
 		assert.Must(assert.NoError(err))
@@ -1015,7 +1015,7 @@ func TestArchivedReads_ForkWhoseSourceIsArchivedMeanwhile(t *testing.T) {
 		enginetest.AwaitFlowStatus(t, e, fk, workflow.StatusCompleted, time.Minute)
 		history, err := e.History(ctx, fk)
 		assert.NoError(err)
-		e.reapDueFlows(ctx)
+		e.drainJanitors(ctx)
 		tables := archivedDay(t, e, fk)
 		sh, err := e.db.Shard(1)
 		assert.Must(assert.NoError(err))
@@ -1107,7 +1107,7 @@ func TestArchivedReads_ForkReadsTheArchivedGraph(t *testing.T) {
 	assert.NoError(db.QueryRowContext(ctx, "SELECT state_reduced FROM dwarf_steps WHERE step_id=?", keyID(t, joinChunk)).Scan(&reduced))
 	assert.NotEqual("{}", reduced, "the inner fan-in records its cohort's part")
 	want, wantNames := forkOutcome(t, e, joinChunk, nil)
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 
 	cold := start()
 	got, gotNames := forkOutcome(t, cold, joinChunk, nil)
@@ -1147,7 +1147,7 @@ func TestArchivedReads_ForkHoldsTheReaperOffItsSource(t *testing.T) {
 	assert.True(e.diags.Seams().WaitTimeout(ctx, diagnostics.CheckpointForkRootLocked, 10*time.Second))
 	reaped := make(chan struct{})
 	go func() {
-		e.reapDueFlows(ctx)
+		e.drainJanitors(ctx)
 		close(reaped)
 	}()
 	sh, err := e.db.Shard(1)
@@ -1187,7 +1187,7 @@ func TestArchivedReads_ForkHoldsTheReaperOffItsSource(t *testing.T) {
 	assert.Equal(want, out)
 	_, gotNames := forkOutcome(t, e, use, nil)
 	assert.Equal(wantNames, gotNames)
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	_, _, rootID, _, err := keys.ParseFlowKey(fk)
 	assert.NoError(err)
 	flows, _ := treeCount(t, e, "dwarf_flows", "dwarf_steps", rootID)
@@ -1224,7 +1224,7 @@ func TestArchivedReads_ForkWaitingOnTheMoveForksFromTheArchive(t *testing.T) {
 	e.diags.Seams().Break(diagnostics.CheckpointReapBatchLocked)
 	reaped := make(chan struct{})
 	go func() {
-		e.reapDueFlows(ctx)
+		e.drainJanitors(ctx)
 		close(reaped)
 	}()
 	assert.True(e.diags.Seams().WaitTimeout(ctx, diagnostics.CheckpointReapBatchLocked, 10*time.Second), "the batch locked the root")

@@ -155,7 +155,7 @@ func TestPublished_DeleteMarksTheArchivesCopy(t *testing.T) {
 	assert.Equal(http.StatusNotFound, errors.StatusCode(err))
 	assert.NoError(e.Delete(ctx, rootKey), "a repeated Delete")
 
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	_, err = e.Snapshot(ctx, rootKey)
 	assert.Equal(http.StatusNotFound, errors.StatusCode(err), "the live copy deleted as an ordinary stamped tree")
 }
@@ -256,7 +256,7 @@ func TestArchiveDeletion_ALargeTreeIsGoneAtOnceAndDeletedLater(t *testing.T) {
 		assert.Equal(2, flows, "the rows of tree %d stay until the archive deletion sweep", id)
 	}
 
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	for _, id := range ids {
 		flows, steps := treeCount(t, e, migrations.FlowsTable(today), migrations.StepsTable(today), id)
 		assert.Zero(flows+steps, "tree %d deleted", id)
@@ -284,7 +284,7 @@ func TestPublished_TheRetentionCleanupLeavesAPublishedTree(t *testing.T) {
 		-(4 * 24 * time.Hour).Milliseconds(), rootID)
 	assert.Must(assert.NoError(err))
 
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	flows, _ := treeCount(t, e, "dwarf_flows", "dwarf_steps", rootID)
 	assert.Zero(flows, "the live copy is deleted")
 	assert.Zero(archiveMark(t, e, rootKey, day), "the archive's copy is not marked")
@@ -373,7 +373,7 @@ func TestStaged_ATreeArchivedInStagesReadsAsOne(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		e.reapDueFlows(ctx)
+		e.drainJanitors(ctx)
 	}()
 	assert.Must(assert.True(e.diags.Seams().WaitTimeout(ctx, diagnostics.CheckpointReapStageChunkDone, 10*time.Second*enginetest.TimeoutScale())))
 	assert.Zero(listed(), "nothing listed as archived mid-copy")
@@ -413,7 +413,7 @@ func TestStaged_ATreeArchivedInStagesReadsAsOne(t *testing.T) {
 		}
 	}
 	reads("published, the live copy still there")
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	_, _, rootID, _, _ := keys.ParseFlowKey(rootKey)
 	sh, err := e.db.Shard(1)
 	assert.Must(assert.NoError(err))
@@ -447,7 +447,7 @@ func TestStaged_APurgeDuringTheLiveCleanup(t *testing.T) {
 	// The live cleanup's chunks fail, so the published tree's live copy is still there.
 	cleanup := diagnostics.FaultReapMidTree + ":" + strconv.Itoa(rootID)
 	e.diags.Seams().InjectN(cleanup, 1000)
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	e.diags.Seams().Withdraw(cleanup)
 	assert.Must(assert.True(liveFlows() > 0, "the live copy still there"))
 
@@ -462,7 +462,7 @@ func TestStaged_APurgeDuringTheLiveCleanup(t *testing.T) {
 		assert.Equal(workflow.StatusCompleted, outcome.Status)
 	}
 
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	assert.Zero(liveFlows(), "the live cleanup finished")
 	_, err = e.Snapshot(ctx, rootKey)
 	assert.Equal(http.StatusNotFound, errors.StatusCode(err))
@@ -504,7 +504,7 @@ func TestStaged_APurgeBeforeDuringTheLiveCleanup(t *testing.T) {
 	// The live cleanup's chunks fail, so the published tree's live copy is still there.
 	cleanup := diagnostics.FaultReapMidTree + ":" + strconv.Itoa(rootID)
 	e.diags.Seams().InjectN(cleanup, 1000)
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	e.diags.Seams().Withdraw(cleanup)
 	assert.Must(assert.True(liveFlows() > 0, "the live copy still there"))
 	a := e.archiveOn(1)
@@ -524,7 +524,7 @@ func TestStaged_APurgeBeforeDuringTheLiveCleanup(t *testing.T) {
 	assert.NoError(e.PurgeBefore(ctx, a.DayEnds(today-1)))
 	assert.Zero(listed(), "listed nowhere")
 
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	assert.Zero(liveFlows(), "the live cleanup finished")
 	_, err = e.Snapshot(ctx, rootKey)
 	assert.Equal(http.StatusNotFound, errors.StatusCode(err))
@@ -552,7 +552,7 @@ func TestStaged_ListedUnderItsAttemptsTime(t *testing.T) {
 	// that ran that long would leave it.
 	chunk := diagnostics.Join(diagnostics.FaultReapStageChunk, strconv.Itoa(rootID))
 	e.diags.Seams().InjectN(chunk, 1000)
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	e.diags.Seams().Withdraw(chunk)
 	var attempted int
 	assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT COUNT(*) FROM dwarf_flows WHERE flow_id=? AND "+
@@ -565,7 +565,7 @@ func TestStaged_ListedUnderItsAttemptsTime(t *testing.T) {
 	}
 
 	published := time.Now()
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	listed := func(from, to time.Time) int {
 		got, err := e.ListClosed(ctx, workflow.Query{IncludeSubgraphs: true, Limit: 100, FromTime: from, ToTime: to})
 		assert.NoError(err)
@@ -599,7 +599,7 @@ func TestStaged_TheFingerprintHoldsThroughTheLiveCleanup(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		e.reapDueFlows(ctx)
+		e.drainJanitors(ctx)
 	}()
 	assert.Must(assert.True(e.diags.Seams().WaitTimeout(ctx, diagnostics.CheckpointReapChunkDone, 10*time.Second*enginetest.TimeoutScale())))
 	during, _, err := e.Fingerprint(ctx, rootKey)

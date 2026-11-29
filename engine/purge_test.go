@@ -25,6 +25,7 @@ import (
 	"github.com/microbus-io/dwarf/internal/archiver"
 	"github.com/microbus-io/dwarf/internal/diagnostics"
 	"github.com/microbus-io/dwarf/internal/enginetest"
+	"github.com/microbus-io/dwarf/internal/janitor"
 	"github.com/microbus-io/dwarf/internal/keys"
 	"github.com/microbus-io/dwarf/internal/migrations"
 	"github.com/microbus-io/dwarf/workflow"
@@ -113,7 +114,7 @@ func TestDelete_AnArchivedFlowIsDeletedInItsDay(t *testing.T) {
 	assert.Equal(2, flows, "untouched")
 
 	assert.NoError(e.Delete(ctx, rootKey))
-	e.reapDueFlows(ctx) // the archive deletion sweep deletes what the Delete marked
+	e.drainJanitors(ctx) // the archive deletion sweep deletes what the Delete marked
 	flows, steps := treeCount(t, e, migrations.FlowsTable(today), migrations.StepsTable(today), root)
 	assert.Zero(flows, "the tree's flows")
 	assert.Zero(steps, "and steps")
@@ -230,7 +231,7 @@ func TestPurge_OldestArchivedFirstAndOnlyTheArchive(t *testing.T) {
 	}
 
 	// Once they are archived, the next call takes them.
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	q.Limit = 10
 	removed, done, err = e.Purge(ctx, q)
 	assert.NoError(err)
@@ -340,7 +341,7 @@ func TestDelete_AnArchivedTreeWaitsForAForkOfIt(t *testing.T) {
 	r := <-forked
 	assert.NoError(r.err)
 	assert.NoError(<-deleted)
-	e.reapDueFlows(ctx) // the archive deletion sweep deletes what the Delete marked
+	e.drainJanitors(ctx) // the archive deletion sweep deletes what the Delete marked
 	flows, _ := treeCount(t, e, migrations.FlowsTable(today), migrations.StepsTable(today), root)
 	assert.Zero(flows, "the source deleted after the fork")
 	if r.err == nil {
@@ -361,8 +362,9 @@ func TestPurge_Done(t *testing.T) {
 	assert.True(purgeDone(10, 0, 0), "nothing matched")
 }
 
-// drainHoldingArchiving runs the janitors' jobs until they make no progress with an archive grace of a day: what a
-// Delete or Purge marked is deleted and the archive's days are kept, while nothing that closed since is archived.
+// drainHoldingArchiving drains the janitors' jobs that delete and keep the archive's days, and none that archives: what
+// a Delete or Purge marked is deleted and the days are kept, while nothing that closed since is archived.
 func drainHoldingArchiving(ctx context.Context, e *Engine) {
-	e.drainJanitors(ctx, 24*time.Hour)
+	e.drainJanitorKinds(ctx, janitor.JobArchiveRetention, janitor.JobArchiveDeletionSweep, janitor.JobFastDeletion,
+		janitor.JobSweepDeletion)
 }

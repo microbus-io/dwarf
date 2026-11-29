@@ -26,6 +26,7 @@ import (
 	"github.com/microbus-io/dwarf/internal/accessors"
 	"github.com/microbus-io/dwarf/internal/diagnostics"
 	"github.com/microbus-io/dwarf/internal/enginetest"
+	"github.com/microbus-io/dwarf/internal/janitor"
 	"github.com/microbus-io/dwarf/internal/keys"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/testarossa"
@@ -134,7 +135,7 @@ func TestCompleteSurgraph_vs_TerminateRoot_BothOrders(t *testing.T) {
 
 		// Terminate now tears the running caller (and its root flow) down cleanly, once the stops job takes it back.
 		assert.NoError(e.Terminate(ctx, fk, "test"))
-		enginetest.AwaitDrained(t, e, fk, workflow.StatusTerminated, time.Minute)
+		enginetest.AwaitDrainedKinds(t, e, fk, workflow.StatusTerminated, time.Minute, janitor.JobStops)
 		assert.Equal(workflow.StatusTerminated, enginetest.FlowStatus(t, e, fk))
 		assert.Equal(workflow.StatusTerminated, callStatus(t, e, fk))
 		enginetest.AssertInvariants(t, e)
@@ -162,7 +163,7 @@ func TestCompleteSurgraph_vs_TerminateRoot_BothOrders(t *testing.T) {
 		// Release completion: the child closes terminated, its caller is preempted at its claim, and the root closes
 		// terminated - the caller's task never resumed.
 		accessors.Seams(e).Resume(diagnostics.CheckpointBeforeCompleteFlowWrite)
-		enginetest.AwaitDrained(t, e, fk, workflow.StatusTerminated, time.Minute)
+		enginetest.AwaitDrainedKinds(t, e, fk, workflow.StatusTerminated, time.Minute, janitor.JobStops)
 		assert.Equal(workflow.StatusTerminated, callStatus(t, e, fk))
 		shard, _, flowID, _, err := keys.ParseFlowKey(fk)
 		assert.NoError(err)

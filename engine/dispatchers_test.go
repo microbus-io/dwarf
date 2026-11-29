@@ -787,11 +787,11 @@ func TestDispatchers_SweepsSkipShardsThisReplicaOnlyReads(t *testing.T) {
 	time.Sleep(5 * time.Millisecond) // inherent wall-clock: let the 1ms deletion window elapse
 
 	setRole(e, shard, false)
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	assert.Equal(1, shardFlowCount(t, e, shard), "a reader leaves the shard to its dispatchers")
 
 	setRole(e, shard, true)
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	assert.Equal(0, shardFlowCount(t, e, shard), "a dispatcher reaps it")
 }
 
@@ -1209,11 +1209,11 @@ func TestDispatchers_RecoverySweepSkipsShardsThisReplicaOnlyReads(t *testing.T) 
 	}
 
 	setRole(e, 1, false)
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	assert.Equal(1, expired(), "a reader leaves the expired lease to the shard's dispatchers")
 
 	setRole(e, 1, true)
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	assert.Equal(0, expired(), "a dispatcher resets it")
 }
 

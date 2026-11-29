@@ -4125,10 +4125,12 @@ wiring (`janitor.go`):
   with sweep archiving behind it, and the large-tree archiving jobs into the shard's archive; the fast deletion jobs,
   each with sweep deletion behind it; live retention; the archive deletion sweep), at Startup. Archive retention is added first because a drain runs the jobs in
   the order they were added: fast archiving archives only once tomorrow is whole, and in a test of short days with
-  Manual janitors, nothing else makes the days ahead. Tests change those fields on a running engine, so `drainJanitors` rebuilds the jobs - adding
-  new ones under the same names, which replace the old - when the settings differ from the ones they were built with
-  (`janitorJobsBuilt`). It takes the archive grace to drain with: `accessors.ArchiveNow` drains with 0, then the
-  jobs are rebuilt with the engine's own grace.
+  Manual janitors, nothing else makes the days ahead. Tests change those fields on a running engine, so a drain
+  (`drainEach`, behind `drainJanitors` and `drainJanitorKinds`) rebuilds the jobs - adding new ones under the same
+  names, which replace the old - when the settings differ from the ones they were built with (`janitorJobsBuilt`).
+  The archive grace is one of them: a test that lists or purges what it just closed sets it to 0, before Startup from
+  outside package engine (`accessors.SetArchiveGrace`), and a drain takes it up
+  (`TestJanitor_ASettingChangedMidRunReachesTheJobs`).
 - **The recovery repairs are three more of its jobs** (`addRecoveryJobs`, `wedge.go`: `lease_recovery`,
   `orphan_repair`, `wedge_sweep`, each a `janitor.NewRecovery` running the engine's pass on the shard; see "Background
   Recovery"). They are added once, with the shard's actors, and the rebuild above leaves them alone.
@@ -4146,7 +4148,7 @@ wiring (`janitor.go`):
   janitor's**, and expiration is the janitor's expiration job, running the engine's pass (`expirePass`). `sweepOverdue` (30 s) is the
   window of every sweep behind a fast job: a test that wants a sweep to take what its fast job passed sets it to 0
   before its first drain, since a change rebuilds the jobs and starts the fast jobs over.
-- **Tests:** `reapDueFlows` runs the janitors' jobs until they make no progress (`drainJanitors`), expiration
+- **Tests:** `drainJanitors` runs the janitors' jobs until they make no progress, expiration
   included when the engine's `flowExpiration` is on (the settings carry it, so a test turning it on mid-run gets the job
   at its next drain); a test of the pass alone calls `expirePass` with the position it wants. The drain runs the
   recovery jobs too, each at most once an interval: a completed pass is progress, so the drain that runs them takes
@@ -4154,6 +4156,11 @@ wiring (`janitor.go`):
   arms its fault. **Do not shorten `recoveryInterval` below a drain's round in a test that drains**: every round then
   finds the interval passed, every recovery pass is progress, and the drain never returns. A test of one repair runs its pass on the shard it forged - `recoverOrphanedFlows`,
   `alarmStrandedFlows`, a park detector, or `recoverLeases`, lease recovery's pass on every dispatched shard.
+  **A test that pins what some jobs do drains those alone** (`drainJanitorKinds`, the janitor's job kinds, every share
+  of one included; `enginetest.AwaitDrainedKinds` from outside the package): a Terminate's drain with `JobStops`, so a
+  repair job running in the same drain cannot close a tree the stops job left, and a drain that must delete without
+  archiving with the deletion jobs and archive retention (`drainHoldingArchiving`). A drain of some kinds settles
+  among them only: a job outside them that would feed them runs no round.
   `janitorManual` starts no job goroutine, so a test decides when the jobs run: **test mode's default**
   (`NewEngineUnderTest`), since jobs polling every second from Startup race any test that holds a due tree in the
   live tables for a moment (a Delete then a Fork expecting 409, a root backdated past the grace); the suite was
@@ -4169,7 +4176,7 @@ stamped) and the janitor deletes the whole `root_flow_id` tree; why the one open
 orphaned child, is safe to delete is in `internal/janitor/CLAUDE.md`, "Fast deletion". The stamped roots are walked
 through `idx_dwarf_flows_unpark` (`internal/migrations/CLAUDE.md`). (`deletionGrace` is an Engine field, not a constant,
 only so a test can shorten it. In test mode the janitors are Manual, so engine-package tests force the deletion with a
-drain (`reapDueFlows`), and a test of the background removal sets `janitorManual` false with a short `janitorIdle`
+drain (`drainJanitors`), and a test of the background removal sets `janitorManual` false with a short `janitorIdle`
 (`shortenDeletion`); fixtures verify the observable public contract via the lists/`History`/`Snapshot`.)
 
 **Deletion race gate.** Because deletion is an *orthogonal column*, not a status, the invariant that keeps a

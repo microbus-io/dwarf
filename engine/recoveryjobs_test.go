@@ -112,7 +112,7 @@ func TestRecoveryJobs_ADrainRecoversLeases(t *testing.T) {
 	assert.Must(assert.NoError(e.Startup(t.Context())))
 	fk := expireRunningLease(t, e, "recoverydrain/g", entered)
 
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	awaitCtx, cancel := context.WithTimeout(ctx, 10*time.Second*enginetest.TimeoutScale())
 	defer cancel()
 	out, err := e.Await(awaitCtx, fk)

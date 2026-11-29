@@ -33,6 +33,7 @@ import (
 
 	"github.com/microbus-io/dwarf/engine"
 	"github.com/microbus-io/dwarf/hosts"
+	"github.com/microbus-io/dwarf/internal/accessors"
 	"github.com/microbus-io/dwarf/internal/enginetest"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/errors"
@@ -103,6 +104,7 @@ func TestPurgeLoopflow(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
+	assert.Must(assert.NoError(accessors.SetArchiveGrace(eng, 0))) // a drain archives what just closed, for the Purge to find
 	assert.Must(assert.NoError(eng.Startup(t.Context())))
 
 	// 6 plain completed flows + 1 parent-with-subgraph = 7 completed roots.
@@ -140,7 +142,7 @@ func TestPurgeLoopflow(t *testing.T) {
 
 	// Drain loop: Purge completed roots two at a time until it says it is done. Purge reads the archive, so archive
 	// what just closed first.
-	enginetest.ArchiveNow(ctx, eng)
+	accessors.DrainJanitors(eng, ctx)
 	totalDeleted := 0
 	iterations := 0
 	for {

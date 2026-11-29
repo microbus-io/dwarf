@@ -27,6 +27,7 @@ import (
 	"github.com/microbus-io/dwarf/hosts"
 	"github.com/microbus-io/dwarf/internal/enginetest"
 	"github.com/microbus-io/dwarf/internal/graphcache"
+	"github.com/microbus-io/dwarf/internal/janitor"
 	"github.com/microbus-io/dwarf/internal/keys"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/errors"
@@ -142,7 +143,7 @@ func TestTerminate_ReducerErrorDoesNotBlockTerminate(t *testing.T) {
 	assert.Equal(workflow.StatusInterrupted, outcome.Status)
 
 	assert.NoError(eng.Terminate(ctx, flowKey, "stop"))
-	enginetest.AwaitDrained(t, eng, flowKey, workflow.StatusTerminated, time.Minute)
+	enginetest.AwaitDrainedKinds(t, eng, flowKey, workflow.StatusTerminated, time.Minute, janitor.JobStops)
 	outcome, err = eng.Snapshot(ctx, flowKey)
 	if assert.NoError(err) {
 		assert.Equal(workflow.StatusTerminated, outcome.Status)
@@ -193,7 +194,7 @@ func TestTerminate_UnreadableTailDoesNotBlockTerminate(t *testing.T) {
 		assert.NoError(err)
 
 		assert.NoError(eng.Terminate(ctx, flowKey, "stop"), column)
-		enginetest.AwaitDrained(t, eng, flowKey, workflow.StatusTerminated, time.Minute)
+		enginetest.AwaitDrainedKinds(t, eng, flowKey, workflow.StatusTerminated, time.Minute, janitor.JobStops)
 		outcome, err = eng.Snapshot(ctx, flowKey)
 		if assert.NoError(err, column) {
 			assert.Equal(workflow.StatusTerminated, outcome.Status, column)
@@ -326,7 +327,7 @@ func TestTerminate_UnresolvableRefDoesNotBlockTerminate(t *testing.T) {
 	assert.NoError(err)
 
 	assert.NoError(eng.Terminate(ctx, flowKey, "stop"))
-	enginetest.AwaitDrained(t, eng, flowKey, workflow.StatusTerminated, time.Minute)
+	enginetest.AwaitDrainedKinds(t, eng, flowKey, workflow.StatusTerminated, time.Minute, janitor.JobStops)
 	outcome, err = eng.Snapshot(ctx, flowKey)
 	if assert.NoError(err) {
 		assert.Equal(workflow.StatusTerminated, outcome.Status)

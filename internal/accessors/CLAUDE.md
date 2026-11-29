@@ -6,8 +6,9 @@
 
 A black-box test (one outside package engine, e.g. `fixtures`) or a benchmark sometimes needs an internal: the shard
 set to inspect rows (`DB`), the seam registry to arm faults and wait on checkpoints (`Seams`), the live tables in
-every status (`ListLive`), an archiving pass with no grace (`ArchiveNow`), a drain of every janitor job
-(`DrainJanitors`, which `enginetest.AwaitDrained` runs), the archive's days (`ArchiveDays`), the
+every status (`ListLive`), a drain of the janitors' jobs, all of them or those of some kinds (`DrainJanitors` and
+`DrainJanitorKinds`, which `enginetest.AwaitDrained` and `AwaitDrainedKinds` run), the archive grace a test that
+purges what it just closed sets to 0 before Startup (`SetArchiveGrace`), the archive's days (`ArchiveDays`), the
 closed-flow count (`FlowsClosed`), the refill-period override (`SetRefillInterval`) or the derived budget
 (`ShardBudget`). Each is a **function variable taking the engine as an `any`**, filled by `engineundertest.go`'s
 `init`, because this package cannot import `engine`, which imports it. They panic when given anything but an

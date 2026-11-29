@@ -16,12 +16,28 @@ limitations under the License.
 
 package janitor
 
-import "strconv"
+import (
+	"strconv"
+	"strings"
+)
 
 // ShareName is the name of the k-th job of a kind on a shard, job its kind's name (JobFastArchiving, JobFastDeletion,
 // JobLargeArchiving), and of the sweep behind a fast job (JobSweepArchiving, JobSweepDeletion): job_k.
 func ShareName(job string, k int) string {
 	return job + "_" + strconv.Itoa(k)
+}
+
+// ofKind reports whether a job added under name is of kind: named kind, or ShareName(kind, k) for a k.
+func ofKind(name, kind string) bool {
+	if name == kind {
+		return true
+	}
+	k, ok := strings.CutPrefix(name, kind+"_")
+	if !ok {
+		return false
+	}
+	n, err := strconv.Atoi(k)
+	return err == nil && n >= 1 && strconv.Itoa(n) == k
 }
 
 // share is which of a kind's jobs on a shard a job is, the k-th of of, from 1, and so which roots it takes - and a fast

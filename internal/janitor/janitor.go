@@ -49,7 +49,7 @@ idle wait. A round works in batches, each under a turn on the shard taken fresh 
 DB.
 
 For a test that drives the jobs itself, SetManual starts no goroutine, and Drain runs the jobs' rounds until they
-stop making progress.
+stop making progress; DrainKinds runs only the jobs of the kinds it is given, every share of one included.
 
 Concurrency: every method may be called from any goroutine, a Drain beside the job goroutines included: one job's
 rounds never overlap.
@@ -297,10 +297,29 @@ func (j *Janitor) activeContext() context.Context {
 // until a pass over every job makes none, and returns there: where a running job would wait. A job whose candidates
 // keep failing or are held therefore does not keep it going. It returns early when ctx ends or the janitor pauses.
 func (j *Janitor) Drain(ctx context.Context) {
+	j.drain(ctx, func(string) bool { return true })
+}
+
+// DrainKinds is Drain over the jobs of kinds alone - each added under a kind's name or a share of it (ShareName) - until
+// a pass over them makes no progress; the other jobs run no round. No kinds drains nothing.
+func (j *Janitor) DrainKinds(ctx context.Context, kinds ...string) {
+	j.drain(ctx, func(name string) bool {
+		return slices.ContainsFunc(kinds, func(kind string) bool { return ofKind(name, kind) })
+	})
+}
+
+// drain is Drain over the jobs whose names match.
+func (j *Janitor) drain(ctx context.Context, match func(name string) bool) {
 	j.life.Lock()
-	active, jobs := j.active, slices.Clone(j.jobs)
+	active := j.active
+	var jobs []*runningJob
+	for _, rn := range j.jobs {
+		if match(rn.name) {
+			jobs = append(jobs, rn)
+		}
+	}
 	j.life.Unlock()
-	if active == nil {
+	if active == nil || len(jobs) == 0 {
 		return
 	}
 	ctx, cancel := context.WithCancel(ctx)

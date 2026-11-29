@@ -15,8 +15,9 @@ limitations under the License.
 */
 
 // Package accessors reaches into a running engine for code in this module outside package engine - its tests and
-// benchmarks: DB and Seams, the engine's shard set and seam registry; ListLive, ArchiveNow and ArchiveDays, which
-// list the live tables in every status, archive what just closed and read the archive's days; FlowsClosed, the
+// benchmarks: DB and Seams, the engine's shard set and seam registry; ListLive and ArchiveDays, which list the live
+// tables in every status and read the archive's days; DrainJanitors and DrainJanitorKinds, which run the janitors'
+// jobs, all of them or those of some kinds, for a test whose janitors run only when it drives them; FlowsClosed, the
 // count of flows an engine closed; SetRefillInterval, the benchmark override of the refill cycle period; and
 // ShardBudget, the pool the engine derives for a shard. The seams' names are internal/diagnostics':
 //
@@ -45,16 +46,14 @@ var Seams func(eng any) *seamster.Seamster
 // closed flows not archived yet - with ListOpen's rules otherwise, for a test that must see a flow it just closed.
 var ListLive func(eng any, ctx context.Context, query workflow.Query) ([]workflow.FlowSummary, error)
 
-// ArchiveNow runs the janitors' jobs until they make no progress, with no archive grace: every closed root is archived,
-// however recently it closed, and the roots scheduled for deletion whose time has come are removed - but for one whose
-// stamp came due behind fast deletion's position, which waits for sweep deletion's window - for a test that lists or
-// purges what it just closed.
-var ArchiveNow func(eng any, ctx context.Context)
-
-// DrainJanitors runs the janitors' jobs until they make no progress, with the engine's own settings - a closed root
-// waits its archive grace - for a test whose janitors run only when it drives them: the stops job's work on a tree a
-// Terminate asked to stop, among the rest.
+// DrainJanitors runs the janitors' jobs until they make no progress, with the engine's settings as they stand - a
+// closed root waits its archive grace, which a test that lists or purges what it just closed sets to 0 before Startup
+// (SetArchiveGrace) - for a test whose janitors run only when it drives them.
 var DrainJanitors func(eng any, ctx context.Context)
+
+// DrainJanitorKinds is DrainJanitors over the jobs of kinds alone, the janitor's job names (janitor.JobStops), every
+// share of a kind included; no other job runs, and no kinds drains nothing. For a test that pins what those jobs do.
+var DrainJanitorKinds func(eng any, ctx context.Context, kinds ...string)
 
 // ArchiveDays reads the archive days whose tables exist on a shard, ascending, for a benchmark that counts or sizes
 // the archive.

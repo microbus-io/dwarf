@@ -25,6 +25,7 @@ import (
 	"github.com/microbus-io/dwarf/engine"
 	"github.com/microbus-io/dwarf/hosts"
 	"github.com/microbus-io/dwarf/internal/enginetest"
+	"github.com/microbus-io/dwarf/internal/janitor"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/testarossa"
 )
@@ -87,7 +88,7 @@ func TestRetryCancelRaceflow(t *testing.T) {
 	if !assert.NoError(eng.Terminate(ctx, flowKey, "abort mid-task")) {
 		return
 	}
-	enginetest.AwaitDrained(t, eng, flowKey, workflow.StatusTerminated, time.Minute)
+	enginetest.AwaitDrainedKinds(t, eng, flowKey, workflow.StatusTerminated, time.Minute, janitor.JobStops)
 
 	// Release the task; it now arms flow.Retry, and the worker runs the retry-rewind branch, fenced by the take-back.
 	close(release)

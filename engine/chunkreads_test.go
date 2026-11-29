@@ -75,7 +75,7 @@ func TestChunkedDeletion_APartlyDeletedTreeReadsAsDeleted(t *testing.T) {
 	drained := make(chan struct{})
 	go func() {
 		defer close(drained)
-		e.reapDueFlows(ctx)
+		e.drainJanitors(ctx)
 	}()
 	assert.Must(assert.True(e.diags.Seams().WaitTimeout(ctx, diagnostics.CheckpointReapChunkDone, 10*time.Second*enginetest.TimeoutScale())))
 	flows, steps := treeCount(t, e, "dwarf_flows", "dwarf_steps", rootID)

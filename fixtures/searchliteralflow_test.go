@@ -29,6 +29,7 @@ import (
 
 	"github.com/microbus-io/dwarf/engine"
 	"github.com/microbus-io/dwarf/hosts"
+	"github.com/microbus-io/dwarf/internal/accessors"
 	"github.com/microbus-io/dwarf/internal/enginetest"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/testarossa"
@@ -57,6 +58,7 @@ func TestSearchLiteralflow(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
+	assert.Must(assert.NoError(accessors.SetArchiveGrace(eng, 0))) // a drain archives what just closed, for the Purge to find
 	assert.Must(assert.NoError(eng.Startup(t.Context())))
 
 	byURL := map[string]string{} // workflow_url -> flowKey
@@ -108,7 +110,7 @@ func TestSearchLiteralflow(t *testing.T) {
 
 	t.Run("purge_removes_only_the_literal_match", func(t *testing.T) {
 		assert := testarossa.For(t)
-		enginetest.ArchiveNow(ctx, eng)
+		accessors.DrainJanitors(eng, ctx)
 		n, _, err := eng.Purge(ctx, enginetest.Recent(workflow.Query{Search: "[ab]"}))
 		assert.NoError(err)
 		assert.Equal(1, n)

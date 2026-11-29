@@ -91,7 +91,7 @@ func NewEngineUnderTest(testName string) *Engine {
 	// A pass in a day's last moments archives as at any other time: the quiet margin is pinned by its own test, and
 	// left on it would hold back every archiving test that runs then.
 	e.noReapQuiet = true
-	// The janitors run their jobs only when a test drives them (reapDueFlows, accessors.ArchiveNow): polling every
+	// The janitors run their jobs only when a test drives them (drainJanitors, accessors.DrainJanitors): polling every
 	// second from Startup, they would race every test that holds a due tree in the live tables for a moment - a Delete
 	// then a Fork expecting 409, a root backdated past the grace. A test of the background running sets it false.
 	e.janitorManual = true
@@ -130,11 +130,10 @@ func init() {
 		summaries, err = e.listLive(ctx, query, slices.Concat(openStatuses, database.TerminalStatuses), "list_open")
 		return summaries, err
 	}
-	accessors.ArchiveNow = func(eng any, ctx context.Context) {
-		e := eng.(*Engine)
-		e.drainJanitors(ctx, 0)
+	accessors.DrainJanitors = func(eng any, ctx context.Context) { eng.(*Engine).drainJanitors(ctx) }
+	accessors.DrainJanitorKinds = func(eng any, ctx context.Context, kinds ...string) {
+		eng.(*Engine).drainJanitorKinds(ctx, kinds...)
 	}
-	accessors.DrainJanitors = func(eng any, ctx context.Context) { eng.(*Engine).reapDueFlows(ctx) }
 	accessors.FlowsClosed = func(eng any) int64 { return eng.(*Engine).flowsClosedCount.Load() }
 	accessors.ArchiveDays = func(eng any, ctx context.Context, shard int) ([]int, error) {
 		a := eng.(*Engine).archiveOn(shard)

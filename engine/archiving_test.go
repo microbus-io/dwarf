@@ -57,7 +57,7 @@ func treeCount(t *testing.T, e *Engine, flowsTable, stepsTable string, rootID in
 
 // shortArchiveDay is the archive day of a test that needs days to pass while it runs. It must outlast a drain's pass
 // with room to spare: archive retention makes progress whenever a day has begun since its last round, and a drain
-// (reapDueFlows) ends only at a pass without progress, so on a day shorter than a pass it does not end. Measured on
+// (drainJanitors) ends only at a pass without progress, so on a day shorter than a pass it does not end. Measured on
 // SQL Server with eight such tests at once: on two-second days no drain ended in fifteen minutes, against 3 s alone.
 // A longer day also means fewer days of tables made ahead, which are the DDL every pass waits on.
 const shortArchiveDay = 8 * time.Second
@@ -149,7 +149,7 @@ func TestArchiving_OnlyClosedRootsPastTheGraceLeave(t *testing.T) {
 	flows := -1
 	for flows != 0 && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond) // the grace is wall-clock time
-		e.reapDueFlows(ctx)
+		e.drainJanitors(ctx)
 		flows, _ = treeCount(t, e, "dwarf_flows", "dwarf_steps", disposableID)
 	}
 	assert.Equal(0, flows, "a DeleteOnCompletion root is deleted")
@@ -165,7 +165,7 @@ func TestArchiving_OnlyClosedRootsPastTheGraceLeave(t *testing.T) {
 	fresh, err := e.Create(ctx, "arch/parent", nil, nil)
 	assert.NoError(err)
 	enginetest.AwaitFlowStatus(t, e, fresh, workflow.StatusCompleted, time.Minute)
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	_, _, freshID, _, _ := keys.ParseFlowKey(fresh)
 	flows, _ = treeCount(t, e, "dwarf_flows", "dwarf_steps", freshID)
 	assert.Equal(2, flows, "a flow inside its grace stays live")
@@ -188,7 +188,7 @@ func TestArchiving_DeleteOfATreeArchivedMeanwhileDeletesItThere(t *testing.T) {
 	assert.True(e.diags.Seams().WaitTimeout(ctx, diagnostics.CheckpointBeforeDeleteStamp, 10*time.Second))
 	today, err := e.archiveOn(1).Today(ctx)
 	assert.NoError(err)
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	_, _, rootID, _, err := keys.ParseFlowKey(fk)
 	assert.NoError(err)
 	flows, _ := treeCount(t, e, migrations.FlowsTable(today), migrations.StepsTable(today), rootID)
@@ -199,7 +199,7 @@ func TestArchiving_DeleteOfATreeArchivedMeanwhileDeletesItThere(t *testing.T) {
 	assert.Equal(2, flows, "the janitor archived the tree while the Delete was held")
 	e.diags.Seams().Resume(diagnostics.CheckpointBeforeDeleteStamp)
 	assert.NoError(<-deleted)
-	e.reapDueFlows(ctx) // the archive deletion sweep deletes what the Delete marked
+	e.drainJanitors(ctx) // the archive deletion sweep deletes what the Delete marked
 	flows, steps := treeCount(t, e, migrations.FlowsTable(today), migrations.StepsTable(today), rootID)
 	assert.Zero(flows, "deleted from the archive")
 	assert.Zero(steps)
@@ -273,7 +273,7 @@ func TestArchiving_ARemovalOfADroppedDayIsNoError(t *testing.T) {
 	})
 	assert.NoError(err)
 	assert.Equal(1, removed, "the day still there")
-	e.reapDueFlows(ctx) // the archive deletion sweep deletes what the call marked
+	e.drainJanitors(ctx) // the archive deletion sweep deletes what the call marked
 	flows, steps := treeCount(t, e, migrations.FlowsTable(today), migrations.StepsTable(today), roots[0])
 	assert.Zero(flows + steps)
 	flows, _ = treeCount(t, e, migrations.FlowsTable(today), migrations.StepsTable(today), roots[1])

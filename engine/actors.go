@@ -88,7 +88,7 @@ func (e *Engine) buildActors(ctx context.Context, dayLength time.Duration) error
 	cacheBudget, cacheSource := e.stateCacheBudget()
 	e.stateCache = staterefs.NewCache(cacheBudget)
 	e.diags.Logger().InfoContext(ctx, "State cache sized", "bytes", cacheBudget, "source", cacheSource)
-	settings := e.janitorSettingsFor(e.archiveGrace)
+	settings := e.janitorSettingsNow()
 	actors := make(map[int]*shardActors, len(e.db.Indices()))
 	release := func() {
 		for _, a := range actors {

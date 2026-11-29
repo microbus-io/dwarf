@@ -30,6 +30,7 @@ import (
 	"github.com/microbus-io/dwarf/engine"
 	"github.com/microbus-io/dwarf/hosts"
 	"github.com/microbus-io/dwarf/internal/enginetest"
+	"github.com/microbus-io/dwarf/internal/janitor"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/testarossa"
 )
@@ -85,7 +86,7 @@ func TestCancelinterruptedflow(t *testing.T) {
 		if !assert.NoError(eng.Terminate(ctx, flowKey, "no longer needed")) {
 			return
 		}
-		enginetest.AwaitDrained(t, eng, flowKey, workflow.StatusTerminated, time.Minute)
+		enginetest.AwaitDrainedKinds(t, eng, flowKey, workflow.StatusTerminated, time.Minute, janitor.JobStops)
 		outcome, err = eng.Snapshot(ctx, flowKey)
 		if !assert.NoError(err) {
 			return

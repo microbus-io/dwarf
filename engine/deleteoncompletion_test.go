@@ -154,7 +154,7 @@ func TestDeleteOnCompletion_OutcomeObservableThenReaped(t *testing.T) {
 
 	// Force a reap pass (the flow is due), then it is gone: Await/Snapshot 404, uniformly.
 	time.Sleep(5 * time.Millisecond)
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 
 	_, err = e.Await(ctx, fk)
 	assert.Equal(404, errors.StatusCode(err))
@@ -236,7 +236,7 @@ func TestDelete_ReaperRemovesTree(t *testing.T) {
 	assert.Equal(2, shardFlowCount(t, e, shardNum), "marked, not deleted inline")
 
 	time.Sleep(5 * time.Millisecond) // let the 1ms unpark_after_ms elapse (in-memory SQLite is sub-ms)
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	assert.Equal(0, shardFlowCount(t, e, shardNum)) // root and child both removed - no orphan
 }
 
@@ -321,7 +321,7 @@ func TestDeleteOnCompletion_ReaperCascadesSubgraph(t *testing.T) {
 	assert.Equal(1, enginetest.CountRows(t, e, shardNum, "SELECT COUNT(*) FROM dwarf_flows WHERE unpark_after_ms>0"))
 
 	time.Sleep(5 * time.Millisecond) // let the 1ms unpark_after_ms elapse on the database clock
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	assert.Equal(0, shardFlowCount(t, e, shardNum)) // root and child both removed - no orphan
 }
 

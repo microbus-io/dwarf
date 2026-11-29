@@ -512,11 +512,11 @@ func TestFault_ReapMidTree(t *testing.T) {
 	// Reap aborts mid-tree (after steps, before flows) and rolls back: the tree is left intact, not a
 	// half-deleted flow. The next reap pass after the fault clears removes it cleanly.
 	e.diags.Seams().InjectN(diagnostics.FaultReapMidTree, 1000)
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	assert.Equal(1, shardFlowCount(t, e, shard)) // rolled back - still present
 	e.diags.Seams().Withdraw(diagnostics.FaultReapMidTree)
 
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	assert.Equal(0, shardFlowCount(t, e, shard)) // clean removal
 }
 

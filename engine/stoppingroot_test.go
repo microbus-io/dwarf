@@ -99,7 +99,7 @@ func TestStoppingRoot_IsReadableAndNotDeleted(t *testing.T) {
 	// stays as it is for the reads.
 	_, err = db.ExecContext(ctx, "UPDATE dwarf_flows SET parked=2, unpark_after_ms=1, updated_at=DATE_ADD_MILLIS(NOW_UTC(), -60000) WHERE flow_id=?", rootID)
 	assert.Must(assert.NoError(err))
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	assert.Equal(2, tree(), "the deletion jobs left the stopping tree")
 	for _, fk := range []string{rootKey, childKey} {
 		_, err = e.Snapshot(ctx, fk)
@@ -126,6 +126,6 @@ func TestStoppingRoot_IsReadableAndNotDeleted(t *testing.T) {
 	open, err = e.ListOpen(ctx, workflow.Query{Limit: 10, IncludeSubgraphs: true})
 	assert.NoError(err)
 	assert.Len(open, 0, "a stamped tree is not listed")
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	assert.Equal(0, tree(), "a stamped tree is deleted")
 }

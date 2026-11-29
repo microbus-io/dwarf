@@ -577,7 +577,7 @@ func drainSoak(t *testing.T, eng *Engine, keys []string) {
 	ctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
 	for {
-		eng.reapDueFlows(ctx)
+		eng.drainJanitors(ctx)
 		for _, shard := range eng.db.Indices() {
 			if sh, err := eng.db.Shard(shard); err == nil {
 				_ = eng.recoverWedgedSubgraphParks(ctx, sh.DB(), shard, 0)

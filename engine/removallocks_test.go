@@ -164,7 +164,7 @@ func testRemovalLeavesTheTablesUnlocked(t *testing.T, deleting bool) {
 	drained := make(chan struct{})
 	go func() {
 		defer close(drained)
-		e.drainJanitors(context.Background(), 0)
+		e.drainJanitors(context.Background())
 	}()
 	assert.Must(assert.True(seams.WaitTimeout(ctx, diagnostics.CheckpointReapDeleted, 60*time.Second*enginetest.TimeoutScale()),
 		"a removal ran its deletes"))

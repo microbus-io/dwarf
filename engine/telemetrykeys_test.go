@@ -340,7 +340,7 @@ func TestTelemetry_CarriesNoKeyToken(t *testing.T) {
 	assert.NoError(err)
 	_, err = eng.ListRecentlyClosed(opCtx, window)
 	assert.NoError(err)
-	eng.drainJanitors(opCtx, 0)
+	eng.drainJanitors(opCtx)
 	readAll()
 	_, err = eng.ListClosed(opCtx, window)
 	assert.NoError(err)

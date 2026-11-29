@@ -31,12 +31,15 @@ and calls `Startup` itself.
   a name, so it cannot tell a benchmark from a test: **a benchmark or fuzz target silences the engine** with
   `SetLogger(slog.New(slog.DiscardHandler))` (`fixtures/benchmark_test.go`) - per-iteration logging otherwise
   dominates the measurement / floods the fuzz output. `SetLogger` before `Startup` takes over entirely.
-- **The janitors run their jobs only when a test drives them** - `accessors.ArchiveNow`, or an engine test's
-  `reapDueFlows` - never in the background, so a fixture that holds a closed or stamped tree in the live tables
-  (a Delete, then a Fork expecting 409) is not raced by them. So a Terminate's tree holding a sleeper, an interrupt
-  or a task still executing closes only once a test drives the stops job, whose walk wakes what dispatch would not
-  reach: a test waits for a Terminate's close with `enginetest.AwaitDrained`, which drains every job between its
-  waits, within its own deadline. A plain Await there waits out its ctx.
+- **The janitors run their jobs only when a test drives them** - `accessors.DrainJanitors`, or an engine test's
+  `drainJanitors` - never in the background, so a fixture that holds a closed or stamped tree in the live tables
+  (a Delete, then a Fork expecting 409) is not raced by them. A fixture that purges what it just closed sets the
+  archive grace to 0 before Startup (`accessors.SetArchiveGrace`), so a drain archives it. A Terminate's tree holding
+  a sleeper, an interrupt or a task still executing closes only once a test drives the stops job, whose walk wakes
+  what dispatch would not reach: a test waits for a Terminate's close with `enginetest.AwaitDrained`, which drains
+  every job between its waits, within its own deadline - or, when the drain is what it pins,
+  `AwaitDrainedKinds(..., janitor.JobStops)`, which drains the stops job alone, so no repair job closes a tree the
+  stops job left. A plain Await there waits out its ctx.
 - **`DWARF_TESTING_STAGE_ROWS=<n>` runs the suite with staged archival on every tree over `n` rows** (and
   `DWARF_TESTING_STAGE_BYTES` a payload size beside it): `NewEngineUnderTest` reads them into `reapStageRows` and
   `reapStageBytes` (`internal/janitor/CLAUDE.md`), so a test that sets its own threshold overrides them. `1` stages
@@ -200,7 +203,7 @@ attempt (`retryhorizonflow` gives up at attempt 6).
 **No background recovery pass sees a shape a test forges, unless the test lets one run.** The recovery repairs are
 janitor jobs, and test mode's janitors run only in a drain (`janitorManual`), so a test that forges a shape a repair
 detects - a backdated orphan, a lapsed lease - and runs that repair itself is the only pass that sees it. A drain
-(`reapDueFlows` runs each recovery job once an interval) or a test with `janitorManual` off brings one back, and then
+(`drainJanitors` runs each recovery job once an interval) or a test with `janitorManual` off brings one back, and then
 the backdating the test does to *trigger* its own call satisfies the job's age guard too, so both count the forged
 shape: measured, a background orphan repair landed **27ms** before the test's own, on a run that happened to pass.
 The park detectors are less exposed - they run against fresh, un-backdated rows that their 5m guard excludes, while

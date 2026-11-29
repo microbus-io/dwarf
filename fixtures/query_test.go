@@ -23,6 +23,7 @@ import (
 
 	"github.com/microbus-io/dwarf/engine"
 	"github.com/microbus-io/dwarf/hosts"
+	"github.com/microbus-io/dwarf/internal/accessors"
 	"github.com/microbus-io/dwarf/internal/enginetest"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/errors"
@@ -53,6 +54,7 @@ func TestQuery_WorkflowName(t *testing.T) {
 	e := engine.NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
+	assert.Must(assert.NoError(accessors.SetArchiveGrace(e, 0))) // a drain archives what just closed, for the Purge to find
 	assert.Must(assert.NoError(e.Startup(ctx)))
 
 	const alphas, betas = 3, 2
@@ -94,7 +96,7 @@ func TestQuery_WorkflowName(t *testing.T) {
 	assert.Equal(betas, len(searched))
 
 	// Purge accepts WorkflowName as a sole filter and deletes only the matching flows, once archived.
-	enginetest.ArchiveNow(ctx, e)
+	accessors.DrainJanitors(e, ctx)
 	deleted, _, err := e.Purge(ctx, enginetest.Recent(workflow.Query{WorkflowName: "AlphaFlow"}))
 	assert.NoError(err)
 	assert.Equal(alphas, deleted)
@@ -231,6 +233,7 @@ func TestQuery_SearchByFlowKey(t *testing.T) {
 	e := engine.NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
+	assert.Must(assert.NoError(accessors.SetArchiveGrace(e, 0))) // a drain archives what just closed, for the Purge to find
 	assert.Must(assert.NoError(e.Startup(ctx)))
 
 	var flowKeys []string
@@ -246,7 +249,7 @@ func TestQuery_SearchByFlowKey(t *testing.T) {
 	if assert.NoError(err) && assert.Len(found, 1) {
 		assert.Equal(flowKeys[1], found[0].FlowKey)
 	}
-	enginetest.ArchiveNow(ctx, e)
+	accessors.DrainJanitors(e, ctx)
 	purged, _, err := e.Purge(ctx, enginetest.Recent(workflow.Query{Search: flowKeys[2]}))
 	assert.NoError(err)
 	assert.Equal(1, purged)

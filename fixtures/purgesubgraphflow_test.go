@@ -24,6 +24,7 @@ import (
 
 	"github.com/microbus-io/dwarf/engine"
 	"github.com/microbus-io/dwarf/hosts"
+	"github.com/microbus-io/dwarf/internal/accessors"
 	"github.com/microbus-io/dwarf/internal/enginetest"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/errors"
@@ -42,6 +43,7 @@ func TestPurgeSubgraphflow(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
+	assert.Must(assert.NoError(accessors.SetArchiveGrace(eng, 0))) // a drain archives what just closed, for the Purge to find
 	assert.Must(assert.NoError(eng.Startup(t.Context())))
 
 	parent := workflow.NewGraph("Parent")
@@ -97,7 +99,7 @@ func TestPurgeSubgraphflow(t *testing.T) {
 
 	t.Run("purge_root_deletes_whole_tree", func(t *testing.T) {
 		assert := testarossa.For(t)
-		enginetest.ArchiveNow(ctx, eng) // Purge reads the archive
+		accessors.DrainJanitors(eng, ctx) // Purge reads the archive
 		deleted, _, err := eng.Purge(ctx, enginetest.Recent(workflow.Query{WorkflowURL: "purgesub.verify:428/parent"}))
 		assert.NoError(err)
 		assert.Equal(1, deleted) // the count is the root flow, not its descendants

@@ -30,6 +30,7 @@ import (
 	"github.com/microbus-io/dwarf/hosts"
 	"github.com/microbus-io/dwarf/internal/diagnostics"
 	"github.com/microbus-io/dwarf/internal/enginetest"
+	"github.com/microbus-io/dwarf/internal/janitor"
 	"github.com/microbus-io/dwarf/internal/keys"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/errors"
@@ -127,7 +128,7 @@ func TestResumeLosesToTerminate_Deterministic(t *testing.T) {
 
 	// The tree drains: the stops job wakes the leaf, its claim preempts it, and the flow closes terminated with the
 	// leaf terminated, its task never run again.
-	enginetest.AwaitDrained(t, e, fk, workflow.StatusTerminated, time.Minute)
+	enginetest.AwaitDrainedKinds(t, e, fk, workflow.StatusTerminated, time.Minute, janitor.JobStops)
 	var terminated int
 	assert.NoError(db.QueryRowContext(ctx, "SELECT COUNT(*) FROM dwarf_steps WHERE flow_id=? AND status='"+workflow.StatusTerminated+"'", flowID).Scan(&terminated))
 	assert.Equal(1, terminated)
@@ -195,7 +196,7 @@ func TestReaperDeletesRunningDescendant(t *testing.T) {
 	// janitor then deletes by root_flow_id, so the running descendant goes too - no reguard on descendant status.
 	_, err = db.ExecContext(ctx, "UPDATE dwarf_flows SET unpark_after_ms=1, updated_at=DATE_ADD_MILLIS(NOW_UTC(), ?) WHERE flow_id=?", -60000, rootID)
 	assert.NoError(err)
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 
 	assert.Equal(0, shardFlowCount(t, e, shardNum)) // whole tree gone, running descendant included
 	var steps int

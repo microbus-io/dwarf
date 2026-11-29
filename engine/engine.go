@@ -299,7 +299,7 @@ type Engine struct {
 	// Janitors: one per shard for the run (shardActors.janitor), active where this replica dispatches the shard -
 	// applyRole resumes and pauses them. janitorJobsBuilt, under janitorMu, is the settings their jobs were built
 	// with. janitorCancel ends their run. janitorIdle replaces every job's idle wait for a test; janitorManual starts
-	// no job goroutine, for a test that runs the jobs through reapDueFlows.
+	// no job goroutine, for a test that runs the jobs through drainJanitors.
 	janitorMu        sync.Mutex
 	janitorJobsBuilt janitorSettings
 	janitorCancel    context.CancelFunc

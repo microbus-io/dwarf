@@ -130,9 +130,3 @@ func ListAll(ctx context.Context, e Lister, query workflow.Query) ([]workflow.Fl
 	}
 	return all, nil
 }
-
-// ArchiveNow archives every flow the engine has closed, however recently, and removes the flows scheduled for deletion
-// whose time has come, for a test that purges what it just closed: Purge reads only the archive.
-func ArchiveNow(ctx context.Context, e Lister) {
-	accessors.ArchiveNow(e, ctx)
-}

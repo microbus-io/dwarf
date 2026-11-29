@@ -1159,8 +1159,7 @@ func (e *Engine) deleteFlow(ctx context.Context, flowKey string) (err error) {
 	// The 409 guards only the ROOT's status; a running subgraph descendant of a closed root does not block the
 	// delete. The deletion later removes the whole root_flow_id tree regardless of descendant status - safe because
 	// the only running descendant a terminal-rooted tree can hold is a live orphan (which only a bug leaves) the
-	// wedge sweep would terminate anyway, and a worker mid-dispatch on it no-ops via the lease fence (see
-	// reapDueFlows).
+	// wedge sweep would terminate anyway, and a worker mid-dispatch on it no-ops via the lease fence.
 	if !workflow.IsTerminalStatus(flowStatus) && stops&stopTerminate != 0 {
 		var marked int64
 		err = db.Transact(ctx, func(tx *sequel.Tx) error {

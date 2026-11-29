@@ -26,6 +26,7 @@ import (
 	"github.com/microbus-io/dwarf/engine"
 	"github.com/microbus-io/dwarf/hosts"
 	"github.com/microbus-io/dwarf/internal/enginetest"
+	"github.com/microbus-io/dwarf/internal/janitor"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/testarossa"
 )
@@ -186,7 +187,7 @@ func TestStoppedTask_TerminateKeepsWhatWasRecorded(t *testing.T) {
 	awaitPropagatedInterrupts(t, eng, fanKey, 2, time.Minute)
 	assert.Equal("A", listedTask(t, eng, fanKey))
 	assert.NoError(eng.Terminate(ctx, fanKey, "stop"))
-	enginetest.AwaitDrained(t, eng, fanKey, workflow.StatusTerminated, time.Minute)
+	enginetest.AwaitDrainedKinds(t, eng, fanKey, workflow.StatusTerminated, time.Minute, janitor.JobStops)
 	assert.Equal("A", listedTask(t, eng, fanKey), "closed, it names the interrupt recorded when it was terminated")
 
 	runKey, err := eng.Create(ctx, "stoppedterm.verify:428/linear", nil, nil)
@@ -197,7 +198,7 @@ func TestStoppedTask_TerminateKeepsWhatWasRecorded(t *testing.T) {
 		t.Fatal("the task never ran")
 	}
 	assert.NoError(eng.Terminate(ctx, runKey, "stop"))
-	enginetest.AwaitDrained(t, eng, runKey, workflow.StatusTerminated, time.Minute)
+	enginetest.AwaitDrainedKinds(t, eng, runKey, workflow.StatusTerminated, time.Minute, janitor.JobStops)
 	assert.Equal("", listedTask(t, eng, runKey), "a flow terminated while it ran names none")
 }
 

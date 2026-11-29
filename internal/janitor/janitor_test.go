@@ -282,6 +282,43 @@ func TestJanitor_DrainReturnsWhereAJobWouldWait(t *testing.T) {
 	assert.Equal(int64(2), b.Load())
 }
 
+// TestJanitor_DrainKindsRunsOnlyThoseKinds pins DrainKinds: it drains the jobs of the kinds it is given, every share of
+// one, and runs no round of any other job - one whose name only begins with a kind's included; given no kind, it runs
+// nothing.
+func TestJanitor_DrainKindsRunsOnlyThoseKinds(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+
+	names := []string{JobStops, ShareName(JobFastArchiving, 1), ShareName(JobFastArchiving, 2), JobStops + "_extra", JobLeaseRecovery}
+	rounds := map[string]*atomic.Int64{}
+	var jobs []*funcJob
+	for _, name := range names {
+		n := &atomic.Int64{}
+		rounds[name] = n
+		jobs = append(jobs, testJob(name, func(ctx context.Context, _ batchFunc) bool { return n.Add(1) == 1 }))
+	}
+	j := testJanitor(t, nil, nil, func(j *Janitor) { j.SetManual(true) }, jobs...)
+	ran := func() map[string]int64 {
+		got := map[string]int64{}
+		for name, n := range rounds {
+			got[name] = n.Load()
+		}
+		return got
+	}
+
+	j.DrainKinds(t.Context())
+	assert.Equal(map[string]int64{JobStops: 0, "fast_archiving_1": 0, "fast_archiving_2": 0, "stops_extra": 0, JobLeaseRecovery: 0},
+		ran(), "no kind drains nothing")
+
+	j.DrainKinds(t.Context(), JobFastArchiving)
+	assert.Equal(map[string]int64{JobStops: 0, "fast_archiving_1": 3, "fast_archiving_2": 3, "stops_extra": 0, JobLeaseRecovery: 0},
+		ran(), "every share of the kind: a round with progress, one without, and a pass without")
+
+	j.DrainKinds(t.Context(), JobStops, JobLeaseRecovery)
+	assert.Equal(map[string]int64{JobStops: 3, "fast_archiving_1": 3, "fast_archiving_2": 3, "stops_extra": 0, JobLeaseRecovery: 3},
+		ran(), "a job named after a kind is of it, and one whose name only begins with it is not")
+}
+
 // TestJanitor_PauseAndResume pins the janitor's activity: a pause cancels the round in flight; a paused janitor runs
 // no round, a Drain included; and a resume starts every job over - its position forgotten - and runs it again.
 func TestJanitor_PauseAndResume(t *testing.T) {

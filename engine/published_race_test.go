@@ -37,7 +37,7 @@ func TestPublished_ContinueRacingLiveCleanup(t *testing.T) {
 	if !e.diags.Seams().WaitTimeout(ctx, diagnostics.CheckpointContinuePublished, 10*time.Second) {
 		t.Fatal("checkpoint not reached")
 	}
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	_, _, id, _, _ := keys.ParseFlowKey(root)
 	n, _ := treeCount(t, e, "dwarf_flows", "dwarf_steps", id)
 	if n != 0 {
@@ -67,7 +67,7 @@ func TestPublished_ForkRacingLiveCleanup(t *testing.T) {
 	if !e.diags.Seams().WaitTimeout(ctx, diagnostics.CheckpointForkPublished, 10*time.Second) {
 		t.Fatal("checkpoint not reached")
 	}
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	e.diags.Seams().Resume(diagnostics.CheckpointForkPublished)
 	if err := <-done; err != nil {
 		t.Fatalf("Fork failed during published source cleanup: status=%d err=%v", errors.StatusCode(err), err)

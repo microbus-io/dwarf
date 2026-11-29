@@ -27,6 +27,7 @@ import (
 
 	"github.com/microbus-io/dwarf/hosts"
 	"github.com/microbus-io/dwarf/internal/enginetest"
+	"github.com/microbus-io/dwarf/internal/janitor"
 	"github.com/microbus-io/dwarf/internal/keys"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/testarossa"
@@ -485,7 +486,7 @@ func TestChanges_UnreadableColumnIsAnErrorNotNoChanges(t *testing.T) {
 
 	flowKey, _ = interrupted()
 	assert.NoError(e.Terminate(ctx, flowKey, "stop"))
-	enginetest.AwaitDrained(t, e, flowKey, workflow.StatusTerminated, time.Minute)
+	enginetest.AwaitDrainedKinds(t, e, flowKey, workflow.StatusTerminated, time.Minute, janitor.JobStops)
 	outcome, err = e.Snapshot(ctx, flowKey)
 	if assert.NoError(err) {
 		assert.Equal(workflow.StatusTerminated, outcome.Status)

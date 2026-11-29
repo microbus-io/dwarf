@@ -118,7 +118,7 @@ func TestArchiveMetrics_TheReaperCountsWhatItMoves(t *testing.T) {
 	backdate(t, e, roots[0], 150*time.Second)
 	backdate(t, e, roots[1], 90*time.Second)
 	e.reapBatch = 1
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	e.archiveGrace = 0
 	rm := collect(t, reader)
 	assert.Equal(int64(4), sumAt(rm, "dwarf_flows_archived", shard1), "two trees of two flows")
@@ -129,7 +129,7 @@ func TestArchiveMetrics_TheReaperCountsWhatItMoves(t *testing.T) {
 	assert.True(ok)
 	assert.Zero(failing)
 
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	rm = collect(t, reader)
 	lag, _, _ = gaugeOver(rm, "dwarf_archive_lag_seconds", shard1)
 	assert.Zero(lag, "nothing due")
@@ -140,9 +140,9 @@ func TestArchiveMetrics_TheReaperCountsWhatItMoves(t *testing.T) {
 	closedRoots(t, e, 1)
 	e.diags.Seams().InjectN(diagnostics.FaultReapArchiveErr, 1000)
 	defer e.diags.Seams().Withdraw(diagnostics.FaultReapArchiveErr)
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	time.Sleep(20 * time.Millisecond)
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	rm = collect(t, reader)
 	assert.Zero(sumAt(rm, "dwarf_flows_reaped", map[string]string{"shard": "1", "reason": janitor.ReasonArchiveFailed}))
 	assert.Equal(int64(4), sumAt(rm, "dwarf_flows_archived", shard1), "nothing more archived")
@@ -163,7 +163,7 @@ func TestArchiveMetrics_DeletionsAreCountedByReason(t *testing.T) {
 	enginetest.AwaitFlowStatus(t, e, fk, workflow.StatusCompleted, time.Minute)
 	assert.NoError(e.Delete(ctx, fk))
 	closedRoots(t, e, 1)
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 
 	rm := collect(t, reader)
 	assert.Equal(int64(1), sumAt(rm, "dwarf_flows_removed", map[string]string{"shard": "1", "side": removedFromLive, "op": "delete"}))
@@ -182,7 +182,7 @@ func TestArchiveMetrics_RemovalsAreCountedBySide(t *testing.T) {
 
 	deleted := closedKeys(t, e, 1)
 	purged := closedKeys(t, e, 1)
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	assert.NoError(e.Delete(ctx, deleted[0]))
 	live := closedKeys(t, e, 1) // left in the live tables: the janitor does not drain again
 	removed, _, err := e.Purge(ctx, workflow.Query{FromTime: time.Now().Add(-time.Hour), ToTime: time.Now().Add(time.Hour), Limit: 10})
@@ -265,14 +265,14 @@ func TestArchiveMetrics_AReplicaThatStopsReapingForgets(t *testing.T) {
 	closedRoots(t, e, 1)
 	e.diags.Seams().InjectN(diagnostics.FaultReapArchiveErr, 1000)
 	defer e.diags.Seams().Withdraw(diagnostics.FaultReapArchiveErr)
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	time.Sleep(20 * time.Millisecond)
 	rm := collect(t, reader)
 	failing, _ := failingAt(rm, "1")
 	assert.True(failing > 0, "failing, got %v", failing)
 
 	setRole(e, 1, false)
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	setRole(e, 1, true)
 	rm = collect(t, reader)
 	failing, _ = failingAt(rm, "1")
@@ -281,7 +281,7 @@ func TestArchiveMetrics_AReplicaThatStopsReapingForgets(t *testing.T) {
 	assert.False(ok, "no reading until a pass scans again")
 
 	// Returning to the shard does not authorize deletion.
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	rm = collect(t, reader)
 	assert.Zero(sumAt(rm, "dwarf_flows_reaped", map[string]string{"shard": "1", "reason": janitor.ReasonArchiveFailed}))
 }
@@ -305,8 +305,8 @@ func TestArchiveMetrics_AnUnreadableDayIsAnArchiveFailure(t *testing.T) {
 	}
 	assert.NoError(a.Refresh(ctx))
 
-	e.reapDueFlows(ctx) // the first failure waits
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx) // the first failure waits
+	e.drainJanitors(ctx)
 	if now, _ := a.Today(ctx); now != today {
 		t.Skip("midnight passed during the passes")
 	}
@@ -332,7 +332,7 @@ func TestArchiveMetrics_TheSweepReportsHeldWork(t *testing.T) {
 		backdate(t, e, id, 2*time.Minute)
 	}
 	e.diags.Seams().InjectN(diagnostics.FaultReapArchiveErr, 10000)
-	e.reapDueFlows(t.Context()) // fast archiving fails the batch of three and passes it; the sweep takes each alone
+	e.drainJanitors(t.Context()) // fast archiving fails the batch of three and passes it; the sweep takes each alone
 	rm := collect(t, reader)
 	// The sum over the sweep archiving jobs: one replica's jobs hold disjoint roots.
 	attrs := map[string]string{"shard": "1", "kind": "closed"}
@@ -341,7 +341,7 @@ func TestArchiveMetrics_TheSweepReportsHeldWork(t *testing.T) {
 	assert.Equal(float64(3), n, "each root failed alone")
 	assert.Zero(sumAt(rm, "dwarf_flows_reaped", map[string]string{"shard": "1", "reason": janitor.ReasonArchiveFailed}))
 	e.diags.Seams().Withdraw(diagnostics.FaultReapArchiveErr)
-	e.reapDueFlows(t.Context())
+	e.drainJanitors(t.Context())
 	rm = collect(t, reader)
 	_, n, _ = gaugeOver(rm, "dwarf_archive_held_roots", attrs)
 	assert.Zero(n)
@@ -360,8 +360,8 @@ func TestArchiveMetrics_UnarchivedRetentionDeletionCountsOnlyOnce(t *testing.T) 
 	root := closedRoots(t, e, 1)[0]
 	backdate(t, e, root, 3*24*time.Hour)
 	e.diags.Seams().InjectN(diagnostics.FaultReapArchiveErr, 10000)
-	e.reapDueFlows(t.Context())
-	e.reapDueFlows(t.Context())
+	e.drainJanitors(t.Context())
+	e.drainJanitors(t.Context())
 	rm := collect(t, reader)
 	assert.Equal(int64(2), sumAt(rm, "dwarf_flows_reaped", map[string]string{"shard": "1", "reason": janitor.ReasonArchiveFailed}))
 	assert.Equal(int64(2), sumAt(rm, "dwarf_flows_reaped", map[string]string{"shard": "1", "reason": janitor.ReasonDeleted}))
@@ -379,13 +379,13 @@ func TestArchiveMetrics_ATransientFailureEndsWhenNothingDueAtItRemains(t *testin
 	e, reader := meteredArchiveEngine(t, treeMux(), 30)
 	// A drain first, so the recovery jobs' passes - progress, which would take the drain round every job again and end
 	// the episode under test there - are behind it.
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	e.diags.Seams().InjectN(diagnostics.FaultReapSelectErr, 1) // the janitor's scan, which runs first
-	e.drainJanitors(ctx, e.archiveGrace)
+	e.drainJanitors(ctx)
 	time.Sleep(20 * time.Millisecond)
 	failing, _ := failingAt(collect(t, reader), "1")
 	assert.True(failing > 0, "the failed scan began an episode")
-	e.reapDueFlows(ctx) // the janitor's round finds nothing, and probes: nothing due at the failure is live
+	e.drainJanitors(ctx) // the janitor's round finds nothing, and probes: nothing due at the failure is live
 	failing, _ = failingAt(collect(t, reader), "1")
 	assert.Zero(failing, "the probe ended it")
 }
@@ -409,9 +409,9 @@ func TestArchiveMetrics_ASweepWhileTomorrowIsMissingEndsNoFailure(t *testing.T) 
 		assert.NoError(err)
 	}
 	assert.NoError(a.Refresh(ctx))
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	time.Sleep(20 * time.Millisecond)
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	if now, _ := a.Today(ctx); now != today {
 		t.Skip("midnight passed during the test")
 	}

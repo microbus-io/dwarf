@@ -46,7 +46,7 @@ import (
 // completed, failed, terminated or cancelled - and a child can wait at a named gate (reachGates), so the test decides
 // when that tree closes. Every tree is closed and read once before anything moves, by every read on every key it
 // has, and the answers are kept (reachTree.want). Readers then loop over every tree and every read while the test
-// drains the janitor in waves (reapDueFlows), with faults armed at the moves' steps and two trees still closing; each
+// drains the janitor in waves (drainJanitors), with faults armed at the moves' steps and two trees still closing; each
 // read must answer what it answered before the move, compared by value. Three trees are deleted at different moments,
 // and only theirs may go unfound, and once unfound never answer again. The janitor runs only when driven in test
 // mode, so the waves are the test's own.
@@ -469,7 +469,7 @@ func readsWhileTreesMove(t *testing.T, day time.Duration) {
 		log.drains.Add(1)
 		drained := make(chan struct{})
 		go func() {
-			e.reapDueFlows(ctx)
+			e.drainJanitors(ctx)
 			close(drained)
 		}()
 		var deleting sync.WaitGroup
@@ -505,7 +505,7 @@ func readsWhileTreesMove(t *testing.T, day time.Duration) {
 	}
 	log.delete(ctx, e, deletedArchived)
 	log.drains.Add(1)
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	log.drains.Add(1)
 	stop()
 

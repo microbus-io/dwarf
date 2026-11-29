@@ -53,6 +53,7 @@ func TestQuery_FiltersMatchCaseExactly(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
+	e.archiveGrace = 0 // a drain archives what just closed, for the archived reads
 	assert.Must(assert.NoError(e.Startup(t.Context())))
 
 	upper, outcome, err := e.Run(ctx, "collation/Case", nil, &workflow.FlowOptions{FairnessKey: "Acme"})
@@ -90,7 +91,7 @@ func TestQuery_FiltersMatchCaseExactly(t *testing.T) {
 	}
 
 	filtersMatchExactly("live")
-	enginetest.ArchiveNow(ctx, e)
+	e.drainJanitors(ctx)
 	filtersMatchExactly("archived")
 
 	n, _, err := e.Purge(ctx, enginetest.Recent(workflow.Query{FairnessKey: "acme"}))

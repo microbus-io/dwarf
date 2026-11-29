@@ -27,6 +27,7 @@ import (
 	"github.com/microbus-io/dwarf/hosts"
 	"github.com/microbus-io/dwarf/internal/diagnostics"
 	"github.com/microbus-io/dwarf/internal/enginetest"
+	"github.com/microbus-io/dwarf/internal/janitor"
 	"github.com/microbus-io/dwarf/internal/keys"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/errors"
@@ -212,7 +213,7 @@ func TestPayloadVer_ReadersRefuseNewerFlows(t *testing.T) {
 	}
 
 	assert.NoError(e.Terminate(ctx, fk, "upgrade pending"))
-	enginetest.AwaitDrained(t, e, fk, workflow.StatusTerminated, time.Minute)
+	enginetest.AwaitDrainedKinds(t, e, fk, workflow.StatusTerminated, time.Minute, janitor.JobStops)
 	out, err = e.Snapshot(ctx, fk)
 	assert.NoError(err)
 	if assert.NotNil(out) {

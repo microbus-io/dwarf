@@ -258,7 +258,7 @@ func TestExpiration_TerminatesTheOldOpenRoots(t *testing.T) {
 	// A stamp that came due behind fast deletion's position, its siblings deleted first, is sweep deletion's.
 	e.sweepOverdue = 0
 	markDue(t, e)
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	for _, fk := range []string{asking, napping, parent, child} {
 		assert.True(gone(t, e, fk), "%s deleted, not archived", fk)
 	}
@@ -352,25 +352,25 @@ func TestExpiration_OffByDefault(t *testing.T) {
 	age(t, e, old, 1000*time.Hour)
 	_, ok := e.janitorOn(1).JobAges(time.Now())[janitor.JobExpiration]
 	assert.False(ok, "no expiration job")
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	status, _ := statusOf(t, e, old)
 	assert.Equal(workflow.StatusInterrupted, status)
 
 	e.flowExpiration = time.Hour
 	setRole(e, 1, false)
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	setRole(e, 1, true)
 	status, _ = statusOf(t, e, old)
 	assert.Equal(workflow.StatusInterrupted, status, "a reader leaves the shard to its dispatchers")
-	e.reapDueFlows(ctx) // the dispatcher's job expires and marks it; its deletion may wait for the mark to come due
+	e.drainJanitors(ctx) // the dispatcher's job expires and marks it; its deletion may wait for the mark to come due
 	markDue(t, e)
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	assert.True(gone(t, e, old), "the dispatcher's job expires it, and the deletion jobs delete it")
 	_, ok = e.janitorOn(1).JobAges(time.Now())[janitor.JobExpiration]
 	assert.True(ok, "the expiration job")
 
 	e.flowExpiration = 0
-	e.reapDueFlows(ctx)
+	e.drainJanitors(ctx)
 	_, ok = e.janitorOn(1).JobAges(time.Now())[janitor.JobExpiration]
 	assert.False(ok, "turned off, the job is removed")
 }

@@ -104,7 +104,7 @@ func TestJanitor_FollowsTheDispatchRole(t *testing.T) {
 	root := seedTrees(t, db, 1, callShape)[0] // seeded closed: this replica no longer runs flows on the shard
 	// A drain runs the jobs of an active janitor, so one the role left active would archive the root here. A round
 	// already under way at the pause scanned before the root existed, and its later statements are cancelled.
-	e.reapDueFlows(t.Context())
+	e.drainJanitors(t.Context())
 	assert.True(live(t, e, root), "a paused janitor archives nothing")
 
 	setRole(e, 1, true)
@@ -227,16 +227,16 @@ func TestJanitor_ShutdownCancelsTheJobsBeforeTheWorkersDrain(t *testing.T) {
 	}
 }
 
-// TestJanitor_ReapDueFlowsDrainsTheJobs pins the deterministic test mode, test-mode engines' default: a Manual janitor
-// runs no job by itself, and reapDueFlows runs its jobs until a round makes no progress.
-func TestJanitor_ReapDueFlowsDrainsTheJobs(t *testing.T) {
+// TestJanitor_DrainJanitorsRunsTheJobs pins the deterministic test mode, test-mode engines' default: a Manual janitor
+// runs no job by itself, and drainJanitors runs its jobs until a round makes no progress.
+func TestJanitor_DrainJanitorsRunsTheJobs(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
 	e := archiveEngine(t, treeMux(), 30)
 	root := closedRoots(t, e, 1)[0]
 	time.Sleep(100 * time.Millisecond)
 	assert.True(live(t, e, root), "a Manual janitor runs no job by itself")
-	e.drainJanitors(t.Context(), e.archiveGrace)
+	e.drainJanitors(t.Context())
 	assert.False(live(t, e, root), "drained, the janitor archives it")
 }
 
@@ -319,23 +319,25 @@ func TestJanitor_TheJobsOfEachKind(t *testing.T) {
 	}
 }
 
-// TestJanitor_TheGraceOverrideReachesTheJobs pins the grace a test's ArchiveNow passes: the janitors' rounds under it
-// archive a root closed just now, which the archive grace keeps them from otherwise; and the archive grace is theirs
-// again after it.
-func TestJanitor_TheGraceOverrideReachesTheJobs(t *testing.T) {
+// TestJanitor_ASettingChangedMidRunReachesTheJobs pins the rebuild at a drain: the archive grace a test sets on a
+// running engine is the jobs' from its next drain on - a root closed just now kept live under an hour, archived under
+// 0, and the next one kept live again once the hour is back.
+func TestJanitor_ASettingChangedMidRunReachesTheJobs(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
 	ctx := t.Context()
 	e := archiveEngine(t, treeMux(), 30)
 	e.archiveGrace = time.Hour
 	roots := closedRoots(t, e, 2)
-	e.drainJanitors(ctx, e.archiveGrace)
+	e.drainJanitors(ctx)
 	assert.True(live(t, e, roots[0]), "within the archive grace")
-	e.drainJanitors(ctx, 0)
+	e.archiveGrace = 0
+	e.drainJanitors(ctx)
 	assert.False(live(t, e, roots[0]), "archived by the janitor under a grace of 0")
+	e.archiveGrace = time.Hour
 	closedRoots(t, e, 1)
-	e.janitorOn(1).Drain(ctx)
-	assert.Len(closedLive(t, e), 1, "the archive grace is the janitor's again")
+	e.drainJanitors(ctx)
+	assert.Len(closedLive(t, e), 1, "within the archive grace again")
 }
 
 // closedLive returns the closed roots in the live tables.
@@ -413,15 +415,15 @@ func TestJanitor_TheSweepStartsWhatFastArchivingLeftBehind(t *testing.T) {
 					})
 				}()
 				assert.Must(assert.NoError(<-locked))
-				e.drainJanitors(ctx, 0)
+				e.drainJanitors(ctx)
 				close(release)
 				<-finished
 			case "behind":
 				backdate(t, e, root, -time.Hour) // closed in the future: not due when fast archiving passes it
-				e.drainJanitors(ctx, 0)
+				e.drainJanitors(ctx)
 				backdate(t, e, root, 10*time.Second) // due now, closed before fast archiving's position, within the window
 			}
-			e.drainJanitors(ctx, 0)
+			e.drainJanitors(ctx)
 			if now, _ := e.archiveOn(1).Today(ctx); now != today {
 				t.Skip("midnight passed during the test")
 			}
@@ -430,7 +432,7 @@ func TestJanitor_TheSweepStartsWhatFastArchivingLeftBehind(t *testing.T) {
 			assert.True(live(t, e, root))
 
 			backdate(t, e, root, janitor.DefaultSweepOverdue+time.Minute) // overdue by the sweep's window
-			e.drainJanitors(ctx, 0)
+			e.drainJanitors(ctx)
 			assert.Equal(2, archived(root), "the sweep started its attempt, and large-tree archiving copied and published it")
 			// In the same drain: its stamp is behind fast deletion's position, which passed the other tree's higher
 			// flow_id, and due since its close, past sweep deletion's window.

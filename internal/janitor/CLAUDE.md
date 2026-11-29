@@ -129,6 +129,13 @@ failing cannot hang on it, and jobs that feed each other are run until both are 
 so a `Drain` beside the goroutines never overlaps a round (`TestJanitor_ADrainBesideTheGoroutineNeverOverlapsARound`).
 Pinned by `TestJanitor_DrainReturnsWhereAJobWouldWait`.
 
+`DrainKinds` is the same over the jobs of the kinds it is given, for a test that pins what those jobs do with no other
+running. **It takes kinds, not names**: how many shares of a kind a shard runs is the engine's, and differs by dialect
+(one on SQLite), so a name such as `fast_archiving_2` exists on some suites only. A job is of a kind when it is named
+the kind or a share of it (`ofKind`, the inverse of `ShareName`), never by a prefix alone. **It is a separate
+method, not `Drain` with optional kinds**: a call whose kinds came out empty drains nothing, where an optional list
+would read empty as every job. Pinned by `TestJanitor_DrainKindsRunsOnlyThoseKinds`.
+
 ## Shares: jobs of one kind side by side (`share.go`)
 
 A shard's janitor runs several fast archiving jobs, several fast deletion jobs and several large-tree archiving jobs,

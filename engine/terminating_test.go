@@ -26,6 +26,7 @@ import (
 	"github.com/microbus-io/dwarf/hosts"
 	"github.com/microbus-io/dwarf/internal/diagnostics"
 	"github.com/microbus-io/dwarf/internal/enginetest"
+	"github.com/microbus-io/dwarf/internal/janitor"
 	"github.com/microbus-io/dwarf/internal/keys"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/errors"
@@ -104,11 +105,11 @@ func TestTerminating_TheOperationsOnAStoppingRoot(t *testing.T) {
 	assert.Equal(1, enginetest.CountRows(t, e, shard, "SELECT COUNT(*) FROM dwarf_flows WHERE flow_id=? AND parked=?",
 		flowID, stopTerminate|stopDelete), "the deletion is asked once")
 
-	enginetest.AwaitDrained(t, e, fk, workflow.StatusTerminated, time.Minute)
+	enginetest.AwaitDrainedKinds(t, e, fk, workflow.StatusTerminated, time.Minute, janitor.JobStops)
 	assert.Equal(int32(1), runs.Load(), "the woken step was preempted, not run")
 	// Closed, the tree is due for deletion at once - the drains the wait ran may have deleted it already.
 	assert.True(enginetest.WaitUntil(t, time.Minute, func() bool {
-		e.reapDueFlows(ctx)
+		e.drainJanitors(ctx)
 		return enginetest.CountRows(t, e, shard, "SELECT COUNT(*) FROM dwarf_flows WHERE root_flow_id=?", flowID) == 0
 	}), "the tree was never deleted")
 }
@@ -160,7 +161,7 @@ func TestTerminating_ACancelReadBeforeTheMarkKeepsTheTerminateReason(t *testing.
 	assert.Equal(1, enginetest.CountRows(t, e, shard, "SELECT COUNT(*) FROM dwarf_flows WHERE flow_id=? AND cancel_reason='terminate' AND cancel_watermark=0", flowID),
 		"Cancel wrote over the Terminate's mark")
 
-	enginetest.AwaitDrained(t, e, fk, workflow.StatusTerminated, time.Minute)
+	enginetest.AwaitDrainedKinds(t, e, fk, workflow.StatusTerminated, time.Minute, janitor.JobStops)
 	out, err := e.Snapshot(ctx, fk)
 	if assert.NoError(err) {
 		assert.Equal(workflow.StatusTerminated, out.Status)
@@ -245,7 +246,7 @@ func awaitPastAnUnreadablePrompt(t *testing.T, dropWakes bool) {
 	case <-time.After(10 * time.Second * enginetest.TimeoutScale()):
 		t.Fatal("Await never parked")
 	}
-	enginetest.AwaitDrained(t, e, fk, workflow.StatusTerminated, time.Minute)
+	enginetest.AwaitDrainedKinds(t, e, fk, workflow.StatusTerminated, time.Minute, janitor.JobStops)
 	select {
 	case err := <-awaited:
 		if assert.NoError(err) {
@@ -294,9 +295,9 @@ func TestTerminating_ACancelWhoseRootLeftIsANoOp(t *testing.T) {
 		"Cancel never read the tree"))
 	assert.Must(assert.NoError(e.Terminate(ctx, fk, "terminate")))
 	assert.Must(assert.NoError(e.Delete(ctx, fk)))
-	enginetest.AwaitDrained(t, e, fk, workflow.StatusTerminated, time.Minute)
+	enginetest.AwaitDrainedKinds(t, e, fk, workflow.StatusTerminated, time.Minute, janitor.JobStops)
 	assert.Must(assert.True(enginetest.WaitUntil(t, time.Minute, func() bool {
-		e.reapDueFlows(ctx)
+		e.drainJanitors(ctx)
 		return enginetest.CountRows(t, e, shard, "SELECT COUNT(*) FROM dwarf_flows WHERE root_flow_id=?", flowID) == 0
 	}), "the tree was never deleted"))
 
@@ -383,7 +384,7 @@ func TestTerminate_TakesNoStepLock(t *testing.T) {
 		t.Fatal("Terminate waited on a lock the tree's steps hold")
 	}
 	assert.NoError(holder.Rollback())
-	enginetest.AwaitDrained(t, e, fk, workflow.StatusTerminated, time.Minute)
+	enginetest.AwaitDrainedKinds(t, e, fk, workflow.StatusTerminated, time.Minute, janitor.JobStops)
 }
 
 // TestTerminating_TheDetectorWaitsForTheClose pins the latch detector's reading of a terminating tree: an interrupted
@@ -449,7 +450,7 @@ func TestTerminating_TheDetectorWaitsForTheClose(t *testing.T) {
 		assert.Len(settled, 0, "a terminating tree's interrupted flows are no stop (aged %dms)", age)
 	}
 
-	enginetest.AwaitDrained(t, e, fk, workflow.StatusTerminated, time.Minute)
+	enginetest.AwaitDrainedKinds(t, e, fk, workflow.StatusTerminated, time.Minute, janitor.JobStops)
 	settled, err := e.resolveStoppedFlows(ctx, shard, []string{fk, childKey})
 	assert.NoError(err)
 	assert.Equal(map[string]string{fk: workflow.StatusTerminated, childKey: workflow.StatusTerminated}, settled)
