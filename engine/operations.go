@@ -174,6 +174,9 @@ type flowSeed struct {
 	// Its own flag, since a Cancel's reason may be empty.
 	cancelled    bool
 	cancelReason string
+	// entryCovered makes the flow a subgraph child born cancelled under its root's cancel bit: its entry step is
+	// inserted marked, and nothing else is written - the entry step's claim preempts it with the root's reason.
+	entryCovered bool
 }
 
 // insertFlowTx inserts the flow row (already `running`) and its entry step (`pending`, immediately
@@ -216,7 +219,7 @@ func (e *Engine) insertFlowTx(ctx context.Context, tx *sequel.Tx, s flowSeed) (n
 	}
 
 	cancelling := 0
-	if s.cancelled {
+	if s.cancelled || s.entryCovered {
 		cancelling = 1
 	}
 	// Entry step is pending and immediately claimable (not_before=NOW, lease_expires=NOW). Its depth

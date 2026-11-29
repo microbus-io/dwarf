@@ -46,13 +46,17 @@ recover. Every insert of a step holds the flow row's lock, and Cancel writes the
 read cannot race it. Arguments: the twenty-one step columns in order, then the inherit flag, the source step id and
 the flow id.
 
+A flow carrying the cancel bit (2, stopCancel) - a root a Cancel marked, whose cancel_watermark holds its tree's
+cutoff - marks no successor: there coverage is decided at the successor's claim (claimCoverage), and a mark here
+would decide it twice.
+
 Do not compare timestamps here (the flow's cancel time against the source's started_at). Three dialects store
 milliseconds, and a source that starts in the same millisecond as the Cancel reads as not-before it, losing the
 Cancel - measured at ~1 in 4 runs of TestCancelInTransitionGap on SQLite. Making it inclusive only moves the tie to
 the handler, whose successors would then be cancelled too.
 */
 const successorRowSQL = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, DATE_ADD_MILLIS(NOW_UTC(), ?), ?, ?, ?, ?, ?," +
-	" (SELECT CASE WHEN ?=1 AND ? <= cancel_watermark THEN 1 ELSE 0 END FROM dwarf_flows WHERE flow_id=?))"
+	" (SELECT CASE WHEN ?=1 AND ? <= w.cancel_watermark AND (w.parked&2)=0 THEN 1 ELSE 0 END FROM dwarf_flows w WHERE w.flow_id=?))"
 
 // successorCols is a successor row's column list, shared by the single-row and multi-row INSERTs.
 const successorCols = "flow_id, step_depth, step_token, task_name, task_url, state, state_bytes, state_refs, state_reduced, status, parked, time_budget_ms, lineage_id, fan_out_ordinal, predecessor_id, not_before, priority, fairness_key, fairness_weight, engine_id, flow_created_hour, cancelling"
@@ -77,8 +81,8 @@ const successorArraySQL = "INSERT INTO dwarf_steps (" + successorCols + ")" +
 	" convert_from(u.state_reduced, 'UTF8'), CAST(? AS VARCHAR), CAST(? AS SMALLINT), CAST(? AS INT)," +
 	" CAST(? AS BIGINT), u.fan_out_ordinal, CAST(? AS BIGINT), DATE_ADD_MILLIS(NOW_UTC(), CAST(? AS BIGINT)), CAST(? AS INT)," +
 	" CAST(? AS VARCHAR), CAST(? AS INT), CAST(? AS BIGINT), CAST(? AS INT)," +
-	" (SELECT CASE WHEN CAST(? AS INT)=1 AND CAST(? AS BIGINT) <= cancel_watermark THEN 1 ELSE 0 END" +
-	" FROM dwarf_flows WHERE flow_id=CAST(? AS BIGINT))" +
+	" (SELECT CASE WHEN CAST(? AS INT)=1 AND CAST(? AS BIGINT) <= w.cancel_watermark AND (w.parked&2)=0 THEN 1 ELSE 0 END" +
+	" FROM dwarf_flows w WHERE w.flow_id=CAST(? AS BIGINT))" +
 	" FROM unnest(CAST(? AS TEXT[]), CAST(? AS TEXT[]), CAST(? AS TEXT[]), CAST(? AS BYTEA[]), CAST(? AS INT[])," +
 	" CAST(? AS BYTEA[]), CAST(? AS BYTEA[]), CAST(? AS INT[]))" +
 	" AS u(step_token, task_name, task_url, state, state_bytes, state_refs, state_reduced, fan_out_ordinal)" +

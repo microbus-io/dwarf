@@ -31,10 +31,11 @@ import (
 	"github.com/microbus-io/sequel"
 )
 
-// The stops asked of an open root, the bits of its dwarf_flows.parked: terminate the tree, and delete it once it
-// closes. The bit between them is a cancel's.
+// The stops asked of an open root, the bits of its dwarf_flows.parked: terminate the tree, cancel it, and delete it
+// once it closes. A cancelling root holds its cutoff in cancel_watermark and its reason in cancel_reason.
 const (
 	stopTerminate = 1 << 0
+	stopCancel    = 1 << 1
 	stopDelete    = 1 << 2
 )
 

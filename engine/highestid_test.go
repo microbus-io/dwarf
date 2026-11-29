@@ -125,3 +125,43 @@ func TestHighestID_AnIDAllocatedAfterTheReadIsAboveIt(t *testing.T) {
 		assert.True(id > cutoff, "an id allocated after the read is above it", id, cutoff)
 	}
 }
+
+// TestHighestID_AnOpenInsertDoesNotHoldTheRead pins that the read waits on no insert: a step inserted in a transaction
+// held open until the read returns does not hold it, where a locking MAX on SQL Server without
+// READ_COMMITTED_SNAPSHOT waits on the newest row until its insert commits. On SQL Server the read sees the
+// uncommitted id, which only a read past locks does. SQLite has one writer, and a reader of its in-memory test database
+// waits on it, by design: a Cancel's read there runs inside its own write transaction, with no insert open beside it.
+func TestHighestID_AnOpenInsertDoesNotHoldTheRead(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx := t.Context()
+
+	e := NewEngineUnderTest(t.Name())
+	defer e.Shutdown(context.Background())
+	e.SetHost(hosts.NewMux())
+	assert.Must(assert.NoError(e.Startup(ctx)))
+	sh, err := e.db.Shard(1)
+	assert.Must(assert.NoError(err))
+	db := sh.DB()
+	if db.DriverName() == "sqlite" {
+		t.Skip("one writer: a reader waits on it")
+	}
+
+	tx, err := db.Begin()
+	assert.Must(assert.NoError(err))
+	defer tx.Rollback()
+	var open int64
+	b := newTxBatch(ctx, tx)
+	queueInsertID(b, "step_id", func(v int64) { open = v },
+		"INSERT INTO dwarf_steps (flow_id, step_depth, step_token, task_name, task_url, status, time_budget_ms, flow_created_hour)"+
+			" VALUES (0, 1, ?, 'Open', 'highestid/open', '"+workflow.StatusCompleted+"', 1, 0)", keys.RandomIdentifier(16))
+	assert.Must(assert.NoError(b.flush()))
+
+	readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	highest, err := highestID(readCtx, db, "dwarf_steps", "step_id")
+	assert.Must(assert.NoError(err, "the read must not wait on the open insert"))
+	if db.DriverName() == "mssql" {
+		assert.True(highest >= int(open), "the read sees the uncommitted insert", highest, open)
+	}
+}

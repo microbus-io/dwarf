@@ -41,10 +41,21 @@ import (
 // bump the step's updated_at to AFTER completeFlow's transaction, inflating the step's recorded task duration
 // (History and the FlowRenderer read updated_at - started_at) by the cost of completing the flow. It would also
 // be a post-execution step write with neither a status guard nor a lease_seq fence.
-func (e *Engine) completeFlowSequential(ctx context.Context, shardNum int, flowID int, stepID int, leaseSeq int, flowHour int, flowToken string, workflowURL string) error {
+func (e *Engine) completeFlowSequential(ctx context.Context, shardNum int, flowID int, stepID int, leaseSeq int, flowHour int, flowToken string, workflowURL string, errorRouted bool) error {
 	e.diags.Logger().DebugContext(ctx, "Flow completed", "workflow", workflowURL)
-	_, err := e.completeFlow(ctx, shardNum, flowID, stepID, leaseSeq, flowHour, flowToken)
+	_, err := e.completeFlow(ctx, shardNum, flowID, stepID, leaseSeq, flowHour, flowToken, errorRouted)
 	return errors.Trace(err)
+}
+
+// completionCovered is completeFlow's refusal to complete a cancelling root from a step its Cancel covers: the step,
+// at or under the root's cutoff, completed before the stops job marked it. Its transaction rolled back, and the
+// transition delivers the cancellation to the step (rerouteCancelled) with the root's reason, read under its lock.
+type completionCovered struct {
+	reason string
+}
+
+func (c *completionCovered) Error() string {
+	return "the completing step is covered by its root's Cancel"
 }
 
 // completedTailsSQL selects a flow's completed tail steps (successor_id=0) for its final state; anyTailsSQL is the
@@ -596,8 +607,16 @@ func stripForEachBookkeeping(state workflow.State, graph *workflow.Graph, spawnT
 
 // completeFlow transitions a flow to completed and, for a subgraph child, revives its parked caller in the same
 // transaction. stepID is the step that completed it, recorded as the step the flow stopped at, and leaseSeq the
-// generation of the dispatch that completed it.
-func (e *Engine) completeFlow(ctx context.Context, shardNum int, flowID int, stepID int, leaseSeq int, flowHour int, flowToken string) (bool, error) {
+// generation of the dispatch that completed it. errorRouted says the step took its onError edge, straight to End.
+//
+// A cancelling root does not complete from a step at or under its cutoff that was not error-routed: it returns a
+// *completionCovered, its transaction rolled back. Such a step completed before the stops job marked it; completed, the
+// root would end as though never cancelled. An error-routed step completes it: a real error that took its declared
+// route to End, or the cancellation's own reroute, which would otherwise come back here and loop. Only a root needs
+// this: a root-flow step above the cutoff was inserted after Cancel committed - Cancel and every root-flow insert hold
+// the root's lock - so its claim read the bit and decided its coverage; and a child's steps at or under the cutoff
+// have a covered caller, which takes the cancellation when the child closes.
+func (e *Engine) completeFlow(ctx context.Context, shardNum int, flowID int, stepID int, leaseSeq int, flowHour int, flowToken string, errorRouted bool) (bool, error) {
 	sh, err := e.db.Shard(shardNum)
 	if err != nil {
 		return false, errors.Trace(err)
@@ -605,7 +624,8 @@ func (e *Engine) completeFlow(ctx context.Context, shardNum int, flowID int, ste
 	db := sh.DB()
 	var workflowURL, currentStatus string
 	var finalStateJSON []byte
-	var surgraphFlowID, surgraphStepID, priority, stops int
+	var surgraphFlowID, surgraphStepID, priority, stops, cutoff int
+	var cancelReason string
 	var deleteOnCompletion bool
 	completed, revived := false, false
 	closedAs := workflow.StatusCompleted
@@ -635,12 +655,13 @@ func (e *Engine) completeFlow(ctx context.Context, shardNum int, flowID int, ste
 		// which moves only on the status transition below, so idx_dwarf_flows_status is not churned twice.
 		//
 		// The lock grab also reads back the surgraph linkage, the disposable flag, the priority, the stops asked of
-		// the flow and its workflow URL - needed for the caller's revive, the atomic disposable delete below, the ended
-		// counter and the close of a terminating root - and it goes out in one statement batch with
+		// the flow, its workflow URL and a root's cancel cutoff and reason - needed for the caller's revive, the atomic
+		// disposable delete below, the ended counter and the close of a stopping root - and it goes out in one statement
+		// batch with
 		// the read of the flow's completed tails, which the final state is merged from. It stays unguarded on
 		// status: the status gate is the later UPDATE, and the status read here tells a fenced step on an open flow
 		// from a retry that finds the flow already closed.
-		const lockedCols = "surgraph_flow_id, surgraph_step_id, delete_on_completion, status, priority, parked, workflow_url"
+		const lockedCols = "surgraph_flow_id, surgraph_step_id, delete_on_completion, status, priority, parked, workflow_url, cancel_watermark, cancel_reason"
 		const lockGrab = "UPDATE dwarf_flows SET touch=1-touch"
 		const lockWhere = " WHERE flow_id=?"
 		batch := newTxBatch(dbCtx, tx)
@@ -648,7 +669,7 @@ func (e *Engine) completeFlow(ctx context.Context, shardNum int, flowID int, ste
 			// A pipelined batch scans with the PostgreSQL driver's own conversions, which do not turn a SMALLINT
 			// into a bool, so the flag is scanned as the integer it is stored as.
 			var disposable int
-			err := res.QueryRow().Scan(&surgraphFlowID, &surgraphStepID, &disposable, &currentStatus, &priority, &stops, &workflowURL)
+			err := res.QueryRow().Scan(&surgraphFlowID, &surgraphStepID, &disposable, &currentStatus, &priority, &stops, &workflowURL, &cutoff, &cancelReason)
 			deleteOnCompletion = disposable != 0
 			return errors.Trace(err)
 		}
@@ -658,7 +679,7 @@ func (e *Engine) completeFlow(ctx context.Context, shardNum int, flowID int, ste
 		case "mysql", "mariadb":
 			batch.queue(readLocked, "SELECT "+lockedCols+" FROM dwarf_flows"+lockWhere+" FOR UPDATE", flowID)
 		case "mssql":
-			batch.queue(readLocked, lockGrab+" OUTPUT INSERTED.surgraph_flow_id, INSERTED.surgraph_step_id, INSERTED.delete_on_completion, INSERTED.status, INSERTED.priority, INSERTED.parked, INSERTED.workflow_url"+lockWhere, flowID)
+			batch.queue(readLocked, lockGrab+" OUTPUT INSERTED.surgraph_flow_id, INSERTED.surgraph_step_id, INSERTED.delete_on_completion, INSERTED.status, INSERTED.priority, INSERTED.parked, INSERTED.workflow_url, INSERTED.cancel_watermark, INSERTED.cancel_reason"+lockWhere, flowID)
 		default:
 			batch.queue(readLocked, lockGrab+lockWhere+" RETURNING "+lockedCols, flowID)
 		}
@@ -719,6 +740,12 @@ func (e *Engine) completeFlow(ctx context.Context, shardNum int, flowID int, ste
 			}
 			completed, closedAs, revived = loss.status != "", workflow.StatusTerminated, loss.reDispatchParent
 			return nil
+		}
+		// A cancelling root does not complete from a step its Cancel covers, unless the step is error-routed (above).
+		// Decided under the root's lock, from the bits its grab read: a Cancel either committed first and is seen, or
+		// waits for this close and finds the root closed.
+		if surgraphFlowID == 0 && stops&stopCancel != 0 && !errorRouted && cutoff > 0 && stepID <= cutoff && !workflow.IsTerminalStatus(currentStatus) {
+			return &completionCovered{reason: cancelReason}
 		}
 		fs, wf, err := e.computeFinalStateFrom(dbCtx, tx, shardNum, flowID, flowToken, &tails)
 		if err != nil {

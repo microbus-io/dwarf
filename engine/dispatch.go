@@ -60,6 +60,9 @@ type dispatch struct {
 	// captures it; every post-execution write to the step is fenced on it. complete re-reads row.flowCancelReason.
 	row     claimRow
 	claimed bool
+	// covered is the claim's verdict that a Cancel covers the step (claimCoverage), and sawCancel that the claim read
+	// its root's cancel bit, and with it the root's reason in row.rootCancelReason.
+	covered, sawCancel bool
 	// leaseFrom is the local time just before the claim was sent. The claim sets the lease on the database clock to
 	// its own NOW plus the step's budget and the lease margin, so leaseFrom plus the same is a lower bound on when
 	// the lease runs out (leaseDeadline). Nothing between the claim and the transition shortens a lease.
@@ -536,6 +539,9 @@ func (e *Engine) claim(ctx context.Context, d *dispatch) (done bool, err error) 
 	if d.row.flowPayloadVer > payloadVer {
 		return true, errors.Trace(e.deferNewerPayload(ctx, d))
 	}
+	if err := e.claimCoverage(ctx, d); err != nil {
+		return true, errors.Trace(err)
+	}
 	return false, nil
 }
 
@@ -751,8 +757,8 @@ func (e *Engine) startTask(ctx context.Context, d *dispatch) {
 	d.taskCtx = taskCtx
 }
 
-// execute runs the task on the host, or stands in for it: a replay runs nothing, and a step Cancel marked before it
-// started is preempted with the cancellation. It returns the task's error, how long the host call took, and an
+// execute runs the task on the host, or stands in for it: a replay runs nothing, and a step a Cancel covers at its
+// claim (claimCoverage) is preempted with the cancellation. It returns the task's error, how long the host call took, and an
 // error of its own only for a failed cancel-reason read.
 func (e *Engine) execute(ctx context.Context, d *dispatch) (execErr error, hostCall time.Duration, err error) {
 	dispatchURL := dispatchURLOf(d.graph, d.row.taskName)
@@ -772,36 +778,42 @@ func (e *Engine) execute(ctx context.Context, d *dispatch) (execErr error, hostC
 	e.inFlightStateBytes.Add(heldBytes)
 	e.inFlightStateSteps.Add(1)
 	hostCallStart := time.Now()
-	// A step marked by Cancel before it started is preempted: the task is not run, and the cancellation
-	// takes the path a task error would. The one exemption is a subgraph caller resuming after its child
-	// returned - it runs once more so the child's result reaches its code, and its own mark is then applied
-	// at the completion write. It runs holding the cancellation, which flow.Retry and flow.Redeliver return instead
+	// A step a Cancel covers at its claim is preempted: the task is not run, and the cancellation takes the path a
+	// task error would. The one exemption is a subgraph caller resuming after its child returned - it runs once more
+	// so the child's result reaches its code, and its coverage, which its completion write records, is then applied
+	// there. It runs holding the cancellation, which flow.Retry and flow.Redeliver return instead
 	// of arming: a Redeliver keeps the child's result, and so the exemption, so a caller its host could redeliver
 	// would run on past the Cancel at every claim. An interrupted step resumed after Cancel is NOT exempt: its resume
 	// data is new input arriving after the cancellation, and acting on it would keep a cancelled flow alive.
 	//
-	// A replay runs neither the task nor the preempt: the task already ran to completion, so a mark that landed
-	// since is applied at the completion write, as for a step that was running when Cancel landed.
+	// A replay runs neither the task nor the preempt: the task already ran to completion, so its coverage is applied
+	// at the completion write, which records it, as for a step that was running when Cancel landed.
 	preempted, held := false, false
-	if !d.row.replaying && d.row.stepCancelling {
-		// Re-read the reason rather than trust the claim's: on PostgreSQL the claim returns the flow row as of
-		// the claim statement's snapshot, which can predate a Cancel whose reason commits before its mark
-		// reaches this step - the claim's re-check then sees the mark, but the reason it returned is empty.
-		// Cancel writes the reason before the mark, so a read after the claim finds it. A rare path.
-		reasonPass := database.WaitTurn(ctx)
-		var rerr error
-		dbCtx, dbCancel := d.sh.DeadlineShort(ctx)
-		d.row.flowCancelReason, rerr = readCancelReason(dbCtx, d.db, d.row.flowID)
-		rerr = database.Deadlined(dbCtx, rerr)
-		dbCancel()
-		if e.diags.Seams().IsFault(diagnostics.FaultCancelReasonReadErr) {
-			rerr = errors.New("injected fault: " + diagnostics.FaultCancelReasonReadErr)
-		}
-		reasonPass.Return()
-		if rerr != nil {
-			e.inFlightStateBytes.Add(-heldBytes)
-			e.inFlightStateSteps.Add(-1)
-			return nil, 0, errors.Trace(rerr)
+	if !d.row.replaying && d.covered {
+		if d.sawCancel {
+			// The claim read the root's cancel bit, and its reason with it: one statement writes both.
+			d.row.flowCancelReason = d.row.rootCancelReason
+		} else {
+			// Marked by a Cancel that wrote no root bit: re-read the reason rather than trust the claim's. On
+			// PostgreSQL the claim returns the flow row as of the claim statement's snapshot, which can predate a
+			// Cancel whose reason commits before its mark reaches this step - the claim's re-check then sees the
+			// mark, but the reason it returned is empty. Cancel writes the reason before the mark, so a read after
+			// the claim finds it. A rare path.
+			reasonPass := database.WaitTurn(ctx)
+			var rerr error
+			dbCtx, dbCancel := d.sh.DeadlineShort(ctx)
+			d.row.flowCancelReason, rerr = readCancelReason(dbCtx, d.db, d.row.flowID)
+			rerr = database.Deadlined(dbCtx, rerr)
+			dbCancel()
+			if e.diags.Seams().IsFault(diagnostics.FaultCancelReasonReadErr) {
+				rerr = errors.New("injected fault: " + diagnostics.FaultCancelReasonReadErr)
+			}
+			reasonPass.Return()
+			if rerr != nil {
+				e.inFlightStateBytes.Add(-heldBytes)
+				e.inFlightStateSteps.Add(-1)
+				return nil, 0, errors.Trace(rerr)
+			}
 		}
 		if d.row.subgraphDone {
 			d.flow.SetCancellation(cancelmarker.New(d.row.flowCancelReason))
@@ -1036,8 +1048,8 @@ func (e *Engine) parkSubgraph(ctx context.Context, d *dispatch, subgraphURL stri
 	// The park is guarded on status=running and the lease, so a terminated or re-claimed caller rolls the
 	// spawn back too, and this worker returns quietly.
 	parkCaller := func(ctx context.Context, tx *sequel.Tx, seed *flowSeed) error {
-		var watermark int
-		var reason string
+		var watermark, rootStopsAt, rootCutoff int
+		var reason, rootReason string
 		batch := newTxBatch(ctx, tx)
 		batch.queue(func(res *sequel.BatchResults) error {
 			result, err := res.Exec()
@@ -1052,16 +1064,36 @@ func (e *Engine) parkSubgraph(ctx context.Context, d *dispatch, subgraphURL stri
 			"UPDATE dwarf_steps SET changes=?, changes_bytes=?, parked=?, updated_at=NOW_UTC() WHERE step_id=? AND status='"+workflow.StatusRunning+"' AND parked=? AND lease_seq=?",
 			d.changesJSON, len(d.changesJSON), parkedSubgraph, d.stepID, parkedNone, d.row.leaseSeq,
 		)
-		// The parent's watermark rides the park's batch, so PostgreSQL pays no round trip for it; elsewhere it is a
-		// read of its own, and a park that matched nothing never runs it. A plain SELECT, not a subquery inside the
-		// park or an INSERT: on MySQL a subquery inside DML share-locks the flow row after this transaction holds the
-		// caller's step, against failFlowTx's flow-then-steps order. On SQL Server without READ_COMMITTED_SNAPSHOT
-		// the read waits behind a transaction holding the flow row, as a sibling's transition does.
+		// The parent's watermark, and its root's stops, cutoff and reason, ride the park's batch, so PostgreSQL pays no
+		// round trip for them; elsewhere they are a read of their own, and a park that matched nothing never runs it.
+		// A plain SELECT, not a subquery inside the park or an INSERT: on MySQL a subquery inside DML share-locks the
+		// flow row after this transaction holds the caller's step, against failFlowTx's flow-then-steps order. On SQL
+		// Server without READ_COMMITTED_SNAPSHOT the read waits behind a transaction holding the flow row or its
+		// root's, as a sibling's transition does.
 		batch.queue(func(res *sequel.BatchResults) error {
-			return errors.Trace(res.QueryRow().Scan(&watermark, &reason))
-		}, "SELECT cancel_watermark, cancel_reason FROM dwarf_flows WHERE flow_id=?", d.row.flowID)
+			return errors.Trace(res.QueryRow().Scan(&watermark, &reason, &rootStopsAt, &rootCutoff, &rootReason))
+		}, "SELECT f.cancel_watermark, f.cancel_reason, COALESCE(r.parked, f.parked), COALESCE(r.cancel_watermark, f.cancel_watermark),"+
+			" COALESCE(r.cancel_reason, f.cancel_reason) FROM "+claimFlowFrom+" WHERE f.flow_id=?", d.row.flowID)
 		if err := batch.flush(); err != nil {
 			return err
+		}
+		// A root carrying the cancel bit is the root mark's alone: a caller its Cancel covers, by the rule the claim
+		// applies (coveredByCutoff, decided now if the claim read no bit), spawns its child born cancelled - the
+		// child's entry step marked, and nothing else written. The caller needs no mark: revived, its claim decides its
+		// coverage again, and the same.
+		if rootStopsAt&stopCancel != 0 {
+			covered := d.covered
+			if !covered && !d.sawCancel {
+				var err error
+				covered, err = coveredByCutoff(rootCutoff, d.stepID, d.row.predecessorID, func() (bool, error) {
+					return stepMarked(ctx, tx, d.row.predecessorID)
+				})
+				if err != nil {
+					return errors.Trace(err)
+				}
+			}
+			seed.entryCovered = covered
+			return nil
 		}
 		// A caller a Cancel covered - it existed when the Cancel ran, so its id is at or under its flow's watermark -
 		// spawns its child already cancelled: the child is the cancelled work going on, which the Cancel would
@@ -1339,6 +1371,12 @@ func (e *Engine) complete(ctx context.Context, d *dispatch) (done bool, err erro
 		advanceOnError = 1
 	}
 	db := d.db
+	// The claim's verdict is recorded on the row, so the step reads covered afterwards whatever marked it: a held
+	// caller's successors, a preempted step's handler and a replay's all read their predecessor's coverage from it.
+	covered := 0
+	if d.covered {
+		covered = 1
+	}
 	var stepRowsAffected int64
 	err = e.persistYielding(ctx, d, func() error {
 		// Not a transaction, so it retries its own contention (see retryContention). On MySQL a retry after the
@@ -1363,7 +1401,7 @@ func (e *Engine) complete(ctx context.Context, d *dispatch) (done bool, err erro
 				return errors.Join(errors.New("injected fault: "+diagnostics.FaultPersistDeadline+" "+taskName), context.DeadlineExceeded)
 			}
 			const where = " WHERE step_id=? AND status NOT IN ('" + workflow.StatusTerminated + "', '" + workflow.StatusCancelled + "') AND lease_seq=?"
-			const update = "UPDATE dwarf_steps SET status=?, changes=?, changes_bytes=?, " + advanceSet + ", updated_at=NOW_UTC()"
+			const update = "UPDATE dwarf_steps SET status=?, changes=?, changes_bytes=?, " + advanceSet + ", cancelling=CASE WHEN ?=1 THEN 1 ELSE cancelling END, updated_at=NOW_UTC()"
 			switch db.DriverName() {
 			case "pgx", "sqlite", "mssql":
 				// The mark comes back from the write itself: RETURNING after the WHERE, OUTPUT before it.
@@ -1374,7 +1412,7 @@ func (e *Engine) complete(ctx context.Context, d *dispatch) (done bool, err erro
 				dbCtx, dbCancel := d.sh.DeadlineShort(ctx)
 				werr := db.QueryRowContext(dbCtx,
 					completeSQL,
-					workflow.StatusCompleted, d.changesJSON, len(d.changesJSON), advanceGoto, advanceSleepMs, advanceOnError, d.stepID, writeSeq,
+					workflow.StatusCompleted, d.changesJSON, len(d.changesJSON), advanceGoto, advanceSleepMs, advanceOnError, covered, d.stepID, writeSeq,
 				).Scan(&d.completedCancelling)
 				werr = database.Deadlined(dbCtx, werr)
 				dbCancel()
@@ -1389,7 +1427,7 @@ func (e *Engine) complete(ctx context.Context, d *dispatch) (done bool, err erro
 				dbCtx, dbCancel := d.sh.DeadlineShort(ctx)
 				res, werr := db.ExecContext(dbCtx,
 					update+where,
-					workflow.StatusCompleted, d.changesJSON, len(d.changesJSON), advanceGoto, advanceSleepMs, advanceOnError, d.stepID, writeSeq,
+					workflow.StatusCompleted, d.changesJSON, len(d.changesJSON), advanceGoto, advanceSleepMs, advanceOnError, covered, d.stepID, writeSeq,
 				)
 				werr = database.Deadlined(dbCtx, werr)
 				dbCancel()
@@ -1424,87 +1462,41 @@ func (e *Engine) complete(ctx context.Context, d *dispatch) (done bool, err erro
 	d.markedComplete = true
 	e.metricStateWriteBytes(ctx, d.row.workflowURL, "changes", len(d.changesJSON))
 
-	// A step Cancel marked while its task was running: the task genuinely ran, so its changes stand (the write
-	// above persisted them), but what it asked for next is not honored. An errorRouted step is already on its
-	// way to its handler and needs nothing more.
+	// A step covered as it completed - marked while its task ran, or covered at its claim and run anyway, a revived
+	// caller or a replay: the task genuinely ran, so its changes stand (the write above persisted them), but what it
+	// asked for next is not honored. An errorRouted step is already on its way to its handler and needs nothing more.
 	if d.completedCancelling && !d.errorRouted {
 		// Test checkpoint: a breakpoint here freezes the worker with the step completed and still advancing,
 		// before the write that routes it or the failure, so a test can terminate the flow in between.
 		e.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointBeforeCancelRoute)
-		// The flow row was read at claim time, which for a step already running when Cancel landed predates
-		// the reason. Cancel writes the reason before the mark, so a step that sees the mark finds the reason
-		// on a fresh read; this path is rare, so the extra round trip is too.
-		var rerr error
-		dbCtx, dbCancel := d.sh.DeadlineShort(ctx)
-		d.row.flowCancelReason, rerr = readCancelReason(dbCtx, db, d.row.flowID)
-		rerr = database.Deadlined(dbCtx, rerr)
-		dbCancel()
-		if rerr != nil {
-			return true, errors.Trace(rerr)
+		reason, terminating := d.row.rootCancelReason, false
+		if !d.sawCancel {
+			// The claim read no cancel bit, so the step was marked while it ran: the root's bits and reason are
+			// read now, in one statement, with the flow's own reason. A Terminate since then wins: the step keeps its
+			// completion and its transition runs, its successors preempted terminated at their claims, as for any
+			// step a Terminate finds completing. Rerouted, a Terminate's reason would be recorded as a cancellation.
+			// Under the root's cancel bit the reason is the root's; without it the step was marked by a Cancel that
+			// wrote every flow's own, and two of those overlapping can leave a child with a reason its root lacks.
+			var stops int
+			var flowReason string
+			dbCtx, dbCancel := d.sh.DeadlineShort(ctx)
+			rerr := db.QueryRowContext(dbCtx, "SELECT r.parked, r.cancel_reason, f.cancel_reason FROM dwarf_flows f JOIN dwarf_flows r ON r.flow_id=f.root_flow_id WHERE f.flow_id=?",
+				d.row.flowID).Scan(&stops, &reason, &flowReason)
+			rerr = database.Deadlined(dbCtx, rerr)
+			dbCancel()
+			if rerr != nil {
+				return true, errors.Trace(rerr)
+			}
+			terminating = stops&stopTerminate != 0
+			if stops&stopCancel == 0 {
+				reason = flowReason
+			}
 		}
-		tr, ok := d.graph.ErrorTransition(taskName)
-		if !ok {
-			// No handler: fail the step as cancelled. failStep flips it completed -> cancelled, the same
-			// completed-to-terminal escape failOnPersistError uses, so the recovery defer - which rewinds only
-			// a `completed` row - has nothing to rewind once it lands, and rewinds it for a re-dispatch (where
-			// the claim preempts it) if it does not.
-			return true, errors.Trace(e.failAndReturn(ctx, d, cancelmarker.New(d.row.flowCancelReason)))
+		if !terminating {
+			if done, err := e.rerouteCancelled(ctx, d, reason); done {
+				return true, err
+			}
 		}
-		// Route to the handler exactly as a task error would, except that the task's own changes are kept -
-		// it ran to completion, so they are a fact, not a half-written attempt - and onErr is added to them.
-		// The extra write puts onErr into the step's persisted changes, so the step reads afterwards the way an
-		// error-routed step does; it runs only on this rare path, so the completion write above never carries
-		// a second copy of the changes.
-		d.changes = d.changes.Clone()
-		_ = d.changes.Set("onErr", e.deliveredError(cancelmarker.New(d.row.flowCancelReason)), d.reducers)
-		d.changesJSON, _ = json.Marshal(d.changes)
-		// onErr carries the caller's cancel reason, so it can push changes that passed the check above over the
-		// limit. The step fails on the size, not as cancelled: a real error wins over a cancellation.
-		if err := e.checkPayload("changes of task '"+stripProto(taskName)+"'", d.changesJSON); err != nil {
-			return true, errors.Trace(e.failAndReturn(ctx, d, err))
-		}
-		d.successorBase = d.state.Clone()
-		if err := d.successorBase.Apply(d.changes, d.reducers); err != nil {
-			return true, errors.Trace(e.failAndReturn(ctx, d, err))
-		}
-		// The route is recorded with the changes, so a replay of this step routes to the handler too. It is part
-		// of the step's recorded outcome, so it goes through persist like the completion write above.
-		err = e.persistYielding(ctx, d, func() error {
-			return retryContention(ctx, func() error {
-				// diagnostics.FaultRerouteWriteErr makes this write fail with a NON-contention error, consumed per
-				// attempt: InjectN(1) is a blip persist absorbs in place, InjectN(large) a failure it classifies.
-				if e.diags.Seams().Enabled() && e.diags.Seams().IsFault(diagnostics.Join(diagnostics.FaultRerouteWriteErr, taskName)) {
-					return errors.New("injected fault: " + diagnostics.FaultRerouteWriteErr + " " + taskName)
-				}
-				// diagnostics.FaultRerouteStaleWrite makes it carry a stale lease generation, as a zombie's would.
-				writeSeq := d.row.leaseSeq
-				if e.diags.Seams().Enabled() && e.diags.Seams().IsFault(diagnostics.Join(diagnostics.FaultRerouteStaleWrite, taskName)) {
-					writeSeq = d.row.leaseSeq - 1
-				}
-				dbCtx, dbCancel := d.sh.DeadlineShort(ctx)
-				res, uerr := db.ExecContext(dbCtx,
-					"UPDATE dwarf_steps SET changes=?, changes_bytes=?, advance_sleep_until=NOW_UTC(), advance_on_error=1 WHERE step_id=? AND lease_seq=?",
-					d.changesJSON, len(d.changesJSON), d.stepID, writeSeq,
-				)
-				uerr = database.Deadlined(dbCtx, uerr)
-				dbCancel()
-				if uerr != nil {
-					return errors.Trace(uerr)
-				}
-				// A zero-row match is a peer's re-claim: abandon quietly, before the route is counted or built.
-				// advance_on_error moves 0 -> 1 on every row it matches, so RowsAffected is honest on MySQL.
-				if n, _ := res.RowsAffected(); n == 0 {
-					return errLeaseFenced
-				}
-				return nil
-			})
-		})
-		if landed, err := e.settlePersist(ctx, d, err, heldRerouting); !landed {
-			return true, err
-		}
-		d.errorRouted = true
-		d.errorTarget = tr.To
-		d.sleep = 0
 	}
 	debugLog := e.diags.Logger().Enabled(ctx, slog.LevelDebug)
 	if d.row.replaying {
@@ -1527,10 +1519,104 @@ func (e *Engine) complete(ctx context.Context, d *dispatch) (done bool, err erro
 	// already had its cancellation delivered (or overridden by its own error), and what it routes to next is
 	// the author's recovery. See successorRowSQL.
 	d.inheritCancel = 1
-	if d.row.stepCancelling || d.completedCancelling {
+	if d.covered || d.completedCancelling {
 		d.inheritCancel = 0
 	}
 	return false, nil
+}
+
+// rerouteCancelled delivers the cancellation, with reason, to a step that completed covered: the task ran to its end,
+// so its changes are a fact and stand, and what it asked for next is replaced by its onError handler, with onErr added
+// to its changes; without a handler failStep flips it completed -> cancelled and escalates exactly as a failure does.
+// The route is recorded with the changes and the mark (cancelling=1), so a replay routes to the handler too and the
+// handler, its predecessor covered, does not inherit the cancellation. done means the dispatch ends here.
+func (e *Engine) rerouteCancelled(ctx context.Context, d *dispatch, reason string) (done bool, err error) {
+	taskName, db := d.row.taskName, d.db
+	d.row.flowCancelReason = reason
+	tr, ok := d.graph.ErrorTransition(taskName)
+	if !ok {
+		// failStep flips it completed -> cancelled, the same completed-to-terminal escape failOnPersistError uses, so
+		// the recovery defer - which rewinds only a `completed` row - has nothing to rewind once it lands, and rewinds
+		// it for a re-dispatch (where the claim preempts it) if it does not.
+		return true, errors.Trace(e.failAndReturn(ctx, d, cancelmarker.New(reason)))
+	}
+	// Route to the handler exactly as a task error would, except that the task's own changes are kept - it ran to
+	// completion, so they are a fact, not a half-written attempt - and onErr is added to them. The extra write puts
+	// onErr into the step's persisted changes, so the step reads afterwards the way an error-routed step does; it runs
+	// only on this rare path, so the completion write never carries a second copy of the changes.
+	d.changes = d.changes.Clone()
+	_ = d.changes.Set("onErr", e.deliveredError(cancelmarker.New(reason)), d.reducers)
+	d.changesJSON, _ = json.Marshal(d.changes)
+	// onErr carries the caller's cancel reason, so it can push changes that passed the check above over the limit. The
+	// step fails on the size, not as cancelled: a real error wins over a cancellation.
+	if err := e.checkPayload("changes of task '"+stripProto(taskName)+"'", d.changesJSON); err != nil {
+		return true, errors.Trace(e.failAndReturn(ctx, d, err))
+	}
+	d.successorBase = d.state.Clone()
+	if err := d.successorBase.Apply(d.changes, d.reducers); err != nil {
+		return true, errors.Trace(e.failAndReturn(ctx, d, err))
+	}
+	// The route is part of the step's recorded outcome, so it goes through persist like the completion write.
+	err = e.persistYielding(ctx, d, func() error {
+		return retryContention(ctx, func() error {
+			// diagnostics.FaultRerouteWriteErr makes this write fail with a NON-contention error, consumed per
+			// attempt: InjectN(1) is a blip persist absorbs in place, InjectN(large) a failure it classifies.
+			if e.diags.Seams().Enabled() && e.diags.Seams().IsFault(diagnostics.Join(diagnostics.FaultRerouteWriteErr, taskName)) {
+				return errors.New("injected fault: " + diagnostics.FaultRerouteWriteErr + " " + taskName)
+			}
+			// diagnostics.FaultRerouteStaleWrite makes it carry a stale lease generation, as a zombie's would.
+			writeSeq := d.row.leaseSeq
+			if e.diags.Seams().Enabled() && e.diags.Seams().IsFault(diagnostics.Join(diagnostics.FaultRerouteStaleWrite, taskName)) {
+				writeSeq = d.row.leaseSeq - 1
+			}
+			dbCtx, dbCancel := d.sh.DeadlineShort(ctx)
+			res, uerr := db.ExecContext(dbCtx,
+				"UPDATE dwarf_steps SET changes=?, changes_bytes=?, advance_sleep_until=NOW_UTC(), advance_on_error=1, cancelling=1 WHERE step_id=? AND lease_seq=?",
+				d.changesJSON, len(d.changesJSON), d.stepID, writeSeq,
+			)
+			uerr = database.Deadlined(dbCtx, uerr)
+			dbCancel()
+			if uerr != nil {
+				return errors.Trace(uerr)
+			}
+			// A zero-row match is a peer's re-claim: abandon quietly, before the route is counted or built.
+			// advance_on_error moves 0 -> 1 on every row it matches, so RowsAffected is honest on MySQL.
+			if n, _ := res.RowsAffected(); n == 0 {
+				return errLeaseFenced
+			}
+			return nil
+		})
+	})
+	if landed, err := e.settlePersist(ctx, d, err, heldRerouting); !landed {
+		return true, err
+	}
+	d.completedCancelling, d.inheritCancel = true, 0
+	d.errorRouted = true
+	d.errorTarget = tr.To
+	d.sleep = 0
+	return false, nil
+}
+
+// completeOrReroute completes the flow from the step that ended it, or, where completeFlow finds the step covered by its
+// root's Cancel (a *completionCovered), delivers the cancellation to the step and routes it on: to its handler, by the
+// transition, or failed cancelled.
+func (e *Engine) completeOrReroute(ctx context.Context, d *dispatch) error {
+	var covered *completionCovered
+	err := e.persistStepYielding(ctx, d, heldAdvancing, func() error {
+		covered = nil
+		err := e.completeFlowSequential(ctx, d.shard, d.row.flowID, d.stepID, d.row.leaseSeq, d.row.createdHour, d.row.flowToken, d.row.workflowURL, d.errorRouted)
+		if errors.As(err, &covered) {
+			return nil // rolled back: nothing landed, and the step is routed below
+		}
+		return err
+	})
+	if err != nil || covered == nil {
+		return err
+	}
+	if done, err := e.rerouteCancelled(ctx, d, covered.reason); done {
+		return err
+	}
+	return e.transition(ctx, d)
 }
 
 // transition routes the completed step: a fan-out source straight to its own fan-in, a step with nowhere to go to
@@ -1615,9 +1701,7 @@ func (e *Engine) transition(ctx context.Context, d *dispatch) error {
 			}
 			return e.failAndReturn(ctx, d, errors.New("fan-out source '%s' is inside a cohort but %s", taskName, reason))
 		}
-		return e.persistStepYielding(ctx, d, heldAdvancing, func() error {
-			return e.completeFlowSequential(ctx, d.shard, d.row.flowID, d.stepID, d.row.leaseSeq, d.row.createdHour, d.row.flowToken, d.row.workflowURL)
-		})
+		return e.completeOrReroute(ctx, d)
 	}
 
 	if d.cohortSize == 0 {
@@ -1634,9 +1718,7 @@ func (e *Engine) transition(ctx context.Context, d *dispatch) error {
 			return e.failAndReturn(ctx, d,
 				errors.New("task '%s' is inside a fan-out cohort but matched no onward transition; every branch must reach a fan-in task", taskName))
 		}
-		return e.persistStepYielding(ctx, d, heldAdvancing, func() error {
-			return e.completeFlowSequential(ctx, d.shard, d.row.flowID, d.stepID, d.row.leaseSeq, d.row.createdHour, d.row.flowToken, d.row.workflowURL)
-		})
+		return e.completeOrReroute(ctx, d)
 	}
 
 	d.cohortSpawnID = lineageID
