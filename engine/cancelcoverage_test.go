@@ -124,12 +124,12 @@ func coverageEngine(t *testing.T, mux *hosts.Mux) *Engine {
 
 func noopTask(ctx context.Context, f *workflow.Flow) error { return nil }
 
-// TestCancelCoverage_AStepCompletedBeforeTheMarkPassesItOn pins inheritance at the claim: a step running when its root
-// is stamped, and completing unmarked, inserts its successor above the cutoff - unmarked, asleep here until the test
-// makes it due - and the successor, its predecessor at or under the cutoff and uncovered, inherits the cancellation at
-// its claim: preempted unrun, to its handler when it has one - the handler, its predecessor covered, runs - and failed
-// cancelled with the root's reason when it has none.
-func TestCancelCoverage_AStepCompletedBeforeTheMarkPassesItOn(t *testing.T) {
+// TestCancelCoverage_ARunningStepPassesItOn pins inheritance at the claim: a step running when its root is stamped
+// completes as its own and inserts its successor above the cutoff - unmarked, asleep here until the test makes it due -
+// and the successor, its predecessor at or under the cutoff and uncovered, inherits the cancellation at its claim:
+// preempted unrun, to its handler when it has one - the handler, its predecessor covered, runs - and failed cancelled
+// with the root's reason when it has none.
+func TestCancelCoverage_ARunningStepPassesItOn(t *testing.T) {
 	t.Parallel()
 	for _, handled := range []bool{false, true} {
 		t.Run(map[bool]string{false: "no_handler", true: "handler"}[handled], func(t *testing.T) {
@@ -167,6 +167,8 @@ func TestCancelCoverage_AStepCompletedBeforeTheMarkPassesItOn(t *testing.T) {
 			assert.Must(assert.NoError(err))
 			<-a.entered
 			stampCancel(t, e, fk, "stop now")
+			root := listedRoot(t, e, fk)
+			finishWalk(t, e, root, beginWalk(t, e, root, 4000)) // the walk passes A while it runs, and leaves it alone
 			a.let()
 			deadline := time.Now().Add(time.Minute * enginetest.TimeoutScale())
 			for treeRows(t, e, fk, true, "s.task_name='B' AND s.status='pending'") == 0 {
@@ -188,6 +190,7 @@ func TestCancelCoverage_AStepCompletedBeforeTheMarkPassesItOn(t *testing.T) {
 				assert.True(out.State.GetBool("cancelled"), "the handler receives a cancellation")
 				assert.Contains(out.State.GetString("caught"), "stop now")
 				assert.Equal(1, treeRows(t, e, fk, true, "s.task_name='B' AND s.cancelling=1"), "B's completion records the claim's verdict")
+				assert.Equal(1, treeRows(t, e, fk, true, "s.task_name='A' AND s.status='"+workflow.StatusCompleted+"' AND s.cancelling=0"), "A completed as its own")
 			} else {
 				assert.Equal(workflow.StatusCancelled, out.Status)
 				assert.Equal("stop now", out.CancelReason)
@@ -460,58 +463,11 @@ func TestCancelCoverage_ARootsLastStepDoesNotCompleteIt(t *testing.T) {
 	}
 }
 
-// TestCancelCoverage_TerminateWinsTheLateReroute pins the late reroute's precedence: a step the stops job marked while
-// it ran, completing after a Terminate marked its root, keeps its completion and its transition runs - its successor
-// preempted terminated at its claim - where a reroute would record the Terminate's reason as a cancellation.
-func TestCancelCoverage_TerminateWinsTheLateReroute(t *testing.T) {
-	t.Parallel()
-	assert := testarossa.For(t)
-	ctx := t.Context()
-	mux := hosts.NewMux()
-	g := workflow.NewGraph("LateTerminate")
-	for _, name := range []string{"A", "B", "H"} {
-		g.SetURL(name, "lateterm/"+name)
-	}
-	g.AddTransition("A", "B")
-	g.AddTransitionOnError("A", "H")
-	g.AddTransition("B", workflow.End)
-	g.AddTransition("H", workflow.End)
-	assert.Must(assert.NoError(g.Validate()))
-	mux.HandleGraph("lateterm/g", g)
-	a := newBlocking()
-	defer a.let()
-	var c counter
-	mux.HandleTask("lateterm/A", func(ctx context.Context, f *workflow.Flow) error { a.run(); return f.Set("done", true) })
-	mux.HandleTask("lateterm/B", c.task("B", noopTask))
-	mux.HandleTask("lateterm/H", c.task("H", noopTask))
-	e := coverageEngine(t, mux)
-
-	fk, err := e.Create(ctx, "lateterm/g", nil, nil)
-	assert.Must(assert.NoError(err))
-	<-a.entered
-	stampCancel(t, e, fk, "cancel first")
-	_, err = firstShard(e).DB().ExecContext(ctx, "UPDATE dwarf_steps SET cancelling=1 WHERE task_name='A'")
-	assert.Must(assert.NoError(err))
-	markTerminating(t, e, fk, "terminate after", stopCancel|stopTerminate)
-	a.let()
-
-	enginetest.AwaitDrained(t, e, fk, workflow.StatusTerminated, time.Minute)
-	out, err := e.Snapshot(ctx, fk)
-	assert.Must(assert.NoError(err))
-	assert.Equal("terminate after", out.TerminateReason)
-	assert.Zero(c.of("B"), "B is preempted terminated")
-	assert.Zero(c.of("H"), "no cancellation is delivered")
-	assert.Equal(1, treeRows(t, e, fk, true, "s.task_name='A' AND s.status='"+workflow.StatusCompleted+"' AND s.advance_on_error=0"), "A keeps its completion")
-	assert.Equal(1, treeRows(t, e, fk, true, "s.task_name='B' AND s.status='"+workflow.StatusTerminated+"'"), "A's transition runs")
-}
-
-// TestCancelCoverage_ACoveredCallerSpawnsItsChildCancelled pins the spawn's rule: a caller running when its root is
-// stamped, at or under the cutoff, spawns its child born cancelled - its entry step marked and preempted unrun, and
-// nothing else written - and, revived holding the cancellation, returns it, so the tree closes cancelled from the
-// bottom up. A caller in the root flow reads the root's cutoff in its own flow's cancel_watermark, where a legacy
-// watermark would sit: the root's bit picks the path, so its child carries no watermark either. A nested caller's own
-// flow holds none.
-func TestCancelCoverage_ACoveredCallerSpawnsItsChildCancelled(t *testing.T) {
+// TestCancelCoverage_ACoveredSpawnStartsNoChild pins the spawn's rule: a caller running when its root is stamped, at or
+// under the cutoff, asks for a subgraph that is not started - the spawn rolls back and resolves as a spawn that failed,
+// with the cancellation - and the caller, revived held, sees the cancellation from flow.Subgraph and returns it, so the
+// tree closes cancelled from the bottom up. A nested caller's own flow is a child that existed at the Cancel.
+func TestCancelCoverage_ACoveredSpawnStartsNoChild(t *testing.T) {
 	t.Parallel()
 	for _, nested := range []bool{false, true} {
 		t.Run(map[bool]string{false: "root_caller", true: "nested_caller"}[nested], func(t *testing.T) {
@@ -536,35 +492,41 @@ func TestCancelCoverage_ACoveredCallerSpawnsItsChildCancelled(t *testing.T) {
 			call := newBlocking()
 			defer call.let()
 			var c counter
-			subgraph := func(url string, wait func()) func(ctx context.Context, f *workflow.Flow) error {
+			var sawCancel bool
+			subgraph := func(url string, wait func(), saw *bool) func(ctx context.Context, f *workflow.Flow) error {
 				return func(ctx context.Context, f *workflow.Flow) error {
 					wait()
 					yield, err := f.Subgraph(url, nil, nil)
 					if yield {
 						return nil
 					}
+					if saw != nil {
+						*saw = workflow.IsCancelled(err)
+					}
 					return err
 				}
 			}
-			mux.HandleTask("spawncov/outer", subgraph("spawncov/middle", func() {}))
-			mux.HandleTask("spawncov/call", subgraph("spawncov/child", func() { call.run() }))
+			mux.HandleTask("spawncov/outer", subgraph("spawncov/middle", func() {}, nil))
+			mux.HandleTask("spawncov/call", subgraph("spawncov/child", func() { call.run() }, &sawCancel))
 			mux.HandleTask("spawncov/x", c.task("X", noopTask))
 			e := coverageEngine(t, mux)
 
 			fk, err := e.Create(ctx, levels[0].graph, nil, nil)
 			assert.Must(assert.NoError(err))
 			<-call.entered
-			stampCancel(t, e, fk, "born cancelled")
+			stampCancel(t, e, fk, "not started")
 			call.let()
 
 			out, err := e.Await(ctx, fk)
 			assert.Must(assert.NoError(err))
 			assert.Equal(workflow.StatusCancelled, out.Status)
-			assert.Equal("born cancelled", out.CancelReason)
-			assert.Zero(c.of("X"), "the child's entry step is preempted")
-			assert.Equal(len(levels)-1, treeRows(t, e, fk, false, "f.surgraph_flow_id<>0 AND f.status='"+workflow.StatusCancelled+"'"), "every child closes cancelled")
-			assert.Zero(treeRows(t, e, fk, false, "f.surgraph_flow_id<>0 AND f.cancel_watermark<>0"), "a born-cancelled child is its entry step's mark alone")
-			assert.Equal(1, treeRows(t, e, fk, true, "s.task_name='X' AND s.cancelling=1"), "the child's entry step is marked")
+			assert.Equal("not started", out.CancelReason)
+			assert.Zero(c.of("X"), "the subgraph's task never runs")
+			assert.Zero(treeRows(t, e, fk, false, "f.workflow_url='spawncov/child'"), "no child is created")
+			assert.Equal(2, call.runs, "the caller runs once more, as after a failed spawn")
+			assert.True(sawCancel, "flow.Subgraph returns the cancellation")
+			assert.Equal(len(levels)-2, treeRows(t, e, fk, false, "f.surgraph_flow_id<>0 AND f.status='"+workflow.StatusCancelled+"'"), "every child closes cancelled")
+			enginetest.AssertInvariants(t, e)
 		})
 	}
 }
@@ -625,24 +587,28 @@ func TestCancelCoverage_AHandlerSpawnsAnOrdinaryChild(t *testing.T) {
 	assert.Equal(1, c.of("X"), "the handler's child runs")
 }
 
-// TestCancelCoverage_AReplayTakesItsCancellationOnItsOwnRoute pins coverage at a replay: a step whose completion write
-// landed before its root was stamped, its transition lost and replayed, is covered at the replay's claim and its
-// completion write records it. With a recorded normal route the replay reroutes to its own handler, the cancellation
-// delivered there rather than on its successor; with a recorded error route its real error stands, and its handler
-// receives that. The task runs once either way.
-func TestCancelCoverage_AReplayTakesItsCancellationOnItsOwnRoute(t *testing.T) {
+// TestCancelCoverage_AReplayKeepsItsRunsVerdict pins coverage at a replay: a step whose run was claimed before its root
+// was stamped, its completion written and its transition lost and replayed, does what its run would have done - its
+// verdict is the one the run recorded, not one its replay's claim decides afresh. With a recorded normal route the
+// replay takes it, and the next step is preempted to its own handler; with a recorded error route the real error routes
+// to the step's handler, which is preempted in turn, to its own handler. The task runs once either way.
+func TestCancelCoverage_AReplayKeepsItsRunsVerdict(t *testing.T) {
 	for _, routed := range []bool{false, true} {
 		t.Run(map[bool]string{false: "recorded_normal_route", true: "recorded_error_route"}[routed], func(t *testing.T) {
 			assert := testarossa.For(t)
 			mux := hosts.NewMux()
 			g := workflow.NewGraph("ReplayCovered")
-			for _, n := range []string{"A", "B", "H"} {
+			for _, n := range []string{"A", "B", "H", "HB", "HH"} {
 				g.SetURL(n, "replaycov/"+n)
 			}
 			g.AddTransition("A", "B")
 			g.AddTransitionOnError("A", "H")
 			g.AddTransition("B", workflow.End)
+			g.AddTransitionOnError("B", "HB")
+			g.AddTransition("HB", workflow.End)
 			g.AddTransition("H", workflow.End)
+			g.AddTransitionOnError("H", "HH")
+			g.AddTransition("HH", workflow.End)
 			mux.HandleGraph("replaycov/g", g)
 			var c counter
 			mux.HandleTask("replaycov/A", c.task("A", func(ctx context.Context, f *workflow.Flow) error {
@@ -651,14 +617,17 @@ func TestCancelCoverage_AReplayTakesItsCancellationOnItsOwnRoute(t *testing.T) {
 				}
 				return nil
 			}))
-			mux.HandleTask("replaycov/B", c.task("B", noopTask))
-			mux.HandleTask("replaycov/H", c.task("H", func(ctx context.Context, f *workflow.Flow) error {
+			recordCaught := func(ctx context.Context, f *workflow.Flow) error {
 				var te errors.TracedError
 				_, _ = f.Get("onErr", &te)
 				f.SetBool("cancelled", workflow.IsCancelled(&te))
 				f.SetString("caught", te.Error())
 				return nil
-			}))
+			}
+			mux.HandleTask("replaycov/B", c.task("B", noopTask))
+			mux.HandleTask("replaycov/H", c.task("H", recordCaught))
+			mux.HandleTask("replaycov/HB", c.task("HB", recordCaught))
+			mux.HandleTask("replaycov/HH", c.task("HH", recordCaught))
 			e := NewEngineUnderTest(strings.ReplaceAll(t.Name(), "/", "_"))
 			defer e.Shutdown(context.Background())
 			_, flowID, _ := slowWorkerReplay(t, e, mux, "replaycov/g", nil, func(db *sequel.DB, flowID int) {
@@ -671,19 +640,243 @@ func TestCancelCoverage_AReplayTakesItsCancellationOnItsOwnRoute(t *testing.T) {
 			})
 
 			assert.Equal(1, c.of("A"), "the replay runs no task")
-			assert.Zero(c.of("B"), "the replay's transition is not honored")
-			assert.Equal(1, c.of("H"))
+			assert.Equal(1, enginetest.CountRows(t, e, 1, "SELECT COUNT(*) FROM dwarf_steps WHERE flow_id=? AND task_name='A' AND cancelling=0", flowID),
+				"the replay keeps the verdict its run recorded")
 			var final []byte
 			assert.Must(assert.NoError(firstShard(e).DB().QueryRowContext(t.Context(), "SELECT final_state FROM dwarf_flows WHERE flow_id=?", flowID).Scan(&final)))
 			state, err := workflow.NewState(final)
 			assert.Must(assert.NoError(err))
+			assert.True(state.GetBool("cancelled"), "the handler of the preempted step receives the cancellation")
+			assert.Contains(state.GetString("caught"), "replayed")
 			if routed {
-				assert.False(state.GetBool("cancelled"), "a real error wins over the cancellation")
-				assert.Contains(state.GetString("caught"), "a real error")
+				assert.Zero(c.of("H"), "A's handler is the next step, preempted")
+				assert.Equal(1, c.of("HH"))
+				assert.Zero(c.of("B") + c.of("HB"))
+				var changes string
+				assert.Must(assert.NoError(firstShard(e).DB().QueryRowContext(t.Context(), "SELECT changes FROM dwarf_steps WHERE flow_id=? AND task_name='A'", flowID).Scan(&changes)))
+				assert.Contains(changes, "a real error", "A's real error stays on A, as its onErr")
 			} else {
-				assert.True(state.GetBool("cancelled"), "the cancellation reaches the step's own handler")
-				assert.Contains(state.GetString("caught"), "replayed")
+				assert.Zero(c.of("B"), "the next step is preempted")
+				assert.Equal(1, c.of("HB"))
+				assert.Zero(c.of("H"), "the cancellation is not delivered to A's own handler")
 			}
 		})
+	}
+}
+
+// TestCancelCoverage_ARunningStepsErrorHandlerIsPreempted pins decision 5's error path: a step running when its root is
+// stamped returns a real error, which routes to its handler - a next step like any other, which inherits the
+// cancellation and is preempted to its own onError, or fails cancelled without one. The real error stays on the failing
+// step, as the onErr in its changes. A step whose onError routes to End completes the flow.
+func TestCancelCoverage_ARunningStepsErrorHandlerIsPreempted(t *testing.T) {
+	t.Parallel()
+	for _, shape := range []string{"handler_handled", "handler_unhandled", "on_error_to_end"} {
+		t.Run(shape, func(t *testing.T) {
+			t.Parallel()
+			assert := testarossa.For(t)
+			ctx := t.Context()
+			mux := hosts.NewMux()
+			g := workflow.NewGraph("ErrorHandlerPreempted")
+			g.SetURL("A", "errhandler/A")
+			g.AddTransition("A", workflow.End)
+			switch shape {
+			case "on_error_to_end":
+				g.AddTransitionOnError("A", workflow.End)
+			default:
+				g.SetURL("E", "errhandler/E")
+				g.AddTransitionOnError("A", "E")
+				g.AddTransition("E", workflow.End)
+				if shape == "handler_handled" {
+					g.SetURL("EE", "errhandler/EE")
+					g.AddTransitionOnError("E", "EE")
+					g.AddTransition("EE", workflow.End)
+				}
+			}
+			assert.Must(assert.NoError(g.Validate()))
+			mux.HandleGraph("errhandler/g", g)
+			a := newBlocking()
+			defer a.let()
+			var c counter
+			mux.HandleTask("errhandler/A", c.task("A", func(ctx context.Context, f *workflow.Flow) error {
+				a.run()
+				return errors.New("a's own error")
+			}))
+			mux.HandleTask("errhandler/E", c.task("E", noopTask))
+			mux.HandleTask("errhandler/EE", c.task("EE", func(ctx context.Context, f *workflow.Flow) error {
+				var te errors.TracedError
+				_, _ = f.Get("onErr", &te)
+				f.SetBool("cancelled", workflow.IsCancelled(&te))
+				return nil
+			}))
+			e := coverageEngine(t, mux)
+
+			fk, err := e.Create(ctx, "errhandler/g", nil, nil)
+			assert.Must(assert.NoError(err))
+			<-a.entered
+			stampCancel(t, e, fk, "handler preempted")
+			root := listedRoot(t, e, fk)
+			finishWalk(t, e, root, beginWalk(t, e, root, 4000)) // the walk passes A while it runs, and leaves it alone
+			a.let()
+
+			out, err := e.Await(ctx, fk)
+			assert.Must(assert.NoError(err))
+			assert.Zero(c.of("E"), "the error handler is the next step, and is preempted")
+			switch shape {
+			case "on_error_to_end":
+				assert.Equal(workflow.StatusCompleted, out.Status, "onError to End has no next step to preempt")
+			case "handler_handled":
+				assert.Equal(workflow.StatusCompleted, out.Status)
+				assert.Equal(1, c.of("EE"))
+				assert.True(out.State.GetBool("cancelled"), "the handler's own handler receives the cancellation")
+			default:
+				assert.Equal(workflow.StatusCancelled, out.Status)
+				assert.Equal("handler preempted", out.CancelReason)
+			}
+			steps, err := e.History(ctx, fk)
+			assert.Must(assert.NoError(err))
+			for _, st := range steps {
+				if st.TaskName != "A" {
+					continue
+				}
+				step, err := e.Step(ctx, st.StepKey)
+				assert.Must(assert.NoError(err))
+				var te errors.TracedError
+				ok, _ := step.Changes.Get("onErr", &te)
+				assert.True(ok && strings.Contains(te.Error(), "a's own error"), "the real error stays on A, readable through Step")
+				assert.Equal("", st.Error, "History reads the error column, which a routed completion leaves empty")
+			}
+			enginetest.AssertInvariants(t, e)
+		})
+	}
+}
+
+// heldCallerAtItsRoute starts a root flow whose Call runs a child whose X blocks, stamps a Cancel while X runs, and lets
+// X go: Call, revived after its child, is covered and runs held, and is stopped after its completion write, before its
+// cancellation route, at CheckpointBeforeCancelRoute, which stays broken until the test resumes it. returns is what
+// Call's held run does: "nil", "retry" (returning the cancellation its refused Retry gave it) or "error" (an error of
+// its own). handled gives Call an onError handler H, which records whether it received a cancellation. Call's normal
+// successor is Next. The engine dispatches without the claims tracker, so a replay of Call is claimed at once.
+func heldCallerAtItsRoute(t *testing.T, returns string, handled bool) (e *Engine, fk string, c *counter) {
+	t.Helper()
+	assert := testarossa.For(t)
+	mux := hosts.NewMux()
+	root := workflow.NewGraph("HeldRoot")
+	root.SetURL("Call", "heldcall/call")
+	root.SetURL("Next", "heldcall/next")
+	root.AddTransition("Call", "Next")
+	root.AddTransition("Next", workflow.End)
+	if handled {
+		root.SetURL("H", "heldcall/h")
+		root.AddTransitionOnError("Call", "H")
+		root.AddTransition("H", workflow.End)
+	}
+	assert.Must(assert.NoError(root.Validate()))
+	mux.HandleGraph("heldcall/root", root)
+	child := workflow.NewGraph("HeldChild")
+	child.SetURL("X", "heldcall/x")
+	child.AddTransition("X", workflow.End)
+	assert.Must(assert.NoError(child.Validate()))
+	mux.HandleGraph("heldcall/child", child)
+	x := newBlocking()
+	c = &counter{}
+	mux.HandleTask("heldcall/call", c.task("Call", func(ctx context.Context, f *workflow.Flow) error {
+		yield, err := f.Subgraph("heldcall/child", nil, nil)
+		if yield {
+			return nil
+		}
+		f.SetBool("sawChild", err == nil)
+		switch returns {
+		case "retry":
+			_, err := f.Retry(0, 1, 0, 0)
+			return err
+		case "error":
+			return errors.New("the caller's own error")
+		}
+		return nil
+	}))
+	mux.HandleTask("heldcall/x", func(ctx context.Context, f *workflow.Flow) error { x.run(); return nil })
+	mux.HandleTask("heldcall/next", c.task("Next", noopTask))
+	mux.HandleTask("heldcall/h", c.task("H", func(ctx context.Context, f *workflow.Flow) error {
+		var te errors.TracedError
+		_, _ = f.Get("onErr", &te)
+		f.SetBool("cancelled", workflow.IsCancelled(&te))
+		return nil
+	}))
+	e = NewEngineUnderTest(t.Name())
+	t.Cleanup(func() { e.Shutdown(context.Background()) })
+	e.SetHost(mux)
+	e.setClaimsTrackerEnabled(false)
+	assert.Must(assert.NoError(e.Startup(t.Context())))
+	seams := e.diags.Seams()
+	t.Cleanup(func() { seams.Resume(diagnostics.CheckpointBeforeCancelRoute) }) // before the Shutdown, which waits on it
+	t.Cleanup(x.let)
+
+	fk, err := e.Create(t.Context(), "heldcall/root", nil, nil)
+	assert.Must(assert.NoError(err))
+	<-x.entered
+	stampCancel(t, e, fk, "held")
+	seams.Break(diagnostics.CheckpointBeforeCancelRoute)
+	x.let()
+	assert.Must(assert.True(seams.WaitTimeout(t.Context(), diagnostics.CheckpointBeforeCancelRoute, 10*time.Second*enginetest.TimeoutScale()), "the caller never reached its route"))
+	assert.Must(assert.Equal(1, treeRows(t, e, fk, true, "s.task_name='Call' AND s.status='"+workflow.StatusCompleted+"' AND s.advancing=1 AND s.cancelling=1 AND s.advance_on_error=0"),
+		"the held caller's completion is written marked, on no error route"))
+	return e, fk, c
+}
+
+// TestCancelCoverage_AHeldCallerLostBeforeItsRouteIsFinishedByTheReplay pins decision 7 across a lost worker: a caller
+// revived after its child, covered, writes its completion - its changes, its mark and no error route, and a real error
+// it returned in its error column - and is lost before its cancellation route. The orphan repair's replay finishes the
+// route from the mark: to its handler with the cancellation, or failed cancelled, keeping its own error. So whatever the
+// caller returned - nothing, the cancellation a refused Retry gave it, or an error of its own - its normal transition is
+// never taken.
+func TestCancelCoverage_AHeldCallerLostBeforeItsRouteIsFinishedByTheReplay(t *testing.T) {
+	t.Parallel()
+	for _, returns := range []string{"nil", "retry", "error"} {
+		for _, handled := range []bool{false, true} {
+			t.Run(returns+map[bool]string{false: "_no_handler", true: "_handler"}[handled], func(t *testing.T) {
+				t.Parallel()
+				assert := testarossa.For(t)
+				ctx := t.Context()
+				e, fk, c := heldCallerAtItsRoute(t, returns, handled)
+				db := firstShard(e).DB()
+				var stalledSeq int
+				assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT lease_seq FROM dwarf_steps WHERE task_name='Call'").Scan(&stalledSeq)))
+				_, err := db.ExecContext(ctx, "UPDATE dwarf_steps SET lease_expires=DATE_ADD_MILLIS(NOW_UTC(), -1000) WHERE task_name='Call'")
+				assert.Must(assert.NoError(err))
+				assert.Must(assert.NoError(e.recoverOrphanedFlows(ctx, db, 1)))
+				assert.Must(assert.Equal(1, enginetest.CountRows(t, e, 1, "SELECT COUNT(*) FROM dwarf_steps WHERE task_name='Call' AND lease_seq>?", stalledSeq),
+					"the repair takes the held caller back for its replay"))
+				// The replay passes the same checkpoint; the held worker's route is fenced by the repair's generation.
+				e.diags.Seams().Resume(diagnostics.CheckpointBeforeCancelRoute)
+
+				out, err := enginetest.BoundedAwait(t, e, fk)
+				assert.Must(assert.NoError(err))
+				assert.Equal(2, c.of("Call"), "the replay runs no task")
+				assert.Zero(c.of("Next"), "the caller's normal transition is never taken")
+				var status, errText, changes string
+				assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT status, error, changes FROM dwarf_steps WHERE task_name='Call'").Scan(&status, &errText, &changes)))
+				if handled {
+					assert.Equal(workflow.StatusCompleted, out.Status, "the handler recovers")
+					assert.Equal(1, c.of("H"))
+					assert.True(out.State.GetBool("cancelled"), "the handler receives the cancellation")
+					assert.True(out.State.GetBool("sawChild"), "the held run's changes stand")
+					assert.Equal(workflow.StatusCompleted, status)
+					assert.Contains(changes, "onErr")
+				} else {
+					assert.Equal(workflow.StatusCancelled, out.Status)
+					assert.Equal("held", out.CancelReason)
+					assert.Equal(workflow.StatusCancelled, status)
+				}
+				switch {
+				case returns == "error":
+					assert.Contains(errText, "the caller's own error", "the caller's own error is kept")
+				case handled:
+					assert.Equal("", errText)
+				default:
+					assert.Contains(errText, "held", "with no error of its own, the step takes the cancellation's")
+				}
+				enginetest.AssertInvariants(t, e)
+			})
+		}
 	}
 }

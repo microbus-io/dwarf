@@ -195,9 +195,9 @@ func TestGracefulCancelFlow(t *testing.T) {
 		assert.True(outcome.State.GetBool("recovered"))
 	})
 
-	// ran, covered: C is running when Cancel lands and returns nil. Its changes stand (it ran), its transition
-	// to D is not honored, and with no onError it settles cancelled and the flow ends cancelled.
-	t.Run("ran_covered_no_onerror", func(t *testing.T) {
+	// ran: C is running when Cancel lands and returns nil. It completes, its changes and its transition kept, and D,
+	// the step after it, is preempted: with no onError it settles cancelled and the flow ends cancelled.
+	t.Run("ran_next_preempted_no_onerror", func(t *testing.T) {
 		assert := testarossa.For(t)
 		graph := workflow.NewGraph("RanCoveredNoOnError")
 		graph.SetURL("C", "gracefulcancelflow.verify:428/rcn-c")
@@ -231,7 +231,7 @@ func TestGracefulCancelFlow(t *testing.T) {
 		}
 		awaitSignal(t, running, "C starting")
 		assert.NoError(eng.Cancel(ctx, flowKey, "test reason"))
-		enginetest.AwaitCancelWalked(t, eng, flowKey, time.Minute) // the stops job marks the running step before it ends
+		enginetest.AwaitCancelWalked(t, eng, flowKey, time.Minute) // the walk passes the running step and leaves it alone
 		releaseOnce.Do(func() { close(release) })
 
 		outcome, err := eng.Await(ctx, flowKey)
@@ -240,24 +240,31 @@ func TestGracefulCancelFlow(t *testing.T) {
 		}
 		assert.Equal(workflow.StatusCancelled, outcome.Status)
 		assert.Equal("test reason", outcome.CancelReason)
-		assert.False(dRan.Load(), "C's transition must not be honored")
+		assert.False(dRan.Load(), "the step after C is preempted")
 		if step, err := stepByName(ctx, eng, flowKey, "C"); assert.NoError(err) {
-			assert.Equal(workflow.StatusCancelled, step.Status)
+			assert.Equal(workflow.StatusCompleted, step.Status, "a step running at the Cancel completes")
 			assert.True(step.Changes.GetBool("cWorked"), "a task that ran keeps its changes")
+		}
+		if step, err := stepByName(ctx, eng, flowKey, "D"); assert.NoError(err) {
+			assert.Equal(workflow.StatusCancelled, step.Status)
 		}
 	})
 
-	// ran, covered, with onError: the handler receives the cancellation together with C's real changes, and
-	// C's persisted changes carry onErr exactly as an error-routed step's do.
-	t.Run("ran_covered_with_onerror", func(t *testing.T) {
+	// ran, with onError: C is running when Cancel lands and completes; D, the step after it, is preempted, and D's
+	// handler receives the cancellation together with C's changes. C's own handler does not run, and D's persisted
+	// changes carry onErr exactly as an error-routed step's do.
+	t.Run("ran_next_preempted_with_onerror", func(t *testing.T) {
 		assert := testarossa.For(t)
 		graph := workflow.NewGraph("RanCoveredWithOnError")
 		graph.SetURL("C", "gracefulcancelflow.verify:428/rcw-c")
 		graph.SetURL("D", "gracefulcancelflow.verify:428/rcw-d")
+		graph.SetURL("CHandler", "gracefulcancelflow.verify:428/rcw-chandler")
 		graph.SetURL("Handler", "gracefulcancelflow.verify:428/rcw-handler")
 		graph.SetURL("Tail", "gracefulcancelflow.verify:428/rcw-tail")
 		graph.AddTransitionChain("C", "D", workflow.End)
-		graph.AddTransitionOnError("C", "Handler")
+		graph.AddTransitionOnError("C", "CHandler")
+		graph.AddTransition("CHandler", workflow.End)
+		graph.AddTransitionOnError("D", "Handler")
 		graph.AddTransitionChain("Handler", "Tail", workflow.End)
 		mux.HandleGraph("gracefulcancelflow.verify:428/ran-covered-with-onerror", graph)
 		running := make(chan struct{})
@@ -272,6 +279,11 @@ func TestGracefulCancelFlow(t *testing.T) {
 		})
 		mux.HandleTask("gracefulcancelflow.verify:428/rcw-d", func(ctx context.Context, f *workflow.Flow) error {
 			dRan.Store(true)
+			return nil
+		})
+		var cHandlerRan atomic.Bool
+		mux.HandleTask("gracefulcancelflow.verify:428/rcw-chandler", func(ctx context.Context, f *workflow.Flow) error {
+			cHandlerRan.Store(true)
 			return nil
 		})
 		mux.HandleTask("gracefulcancelflow.verify:428/rcw-handler", recordCancellation)
@@ -295,7 +307,7 @@ func TestGracefulCancelFlow(t *testing.T) {
 		}
 		awaitSignal(t, running, "C starting")
 		assert.NoError(eng.Cancel(ctx, flowKey, "test reason"))
-		enginetest.AwaitCancelWalked(t, eng, flowKey, time.Minute) // the stops job marks the running step before it ends
+		enginetest.AwaitCancelWalked(t, eng, flowKey, time.Minute) // the walk passes the running step and leaves it alone
 		releaseOnce.Do(func() { close(release) })
 
 		outcome, err := eng.Await(ctx, flowKey)
@@ -303,19 +315,24 @@ func TestGracefulCancelFlow(t *testing.T) {
 			return
 		}
 		assert.Equal(workflow.StatusCompleted, outcome.Status)
-		assert.False(dRan.Load(), "C's transition must be redirected to its handler")
+		assert.False(dRan.Load(), "the step after C is preempted")
+		assert.False(cHandlerRan.Load(), "the cancellation reaches the next step's handler, not C's")
 		assert.True(outcome.State.GetBool("recovered"))
 		assert.True(outcome.State.GetBool("cWorked"), "the handler's input must carry C's changes")
 		assert.True(tailRan.Load(), "a flow that caught the cancellation carries on past its handler")
 		if step, err := stepByName(ctx, eng, flowKey, "C"); assert.NoError(err) {
 			assert.Equal(workflow.StatusCompleted, step.Status)
 			assert.True(step.Changes.GetBool("cWorked"))
+			assert.False(step.Changes.Has("onErr"), "C completed as its own")
+		}
+		if step, err := stepByName(ctx, eng, flowKey, "D"); assert.NoError(err) {
+			assert.Equal(workflow.StatusCompleted, step.Status)
 			assert.True(step.Changes.Has("onErr"), "the persisted changes carry onErr, as an error-routed step's do")
 		}
 	})
 
 	// retry: G is running when Cancel lands and arms a retry. The retry is scheduled as usual, and the
-	// rewound step - still marked - is preempted at its next claim, so the task does not run again.
+	// rewound step, covered by its id at its next claim, is preempted, so the task does not run again.
 	t.Run("retry_then_preempted", func(t *testing.T) {
 		assert := testarossa.For(t)
 		graph := workflow.NewGraph("RetryThenPreempted")
@@ -353,7 +370,7 @@ func TestGracefulCancelFlow(t *testing.T) {
 		}
 		awaitSignal(t, running, "G starting")
 		assert.NoError(eng.Cancel(ctx, flowKey, "test reason"))
-		enginetest.AwaitCancelWalked(t, eng, flowKey, time.Minute) // the stops job marks the running step before it ends
+		enginetest.AwaitCancelWalked(t, eng, flowKey, time.Minute) // the walk passes the running step and leaves it alone
 		releaseOnce.Do(func() { close(release) })
 
 		outcome, err := eng.Await(ctx, flowKey)
@@ -366,10 +383,10 @@ func TestGracefulCancelFlow(t *testing.T) {
 		assert.True(outcome.State.GetBool("gWorked"), "the retry carries the first attempt's changes to the handler")
 	})
 
-	// subgraph, Cancel during the caller's first run: E arms a subgraph after Cancel landed. The child is born
-	// cancelled, so its task never runs; E runs once more, receives the child's cancellation from flow.Subgraph and
-	// returns it, and its handler receives a cancellation.
-	t.Run("subgraph_armed_after_cancel_is_born_cancelled", func(t *testing.T) {
+	// subgraph, Cancel during the caller's first run: E arms a subgraph after Cancel landed. The subgraph is not
+	// started, so its task never runs; E runs once more, receives the cancellation from flow.Subgraph and returns it,
+	// and its handler receives a cancellation.
+	t.Run("subgraph_armed_after_cancel_is_not_started", func(t *testing.T) {
 		assert := testarossa.For(t)
 		graph := workflow.NewGraph("SubgraphCallerSeesChildResult")
 		graph.SetURL("E", "gracefulcancelflow.verify:428/scr-e")
@@ -425,7 +442,7 @@ func TestGracefulCancelFlow(t *testing.T) {
 		}
 		awaitSignal(t, running, "E starting")
 		assert.NoError(eng.Cancel(ctx, flowKey, "test reason"))
-		enginetest.AwaitCancelWalked(t, eng, flowKey, time.Minute) // the stops job marks the running step before it ends
+		enginetest.AwaitCancelWalked(t, eng, flowKey, time.Minute) // the walk passes the running step and leaves it alone
 		releaseOnce.Do(func() { close(release) })
 
 		outcome, err := eng.Await(ctx, flowKey)
@@ -433,16 +450,16 @@ func TestGracefulCancelFlow(t *testing.T) {
 			return
 		}
 		assert.Equal(workflow.StatusCompleted, outcome.Status, "E's handler recovers the flow")
-		assert.Equal(int32(0), kRuns.Load(), "the child is born cancelled: its task never runs")
-		assert.Equal(int32(2), eRuns.Load(), "the caller runs once more when its child returns")
+		assert.Equal(int32(0), kRuns.Load(), "the subgraph is not started: its task never runs")
+		assert.Equal(int32(2), eRuns.Load(), "the caller runs once more, as after a failed spawn")
 		assert.False(fRan.Load(), "E's transition must be redirected to its handler")
 		assert.True(outcome.State.GetBool("recovered"), "the handler receives a cancellation")
 		assert.False(outcome.State.Has("fromChild"), "the child returned no result")
 	})
 
-	// subgraph, Cancel while the child is running: the parked caller and the child's running step are both
-	// covered. The child's step, with no handler, fails the child; the caller runs once more, receives that
-	// failure from flow.Subgraph, and is then redirected to its own handler.
+	// subgraph, Cancel while the child is running: the child's running step completes, and the step after it is
+	// preempted, which, with no handler, cancels the child. The parked caller, covered, runs once more, receives the
+	// child's cancellation from flow.Subgraph, and is then redirected to its own handler.
 	t.Run("subgraph_cancelled_while_child_runs", func(t *testing.T) {
 		assert := testarossa.For(t)
 		graph := workflow.NewGraph("SubgraphCancelledWhileChildRuns")
@@ -455,8 +472,14 @@ func TestGracefulCancelFlow(t *testing.T) {
 		mux.HandleGraph("gracefulcancelflow.verify:428/subgraph-cancelled-while-child-runs", graph)
 		child := workflow.NewGraph("SubgraphChildHeld")
 		child.SetURL("K", "gracefulcancelflow.verify:428/scw-k")
-		child.AddTransition("K", workflow.End)
+		child.SetURL("K2", "gracefulcancelflow.verify:428/scw-k2")
+		child.AddTransitionChain("K", "K2", workflow.End)
 		mux.HandleGraph("gracefulcancelflow.verify:428/scw-child", child)
+		var k2Ran atomic.Bool
+		mux.HandleTask("gracefulcancelflow.verify:428/scw-k2", func(ctx context.Context, f *workflow.Flow) error {
+			k2Ran.Store(true)
+			return nil
+		})
 
 		running := make(chan struct{})
 		release := make(chan struct{})
@@ -498,7 +521,7 @@ func TestGracefulCancelFlow(t *testing.T) {
 		}
 		awaitSignal(t, running, "the child's step starting")
 		assert.NoError(eng.Cancel(ctx, flowKey, "test reason"))
-		enginetest.AwaitCancelWalked(t, eng, flowKey, time.Minute) // the stops job marks the running step before it ends
+		enginetest.AwaitCancelWalked(t, eng, flowKey, time.Minute) // the walk passes the running step and leaves it alone
 		releaseOnce.Do(func() { close(release) })
 
 		outcome, err := eng.Await(ctx, flowKey)
@@ -509,6 +532,7 @@ func TestGracefulCancelFlow(t *testing.T) {
 		assert.Equal(int32(2), eRuns.Load(), "the caller runs once more when its child returns")
 		assert.False(fRan.Load(), "E's transition must be redirected to its handler")
 		assert.True(outcome.State.GetBool("recovered"), "the caller itself is covered, not only its child")
+		assert.False(k2Ran.Load(), "the step after the child's running step is preempted")
 		assert.Contains(outcome.State.GetString("childErr"), "flow cancelled", "the caller saw its child's cancellation")
 		assert.True(outcome.State.GetBool("childCancelled"), "the child's cancellation crosses the subgraph boundary with its marker")
 	})
@@ -605,8 +629,8 @@ func TestGracefulCancelFlow(t *testing.T) {
 		}
 	}
 
-	// fan-out, every loss a cancellation: both branches are running when Cancel lands, and both finish
-	// covered with no handler. The cohort resolves with only cancellations, so the flow is cancelled.
+	// fan-out, both branches running when Cancel lands: both complete, and the fan-in the cohort's resolution
+	// inserts inherits the cancellation and, with no handler, is cancelled, so the flow is cancelled.
 	t.Run("fanout_all_cancelled", func(t *testing.T) {
 		assert := testarossa.For(t)
 		running := make(chan string, 2)
@@ -630,7 +654,7 @@ func TestGracefulCancelFlow(t *testing.T) {
 		}
 		awaitBranches(t, running, 2)
 		assert.NoError(eng.Cancel(ctx, flowKey, "test reason"))
-		enginetest.AwaitCancelWalked(t, eng, flowKey, time.Minute) // the stops job marks the running step before it ends
+		enginetest.AwaitCancelWalked(t, eng, flowKey, time.Minute) // the walk passes the running step and leaves it alone
 		releaseOnce.Do(func() { close(release) })
 
 		outcome, err := eng.Await(ctx, flowKey)
@@ -641,10 +665,11 @@ func TestGracefulCancelFlow(t *testing.T) {
 		assert.Equal("test reason", outcome.CancelReason)
 	})
 
-	// fan-out, a real error mixed in: branch a fails for real while branch b is cancelled. A real error wins,
-	// so the flow is failed and reports a's error. Forking at a with the fault fixed re-runs a alone; the
-	// clone keeps b's cancellation, so the cohort now resolves with only cancellations - the fork is
-	// cancelled, which it can be only if the clone re-derived the cancellation count along with the failures.
+	// fan-out, a real error mixed in: both branches run when Cancel lands; branch a fails for real while branch b
+	// asks for a retry, which its next claim preempts, so b is cancelled. A real error wins, so the flow is failed
+	// and reports a's error. Forking at a with the fault fixed re-runs a alone; the clone keeps b's cancellation, so
+	// the cohort now resolves with only cancellations - the fork is cancelled, which it can be only if the clone
+	// re-derived the cancellation count along with the failures.
 	t.Run("fanout_mixed_fails_then_fork_resolves_cancelled", func(t *testing.T) {
 		assert := testarossa.For(t)
 		running := make(chan string, 2)
@@ -659,6 +684,10 @@ func TestGracefulCancelFlow(t *testing.T) {
 			}
 			if f.GetString("item") == "a" && !f.GetBool("fixed") {
 				return errors.New("a boom")
+			}
+			if f.GetString("item") == "b" && !f.GetBool("fixed") {
+				_, err := f.Retry(10*time.Millisecond, 1, 0, 0)
+				return err
 			}
 			return nil
 		})
@@ -675,7 +704,7 @@ func TestGracefulCancelFlow(t *testing.T) {
 		}
 		awaitBranches(t, running, 2)
 		assert.NoError(eng.Cancel(ctx, flowKey, "test reason"))
-		enginetest.AwaitCancelWalked(t, eng, flowKey, time.Minute) // the stops job marks the running step before it ends
+		enginetest.AwaitCancelWalked(t, eng, flowKey, time.Minute) // the walk passes the running step and leaves it alone
 		releaseOnce.Do(func() { close(release) })
 
 		outcome, err := eng.Await(ctx, flowKey)
@@ -715,9 +744,9 @@ func TestGracefulCancelFlow(t *testing.T) {
 		}
 	})
 
-	// subgraph, the child's cancellation propagates: E has no handler and simply returns the error its
-	// child's cancellation delivered. The error still carries the marker after crossing the boundary, so E's
-	// own loss is a cancellation and the flow resolves cancelled rather than failed.
+	// subgraph, the child's running step completes as Cancel lands, and the child completes: E, covered, runs once
+	// more holding the cancellation and has no handler, so whatever it returns it is cancelled, and the flow resolves
+	// cancelled.
 	t.Run("subgraph_child_cancellation_propagates", func(t *testing.T) {
 		assert := testarossa.For(t)
 		graph := workflow.NewGraph("SubgraphChildCancellationPropagates")
@@ -757,7 +786,7 @@ func TestGracefulCancelFlow(t *testing.T) {
 		}
 		awaitSignal(t, running, "the child's step starting")
 		assert.NoError(eng.Cancel(ctx, flowKey, "test reason"))
-		enginetest.AwaitCancelWalked(t, eng, flowKey, time.Minute) // the stops job marks the running step before it ends
+		enginetest.AwaitCancelWalked(t, eng, flowKey, time.Minute) // the walk passes the running step and leaves it alone
 		releaseOnce.Do(func() { close(release) })
 
 		outcome, err := eng.Await(ctx, flowKey)

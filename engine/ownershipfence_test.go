@@ -39,10 +39,10 @@ import (
 
 // TestCompleteFlow_StaleWorkerIsFenced pins completeFlow's lease fence. A terminal task A records its completion
 // and its worker stalls before the flow-completion transaction; the orphan sweep rewinds A under a new
-// generation, a Cancel marks it, and its replay routes the cancellation to the onError handler H. While H runs,
-// the stalled worker resumes: its completion must abandon, leaving the flow running for H to finish. Unfenced,
-// it completed the flow under the running handler. Dispatch is driven by hand (no workers) so each step runs
-// exactly where the race needs it.
+// generation, and A's row is forged onto its error route, so its replay routes to the onError handler H - a stored
+// outcome the stalled worker's own does not match. While H runs, the stalled worker resumes: its completion must
+// abandon, leaving the flow running for H to finish. Unfenced, it completed the flow under the running handler.
+// Dispatch is driven by hand (no workers) so each step runs exactly where the race needs it.
 func TestCompleteFlow_StaleWorkerIsFenced(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
@@ -105,8 +105,9 @@ func TestCompleteFlow_StaleWorkerIsFenced(t *testing.T) {
 	assert.Equal(workflow.StatusPending, status)
 	assert.True(seqAfter > seqBefore, "the sweep did not rewind A under a new generation")
 
-	// Cancel marks the rewound step, so its replay routes the cancellation to H, which runs and holds.
-	assert.NoError(e.Cancel(ctx, fk, "stop"))
+	// The rewound step's stored outcome is moved onto its error route, so its replay routes to H, which runs and holds.
+	_, err = db.ExecContext(ctx, "UPDATE dwarf_steps SET advance_on_error=1 WHERE step_id=?", aID)
+	assert.NoError(err)
 	assert.NoError(e.processStep(ctx, shard, aID, noTurn))
 	hID := stepOf("H")
 	handler := make(chan error, 1)

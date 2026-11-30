@@ -183,7 +183,7 @@ const (
 	// Step execution:
 	CheckpointClaimBeforeRead         = "claimBeforeRead"         // by (shard, step id, the generation it claimed): the MySQL/MariaDB claim, after its CAS committed and before it reads the row back
 	CheckpointClaimRead               = "claimRead"               // bare and by (shard, step id): a claim has read its step's row and its flow's, before anything acts on them
-	CheckpointBeforeCancelRoute       = "beforeCancelRoute"       // after the completion write of a step Cancel marked while it ran, before it is routed to its handler or failed as cancelled
+	CheckpointBeforeCancelRoute       = "beforeCancelRoute"       // after the completion write of a step its claim covered that ran - a held caller, a covered run's replay - before it is routed to its handler or failed as cancelled
 	CheckpointBeforeTransitionTx      = "beforeTransitionTx"      // bare and by (shard, step id): after the step is marked completed, before whichever transaction transitions it
 	CheckpointBeforeRetryRewind       = "beforeRetryRewind"       // bare and by (shard, step id): before the flow.Retry rewind transaction
 	CheckpointBeforeRedeliverRewind   = "beforeRedeliverRewind"   // before the flow.Redeliver rewind

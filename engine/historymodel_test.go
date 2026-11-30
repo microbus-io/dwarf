@@ -38,8 +38,8 @@ import (
 // trail field (an append reducer). The rules the model holds the engine to:
 //
 //   - An execution starts from the step's changes and adds its token. A completion, an interrupt, a subgraph
-//     spawn, a covered completion and a retry write the result; a failure writes nothing; a write Terminate fenced
-//     writes nothing.
+//     spawn, a held run and a retry write the result; a failure writes nothing; a write Terminate fenced writes
+//     nothing.
 //   - A successor starts from its source's state followed by its changes. A fan-out's branches each start from the
 //     source's; the fan-in starts from the source's followed by every branch's changes, in declaration order. A
 //     subgraph child starts empty.
@@ -51,27 +51,28 @@ import (
 //     resolves once every branch arrived: into the fan-in with no loss, else the flow closes cancelled when every
 //     loss was a cancellation and failed otherwise. A flow with an interrupted step and no close rests interrupted.
 //   - A child that closes completed, failed or cancelled revives its parked caller, whose next execution receives
-//     the child's final state or its error. A caller revived after its child is never preempted; one revived after
-//     a Cancel marked it runs holding the cancellation, so its retry returns it instead of rewinding, and the task
-//     returns it: it routes to its handler or is cancelled, as a run that failed with a cancellation. A retry of a
-//     caller deletes the child it spawned. An interrupt in a child interrupts its caller and every flow above it,
-//     and Resume of the root re-parks them.
-//   - A step with an error handler that fails, or whose completion is covered, or that is preempted, completes and
-//     routes to its handler instead of being lost. A failure's run writes nothing, a covered run's changes stand, and
-//     the handler starts from the step's state followed by its changes, with the error that routed it: the step's
-//     own when it failed, marked or not, and a cancellation when its completion was covered or it was preempted.
-//   - A step the engine has claimed runs whatever happens next; a pending step that is awake is claimed before any
-//     operation lands, and a sleeping one is not. Cancel marks the root with its cutoff, the newest step - each open
-//     flow's watermark here - and the stops job walks the tree at once: every pending, running and interrupted step at
-//     or under the cutoff is covered (cancelling), an interrupted leaf among them woken. A tree is cancelled once: a
-//     repeat Cancel changes nothing. A covered step not yet claimed is preempted at its claim: it never runs and is
-//     cancelled. A covered step that runs finishes: its completion is covered (its changes stand, it is cancelled),
-//     its error wins over the cancellation, and a retry it asks for is honored; an interrupt it asks for is honored
-//     and woken by the walk the interrupt re-arms, and preempted. A subgraph asked for by a covered caller is born
-//     cancelled: the child's entry step is covered, so it is preempted - its child's handler, if it has one, carries
-//     the child on. A successor of a step at or under its flow's watermark that was not itself covered inherits the
-//     cancellation. A root's last step at or under the cutoff that completes uncovered does not complete the root:
-//     it routes to its handler, or is cancelled, as a covered completion.
+//     the child's final state or its error. A caller revived after its child is never preempted; one whose claim a
+//     Cancel covers runs holding the cancellation, so its retry returns it instead of rewinding, and whatever it
+//     returns, its run's changes stand and it routes to its handler or is cancelled. A retry of a caller deletes the
+//     child it spawned. An interrupt in a child interrupts its caller and every flow above it, and Resume of the root
+//     re-parks them.
+//   - A step with an error handler that fails, that is preempted, or that ran held completes and routes to its
+//     handler instead of being lost. A failure's run writes nothing, a held run's changes stand, and the handler
+//     starts from the step's state followed by its changes, with the error that routed it: the step's own when it
+//     failed, and a cancellation when it was preempted or held.
+//   - A pending step that is awake is claimed before any operation lands, and a sleeping one when it wakes; the
+//     claim's verdict holds for the run that follows. Cancel marks the root with its cutoff, the newest step - each
+//     open flow's watermark here - and the stops job walks the tree at once, waking what the Cancel covers and
+//     touching nothing else: a sleeping step made due, an interrupted leaf woken. A tree is cancelled once: a repeat
+//     Cancel changes nothing. Under the bit a claim covers a step at or under the cutoff, or one that inherits -
+//     above it, its predecessor at or under it and not reached by the cancellation (preempted, or held). A covered
+//     step is preempted at its claim: it never runs, and is cancelled or routes to its handler, which runs. A step
+//     claimed before the bit runs and finishes as its own: its completion, its error and its retry, its successors
+//     covered at their claims. Its interrupt re-arms the Cancel's work, so the walk wakes it and its claim preempts
+//     it, and a Resume of a covered interrupt the walk did not reach is preempted. A subgraph it asks for after the
+//     bit is not started: the spawn fails with the cancellation, and the caller runs once more, held. A root's last
+//     step at or under the cutoff that completes uncovered does not complete the root: it routes to its handler, or
+//     is cancelled.
 //   - Terminate marks the tree, and the stops job walks it at once. Under the mark every pending step - awake, asleep,
 //     a caller revived after its child - is preempted at its claim and terminated, routed to no handler; an executing
 //     step is taken back from its worker and preempted, its later writes fenced; an interrupted leaf is woken, each
@@ -83,14 +84,14 @@ import (
 //     data, which its next execution receives; a flow runs again once none of its steps is interrupted. Resume of a
 //     tree that is not interrupted is refused. Cancel and Terminate of a closed tree change nothing.
 //   - Lease recovery re-pends a running step whose lease lapsed, and the engine claims it again: a second execution,
-//     or a preemption if the step is marked. Every write the first execution makes after that claim is fenced. The
+//     or a preemption if a Cancel covers the step. Every write the first execution makes after that claim is fenced. The
 //     orphan repair rewinds a completed step whose transition never committed and replays the transition without
 //     running the task; the held worker's own transition is fenced, so the step advances once, as without it.
 //   - A lost reply to a commit changes nothing the model holds: the outcome, and each task run as often, as without
 //     it. A Resume or Terminate whose reply was lost has landed; its caller is told the connection was lost.
 //   - An operation held midway around an execution: its mark lands before it and the stops job's walk after it, the
-//     execution claimed before the mark. Under Cancel's, the execution's completion is uncovered, a successor it inserts
-//     inherits the cancellation, and what it leaves interrupted the walk wakes; under Terminate's, the execution runs to
+//     execution claimed before the mark. Under Cancel's, the execution runs uncovered, a successor it inserts inherits
+//     the cancellation, and what it leaves interrupted the walk wakes; under Terminate's, the execution runs to
 //     its end under the mark - what it inserts and the child it spawns are preempted, and what it leaves interrupted or
 //     asleep the walk wakes.
 //   - Two executions admitted together are ordered by the model in the history's order. Racing, the generator admits
@@ -104,7 +105,7 @@ type hShape string
 const (
 	hLinear  hShape = "linear"  // A -> B -> C -> END
 	hCohort  hShape = "cohort"  // E -> {L, R} -> J -> END, J the fan-in
-	hChild   hShape = "child"   // P -> C -> Q -> END, C running sub as a subgraph
+	hChild   hShape = "child"   // P -> C -> Q -> END, C running sub as a subgraph; C's error handler G -> Q
 	hSub     hShape = "sub"     // X -> Y -> END, the child
 	hRecover hShape = "recover" // S -> T -> U -> END, T's error handler H -> U
 )
@@ -122,8 +123,9 @@ type hGraph struct {
 var hGraphs = map[hShape]hGraph{
 	hLinear: {tasks: []string{"A", "B", "C"}, next: map[string]string{"A": "B", "B": "C"}},
 	hCohort: {tasks: []string{"E", "L", "R", "J"}, branches: map[string][]string{"E": {"L", "R"}}, fanIn: "J"},
-	hChild:  {tasks: []string{"P", "C", "Q"}, next: map[string]string{"P": "C", "C": "Q"}, calls: map[string]hShape{"C": hSub}},
-	hSub:    {tasks: []string{"X", "Y"}, next: map[string]string{"X": "Y"}},
+	hChild: {tasks: []string{"P", "C", "G", "Q"}, next: map[string]string{"P": "C", "C": "Q", "G": "Q"}, calls: map[string]hShape{"C": hSub},
+		onError: map[string]string{"C": "G"}},
+	hSub: {tasks: []string{"X", "Y"}, next: map[string]string{"X": "Y"}},
 	hRecover: {tasks: []string{"S", "T", "H", "U"}, next: map[string]string{"S": "T", "T": "U", "H": "U"},
 		onError: map[string]string{"T": "H"}},
 }
@@ -235,18 +237,20 @@ type mStep struct {
 	task          string
 	branch        bool
 	status        string
-	cancelling    bool
-	claimed       bool // it runs, marked or not: claimed before a Cancel marked it, or a caller revived by its child
-	heldCancel    bool // a caller revived after a Cancel marked it: its run holds the cancellation, which Retry returns
-	sleeping      bool // pending, its not_before ahead
-	slept         bool // completed with a sleep, which its successors take
+	pred          *mStep // the step whose transition inserted it; nil for an entry step
+	cancelling    bool   // its claim covered it: it is preempted, or runs held
+	claimed       bool   // claimed, its verdict fixed for the run that follows: pending and awake, or held
+	sawBit        bool   // its claim read the root's cancel bit
+	heldCancel    bool   // a caller revived after its child whose claim a Cancel covered: its run holds the cancellation
+	sleeping      bool   // pending, its not_before ahead
+	slept         bool   // completed with a sleep, which its successors take
 	interruptDone bool
 	resumeData    string // the data the next execution receives, once resumed
 	child         *mFlow // the child it spawned, while it parks on it or until a retry deletes it
 	subgraphDone  bool
 	childOutcome  string // what its next execution receives from its child
 	routeTo       string // the handler it completed into, routed by an error or a cancellation
-	covered       bool   // it was marked when it routed to its handler, which is then inserted unmarked
+	covered       bool   // the cancellation reached it - preempted, or held - so no successor inherits from it
 	routedBy      string // what routed it: failed for its own error, cancelled for a cancellation
 	onErr         string // a handler's: what routed its source, which its executions read
 	ask           string // the interrupt's payload, once it interrupted
@@ -275,10 +279,12 @@ type hModel struct {
 	recoveries  int      // lease expiries and orphan repairs applied
 	preempted   []*mStep // the steps the last event preempted, which the engine does in a dispatch of their own
 	routes      []string // how each step the last event routed to its handler got there, for coverage
+	notes       []string // other situations the last event reached, for coverage
 }
 
 func newHModel(shape hShape) *hModel {
 	m := &hModel{shape: shape}
+	m.root = &mFlow{watermark: -1} // read by the entry step's claim, before the root is made
 	m.root = m.newFlow(shape, nil)
 	return m
 }
@@ -287,7 +293,10 @@ func newHModel(shape hShape) *hModel {
 func (m *hModel) newFlow(shape hShape, caller *mStep) *mFlow {
 	f := &mFlow{g: hGraphs[shape], status: workflow.StatusRunning, watermark: -1, caller: caller}
 	m.flows = append(m.flows, f)
-	m.insert(f, f.g.tasks[0], nil)
+	entry := m.insert(f, f.g.tasks[0], nil)
+	if !m.terminating {
+		m.claim(entry) // under the terminate mark, the walk after the execution preempts it
+	}
 	return f
 }
 
@@ -340,10 +349,13 @@ func (m *hModel) atDoor() []*mStep {
 	return out
 }
 
-// wake ends every sleep: by the next event, the sleeping steps' time has come.
+// wake ends every sleep: by the next event, the sleeping steps' time has come, and the engine claims them.
 func (m *hModel) wake() {
-	for _, s := range m.steps {
-		s.sleeping = false
+	for _, s := range slices.Clone(m.steps) {
+		if s.sleeping {
+			s.sleeping = false
+			m.claim(s)
+		}
 	}
 }
 
@@ -383,9 +395,6 @@ func (m *hModel) close(f *mFlow, status, by string) {
 	c := f.caller
 	c.status = workflow.StatusPending
 	c.subgraphDone = true
-	c.claimed = true // a caller resuming after its child is not preempted
-	// Its claim covers it by its own mark or by the cutoff, read at the claim, after the mark landed.
-	c.heldCancel = c.cancelling || c.flow.watermark >= c.idx
 	switch status {
 	case workflow.StatusCompleted:
 		c.childOutcome = strings.Join(f.final, ".")
@@ -393,7 +402,7 @@ func (m *hModel) close(f *mFlow, status, by string) {
 		c.childOutcome = status
 	}
 	m.settleStatus()
-	m.preempt(c)
+	m.claim(c)
 }
 
 // cohortFold is the fan-out source's state and changes followed by every branch's changes, in declaration order.
@@ -424,7 +433,7 @@ func (m *hModel) token(s *mStep) string {
 // apply advances the model by one event and reports whether the operation it applies is expected to be refused.
 // It returns an error for an event the model's state does not allow, as a hand-edited history can hold.
 func (m *hModel) apply(ev hEvent) (refused bool, err error) {
-	m.preempted, m.routes = nil, nil
+	m.preempted, m.routes, m.notes = nil, nil, nil
 	if ev.Task == "" {
 		if m.closed() && ev.Op == "" {
 			return false, fmt.Errorf("an empty event")
@@ -447,15 +456,14 @@ func (m *hModel) apply(ev hEvent) (refused bool, err error) {
 	if ev.Op != "" && !reaches(s, ev.Behavior, ev.At) {
 		return false, fmt.Errorf("event %s: %s does not reach %s", ev, ev.Behavior, ev.At)
 	}
-	if ev.Lost && (ev.Op != "" || lostCommit(s, ev.Behavior) == "") {
+	if ev.Lost && (ev.Op != "" || m.lostCommit(s, ev.Behavior) == "") {
 		return false, fmt.Errorf("event %s: no transaction of it has a reply to lose", ev)
 	}
 	if ev.At == hAcross {
 		m.ops++
 		cancels := ev.Op == hCancel && m.cancels()
-		// The steps at the door other than this one were claimed before the mark; one the execution re-pends, or
-		// inserts, is claimed after it, and reads the bit.
-		claimed := slices.DeleteFunc(m.atDoor(), func(t *mStep) bool { return t == s })
+		// The steps at the door were claimed before the mark; one the execution re-pends, or inserts, is claimed after
+		// it, and reads the bit.
 		switch {
 		case cancels:
 			m.cancelWatermark() // the mark lands first, the execution claimed before it
@@ -465,7 +473,7 @@ func (m *hModel) apply(ev hEvent) (refused bool, err error) {
 		m.run(s, ev.Behavior)
 		switch {
 		case cancels:
-			m.cancelMark(claimed) // the stops job's walk, once the execution is done
+			m.cancelMark() // the stops job's walk, once the execution is done
 		case ev.Op == hTerminate:
 			m.drain() // the stops job's walk, once the execution is done
 		}
@@ -475,10 +483,10 @@ func (m *hModel) apply(ev hEvent) (refused bool, err error) {
 	switch {
 	case ev.Op == hLeaseExpiry:
 		// The held execution's writes are all fenced. Lease recovery re-pends the step, and the engine claims it
-		// again at once: a second execution, unless the step is marked and so preempted at that claim.
+		// again at once: a second execution, unless a Cancel covers it and it is preempted at that claim.
 		m.recoveries++
 		s.status = workflow.StatusPending
-		m.preempt(s)
+		m.claim(s)
 		return false, nil
 	case ev.At == hMidTask || ev.At == hBeforeInterrupt:
 		refused = m.op(ev.Op)
@@ -511,12 +519,22 @@ func (m *hModel) run(s *mStep, b hBehavior) {
 }
 
 // lostCommit names the transaction an execution of s with behavior b commits last, whose reply a history can
-// lose: advance (a transition, a branch's arrival, a route to a handler), completeFlow, failStep or spawn. A retry
-// and an interrupt have no lost-reply fault, and name none.
-func lostCommit(s *mStep, b hBehavior) string {
+// lose: advance (a transition, a branch's arrival, a route to a handler), completeFlow, failStep or spawn. A retry, an
+// interrupt and a spawn the Cancel refuses have no lost-reply fault, and name none.
+func (m *hModel) lostCommit(s *mStep, b hBehavior) string {
 	handler := s.flow.g.onError[s.task] != ""
+	if s.heldCancel {
+		// Whatever it returns, it takes the cancellation: rerouted to its handler, or cancelled.
+		if handler {
+			return "advance"
+		}
+		return "failStep"
+	}
 	switch b {
 	case hSpawn:
+		if m.spawnRefused(s) {
+			return ""
+		}
 		return "spawn"
 	case hFail:
 		if handler {
@@ -528,9 +546,9 @@ func lostCommit(s *mStep, b hBehavior) string {
 		// A root's last step at or under the cutoff does not complete the root: covered as it completes.
 		refused := !hasNext && !s.branch && s.flow.g.branches[s.task] == nil && s.flow.caller == nil && s.flow.watermark >= s.idx
 		switch {
-		case (s.cancelling || refused) && !handler:
+		case refused && !handler:
 			return "failStep"
-		case s.cancelling, refused, s.branch, s.flow.g.branches[s.task] != nil:
+		case refused, s.branch, s.flow.g.branches[s.task] != nil:
 			return "advance"
 		}
 		if hasNext {
@@ -539,6 +557,12 @@ func lostCommit(s *mStep, b hBehavior) string {
 		return "completeFlow"
 	}
 	return ""
+}
+
+// spawnRefused reports whether a spawn by s, its run claimed now, is refused by the root's Cancel: a claim before the
+// cancel bit that the rule covers, under no terminate mark.
+func (m *hModel) spawnRefused(s *mStep) bool {
+	return m.root.watermark >= 0 && !m.terminating && !s.sawBit && m.covers(s)
 }
 
 // opCommits reports whether op on the tree as it stands commits anything, whose reply a history can lose: a Resume
@@ -645,29 +669,31 @@ func (m *hModel) finish(s *mStep, b hBehavior, tok string, rewindOp hOp) (comple
 	handler := s.flow.g.onError[s.task]
 	held := s.heldCancel
 	s.heldCancel = false
+	if held {
+		// A held caller takes the cancellation whatever it returns: its run's changes stand - a failure's and a
+		// refused retry's included - and it routes to its handler, or is cancelled.
+		s.changes = append(s.changes, tok)
+		s.covered = true
+		if handler != "" {
+			s.status, s.routeTo, s.routedBy = workflow.StatusCompleted, handler, workflow.StatusCancelled
+			m.routes = append(m.routes, "a held caller")
+			return true, refused
+		}
+		s.status = workflow.StatusCancelled
+		m.lose(s, true)
+		return false, refused
+	}
 	switch b {
 	case hFail:
 		if handler != "" {
-			s.status, s.routeTo, s.covered, s.routedBy = workflow.StatusCompleted, handler, s.cancelling, workflow.StatusFailed
-			m.routes = append(m.routes, map[bool]string{false: "an error", true: "an error while marked"}[s.cancelling])
+			s.status, s.routeTo, s.routedBy = workflow.StatusCompleted, handler, workflow.StatusFailed
+			m.routes = append(m.routes, "an error")
 			return true, refused
 		}
 		s.status = workflow.StatusFailed
 		s.flow.failed = append(s.flow.failed, fmt.Sprintf("%s%d", s.task, s.execs))
 		m.lose(s, false)
 	case hRetry:
-		if held {
-			// Retry returned the cancellation, and the task returned it: the error path, which keeps none of this run's
-			// writes.
-			if handler != "" {
-				s.status, s.routeTo, s.covered, s.routedBy = workflow.StatusCompleted, handler, true, workflow.StatusCancelled
-				m.routes = append(m.routes, "a returned cancellation")
-				return true, refused
-			}
-			s.status = workflow.StatusCancelled
-			m.lose(s, true)
-			return false, refused
-		}
 		if rewindOp != "" {
 			refused = m.op(rewindOp)
 			if s.status == workflow.StatusTerminated {
@@ -684,7 +710,7 @@ func (m *hModel) finish(s *mStep, b hBehavior, tok string, rewindOp hOp) (comple
 		}
 		s.subgraphDone = false
 		s.childOutcome = ""
-		m.preempt(s)
+		m.claim(s)
 	case hInterrupt:
 		s.changes = append(s.changes, tok)
 		s.status = workflow.StatusInterrupted
@@ -695,39 +721,27 @@ func (m *hModel) finish(s *mStep, b hBehavior, tok string, rewindOp hOp) (comple
 		}
 		m.interrupts = append(m.interrupts, s)
 		m.settleStatus()
-		if s.cancelling && !m.terminating {
-			// A covered step's interrupt re-arms the Cancel's work, and the stops job's walk wakes it: its claim
-			// preempts it.
+		if m.root.watermark >= 0 && !m.terminating && !s.sawBit {
+			// Its claim read no cancel bit, so its interrupt re-arms the Cancel's work, and the stops job's walk wakes
+			// it: its claim covers it by its id, and preempts it.
 			m.wakeLeaf(s)
-			m.preempt(s)
+			m.claim(s)
 		}
 	case hSpawn:
 		s.changes = append(s.changes, tok)
-		s.child = m.newFlow(s.flow.g.calls[s.task], s)
-		if s.flow.watermark >= s.idx {
-			// The Cancel covers the caller: its child is born cancelled, its entry step covered. Revived, the caller's
-			// claim covers it again.
-			s.cancelling = true
-			entry := s.child.steps[0]
-			s.child.watermark = entry.idx
-			entry.cancelling = true
-			m.preempt(entry)
-		}
-	case hOK, hSleep:
-		s.changes = append(s.changes, tok)
-		// A step marked while it ran, its claim before the Cancel, reads the root's bits at its completion: a terminate
-		// bit there skips the reroute, and its transition runs. A revived caller's claim read the cancel bit, and takes
-		// its cancellation whatever lands after.
-		if s.cancelling && !(m.terminating && !held) {
-			if handler != "" {
-				s.status, s.routeTo, s.covered, s.routedBy = workflow.StatusCompleted, handler, true, workflow.StatusCancelled
-				m.routes = append(m.routes, "a covered completion")
-				return true, refused
-			}
-			s.status = workflow.StatusCancelled
-			m.lose(s, true)
+		if m.spawnRefused(s) {
+			// A subgraph asked for after the Cancel is not started: the spawn resolves as a failed spawn, with the
+			// cancellation, re-pending the caller with its subgraph done. Its claim covers it again, and it runs held.
+			s.status = workflow.StatusPending
+			s.subgraphDone = true
+			s.childOutcome = workflow.StatusCancelled
+			m.notes = append(m.notes, "a spawn refused by the cancellation")
+			m.claim(s)
 			return false, refused
 		}
+		s.child = m.newFlow(s.flow.g.calls[s.task], s)
+	case hOK, hSleep:
+		s.changes = append(s.changes, tok)
 		s.status = workflow.StatusCompleted
 		s.slept = b == hSleep
 		return true, refused
@@ -745,22 +759,24 @@ func (m *hModel) removeFlow(f *mFlow) {
 // transition advances a flow past a step that completed and was not covered.
 func (m *hModel) transition(s *mStep) {
 	f := s.flow
-	marked := f.watermark >= s.idx && !s.covered
 	if s.routeTo != "" {
 		h := m.insert(f, s.routeTo, s.merged())
-		h.cancelling, h.onErr = marked, s.routedBy
-		m.preempt(h)
+		h.pred, h.onErr = s, s.routedBy
+		if s.routedBy == workflow.StatusFailed && m.covers(h) {
+			m.notes = append(m.notes, "preempted the handler of an error")
+		}
+		m.claim(h)
 		return
 	}
 	if branches := f.g.branches[s.task]; branches != nil {
 		f.spawn = s
 		for _, task := range branches {
 			b := m.insert(f, task, s.merged())
-			b.branch, b.sleeping, b.cancelling = true, s.slept, marked
+			b.pred, b.branch, b.sleeping = s, true, s.slept
 			f.members = append(f.members, b)
 		}
 		for _, b := range f.members {
-			m.preempt(b)
+			m.claim(b)
 		}
 		return
 	}
@@ -788,8 +804,8 @@ func (m *hModel) transition(s *mStep) {
 		return
 	}
 	n := m.insert(f, next, s.merged())
-	n.sleeping, n.cancelling = s.slept, marked
-	m.preempt(n)
+	n.pred, n.sleeping = s, s.slept
+	m.claim(n)
 }
 
 // resolve settles a cohort once its last branch arrived: the fan-in with no loss, else the flow closes.
@@ -806,8 +822,8 @@ func (m *hModel) resolve(f *mFlow, last *mStep) {
 		return
 	}
 	j := m.insert(f, f.g.fanIn, cohortFold(f))
-	j.sleeping, j.cancelling = last.slept, f.watermark >= last.idx
-	m.preempt(j)
+	j.pred, j.sleeping = last, last.slept
+	m.claim(j)
 }
 
 // lose records a step's unrecovered loss: a branch's counts against its cohort, a trunk step's closes its flow.
@@ -830,15 +846,18 @@ func (m *hModel) lose(s *mStep, cancelled bool) {
 	m.settleStatus()
 }
 
-// reaches reports whether an execution of s with behavior b reaches point p. A marked step's completion is covered
-// and takes no transition, unless it routes to its handler, as a failure does.
+// reaches reports whether an execution of s with behavior b reaches point p. A held caller takes no transition but
+// the route to its handler, whatever it returns.
 func reaches(s *mStep, b hBehavior, p hPoint) bool {
 	handler := s.flow.g.onError[s.task] != ""
 	switch p {
 	case hMidTask:
 		return true
 	case hBeforeTransition:
-		return (b == hOK || b == hSleep) && (!s.cancelling || handler) || (b == hFail || b == hRetry && s.heldCancel) && handler
+		if s.heldCancel {
+			return handler
+		}
+		return b == hOK || b == hSleep || b == hFail && handler
 	case hBeforeRewind:
 		return b == hRetry && !s.heldCancel
 	case hBeforeInterrupt:
@@ -849,25 +868,53 @@ func reaches(s *mStep, b hBehavior, p hPoint) bool {
 	return false
 }
 
-// preempt cancels a marked step at its claim, without running it - or, under the terminate mark, terminates any
-// pending step there.
-func (m *hModel) preempt(s *mStep) {
+// covers is the rule a claim of s applies now: under the root's cancel bit, s is covered at or under the cutoff, or
+// when it inherits - above it, its predecessor at or under it and not reached by the cancellation.
+func (m *hModel) covers(s *mStep) bool {
+	cutoff := m.root.watermark
+	switch {
+	case cutoff < 0:
+		return false
+	case s.idx <= cutoff:
+		return true
+	}
+	return s.pred != nil && s.pred.idx <= cutoff && !s.pred.covered
+}
+
+// claim is the engine's claim of a pending step s: made as soon as s is awake, or when the stops job makes it due, or
+// at once where it preempts s, the model ending its sleep. Under the terminate mark it terminates s. Under the cancel
+// bit its verdict is the rule's (covers), fixed for the run that follows: a covered step is preempted, its cancellation
+// on its handler or its loss, unless it is a caller revived after its child, which runs held. A step claimed already
+// keeps its verdict, so a Cancel finds a step at the door claimed before the bit.
+func (m *hModel) claim(s *mStep) {
+	if s.status != workflow.StatusPending || s.flow.closed() {
+		return
+	}
 	if m.terminating {
-		if s.status != workflow.StatusPending || s.flow.closed() {
-			return
-		}
 		s.sleeping = false
 		s.status = workflow.StatusTerminated
 		m.lose(s, false)
 		return
 	}
-	if s.status != workflow.StatusPending || !s.cancelling || s.claimed || s.subgraphDone || s.flow.closed() {
-		return // a caller resuming after its child runs once more, marked or not
+	if s.claimed {
+		return
+	}
+	s.sawBit = m.root.watermark >= 0
+	s.cancelling = m.covers(s)
+	if !s.cancelling {
+		s.claimed = !s.sleeping // asleep, it is claimed when it wakes
+		return
+	}
+	s.claimed = true
+	if s.subgraphDone {
+		s.heldCancel = true // a caller resuming after its child runs once more, holding the cancellation
+		return
 	}
 	s.sleeping = false
+	s.covered = true
 	m.preempted = append(m.preempted, s)
 	if handler := s.flow.g.onError[s.task]; handler != "" {
-		s.status, s.routeTo, s.covered, s.routedBy = workflow.StatusCompleted, handler, true, workflow.StatusCancelled
+		s.status, s.routeTo, s.routedBy = workflow.StatusCompleted, handler, workflow.StatusCancelled
 		m.routes = append(m.routes, "a preemption")
 		m.transition(s)
 		return
@@ -885,7 +932,7 @@ func (m *hModel) op(op hOp) (refused bool) {
 			return false
 		}
 		m.cancelWatermark()
-		m.cancelMark(m.atDoor())
+		m.cancelMark()
 		return false
 	case hOrphanRepair:
 		// The repair replays the held step's transition, and the held worker's own is fenced: once, as without it.
@@ -912,7 +959,7 @@ func (m *hModel) op(op hOp) (refused bool) {
 			f.caller.status = workflow.StatusRunning // parked again
 		}
 		m.settleStatus()
-		m.preempt(s)
+		m.claim(s)
 		return false
 	}
 	return false
@@ -942,7 +989,7 @@ func (m *hModel) drain() {
 			m.wakeLeaf(s)
 		}
 		s.status = workflow.StatusPending
-		m.preempt(s)
+		m.claim(s)
 	}
 }
 
@@ -979,34 +1026,30 @@ func (m *hModel) cancelWatermark() {
 	}
 }
 
-// cancelMark is the stops job's walk of a cancelled tree: every pending, running and interrupted step at or under its
-// flow's watermark is covered. A pending step claimed before the mark (claimed) runs on, covered; any other pending
-// step - asleep, or claimed after the mark - is preempted at its claim; an interrupted leaf is woken and preempted, each
-// caller above it parked again once its child holds no interrupted step. A parked caller is covered for when its child
-// revives it.
-func (m *hModel) cancelMark(claimed []*mStep) {
-	for _, f := range m.flows {
-		if f.closed() {
+// cancelMark is the stops job's walk of a cancelled tree, which wakes what the Cancel covers and touches nothing else:
+// a sleeping step is made due and claimed, an interrupted leaf woken and claimed, each caller above it parked again
+// once its child holds no interrupted step. A step claimed before the mark - at the door, or running - runs on as its
+// own, and a parked caller is claimed when its child revives it.
+func (m *hModel) cancelMark() {
+	var due []*mStep
+	for _, s := range m.steps {
+		if s.flow.closed() || !m.covers(s) {
 			continue
 		}
-		for _, s := range f.steps {
-			if s.idx > f.watermark {
-				continue
-			}
-			switch s.status {
-			case workflow.StatusPending, workflow.StatusRunning, workflow.StatusInterrupted:
-				s.claimed = s.claimed || s.status == workflow.StatusPending && !s.sleeping && slices.Contains(claimed, s)
-				s.cancelling = true
-			}
+		switch {
+		case s.status == workflow.StatusPending && s.sleeping && !s.claimed:
+			due = append(due, s)
+		case s.status == workflow.StatusInterrupted && (s.child == nil || s.child.closed()):
+			due = append(due, s)
 		}
 	}
-	for _, s := range slices.Clone(m.steps) {
-		if s.status == workflow.StatusInterrupted && s.cancelling && (s.child == nil || s.child.closed()) && !s.flow.closed() {
+	for _, s := range due {
+		if s.status == workflow.StatusInterrupted {
 			m.wakeLeaf(s)
 		}
 	}
-	for _, s := range slices.Clone(m.steps) {
-		m.preempt(s)
+	for _, s := range due {
+		m.claim(s)
 	}
 }
 
@@ -1051,7 +1094,7 @@ func (m *hModel) situation(ev hEvent) string {
 	case ev.Op != "":
 		return fmt.Sprintf("run %s +%s@%s on %s", label, ev.Op, ev.At, ev.Task)
 	case ev.Lost:
-		return fmt.Sprintf("run %s, the reply to its %s lost", label, lostCommit(s, ev.Behavior))
+		return fmt.Sprintf("run %s, the reply to its %s lost", label, m.lostCommit(s, ev.Behavior))
 	}
 	return "run " + label
 }
@@ -1063,6 +1106,7 @@ func (m *hModel) settled(wasClosed bool) []string {
 	for _, route := range m.routes {
 		out = append(out, "routed to a handler by "+route)
 	}
+	out = append(out, m.notes...)
 	if !wasClosed && m.closed() {
 		out = append(out, fmt.Sprintf("closed %s by %s", m.root.status, m.root.closedBy))
 	}
@@ -1162,7 +1206,7 @@ func (m *hModel) choices(postClose int, mustClose bool) []hChoice {
 	for _, s := range runnable {
 		for _, b := range behaviorsFor(s) {
 			out = append(out, hChoice{hEvent{Task: s.task, Behavior: b.ev.Behavior}, b.weight * 20})
-			switch lostCommit(s, b.ev.Behavior) {
+			switch m.lostCommit(s, b.ev.Behavior) {
 			case "":
 			case "completeFlow":
 				out = append(out, hChoice{hEvent{Task: s.task, Behavior: b.ev.Behavior, Lost: true}, b.weight * 6})
@@ -1176,7 +1220,7 @@ func (m *hModel) choices(postClose int, mustClose bool) []hChoice {
 					}
 					cancel, terminate := b.weight, (b.weight+1)/2
 					if b.ev.Behavior == hSpawn {
-						cancel, terminate = 2*b.weight, 2*b.weight // the child born cancelled, or under the mark
+						cancel, terminate = 2*b.weight, 2*b.weight // the spawn refused, or the child under the mark
 					}
 					out = append(out,
 						hChoice{hEvent{Task: s.task, Behavior: b.ev.Behavior, At: at, Op: hCancel}, cancel},

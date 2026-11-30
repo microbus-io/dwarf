@@ -30,9 +30,10 @@ import (
 	"github.com/microbus-io/testarossa"
 )
 
-// TestCancelSpawnflow pins that a subgraph asked for by a caller a Cancel covered is born cancelled: its entry step
-// never runs, the cancellation reaches the caller as its child's error, and a handler - the child's own or the
-// caller's - still recovers the flow, a subgraph the caller's handler spawns running as any other.
+// TestCancelSpawnflow pins that a subgraph asked for by a caller a Cancel covers is not started: no child is created,
+// the caller runs once more holding the cancellation, flow.Subgraph returns it, and the caller takes it on its own
+// onError - a handler there still recovering the flow, a subgraph it spawns running as any other. A spawn that fails
+// to load after the Cancel lands the same way, the caller's own error kept on its step.
 func TestCancelSpawnflow(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -61,9 +62,13 @@ func TestCancelSpawnflow(t *testing.T) {
 			return onReturn(f, out, err)
 		}
 	}
-	returnErr := func(f *workflow.Flow, out workflow.State, err error) error { return err }
+	noChild := func(t *testing.T, e *engine.Engine) {
+		t.Helper()
+		assert := testarossa.For(t)
+		assert.Zero(enginetest.CountRows(t, e, 1, "SELECT COUNT(*) FROM dwarf_flows WHERE surgraph_flow_id<>0"), "no child was created")
+	}
 
-	t.Run("an_interrupting_child_never_runs", func(t *testing.T) {
+	t.Run("a_subgraph_asked_for_after_the_cancel_is_not_started", func(t *testing.T) {
 		assert := testarossa.For(t)
 		mux := hosts.NewMux()
 		child := workflow.NewGraph("Ask")
@@ -81,7 +86,12 @@ func TestCancelSpawnflow(t *testing.T) {
 		g.AddTransition("Call", workflow.End)
 		mux.HandleGraph("cancelspawnflow.verify:428/caller-ask", g)
 		h := newHeld()
-		mux.HandleTask("cancelspawnflow.verify:428/call-ask", call(h, "cancelspawnflow.verify:428/ask-child", returnErr))
+		var sawCancel atomic.Bool
+		mux.HandleTask("cancelspawnflow.verify:428/call-ask", call(h, "cancelspawnflow.verify:428/ask-child",
+			func(f *workflow.Flow, out workflow.State, err error) error {
+				sawCancel.Store(workflow.IsCancelled(err))
+				return err
+			}))
 
 		e := engine.NewEngineUnderTest(t.Name())
 		defer e.Shutdown(ctx)
@@ -99,81 +109,10 @@ func TestCancelSpawnflow(t *testing.T) {
 		assert.Must(assert.NoError(err))
 		assert.Equal(workflow.StatusCancelled, outcome.Status, "not interrupted on a prompt from cancelled work")
 		assert.Equal("stop", outcome.CancelReason)
-		assert.Equal(int32(0), asked.Load(), "the child's entry step never ran")
-		childKey := subgraphKeyOf(t, e, flowKey, "Call")
-		childOutcome, err := e.Snapshot(ctx, childKey)
-		if assert.NoError(err) {
-			assert.Equal(workflow.StatusCancelled, childOutcome.Status)
-			assert.Equal("stop", childOutcome.CancelReason, "the child carries the Cancel's reason")
-		}
-		// The child is born cancelled by its entry step's mark alone: the child's own row carries no cancellation.
-		childFlowID := enginetest.CountRows(t, e, 1, "SELECT flow_id FROM dwarf_flows WHERE surgraph_flow_id<>0")
-		assert.Equal(1, enginetest.CountRows(t, e, 1, "SELECT cancelling FROM dwarf_steps WHERE step_id=(SELECT MIN(step_id) FROM dwarf_steps WHERE flow_id=?)", childFlowID))
-		assert.Zero(enginetest.CountRows(t, e, 1, "SELECT cancel_watermark+parked FROM dwarf_flows WHERE flow_id=?", childFlowID))
-		enginetest.AssertInvariants(t, e)
-	})
-
-	t.Run("the_childs_handler_recovers_it", func(t *testing.T) {
-		assert := testarossa.For(t)
-		mux := hosts.NewMux()
-		child := workflow.NewGraph("Work")
-		child.SetURL("Work", "cancelspawnflow.verify:428/work")
-		child.SetURL("Recover", "cancelspawnflow.verify:428/recover")
-		child.AddTransition("Work", workflow.End)
-		child.AddTransitionOnError("Work", "Recover")
-		child.AddTransition("Recover", workflow.End)
-		mux.HandleGraph("cancelspawnflow.verify:428/work-child", child)
-		var worked, recovered atomic.Int32
-		mux.HandleTask("cancelspawnflow.verify:428/work", func(ctx context.Context, f *workflow.Flow) error {
-			worked.Add(1)
-			return nil
-		})
-		mux.HandleTask("cancelspawnflow.verify:428/recover", func(ctx context.Context, f *workflow.Flow) error {
-			var onErr errors.TracedError
-			_, _ = f.Get("onErr", &onErr)
-			if workflow.IsCancelled(&onErr) {
-				recovered.Add(1)
-			}
-			f.SetInt("childOut", 7)
-			return nil
-		})
-		g := workflow.NewGraph("Caller")
-		g.SetURL("Call", "cancelspawnflow.verify:428/call-work")
-		g.AddTransition("Call", workflow.End)
-		mux.HandleGraph("cancelspawnflow.verify:428/caller-work", g)
-		h := newHeld()
-		// The caller sees the recovered child's result, and keeps it: a covered completion's changes stand.
-		mux.HandleTask("cancelspawnflow.verify:428/call-work", call(h, "cancelspawnflow.verify:428/work-child",
-			func(f *workflow.Flow, out workflow.State, err error) error {
-				if err != nil {
-					return err
-				}
-				f.SetInt("fromChild", out.GetInt("childOut"))
-				return nil
-			}))
-
-		e := engine.NewEngineUnderTest(t.Name())
-		defer e.Shutdown(ctx)
-		defer h.once.Do(func() { close(h.release) })
-		e.SetHost(mux)
-		assert.Must(assert.NoError(e.Startup(t.Context())))
-
-		flowKey, err := e.Create(ctx, "cancelspawnflow.verify:428/caller-work", nil, nil)
-		assert.Must(assert.NoError(err))
-		<-h.started
-		assert.Must(assert.NoError(e.Cancel(ctx, flowKey, "stop")))
-		h.once.Do(func() { close(h.release) })
-
-		outcome, err := enginetest.BoundedAwait(t, e, flowKey)
-		assert.Must(assert.NoError(err))
-		assert.Equal(int32(0), worked.Load(), "the child's entry step never ran")
-		assert.Equal(int32(1), recovered.Load(), "the child's handler caught the cancellation")
-		childOutcome, err := e.Snapshot(ctx, subgraphKeyOf(t, e, flowKey, "Call"))
-		if assert.NoError(err) {
-			assert.Equal(workflow.StatusCompleted, childOutcome.Status, "the child recovered")
-		}
-		assert.Equal(workflow.StatusCancelled, outcome.Status, "the caller's own completion is still covered")
-		assert.Equal(7, outcome.State.GetInt("fromChild"), "the caller saw what the recovered child returned")
+		assert.Equal(int32(0), asked.Load(), "the child never ran")
+		assert.Equal(int32(2), h.runs.Load(), "the caller runs once more, as after a failed spawn")
+		assert.True(sawCancel.Load(), "flow.Subgraph returns the cancellation")
+		noChild(t, e)
 		enginetest.AssertInvariants(t, e)
 	})
 
@@ -203,14 +142,22 @@ func TestCancelSpawnflow(t *testing.T) {
 		g.AddTransition("Handle", workflow.End)
 		mux.HandleGraph("cancelspawnflow.verify:428/caller-first", g)
 		h := newHeld()
-		mux.HandleTask("cancelspawnflow.verify:428/call-first", call(h, "cancelspawnflow.verify:428/first-child", returnErr))
-		// The handler recovers by running a subgraph of its own: it is inserted after the Cancel, so its child is born
-		// as any other.
+		// The caller keeps what it saw: a held caller's changes stand.
+		mux.HandleTask("cancelspawnflow.verify:428/call-first", call(h, "cancelspawnflow.verify:428/first-child",
+			func(f *workflow.Flow, out workflow.State, err error) error {
+				f.SetBool("callerSawCancel", workflow.IsCancelled(err))
+				return err
+			}))
+		// The handler recovers by running a subgraph of its own: it is inserted after the Cancel, its predecessor
+		// reached by the cancellation, so its child is started as any other.
 		mux.HandleTask("cancelspawnflow.verify:428/handle", func(ctx context.Context, f *workflow.Flow) error {
 			yield, err := f.Subgraph("cancelspawnflow.verify:428/second-child", nil, nil)
 			if yield || err != nil {
 				return err
 			}
+			var onErr errors.TracedError
+			_, _ = f.Get("onErr", &onErr)
+			f.SetBool("handlerSawCancel", workflow.IsCancelled(&onErr))
 			f.SetBool("recovered", true)
 			return nil
 		})
@@ -231,12 +178,14 @@ func TestCancelSpawnflow(t *testing.T) {
 		assert.Must(assert.NoError(err))
 		assert.Equal(workflow.StatusCompleted, outcome.Status, "the caller's handler recovered the flow")
 		assert.True(outcome.State.GetBool("recovered"))
-		assert.Equal(int32(0), firstRan.Load(), "the covered caller's child was born cancelled")
+		assert.True(outcome.State.GetBool("callerSawCancel"), "the caller's changes stand")
+		assert.True(outcome.State.GetBool("handlerSawCancel"), "the caller's onError receives the cancellation")
+		assert.Equal(int32(0), firstRan.Load(), "the covered caller's spawn started no child")
 		assert.Equal(int32(1), secondRan.Load(), "the handler's child ran")
 		enginetest.AssertInvariants(t, e)
 	})
 
-	t.Run("a_caller_that_swallows_its_childs_cancellation_is_cancelled", func(t *testing.T) {
+	t.Run("a_caller_that_swallows_the_cancellation_is_cancelled", func(t *testing.T) {
 		assert := testarossa.For(t)
 		mux := hosts.NewMux()
 		child := workflow.NewGraph("Quick")
@@ -254,7 +203,8 @@ func TestCancelSpawnflow(t *testing.T) {
 		mux.HandleGraph("cancelspawnflow.verify:428/caller-quick", g)
 		h := newHeld()
 		var consumed atomic.Bool
-		// The caller handles its child's cancellation itself and completes: only its own mark can still cover it.
+		// The caller handles the cancellation itself and completes: it runs held, so it takes the cancellation all the
+		// same.
 		mux.HandleTask("cancelspawnflow.verify:428/call-quick", call(h, "cancelspawnflow.verify:428/quick-child",
 			func(f *workflow.Flow, out workflow.State, err error) error {
 				consumed.Store(workflow.IsCancelled(err))
@@ -271,31 +221,53 @@ func TestCancelSpawnflow(t *testing.T) {
 		assert.Must(assert.NoError(err))
 		<-h.started
 		assert.NoError(e.Cancel(ctx, flowKey, "stop"))
-		// The caller spawns, its child is cancelled at once, and the caller is revived: covered by its own claim, it
-		// runs holding the cancellation, completes, and its completion write reroutes it.
 		h.once.Do(func() { close(h.release) })
 
 		outcome, err := enginetest.BoundedAwait(t, e, flowKey)
 		assert.Must(assert.NoError(err))
-		assert.Equal(workflow.StatusCancelled, outcome.Status, "the caller is covered though it swallowed its child's cancellation")
-		assert.True(consumed.Load(), "the caller saw its child's cancellation")
+		assert.Equal(workflow.StatusCancelled, outcome.Status, "the caller is cancelled though it swallowed the cancellation")
+		assert.True(consumed.Load(), "the caller saw the cancellation")
 		assert.Equal(int32(0), quickRan.Load())
+		noChild(t, e)
 		enginetest.AssertInvariants(t, e)
 	})
-}
 
-// subgraphKeyOf returns the key of the child the flow's step of task called.
-func subgraphKeyOf(t *testing.T, e *engine.Engine, flowKey, task string) string {
-	t.Helper()
-	steps, err := e.History(context.Background(), flowKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, s := range steps {
-		if s.TaskName == task && s.SubgraphKey != "" {
-			return s.SubgraphKey
-		}
-	}
-	t.Fatalf("no child of %s in the history of %s", task, flowKey)
-	return ""
+	t.Run("a_load_failure_after_the_cancel_keeps_the_callers_error", func(t *testing.T) {
+		assert := testarossa.For(t)
+		mux := hosts.NewMux()
+		g := workflow.NewGraph("Caller")
+		g.SetURL("Call", "cancelspawnflow.verify:428/call-missing")
+		g.AddTransition("Call", workflow.End)
+		mux.HandleGraph("cancelspawnflow.verify:428/caller-missing", g)
+		h := newHeld()
+		// The child's graph is never registered, so its load fails before the spawn reads the Cancel. The caller
+		// returns the load's error, its own: it still takes the cancellation, and its step keeps that error.
+		mux.HandleTask("cancelspawnflow.verify:428/call-missing", call(h, "cancelspawnflow.verify:428/missing-child",
+			func(f *workflow.Flow, out workflow.State, err error) error { return err }))
+
+		e := engine.NewEngineUnderTest(t.Name())
+		defer e.Shutdown(ctx)
+		defer h.once.Do(func() { close(h.release) })
+		e.SetHost(mux)
+		assert.Must(assert.NoError(e.Startup(t.Context())))
+
+		flowKey, err := e.Create(ctx, "cancelspawnflow.verify:428/caller-missing", nil, nil)
+		assert.Must(assert.NoError(err))
+		<-h.started
+		assert.NoError(e.Cancel(ctx, flowKey, "stop"))
+		h.once.Do(func() { close(h.release) })
+
+		outcome, err := enginetest.BoundedAwait(t, e, flowKey)
+		assert.Must(assert.NoError(err))
+		assert.Equal(workflow.StatusCancelled, outcome.Status, "a held caller's own error does not win over the cancellation")
+		assert.Equal("stop", outcome.CancelReason)
+		assert.Equal(int32(2), h.runs.Load())
+		steps, err := e.History(ctx, flowKey)
+		assert.Must(assert.NoError(err))
+		assert.Must(assert.Len(steps, 1))
+		assert.Equal(workflow.StatusCancelled, steps[0].Status)
+		assert.Contains(steps[0].Error, "graph not found", "the step keeps the caller's own error")
+		noChild(t, e)
+		enginetest.AssertInvariants(t, e)
+	})
 }

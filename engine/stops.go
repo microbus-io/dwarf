@@ -144,8 +144,9 @@ const stopWalkSteps = 500
 // stopPass is the stops job's work on one stopping tree of shard: it walks the tree's flows in flow_id order, and each
 // open flow's steps in step_id order, from walk, and does what each open step needs for the stop to reach it. A step
 // that dispatch would not come to on its own is made to: a sleeping or backing-off one made due, an interrupted leaf
-// woken with its chain (wakeChain), an executing one taken back from its worker - or, for a Cancel, marked. A step
-// pending and due is dispatch's, a parked or interrupted caller is woken by its child, and a closed flow is passed.
+// woken with its chain (wakeChain), and, for a Terminate, an executing one taken back from its worker; a Cancel leaves
+// an executing step alone. A step pending and due is dispatch's, a parked or interrupted caller is woken by its child,
+// and a closed flow is passed.
 // Each write is guarded on what the walk read, so a step that moved since, or a second walker, changes nothing twice.
 //
 // A Cancel's walk (the cancel bit without the terminate bit) acts only on the steps the Cancel covers
@@ -389,17 +390,16 @@ func (e *Engine) wakeStoppingLeaf(ctx context.Context, db *sequel.DB, shard int,
 	return err == nil, errors.Trace(err)
 }
 
-// cancelSteps does what each step a cancelling tree's walk read needs, for the steps its Cancel covers alone: a
-// covered sleeping step made due, a covered interrupted leaf woken with its chain, and a covered step executing marked
-// - not taken back: Cancel is graceful, so its task runs to its end and its completion write reads the mark back and
-// reroutes it. The mark is guarded on the run, the generation, running and not parked, and its row count is not read;
-// a parked caller is never marked, and is covered by its claim when its child revives it. An uncovered step is left
-// alone: a handler that caught the cancellation keeps its own sleep, and its own interrupt waits for its human. A woken
-// leaf is offered to this replica's cache; a sleeper made due is found by its shard's next cycle.
+// cancelSteps wakes the waits a cancelling tree's walk read that its Cancel covers, and does nothing else: a covered
+// sleeping step made due, a covered interrupted leaf woken with its chain, each then preempted at its claim. A step
+// executing is never touched - Cancel is graceful, so its task runs to its end, and the step after it is covered at
+// its claim - and a parked caller is covered by its claim when its child revives it. An uncovered step is left alone:
+// a handler that caught the cancellation keeps its own sleep, and its own interrupt waits for its human. A woken leaf
+// is offered to this replica's cache; a sleeper made due is found by its shard's next cycle.
 //
 // The predecessors whose marks decide the steps' coverage are read once a page, each once: the successors of a step
-// that completed before the job marked it - a fan-out's branches asleep, say - all inherit from it. It returns how many
-// rows those reads read.
+// running at the Cancel - a fan-out's branches asleep, say - all inherit from it. It returns how many rows those reads
+// read.
 func (e *Engine) cancelSteps(ctx context.Context, db *sequel.DB, shard int, root janitor.StoppingRoot, steps []stoppingStep) (reads int, err error) {
 	var waiting []stoppingStep
 	var predecessors []int
@@ -407,8 +407,7 @@ func (e *Engine) cancelSteps(ctx context.Context, db *sequel.DB, shard int, root
 	for _, s := range steps {
 		sleeping := s.status == workflow.StatusPending && s.sleeping
 		leaf := s.status == workflow.StatusInterrupted && s.parkedChild == 0
-		executing := s.status == workflow.StatusRunning && s.parked == parkedNone && !s.marked
-		if !sleeping && !leaf && !executing {
+		if !sleeping && !leaf {
 			continue
 		}
 		waiting = append(waiting, s)
@@ -432,18 +431,12 @@ func (e *Engine) cancelSteps(ctx context.Context, db *sequel.DB, shard int, root
 		case !covered:
 		case s.status == workflow.StatusPending:
 			sleepers = append(sleepers, s.stepID)
-		case s.status == workflow.StatusInterrupted:
+		default:
 			woken, err := e.wakeStoppingLeaf(ctx, db, shard, s, true)
 			if err != nil {
 				failed = errors.Join(failed, err)
 			} else if woken {
 				e.enqueueStep(ctx, shard, s.stepID)
-			}
-		default:
-			if _, err := db.ExecContext(ctx,
-				"UPDATE dwarf_steps SET cancelling=1 WHERE step_id=? AND run_id=? AND lease_seq=? AND status='"+workflow.StatusRunning+"' AND parked=0",
-				s.stepID, s.runID, s.leaseSeq); err != nil {
-				failed = errors.Join(failed, errors.Trace(err))
 			}
 		}
 	}

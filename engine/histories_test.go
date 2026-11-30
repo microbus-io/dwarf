@@ -534,7 +534,7 @@ func (r *hRunner) lostReplyOf(kind, task string, a *hArrival, child string) (l *
 func (r *hRunner) afterOp(op hOp, held ...*mStep) {
 	r.t.Helper()
 	if op == hCancel {
-		// The stops job's walk of the cancelled tree: it marks what is executing, which runs on, and wakes what waits.
+		// The stops job's walk of the cancelled tree: it wakes the covered waits, and leaves what is executing alone.
 		r.walkStops()
 		return
 	}
@@ -763,7 +763,7 @@ func (r *hRunner) runOne(ev hEvent) {
 	d := r.directive(s, ev.Behavior)
 	lost := ""
 	if ev.Lost {
-		lost = lostCommit(s, ev.Behavior)
+		lost = r.m.lostCommit(s, ev.Behavior)
 	}
 	others := r.others(ev.Task)
 	a := r.takeArrival(ev.Task)
@@ -1361,14 +1361,14 @@ var hFloor = map[hShape][]string{
 	hChild: {
 		`closed completed`, `closed failed`, `closed cancelled`, `closed terminated`,
 		`run spawn$`, `run spawn \+cancel@midTask`, `run spawn \+terminate@across`, `run \w+ after its child`,
+		`a spawn refused by the cancellation`, `routed to a handler by a held caller`,
 		`run \w+ \+cancel@across`, `run ok \+leaseExpiry@midTask`, `run \w+ \+orphanRepair@beforeTransition`,
 		`the reply to its spawn lost`, `the reply to its completeFlow lost`,
 		`op resume on interrupted`, `op cancel on interrupted`, `op resume \(reply lost\)`,
 	},
 	hRecover: {
 		`closed completed`, `closed failed`, `closed cancelled`, `closed terminated`,
-		`routed to a handler by an error$`, `routed to a handler by an error while marked`,
-		`routed to a handler by a covered completion`, `routed to a handler by a preemption`,
+		`routed to a handler by an error$`, `routed to a handler by a preemption`, `preempted the handler of an error`,
 		`run \w+ \+cancel@across`, `run ok \+leaseExpiry@midTask`, `run fail \+orphanRepair@beforeTransition`,
 		`the reply to its advance lost`,
 	},

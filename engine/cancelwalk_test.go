@@ -96,11 +96,11 @@ func awaitRows(t *testing.T, e *Engine, rootKey string, want int, cond string, w
 	}
 }
 
-// TestCancelWalk_WakesTheCoveredWaitsAndMarksTheExecuting pins the walk's work on the steps a Cancel covers: a sleeper
-// made due, an interrupted leaf woken - each then preempted at its claim - and a step executing marked, not taken
-// back: its task runs once, to its end, and its completion write reads the mark back and reroutes it. The walk ends by
-// clearing the root's work, its cancel bit kept for coverage.
-func TestCancelWalk_WakesTheCoveredWaitsAndMarksTheExecuting(t *testing.T) {
+// TestCancelWalk_WakesTheCoveredWaitsAndLeavesTheExecuting pins the walk's work on the steps a Cancel covers: a sleeper
+// made due, an interrupted leaf woken - each then preempted at its claim - and nothing else. A step executing is left
+// alone: its task runs once, to its end, and completes as its own. The walk ends by clearing the root's work, its
+// cancel bit kept for coverage.
+func TestCancelWalk_WakesTheCoveredWaitsAndLeavesTheExecuting(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
 	ctx := t.Context()
@@ -146,7 +146,7 @@ func TestCancelWalk_WakesTheCoveredWaitsAndMarksTheExecuting(t *testing.T) {
 	unpark, _ := rootWork(t, e, fk)
 	assert.Zero(unpark, "the walk ends the root's work")
 	assert.Equal(1, treeRows(t, e, fk, false, "f.surgraph_flow_id=0 AND (f.parked&2)<>0"), "its cancel bit stays, for coverage")
-	assert.Equal(1, treeRows(t, e, fk, true, "s.task_name='Hold' AND s.status='running' AND s.cancelling=1"), "the executing step is marked")
+	assert.Equal(1, treeRows(t, e, fk, true, "s.task_name='Hold' AND s.status='running' AND s.cancelling=0"), "the executing step is left alone")
 	hold.let()
 
 	out, err := e.Await(ctx, fk)
@@ -156,7 +156,8 @@ func TestCancelWalk_WakesTheCoveredWaitsAndMarksTheExecuting(t *testing.T) {
 	assert.Zero(c.of("NapAfter"), "the sleeper is made due and preempted")
 	assert.Equal(1, c.of("Ask"), "the interrupted leaf is woken and preempted, not run again")
 	assert.Equal(1, c.of("Hold"), "the executing step is not taken back: its task runs once")
-	assert.Zero(c.of("J"))
+	assert.Equal(1, treeRows(t, e, fk, true, "s.task_name='Hold' AND s.status='"+workflow.StatusCompleted+"' AND s.cancelling=0"), "it completes as its own")
+	assert.Zero(c.of("J"), "the cohort resolves on the other branches' cancellations")
 	enginetest.AssertInvariants(t, e)
 }
 
@@ -228,7 +229,7 @@ func TestCancelWalk_LeavesARecoveredHandlersWaitsAlone(t *testing.T) {
 	}
 }
 
-// TestCancelWalk_AMarkedStepThatInterruptsReArmsTheRoot pins the re-arm: a step the walk marked while it ran, and that
+// TestCancelWalk_AMarkedStepThatInterruptsReArmsTheRoot pins the re-arm: a step running when the walk passed, and that
 // then interrupts after the walk ended the root's work, re-arms it - due at once, its generation raised - since its
 // claim read no cancel bit; the next walk wakes it, and its claim preempts it.
 func TestCancelWalk_AMarkedStepThatInterruptsReArmsTheRoot(t *testing.T) {

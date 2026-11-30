@@ -34,8 +34,8 @@ import (
 // mark, and is called only for a step that can inherit, so a step pays the read only in a cancelled tree, and only
 // above its cutoff.
 //
-// A step stays as this decides it: the cutoff is fixed, the stops job marks only what this covers, and a predecessor's
-// mark is final before its successors exist.
+// A step stays as this decides it: the cutoff is fixed, nothing marks a step while it runs, and a predecessor's mark is
+// final before its successors exist - the run that ends it writes it with its outcome, before its transition.
 func coveredByCutoff(cutoff, stepID, predecessorID int, predecessorMarked func() (bool, error)) (covered bool, err error) {
 	if cutoff <= 0 {
 		return false, nil
@@ -97,7 +97,11 @@ func stepsMarked(ctx context.Context, q sequel.Executor, stepIDs []int) (marked 
 func (e *Engine) claimCoverage(ctx context.Context, d *dispatch) error {
 	d.sawCancel = d.row.rootStops&stopCancel != 0
 	d.covered = d.row.stepCancelling
-	if d.covered || !d.sawCancel {
+	// A replay does what the run it replays would have done, so its verdict is the one that run recorded on the row:
+	// a run claimed before the Cancel replays its transition, and its successors inherit at their claims; a covered
+	// run's replay finishes its cancellation. Decided again here, the replay's own claim, which sees the bit, would
+	// reroute a step whose run completed before the Cancel reached it.
+	if d.covered || !d.sawCancel || d.row.replaying {
 		return nil
 	}
 	covered, err := coveredByCutoff(d.row.rootCutoff, d.stepID, d.row.predecessorID, func() (bool, error) {

@@ -217,8 +217,8 @@ func (e *Engine) handleInterrupt(ctx context.Context, d *dispatch, interruptPayl
 		// The write re-arms a cancelling root's janitor work: on the root carrying the cancel bit - a chain always
 		// reaches its root, and only a root carries stop bits - it makes the work due at once and raises its
 		// generation, so the stops job walks the tree again and a walk begun before this matches nothing at its end
-		// (clearCancelWork). A covered step can interrupt after the last walk: one marked while it ran, or one whose
-		// claim read the root before the Cancel committed. The interrupt is honoured, not intercepted at this write.
+		// (clearCancelWork). A step whose claim read the root before the Cancel committed can interrupt after the last
+		// walk, at or under the cutoff and so covered. The interrupt is honoured, not intercepted at this write.
 		// Not for a step whose claim read the bit and found it uncovered: the cutoff is fixed and nothing coverage reads
 		// moves for it, so it stays uncovered, and its interrupt waits for its human without a walk of the tree.
 		rearm := 1
@@ -269,6 +269,9 @@ func (e *Engine) handleInterrupt(ctx context.Context, d *dispatch, interruptPayl
 // errCallerGone rolls back a subgraph spawn whose caller step is no longer running under this worker's lease -
 // terminated, or re-claimed by a peer - so no child is created for it.
 var errCallerGone = errors.New("subgraph caller is no longer running")
+
+// errSpawnCancelled rolls back a subgraph spawn whose caller its root's Cancel covers, so no child is created for it.
+var errSpawnCancelled = errors.New("subgraph spawn covered by a cancellation")
 
 // dispatchURLOf resolves a task name in the graph to its dispatch URL.
 func dispatchURLOf(graph *workflow.Graph, name string) string {

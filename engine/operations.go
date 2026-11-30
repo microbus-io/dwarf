@@ -166,11 +166,6 @@ type flowSeed struct {
 	fairnessKey        string
 	fairnessWeight     int
 	engineID           int64 // creator stamp: the inserting engine's random id (provenance, unindexed)
-
-	// entryCovered makes the flow a subgraph child born cancelled: its caller is covered by its root's Cancel, so its
-	// entry step is inserted marked, and nothing else is written - the entry step's claim preempts it with the root's
-	// reason, and a handler of the child, its predecessor covered, recovers as any.
-	entryCovered bool
 }
 
 // insertFlowTx inserts the flow row (already `running`) and its entry step (`pending`, immediately
@@ -209,18 +204,14 @@ func (e *Engine) insertFlowTx(ctx context.Context, tx *sequel.Tx, s flowSeed) (n
 		flowHour, flowHourArgs = "?", []any{newFlowHour}
 	}
 
-	cancelling := 0
-	if s.entryCovered {
-		cancelling = 1
-	}
 	// Entry step is pending and immediately claimable (not_before=NOW, lease_expires=NOW). Its depth
 	// continues from the caller: callerStepDepth+1 (1 for a top-level flow, where callerStepDepth is 0).
 	// A flow that should wait before running uses an entry gate task with flow.Sleep, not a creation-time
 	// delay.
 	queueInsertID(batch, "step_id", func(id int64) { newStepID = id },
-		"INSERT INTO dwarf_steps (flow_id, step_depth, step_token, task_name, task_url, state, state_bytes, status, time_budget_ms, not_before, lease_expires, priority, fairness_key, fairness_weight, engine_id, cancelling, flow_created_hour)"+
-			" VALUES ("+flowID+", ?, ?, ?, ?, ?, ?, ?, ?, NOW_UTC(), NOW_UTC(), ?, ?, ?, ?, ?, "+flowHour+")",
-		append(append(append([]any{}, flowArgs...), s.callerStepDepth+1, s.stepToken, s.entryPoint, s.entryURL, s.stateJSON, len(s.stateJSON), workflow.StatusPending, s.timeBudgetMs, s.priority, s.fairnessKey, s.fairnessWeight, s.engineID, cancelling), flowHourArgs...)...,
+		"INSERT INTO dwarf_steps (flow_id, step_depth, step_token, task_name, task_url, state, state_bytes, status, time_budget_ms, not_before, lease_expires, priority, fairness_key, fairness_weight, engine_id, flow_created_hour)"+
+			" VALUES ("+flowID+", ?, ?, ?, ?, ?, ?, ?, ?, NOW_UTC(), NOW_UTC(), ?, ?, ?, ?, "+flowHour+")",
+		append(append(append([]any{}, flowArgs...), s.callerStepDepth+1, s.stepToken, s.entryPoint, s.entryURL, s.stateJSON, len(s.stateJSON), workflow.StatusPending, s.timeBudgetMs, s.priority, s.fairnessKey, s.fairnessWeight, s.engineID), flowHourArgs...)...,
 	)
 	if fixup != "" {
 		// Only where the INSERT could not name its own id, which insertedID has therefore already read.
@@ -295,7 +286,7 @@ func selfFlowFixupArgs(flowID int64, selfColumns int) []any {
 // is created at callerStepDepth+1, so a subgraph's depths continue from the caller (informational only). depth is
 // the new flow's own: 0 for a top-level flow, its parent's plus one for a subgraph child.
 // beforeInsert, when not nil, runs first in the insert's transaction; an error from it rolls the insert back.
-func (e *Engine) createWithGraph(ctx context.Context, shardNum int, workflowURL string, graph *workflow.Graph, initialState workflow.State, parentTraceParent string, opts *workflow.FlowOptions, surgraphFlowID, callerStepDepth, surgraphStepID, rootFlowID, depth int, beforeInsert func(ctx context.Context, tx *sequel.Tx, seed *flowSeed) error) (flowKey string, err error) {
+func (e *Engine) createWithGraph(ctx context.Context, shardNum int, workflowURL string, graph *workflow.Graph, initialState workflow.State, parentTraceParent string, opts *workflow.FlowOptions, surgraphFlowID, callerStepDepth, surgraphStepID, rootFlowID, depth int, beforeInsert func(ctx context.Context, tx *sequel.Tx) error) (flowKey string, err error) {
 	entryPoint := graph.EntryPoint()
 	if entryPoint == "" {
 		return "", errors.New("workflow has no entry point", http.StatusBadRequest)
@@ -382,16 +373,14 @@ func (e *Engine) createWithGraph(ctx context.Context, shardNum int, workflowURL 
 	reachedCommit := false
 	err = db.Transact(dbCtx, func(tx *sequel.Tx) error {
 		reachedCommit = false
-		// The hook adjusts a copy, so a retried transaction starts from the seed as built.
-		attempt := seed
 		if beforeInsert != nil {
-			if err := beforeInsert(dbCtx, tx, &attempt); err != nil {
+			if err := beforeInsert(dbCtx, tx); err != nil {
 				return err
 			}
 			e.diags.Seams().Checkpoint(dbCtx, diagnostics.CheckpointSubgraphSpawnParked)
 		}
 		var err error
-		newFlowID, newStepID, newFlowHour, err = e.insertFlowTx(dbCtx, tx, attempt)
+		newFlowID, newStepID, newFlowHour, err = e.insertFlowTx(dbCtx, tx, seed)
 		reachedCommit = err == nil && dbCtx.Err() == nil
 		return err
 	})

@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -405,9 +406,9 @@ func TestRedeliverflow(t *testing.T) {
 		enginetest.AssertInvariants(t, eng)
 	})
 
-	// The same reply checked by the host, as hosts.Remote checks it: the task's Redeliver fails its step, and the
-	// cancellation does not stand in for the failure.
-	t.Run("a_checked_reply_that_redelivers_fails_even_when_cancelled", func(t *testing.T) {
+	// The same reply checked by the host, as hosts.Remote checks it: the task's Redeliver is a real error, which a
+	// caller held by the cancellation does not take as its route - it is cancelled, its step keeping the error.
+	t.Run("a_checked_reply_that_redelivers_is_cancelled_keeping_its_error", func(t *testing.T) {
 		assert := testarossa.For(t)
 		loopURL := caller(mux, "redeliverflow.verify:428/checked")
 		var waits atomic.Int32
@@ -436,8 +437,14 @@ func TestRedeliverflow(t *testing.T) {
 		assert.Must(assert.NoError(eng.Cancel(ctx, flowKey, "stop")))
 		outcome, err := enginetest.BoundedAwait(t, eng, flowKey)
 		assert.Must(assert.NoError(err))
-		assert.Equal(workflow.StatusFailed, outcome.Status, "a real error wins over the cancellation")
-		assert.Contains(outcome.Error, "Redeliver is for the host")
+		assert.Equal(workflow.StatusCancelled, outcome.Status, "a held caller takes the cancellation whatever it returns")
+		steps, err := eng.History(ctx, flowKey)
+		assert.Must(assert.NoError(err))
+		kept := false
+		for _, s := range steps {
+			kept = kept || s.Status == workflow.StatusCancelled && strings.Contains(s.Error, "Redeliver is for the host")
+		}
+		assert.True(kept, "the caller's step keeps its own error beside its cancellation")
 		enginetest.AssertInvariants(t, eng)
 	})
 

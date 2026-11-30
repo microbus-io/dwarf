@@ -194,8 +194,14 @@ func (e *Engine) failStep(ctx context.Context, d *dispatch, taskErr error, held 
 		// out from under the peer re-claiming it. This is the first write in the transaction, so a zero-row match means
 		// nothing was written - commit the empty tx and report fenced so the caller abandons without failing a flow
 		// that is terminated or that a peer is re-running.
+		// A cancelled step keeps an error its row already records: a held caller's real error, written beside its
+		// completion, which only a held caller's completion writes on a step not yet terminal.
+		errorSet := "error=?"
+		if stepCancelled {
+			errorSet = "error=CASE WHEN error<>'' THEN error ELSE ? END"
+		}
 		res, uerr := tx.ExecContext(dbCtx,
-			"UPDATE dwarf_steps SET status=?, parked=?, error=?, updated_at=NOW_UTC() WHERE step_id=? AND "+string(held)+" AND lease_seq=?",
+			"UPDATE dwarf_steps SET status=?, parked=?, "+errorSet+", updated_at=NOW_UTC() WHERE step_id=? AND "+string(held)+" AND lease_seq=?",
 			stepStatus, parkedNone, errMsg, stepID, leaseSeq,
 		)
 		if uerr != nil {
