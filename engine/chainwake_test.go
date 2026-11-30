@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/microbus-io/dwarf/hosts"
 	"github.com/microbus-io/dwarf/internal/enginetest"
 	"github.com/microbus-io/dwarf/internal/keys"
 	"github.com/microbus-io/dwarf/workflow"
@@ -60,4 +61,29 @@ func TestWakeChain_ACallerIsNeverWokenAsALeaf(t *testing.T) {
 
 	assert.NoError(e.Resume(ctx, rootKey, map[string]any{"a": "yes"}))
 	enginetest.AwaitFlowStatus(t, e, rootKey, workflow.StatusCompleted, time.Minute)
+}
+
+// TestWakeChain_TheNextInterruptIsReadThroughItsIndex pins the plan of a flow's next interrupted step
+// (nextInterruptedSQL) to the partial idx_dwarf_steps_interrupted: the stops job's walk wakes every interrupted leaf of a
+// wide flow one at a time, so read through the flow index each wake would read the whole flow, and the walk the square
+// of its width. MySQL and MariaDB have no partial index and keep that read.
+func TestWakeChain_TheNextInterruptIsReadThroughItsIndex(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	e := NewEngineUnderTest(t.Name())
+	defer e.Shutdown(context.Background())
+	e.SetHost(hosts.NewMux())
+	assert.Must(assert.NoError(e.Startup(t.Context())))
+	db := firstShard(e).DB()
+	var explain, priceOut string
+	switch db.DriverName() {
+	case "pgx":
+		explain, priceOut = "EXPLAIN ", "SET LOCAL enable_seqscan = off"
+	case "sqlite":
+		explain = "EXPLAIN QUERY PLAN "
+	default:
+		t.Skip("the plan shapes pinned here are PostgreSQL's and SQLite's")
+	}
+	plan := explainPlan(t, db, explain, priceOut, nextInterruptedSQL, 7)
+	assert.Contains(plan, "idx_dwarf_steps_interrupted", plan)
 }

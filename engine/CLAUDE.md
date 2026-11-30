@@ -394,7 +394,9 @@ to `running` only when no interrupted steps remain.
   waits. Pinned by `TestWakeChain_ACallerIsNeverWokenAsALeaf` (fails without the guard).
 - **The steps are locked before the flows**, the order `handleInterrupt` takes the same rows in: the first statement
   writes every step of the chain, then the root's row is locked, and each flow's interrupted steps are read under
-  both. Any other interrupt or wake through the chain shares a caller with it - the root's own caller of the subtree -
+  both - its earliest through the partial `idx_dwarf_steps_interrupted` (`nextInterruptedSQL`), since the stops job's
+  walk wakes every leaf of a wide flow one at a time, and through the flow index each wake would read the whole flow.
+  MySQL and MariaDB, with no partial index, read the flow index. Any other interrupt or wake through the chain shares a caller with it - the root's own caller of the subtree -
   and waits there.
 
 Pinned by `fixtures/sharedcallerinterruptflow_test.go` (two leaves under one caller, one level and two levels down,

@@ -32,6 +32,12 @@ type interruptChain struct {
 	callers []int
 }
 
+// nextInterruptedSQL reads a flow's earliest interrupted step, Snapshot's order, through idx_dwarf_steps_interrupted:
+// the stops job's walk wakes every interrupted leaf of a wide flow, one wake at a time, and read through the flow
+// index each lookup would read every step of the flow. The status is a literal, as a partial index needs. MySQL and
+// MariaDB, which have no partial index, read the flow index.
+const nextInterruptedSQL = "SELECT step_id FROM dwarf_steps WHERE flow_id=? AND status='" + workflow.StatusInterrupted + "' ORDER BY updated_at, step_id LIMIT_OFFSET(1, 0)"
+
 // wakeChain wakes an interrupted leaf and, from it up, the callers its interrupt flipped interrupted, in tx: the leaf
 // to pending with resumeData, fenced on leafLeaseSeq, the generation the query that selected it read. rootWhere is the
 // condition the root's row must meet under its lock (a status guard). A leaf no longer interrupted under that
@@ -99,9 +105,7 @@ func (e *Engine) wakeChain(ctx context.Context, tx *sequel.Tx, chain interruptCh
 		// The flow's earliest interrupted step, Snapshot's order: none flips the flow running, one is what the flow now
 		// records it stopped at, and ends the walk.
 		var next int
-		err := tx.QueryRowContext(ctx,
-			"SELECT step_id FROM dwarf_steps WHERE flow_id=? AND status='"+workflow.StatusInterrupted+"' ORDER BY updated_at, step_id LIMIT_OFFSET(1, 0)",
-			flowID).Scan(&next)
+		err := tx.QueryRowContext(ctx, nextInterruptedSQL, flowID).Scan(&next)
 		if err != nil && err != sql.ErrNoRows {
 			return errors.Trace(err)
 		}
