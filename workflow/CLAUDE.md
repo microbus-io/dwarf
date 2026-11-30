@@ -551,8 +551,8 @@ Tasks signal the engine via control methods on the `Flow` carrier (distinct from
   zombie the closed-flow check only clears minutes later) *and* reap the now-closed tree's children (inert, but
   belonging to a closed flow - an immutability violation). `processStep` therefore rewinds first under the guard and
   reaps/re-dispatches only when it actually rewound a still-running step; a lost guard leaves the step terminated and
-  returns. (A graceful `Cancel` does not interfere: it only
-  marks the step, and the rewound step is preempted at its next claim.) This is the enforcement behind "`flow.Retry` rewinds
+  returns. (A graceful `Cancel` does not interfere: it never rewinds
+  or closes a step, and the rewound step it covers is preempted at its next claim.) This is the enforcement behind "`flow.Retry` rewinds
   a step in place but only while the flow is `running`" (see root "Closed flows are immutable"). Defense in depth:
   History's `loadSubgraphChildren` keeps only the latest child per caller step (`ORDER BY flow_id`, last row wins =
   highest `flow_id`), matching `completeSurgraphFlow`/wedge/`Continue`, so even a stray dangling child never renders. `flow.Retry` carries no condition - the task writes the retryable condition explicitly in the surrounding `if`

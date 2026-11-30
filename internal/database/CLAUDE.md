@@ -260,8 +260,8 @@ needs nothing: SQL Server always seeks it.
   janitor's moves failed `TestDispatcherDrop_TheJanitorsKeepEveryFlow`'s shutdown arm on these deadlocks.
 - **The hint goes on the table in the `FROM` clause, unaliased.** SQL Server refuses `FORCESEEK` on the target
   itself (`UPDATE dwarf_steps WITH (...)`, error 10724), but takes it on the same table in a `FROM` clause, which
-  binds to the target. Do not give it another name there: Cancel's mark guard names `dwarf_steps.flow_id`, and under
-  the alias `t` it failed with error 4104.
+  binds to the target. Do not give it another name there: a column the statement qualifies by the table's name
+  (`dwarf_steps.flow_id`) then fails to bind - under the alias `t`, error 4104.
 - **The table is named twice, as the target and in `SEEK_FROM`, and the two must match.** On SQL Server another
   table in the `FROM` clause joins the statement as a second source rather than failing to parse. When tried, the
   mismatch failed with error 8622, but nothing guarantees that it fails.

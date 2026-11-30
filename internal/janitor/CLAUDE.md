@@ -551,8 +551,9 @@ pass goes on after, forgotten at a resume - and the pace; the counters (`dwarf_f
 The job that does the janitor's work on the roots asked to stop (`JobStops`): a root's stops are the bits of its
 `parked`, with its `unpark_after_ms` the work's due time (`internal/migrations/CLAUDE.md`). **The work is the
 engine's** (`StopPass`, the engine's `stopPass`): what a step of a stopping tree needs is dispatch's business - which
-steps dispatch would not come to on its own, how an interrupted chain is woken, how an executing step is taken back.
-What the job owns is the discovery, the residue class, the positions and the pace.
+steps dispatch would not come to on its own, how an interrupted chain is woken, whether an executing step is taken
+back (a Terminate's) or marked (a Cancel's). What the job owns is the discovery, the residue class, the positions and
+the pace.
 
 - **A fast job, with a 1 s idle wait**, so a new mark is found within a second. Not a direct call from the operation
   that marks: the engine sends nothing to its peers, and a shard's janitor runs only on the replicas that dispatch it,
@@ -587,7 +588,9 @@ What the job owns is the discovery, the residue class, the positions and the pac
 - **A walk that reaches its tree's end walks it again from the start once the backstop has passed** (the engine's
   `stopBackstop`, 30 s), for as long as the root is listed: the walk is not a complete record. A Retry or a Redeliver
   rewinds a row in place, an interrupt rewrites a leaf and its callers in place, and a flow already walked gains steps -
-  all behind the position. Walked every round instead, a tree of a million steps would be read every second.
+  all behind the position. Walked every round instead, a tree of a million steps would be read every second. **A
+  Cancel's root is listed only while its work is due**: the engine's walk ends the work as it reaches the tree's end, so
+  the root leaves the listing and the backstop never reaches it, until a re-arm or a Terminate lists it again.
 - **But at once when the root's stops or work generation differ from those its walk began with** (`StopWalk.Parked`,
   `Seq`, recorded from the listing as the walk begins): a stop asked since - a Terminate after a Cancel - or work
   re-armed, which the engine does when a cancelling tree's covered step interrupts after a walk ended its work. Waiting

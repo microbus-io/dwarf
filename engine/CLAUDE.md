@@ -144,8 +144,8 @@ reaches hundreds is a loop written as recursion, which keeps a parked caller and
 flow's life; `Goto` or `Continue` is that loop, and a clear error at the spawn serves its author better. So a chain
 is at most 65 flows, and every walk along one - the interrupt's and Resume's, a child's delivery, Fork's
 `surgraphChain` - is bounded by it; the interrupt's and Resume's chain writes are one statement each, 231 binds at
-the most. Cancel's down-walk and the stops job's walk of a terminating tree still scale with the tree's width, which is not
-bounded: Cancel's stays chunked, and the walk pages through the tree a budget a round.
+the most. The stops job's walk of a stopping tree still scales with the tree's width, which is not bounded: it pages
+through the tree a budget a round.
 - **Each flow row holds its `depth`**: 0 for a root (`Create`, `Continue`, Fork's new root), its parent's plus
   one at a spawn's insert (`createSubgraphFlow` reads the parent's with the rest of what the child inherits), and
   the origin's in Fork's clone, which keeps the tree's shape. A clone left at the column's default puts every
@@ -417,8 +417,8 @@ bottom up. The call only asks. It marks the root - the terminate bit in its `par
 key), 404 on an unknown one. A closed root, an archived one, or one already terminating is a no-op returning nil, the
 first reason kept, so a retry after a lost reply changes nothing (`TestLostCommit_Terminate`).
 - **The mark writes the root's row and no other**, guarded on the root open and its bit clear, in a write-first
-  transaction of its own. It waits only behind a transaction holding the root's row - a flow's closing write, Resume's
-  wake, Cancel's watermark - which can run to the Medium deadline, and it takes no step lock, so it meets no
+  transaction of its own. It waits only behind a transaction holding the root's row - a flow's closing write or
+  Resume's wake, which can run to the Medium deadline, or Cancel's mark - and it takes no step lock, so it meets no
   completion, revive or spawn in a lock order. Its cost does not grow with the tree. Pinned by
   `TestTerminate_TakesNoStepLock` (every step row of the tree and the child's flow row held by another transaction,
   on PostgreSQL and MySQL).
@@ -443,7 +443,7 @@ would count every flow in it as ended a second time. The race pins that hold it 
 directly (`terminateTree` in `racepins_test.go`).
 
 **Every UPDATE of the steps of a list of flows goes through `updateFlowSteps` (`flowsteps.go`)** - `terminateSubtree`'s
-two step passes and its lease bump, Cancel's mark, the orphan repair's rewind - **and every DELETE of them through
+two step passes and its lease bump, the orphan repair's rewind - **and every DELETE of them through
 `deleteFlowSteps`** (the Retry reap of a caller's children). A list of flows, even one flow, bounds nothing: a
 `forEach` keeps its branches in one flow, so one flow can hold any number of open steps, or of completed ones still
 advancing (queued at a fan-in, or left by a crashed worker until the orphan repair), and a statement over it can lock
@@ -461,131 +461,183 @@ every flow on the shard out until the transaction commits:
 
 Pinned by `TestTerminate_AWideOpenFanOutLeavesTheTablesUnlocked` (8,192 open steps, and 8,192 advancing ones; the
 termination held after its rescan while a flow runs beside it, with a newer flow after the wide one), and by SQL
-Server's escalation count in `TestCancel_AWideOpenFanOutMarksWithoutEscalating` (the mark runs outside a
-transaction), `TestOrphanRepair_AWideFlowRewindsWithoutEscalating` and `TestRetry_AWideChildIsReapedWithoutEscalating`
-(each of the last two fails with a statement over the flow).
+Server's escalation count in `TestOrphanRepair_AWideFlowRewindsWithoutEscalating` and
+`TestRetry_AWideChildIsReapedWithoutEscalating` (each fails with a statement over the flow).
 
 **Cancel** - The graceful counterpart of Terminate: a cancellation is delivered as an error on each covered
 step's ordinary `onError` transition (detectable with `workflow.IsCancelled`), so an author can catch it and
-recover. Root-only (400 on a subgraph-child key), 404 on an unknown key, a no-op on a closed flow and on one being
-terminated - Terminate wins, and its reason stands.
-- **The terminate bit is tested in the root's lock, the watermark transaction's first statement** (`cancel`): the
-  root alone, open and its bit clear, before any descendant. A root that closed since Cancel's read, left the live
-  tables, or was marked meanwhile locks no row, and Cancel returns nil. Read before the lock, the bit misses a
-  Terminate landing in between, and the watermark write replaces its reason in `cancel_reason`: the tree closes
-  `terminated` with the Cancel's reason. The locking read (the `touch` flip elsewhere) re-tests the predicate on the
-  row it waited for, so a Terminate either committed first and is seen, or waits and writes its reason after. It
-  leaves the watermark read the transaction's first plain read, which must follow every lock: at REPEATABLE READ,
-  MySQL fixes a transaction's snapshot at its first plain read. Pinned by `TestTerminating_ACancelReadBeforeTheMarkKeepsTheTerminateReason` and
-  `TestTerminating_ACancelWhoseRootLeftIsANoOp`, both held at `CheckpointCancelBeforeWatermark`, each failing with its
-  guard removed.
+recover. Root-only (400 on a subgraph-child key), 404 on an unknown key, and a no-op returning nil on a closed flow,
+on one being terminated - Terminate wins, and its reason stands - and on one cancelled already: a flow is cancelled
+once, so a repeat, a retry after a lost reply included, changes nothing - a re-mark would cancel a flow its author had
+recovered (`TestCancelOncePerFlow`).
 
-*The mechanism is a per-step mark, consumed lazily.* `cancel()` writes the tree's `cancel_reason` and
-`cancel_watermark`, then sets `dwarf_steps.cancelling=1` on every `pending`/`running`/`interrupted` step of the tree,
-and does nothing else. Each marked step consumes its own mark at one of exactly two checkpoints, both reading the
-column off a write they make anyway, so an uncancelled flow pays no extra round trip - **except the completion
-write on MySQL**, which lacks `RETURNING`/`OUTPUT` and reads the mark with a follow-up `SELECT`: +1 round trip per
-completed step (+1 to `k` in the ceiling equation), accepted like the claim's own follow-up read (the site comment
-says why not `LAST_INSERT_ID(expr)`, which the claim does use). The successor's mark adds no round trip: the INSERT
-that writes a successor reads the watermark, one primary-key lookup on the flow row the transaction already holds -
-per row, or once per statement for the rows PostgreSQL inserts by arrays.
+*The call only asks, on Terminate's machinery* (`cancel`). One short transaction locks the root - open, no stop bit,
+`cancel_watermark=0` - reads the shard's highest step id as the cutoff C (`highestID`), and writes, in one statement,
+the cancel bit in `parked`, C in `cancel_watermark`, the reason in `cancel_reason`, `unpark_after_ms=1` (the stops
+job's work due at once) and `unpark_seq` raised (its work generation). It writes no step and no other flow, so its
+cost does not grow with the tree and it meets no completion, revive or spawn in a lock order. Pinned by
+`TestCancel_TakesNoStepLock` (every step row of the tree and the child's flow row held by another transaction, on
+PostgreSQL, MySQL and MariaDB) and `TestCancel_AWideOpenFanOutWritesOnlyTheRoot`.
+- **The stop bits are tested in the root's lock**, the transaction's first statement: the locking read (the `touch`
+  flip elsewhere) re-tests its predicate on the row it waited for, so a Terminate either committed first and is
+  seen, or waits and marks the root after. Read before the lock, the bits miss a Terminate landing in between, and
+  the mark replaces its reason in `cancel_reason`: the tree closes `terminated` with the Cancel's reason. Pinned by
+  `TestTerminating_ACancelReadBeforeTheMarkKeepsTheTerminateReason` and `TestTerminating_ACancelWhoseRootLeftIsANoOp`,
+  both held at `CheckpointCancelBeforeWatermark`, each failing with its guard removed.
+- **C is read after the lock, as the transaction's first plain read.** A root-flow transition holds the root's row
+  while it inserts, so a step it commits while Cancel waits must be at or under C: its claim may already have run it
+  without the bit. At REPEATABLE READ, MySQL and MariaDB fix a transaction's snapshot at its first plain read, so a
+  plain read ahead of the lock takes C from before that step. **Do not read C in the lock's statement**: a PostgreSQL
+  statement's subquery reads the snapshot taken before its lock wait. **Nor in a subquery of the UPDATE that writes
+  it**: on MySQL a subquery inside DML share-locks the steps it reads after the root is locked, the reverse of the
+  steps-then-flows order the lifecycle mutations take. Pinned by `TestCancel_TheCutoffCoversAStepCommittedWhileItWaited`
+  (fails with C read before the lock), which CI also runs at REPEATABLE READ on MySQL and MariaDB.
+- **C is an id, never a time**: a millisecond clock ties a fast step with the Cancel (measured: ~1 run in 4 lost it).
+  It needs a shard's ids allocated in increasing order, every id allocated after the read above it - not commit
+  order, which no dialect gives under concurrency (`highestID`, `TestHighestID_AnIDAllocatedAfterTheReadIsAboveIt`).
+  One writer per shard gives it; PostgreSQL holds it only at its sequences' `CACHE 1`, the `BIGSERIAL` default, since a
+  larger cache gives each session its own block of ids, and a multi-primary `auto_increment_increment` breaks it too.
+  Either loses covered steps silently. `highestID` takes no shared lock: on SQL Server without
+  READ_COMMITTED_SNAPSHOT a locking `MAX` waits on the newest row while its insert is uncommitted
+  (`TestHighestID_AnOpenInsertDoesNotHoldTheRead`).
 
-- **The claim.** The claim CAS returns `cancelling`; a marked step is preempted - `ExecuteTask` is skipped and
-  `cancelmarker.New(reason)` takes the path a task error would (`onError`, else `failStep`). Retry-rewound,
-  sleeping and resumed-interrupt steps all arrive here, which is why none of them needs a check of its own.
-- **The completion write**, for a step that was already running when the mark landed. It reads `cancelling`
-  back (`RETURNING`/`OUTPUT`, or a follow-up `SELECT` on MySQL - race-free because the row is already terminal
-  and Cancel never marks a terminal row). A covered step's changes stand - it genuinely ran, and they reach the
-  final state on the trunk and from a branch alike - but its next
-  transition is not honored: with `onError` it routes to the handler with `onErr` added to its changes; without,
-  `failStep` flips it `completed -> cancelled` and escalates exactly as a failure does.
+*Coverage is decided at the checkpoints* (`coverage.go`). A step is covered by its own mark (`dwarf_steps.cancelling`),
+or under the root's cancel bit by `coveredByCutoff`: at or under C - it existed when Cancel ran - or it inherits:
+above C, its predecessor at or under C and unmarked, so the transition that inserted it began outside the
+cancellation - the gap between a completion write and its transition, which a mark of rows cannot reach. Inheritance
+is one hop. A handler of a covered step is exempt, its source marked, and so is everything after it, so a flow can
+still recover; a fan-out's branches inherit from one predecessor. A step stays as the rule decides it: C is fixed, the
+stops job marks only what the rule covers, and a predecessor's mark is final before its successors exist. The
+predecessor's mark is read only for a step above C under the bit, so an uncancelled flow pays no extra round trip.
+Pinned by `TestCancelInTransitionGap` (and its wide fan-out), `TestCancelCoverage_AStepCompletedBeforeTheMarkPassesItOn`,
+`TestCancelCoverage_APendingStepAtOrUnderTheCutoffIsPreempted`,
+`TestCancelCoverage_AChildStepInheritsAndItsCallerTakesTheCancellation` and
+`TestCancelCoverage_AReplayTakesItsCancellationOnItsOwnRoute`.
+- **The claim** reads the root's bits, reason and C beside its flow's row (`claimFlowFrom`, joined into PostgreSQL's
+  claim as the terminate bit is) and the step's `predecessor_id` (`claimCoverage`). A covered step is preempted:
+  `ExecuteTask` is skipped and `cancelmarker.New(reason)`, the root's reason read with the bit, takes the path a task
+  error would (`onError`, else `failStep`). Retry-rewound, sleeping and resumed-interrupt steps all arrive here, so
+  none needs a check of its own. **The verdict is recorded at the completion write** (`cancelling`), so a step reads
+  covered afterwards whatever decided it: a revived caller's successors, a preempted step's handler and a replay all
+  read their predecessor's coverage from it.
+- **A mark read with no cancel bit reads the root again.** A PostgreSQL claim re-checks a step row another transaction
+  changed - claimed, marked by the stops job, re-pended - while its root join keeps the statement's snapshot, from
+  before the Cancel; the mark is written only after the bit commits, so the root's bits, reason and C are read again
+  in one row, before the terminate check and coverage. Pinned by `TestCancelCoverage_AMarkReadWithAnOlderRootReadsTheRootAgain`
+  (the split forged at `CheckpointClaimRead`; without the re-read the handler receives no reason).
+- **The completion write** reads `cancelling` back (`RETURNING`/`OUTPUT`, or a follow-up `SELECT` on MySQL - race-free
+  because the row is already terminal and the stops job marks only a running row): +1 round trip per completed step
+  there (+1 to `k` in the ceiling equation), accepted like the claim's own follow-up read. A step marked while it ran,
+  or covered at its claim and run anyway - a revived caller, a replay - completed covered: its changes stand, on the
+  trunk and from a branch alike, but its next transition is not honored (`rerouteCancelled`): with `onError` it routes
+  to the handler with `onErr` added to its changes, writing `cancelling=1` with the route; without, `failStep` flips it
+  `completed -> cancelled` and escalates exactly as a failure does. A step marked while it ran whose claim read no bit
+  reads the root's bits and reason then, in one statement: **a terminate bit there skips the reroute** and the step's
+  transition runs, its successors preempted terminated at their claims - rerouted, a Terminate's reason would be
+  recorded as a cancellation (`TestCancelCoverage_TerminateWinsTheLateReroute`).
+- **A root does not complete from a covered step** (`completeFlow`): under the cancel bit, a step at or under C that is
+  not error-routed - one that completed before the stops job marked it - refuses the completion (`completionCovered`),
+  the transaction rolls back, and the transition reroutes the step and runs again (`completeOrReroute`). Decided under
+  the root's lock from the bits its grab read: a Cancel either committed first and is seen, or waits for the close and
+  finds the root closed. Without it a linear flow's last step completing just before the walk completes the root
+  although Cancel returned nil. A child needs no such refusal: its covered caller takes the cancellation when revived.
+  Pinned by `TestCancelCoverage_ARootsLastStepDoesNotCompleteIt`.
+- **The spawn** (`parkCaller` in `parkSubgraph`) reads the root's bits and C beside the park, and a caller the rule
+  covers spawns its child born cancelled: its entry step marked (`flowSeed.entryCovered`), nothing else written, so its
+  claim preempts it with the root's reason and the child delivers the cancellation as any covered step does. **Do not
+  spawn it as a running child:** it then runs to its end before its caller is redirected, and a child that interrupts
+  holds the cancelled flow on a prompt. The caller needs no mark: revived, its claim decides its coverage again, and the
+  same. A handler that caught the cancellation is not covered, so a subgraph it spawns is born ordinary, and the
+  born-cancelled child's own `onError` on its first task can carry the child on. The read is a plain `SELECT` batched
+  with the park - never a subquery inside the park or an INSERT: on MySQL that share-locks the flow row after the
+  caller's step, against `failFlowTx`'s flow-then-steps order. Pinned by `TestCancelCoverage_ACoveredCallerSpawnsItsChildCancelled`,
+  `TestCancelCoverage_AHandlerSpawnsAnOrdinaryChild` and `fixtures/cancelspawnflow_test.go`.
 
-*The one step the mark cannot reach is a step between its completion write and its transition* - terminal, so
-never marked, with its successors not inserted yet. Left alone, a `Cancel` landing there is lost outright: the
-successors are inserted unmarked and a linear flow runs to `completed` although `Cancel` returned nil. So every
-successor is inserted marked when its source step's `step_id` is at or below the flow's `cancel_watermark` - the
-flow's highest `step_id` when `Cancel` ran - and the source was not itself covered. Both halves of that condition
-are load-bearing. The watermark is what exempts a handler that caught the cancellation and everything after it -
-they were inserted after the `Cancel`, so their ids sit above it - and so a flow can still recover; the "not
-covered" exemption covers the handler's own insert, whose source existed before. Among steps that existed at the
-`Cancel`, "at or below the watermark and not covered" is exactly "terminal when the mark ran", which is the gap.
-It is race-free and free of round trips because every insert of a flow's steps holds that flow row's lock and
-`cancel()` writes the watermark under it: either the insert sees the new watermark, or `cancel()` waits and its
-mark then finds the successors pending. The INSERT decides the mark itself: a successor's `cancelling` value is a
-scalar subquery on the flow's `cancel_watermark` - per row in `successorRowSQL`, one InitPlan for a whole statement in
-PostgreSQL's `successorArraySQL`, whose rows all share it - evaluated after the transaction already holds the
-flow-row lock, so a transition's inserts can be batched with the lock grab without waiting for anything the grab
-returns.
-`cancel_watermark` defaults to 0 (never cancelled), and **Fork deliberately does not copy it**: a fork is not
-under cancellation. Pinned by `engine/cancelgap_test.go` and by `ran_covered_with_onerror`'s handler successor.
+*The stops job delivers it to what dispatch would not reach* (`cancelSteps`, under the cancel bit without the
+terminate bit; its discovery and pace are `internal/janitor/CLAUDE.md`'s). It acts on the covered steps alone: a sleep,
+a Retry's or a Redeliver's backoff made due; an interrupted leaf woken with its chain as Resume wakes one, keeping no
+record, so its claim preempts it and its prompt is withdrawn; an executing step marked, never taken back - Cancel is
+graceful, so its task runs to its end and its completion write reads the mark. The mark is guarded on the run, the
+generation, `running` and not parked, and its row count is not read. A parked caller is never marked: its claim
+covers it when its child revives it. An uncovered step is left alone - a recovered handler's sleep keeps its time and
+its interrupt waits for its human (`TestCancelWalk_LeavesARecoveredHandlersWaitsAlone`). A page's predecessors are read
+once, in one statement, and a page is half the round's remaining budget so both fit it
+(`TestCancelWalk_ReadsASharedPredecessorOnce`, `TestCancelWalk_KeepsAPageAndItsPredecessorsInTheBudget`). Pinned by
+`TestCancelWalk_WakesTheCoveredWaitsAndMarksTheExecuting`, `TestCancelWalk_AWokenLeafLeavesNoRecord`,
+`TestCancelWalk_APartialWakeThroughASharedCaller`, and the generated histories, whose model marks the covered
+executions at the walk (`historymodel_test.go`'s `cancelMark`).
+- **Each walk has a fixed end** - the shard's highest step and flow ids as it begins, Terminate's too - so a tree adding
+  steps as fast as the walk reads them cannot keep it from its end; what lands past the end came after the Cancel, and
+  its claim reads the bit (`TestCancelWalk_EndsAtItsFixedEnd`).
+- **A walk at its end ends the Cancel's work** (`clearCancelWork`): `unpark_after_ms` cleared only at the `unpark_seq`
+  its walk began with, the root open, the cancel bit set and the terminate bit clear. The bit and C stay, which
+  coverage reads until the root closes. A stale walk - one begun before a re-arm, or a janitor's from before an
+  ownership handoff - matches nothing and leaves the root listed (`TestCancelWalk_AStaleWalksClearMatchesNothing`).
+- **A covered step that interrupts after a walk re-arms the root** (the interrupt chain's flows write, `handleInterrupt`):
+  due at once, `unpark_seq` raised, so the job walks the tree again at once and wakes it. A step marked while it ran,
+  or one whose claim read the root before the Cancel committed, can interrupt after the last walk; the interrupt is
+  honoured at its write, not intercepted, since a conditional write read for its row count is the class that breaks
+  the MySQL fence (see "Lease fencing"). Not for a step whose claim read the bit and found it uncovered: nothing
+  coverage reads moves for it, so its interrupt waits for its human without a walk of the tree
+  (`TestCancelWalk_AMarkedStepThatInterruptsReArmsTheRoot`).
+- **Do not defer a cancelling tree's claims until the walk ends** (a freeze): it closes none of the races below, since
+  the steps already running finish whatever the claim does, and it stalls a recovered handler for the walk's length.
+  **Nor refuse Resume while the work is due**: Resume and the walk's wake race on the leaf's lease, and the loser's
+  wake rolls back.
 
-**Do not order this by timestamp**, and **do not fold the watermark read into the lock-grab statement**: a
-millisecond clock ties a fast source with the `Cancel` (~1 in 4 runs lost it), and a Postgres `UPDATE`'s subquery
-reads the pre-lock snapshot. **Nor compute the watermark in a subquery of the UPDATE that writes it**: on MySQL a
-subquery inside DML share-locks the steps it reads after the flow rows are locked, the reverse of the order the
-lifecycle mutations take the same rows in (steps, then flows: Resume's wake, `terminateSubtree`), and deadlocks
-against them. `cancel` reads the watermarks with a plain SELECT (a consistent read, no locks)
-and binds them (pinned on MySQL and Postgres by `TestCancelWatermark_TakesNoStepLocks`). The site comments
-(`successors.go`, `cancel` in `operations.go`) hold the detail.
+*Until the work ends, the tree reads as what it is, with `Cancelling` set* on its `FlowOutcome` and `FlowSummary`
+(`cancellingNow`: the flow open, its root carrying the cancel bit without the terminate bit, and the work due), read
+from the root as `Terminating` is (under "FlowOutcome and side-channel signals"). An interrupted flow that is
+`Cancelling` is not `Stopped()`: its interrupt may be one the walk is about to wake, so Await waits for the work to end
+and the latch's detector settles no such key (`awaitStopped`), as for a terminating tree. An uncovered interrupt
+re-arms nothing, so once the walk clears the work, Await returns it `interrupted`. Pinned by `TestCancelling_*` and
+`TestFlowOutcome_Stopped`.
 
 *An error the task itself returns wins over the cancellation.* A covered step that returns a real error takes
-the ordinary error path; with `onError` its handler receives that error, is inserted unmarked (its source was
-covered) and the flow carries on under the author's control. Preempting the handler instead would hide the real
-error.
+the ordinary error path; with `onError` its handler receives that error and the flow carries on under the author's
+control. Preempting the handler instead would hide the real error.
 
-*A retry or interrupt request made by a covered step is honored, not intercepted.* The mark stays on the row, so
-the next claim catches it: a rewound retry is preempted a backoff later, an interrupted step is preempted when
-resumed. Do not intercept each request kind at its own write (a CASE on the park, on the rewind, a rollback on the
-interrupt chain): built, it multiplied dialect branches at four sites, and its conditional writes are the class
-that breaks the MySQL fence (see "Lease fencing").
-
-*A subgraph a covered step requests is spawned too, but born cancelled* (`parkCaller` in `parkSubgraph`): a caller
-whose id is at or under its flow's watermark gets a child whose entry step is inserted marked, whose
-`cancel_watermark` is that step and whose `cancel_reason` is the parent's, so the child is preempted at its first
-claim and delivers the cancellation like any covered step. **Do not spawn it as a running child:** it then runs
-to completion before its caller is redirected - a child that interrupts holds the cancelled flow `interrupted` on
-a prompt - and no repeat `Cancel` reaches it, since a flow is cancelled once and a repeat only re-applies the
-watermark-bounded mark ("one cancel per flow" on `cancel`). The reasons for honoring a retry or an interrupt do not apply: no request
-kind's own write changes, and the one write added to an existing row - the caller's mark, below - has its
-`RowsAffected` unread, so it is not the class that misreads as fenced on MySQL. The watermark is a plain `SELECT`
-batched with the park: no round trip on PostgreSQL, one read per spawn elsewhere (the exception to "an uncancelled
-flow pays no extra round trip"). Never a subquery inside the park or an INSERT: on MySQL that share-locks the flow
-row after the caller's step, against `failFlowTx`'s flow-then-steps order. On SQL Server without
-READ_COMMITTED_SNAPSHOT the read waits behind a transaction holding the parent's flow row.
-- **The spawn reads the WATERMARK, not the caller's mark,** and marks the caller itself, on the row the park
-  holds. Cancel writes the watermarks before its mark pass, so a spawn between the two finds the caller unmarked;
-  a child cancelled at once then revives a caller the pass has yet to reach, which handles the child's error,
-  completes uncovered and lets the flow complete. That write's `RowsAffected` is not read (an already-marked
-  caller changes nothing, which MySQL counts as no row). Pinned by `fixtures/cancelspawnflow_test.go`'s
-  `the_caller_is_marked_before_the_cancels_mark_pass` (fails with the caller's mark removed).
-- **Recovery is untouched.** A handler that caught the cancellation is inserted above the watermark, so a
-  subgraph it spawns is born ordinary; the born-cancelled child's own `onError` on its first task can carry the
-  child on, since everything after its entry step sits above its watermark. Pinned by the fixture's other cases.
-- **One race is accepted:** a spawn that reads the watermark before Cancel writes it, and commits after Cancel
-  listed the tree's flows, is missed by both, as without this. Closing it needs the spawn to lock the parent's
-  flow row before the caller's step - the reverse of the lifecycle mutations' steps-then-flows order - and Cancel to
-  scan again under its locks, as `terminateSubtree` does. A `Terminate` covers that child: born under the root's
-  mark, its first step is preempted at its claim.
+*A retry or interrupt request made by a covered step is honored, not intercepted.* Its next claim decides its
+coverage again, the same: a rewound retry is preempted a backoff later (the walk makes it due), an interrupted step
+when the walk wakes it or a Resume does. Do not intercept each request kind at its own write (a CASE on the park, on
+the rewind, a rollback on the interrupt chain): built, it multiplied dialect branches at four sites, and its
+conditional writes are the class that breaks the MySQL fence.
 
 *Two rules at the claim are load-bearing:*
 
 - **A subgraph caller resuming after its child (`subgraph_done=1`) is NOT preempted.** It runs once more so the
-  child's result reaches its code, and its own mark is applied at its completion write. Preempting it would
-  deliver the cancellation without the caller ever seeing what its child did. It runs holding the cancellation,
-  which `flow.Retry` and `flow.Redeliver` return, so it cannot back off past the Cancel (under "A Redeliver re-pends
-  the step as it stands").
+  child's result reaches its code, and its coverage, which its completion write records, is applied there. Preempting
+  it would deliver the cancellation without the caller ever seeing what its child did. It runs holding the
+  cancellation, which `flow.Retry` and `flow.Redeliver` return, so it cannot back off past the Cancel (under "A
+  Redeliver re-pends the step as it stands").
 - **An interrupted step resumed after Cancel IS preempted.** Its resume data is new input arriving after the
   cancellation; running on it would keep a cancelled flow acting on a human response.
 
-*Parked callers are marked like any other running step - a caller's cancellation is its own, not its child's to
-decide.* Excluding them loses the cancellation outright while the child's last step sits between its completion
-write and the child's completion: that step is terminal, so the mark skips it, and the completion then revives a
-caller the mark skipped too, so the caller never receives the cancellation, and a flow whose last step is that
-caller completes as if never cancelled.
+*The accepted races* - each a step whose claim read the root before the Cancel committed, or that completed before the
+walk marked it, so it proceeds uncovered:
+- **The cancellation reaches the tree through what it left**: its successors by inheritance, a child it closes through
+  its caller, a cohort through its other branches or its fan-in. Within about a second and a walk.
+- **Root-flow and child-flow steps do not race alike.** Cancel holds the root's row, so a root-flow step committed
+  before Cancel commits is at or under C. A child-flow successor can commit between the read of C and Cancel's commit,
+  above C, and run before the bit is visible; inheritance is one hop, so its own successors inherit nothing, and the
+  child's line runs on until the child closes and its covered caller takes the cancellation - unbounded if the line
+  reaches an uncovered interrupt or a long sleep. A spawn whose read came before the Cancel committed is the same: its
+  child is ordinary and runs to its end. The window is one `UPDATE` and its commit.
+- **A cohort can lose it.** A covered branch whose claim read the root just before Cancel committed arrives normally,
+  and a non-final arrival takes no flow-row lock by design (the deferred grab). Usually another covered branch, or
+  the fan-in the resolving arrival inserts naming a covered predecessor, takes the cancellation. It is lost when the
+  resolving arrival is a branch whose exit is an `onError` handler that caught the cancellation: the fan-in names that
+  handler, which inheritance exempts, and the flow runs on past the fan-in uncancelled. A raced branch and one that
+  arrived before the Cancel look the same in their rows, so the resolving arrival cannot tell them apart.
 
-*The reason is written before the mark*, so a step that sees the mark finds the reason. A step already running
-when Cancel landed read its flow row at claim time, before the reason existed, so the completion-write path
-re-reads `cancel_reason` - one extra round trip, on that rare path only.
+*`cancel_watermark` and `cancelling` are not copied by Fork*: a fork is not under cancellation, so none of its steps
+may pass one on. It does copy the origin's `cancel_reason` (under **Fork**).
+
+*Under the root's cancel bit a flow closing `cancelled` takes the reason its close read with the bits* (`failFlowTx`'s
+`lockRootStops` for a root, `rootStops` for a child), into its own `cancel_reason` and into the error `flowLossError`
+delivers, whatever cancellation its last loss carried - a child's own handler may have re-raised another. Pinned by
+`TestCancelling_AChildClosesWithItsRootsReason`, `TestCancelling_ALossClosingAsATerminateLandsKeepsTheCancelsReason`
+(held at `CheckpointLossRootRead`) and `TestCancelling_AForeignCancellationClosesWithTheRootsReason`.
 
 *The flow resolves `cancelled` only if EVERY unrecovered loss was a cancellation; one real error makes it
 `failed`.* A real error must always win visibility over an incidental cancellation, and the terminal status is
@@ -889,6 +941,7 @@ type FlowOutcome struct {
     TerminateReason  string         // populated when Status == "terminated"
     CancelReason     string         // populated when Status == "cancelled"
     Terminating      bool           // its tree is being terminated, and the flow is still open
+    Cancelling       bool           // a Cancel's work on its tree is under way, and the flow is still open
 }
 ```
 
@@ -906,16 +959,20 @@ the payload into `State` would be lossy (the caller could not tell workflow stat
 wants the two combined applies the payload onto the state itself, field by field - a resume request is not fan-in
 data, so it does not go through the graph's reducers.
 
-**`Terminating` is read from the root, and only for an open flow** (`FlowOutcome`, and `FlowSummary` in the lists and
-`Summary`): the flow's own row is not marked, only its root's. `Snapshot` and the lists join the root as the lists
-already do for its key (`summaryJoins`), Snapshot only for an open flow; a closed one is never terminating, and joined
-for a closed child its read would wait behind a lock on its root on SQL Server without READ_COMMITTED_SNAPSHOT.
-- **An interrupted flow of a terminating tree is not stopped** (`Stopped()` false): it waits for no one, no Resume is
-  taken, and it is on its way to `terminated`. So Await waits for the close, and the latch's detector settles no
-  such key (`awaitStopped`), or it would wake its callers at every sweep only to park again. The detector's two reads
-  join the root for an interrupted row alone - no other status's stop depends on the root - for the same SQL Server
-  lock. Pinned by `TestTerminating_TheDetectorWaitsForTheClose` (the recent-stop scan and the keyed lookup alike, a
-  child and its root) and the `detected` arm of `TestTerminating_AWaitPassesAnUnreadablePrompt`.
+**`Terminating` and `Cancelling` are read from the root, and only for an open flow** (`FlowOutcome`, and `FlowSummary`
+in the lists and `Summary`): the flow's own row is not marked, only its root's. `Snapshot`, `Fingerprint` and the lists
+join the root as the lists already do for its key (`summaryJoins`), Snapshot only for an open flow; a closed one is
+never stopping, and joined for a closed child its read would wait behind a lock on its root on SQL Server without
+READ_COMMITTED_SNAPSHOT. `Cancelling` reads the root's `unpark_after_ms` beside its bits (`cancellingNow`), since the
+cancel bit outlives the work: coverage reads it until the root closes.
+- **An interrupted flow of a terminating tree, or of a cancelling one, is not stopped** (`Stopped()` false). A
+  terminating tree's waits for no one, no Resume is taken, and it is on its way to `terminated`; a cancelling tree's
+  interrupt may be one the stops job is about to wake. So Await waits for the close, or for the Cancel's work to end,
+  and the latch's detector settles no such key (`awaitStopped`), or it would wake its callers at every sweep only to
+  park again. The detector's two reads join the root for an interrupted row alone - no other status's stop depends on
+  the root - for the same SQL Server lock. Pinned by `TestTerminating_TheDetectorWaitsForTheClose` (the recent-stop scan
+  and the keyed lookup alike, a child and its root), the `detected` arm of `TestTerminating_AWaitPassesAnUnreadablePrompt`,
+  `TestCancelling_TheDetectorWaitsForTheWork` and `TestCancelling_AwaitWaitsForTheWalkOnACoveredPrompt`.
 - **Snapshot still rebuilds its prompt; a wait does not** (`snapshot`'s `waiting`): a wait reads the outcome on every
   release until the close, and a leaf state it cannot read would fail a wait for a tree the drain closes whatever its
   state holds - the drain reads no step state. Pinned by `TestTerminating_AWaitPassesAnUnreadablePrompt` (Snapshot fails
@@ -1301,12 +1358,12 @@ not parallelism:
   `graph_hash` is carried verbatim by `Continue` and `Fork`, never recomputed: a copy is its source's graph and
   keeps its key.
 - **A transition's successors go in as multi-row INSERTs** (`successorBatch`), in power-of-two chunks of at
-  most 64 rows (24 binds each, under SQL Server's 2,100-parameter ceiling). The ids come back by `RETURNING`/`OUTPUT`
+  most 64 rows (21 binds each, under SQL Server's 2,100-parameter ceiling). The ids come back by `RETURNING`/`OUTPUT`
   and are matched to rows by `step_token`, since neither promises VALUES order. MySQL inserts row by row: it has no
   `RETURNING`, and under the default `innodb_autoinc_lock_mode=2` a multi-row insert's ids are not guaranteed
   contiguous. **On PostgreSQL several successors go in by arrays** (`successorArraySQL`: the per-row columns as
   arrays, expanded by `unnest`), up to `successorArrayMax` (4,096) a statement: one text and one plan whatever the
-  count, and the Cancel mark, the same for every row, one InitPlan instead of a subquery per row. A wide spawn sends a
+  count. A wide spawn sends a
   statement per 4,096 branches instead of per 64. A lone successor keeps the single-row INSERT, which the next
   statement names by `currval`.
 - **The transition, `completeFlow` and flow creation are statement batches** (`txBatch`: `queue` pairs a
@@ -1320,8 +1377,8 @@ not parallelism:
 - **On PostgreSQL the claim returns the flow row too** (`UPDATE dwarf_steps s ... FROM dwarf_flows f ...
   RETURNING s.*, f.*`), so dispatch reads the `graph` column only for a graph this replica has never parsed
   (the claim returns `graph_hash`). The join reads the flow row without locking it: Postgres locks only an
-  UPDATE's target rows, so the claim cannot deadlock with Cancel, which locks the flow rows before their steps, nor
-  wait on the root's row it joins for the terminate bit. **Do not extend it to SQL Server** as things stand: there the join takes a shared lock on the flow row
+  UPDATE's target rows, so the claim cannot deadlock with a transaction that locks a flow row before its steps
+  (`failFlowTx`), nor wait on the root's row it joins for the stop bits. **Do not extend it to SQL Server** as things stand: there the join takes a shared lock on the flow row
   while the claim holds the step row - the reverse of that order - unless the database runs
   `READ_COMMITTED_SNAPSHOT` (recommended, not enforced). SQLite's `RETURNING` cannot reference a joined table,
   and MySQL has no `RETURNING`; both keep the separate flow read.
@@ -2597,39 +2654,13 @@ caller (`failFlowTx`) commits with the child's failure the same way. Both take t
 row, and `terminateSubtree` (the orphan sweep's) takes every live step of the tree, the parked caller's included,
 before the flow rows, so the two can deadlock. `Transact` retries whichever the database ends, and either outcome
 settles: the completion ended, its retry finds the child terminated and is a no-op; the termination ended, the
-completion commits and the termination's retry terminates the `pending` caller. A Terminate meets neither: its mark
-writes the root's row alone (`TestTerminate_TakesNoStepLock`). The cost, only when the orphan sweep's termination
+completion commits and the termination's retry terminates the `pending` caller. A Terminate or a Cancel meets neither:
+each mark writes the root's row alone (`TestTerminate_TakesNoStepLock`, `TestCancel_TakesNoStepLock`). The cost, only when the orphan sweep's termination
 overlaps a child's completion, is a stall until the database detects the deadlock: up to `deadlock_timeout` on PostgreSQL (1 s by default), up to the lock monitor's
 interval on SQL Server (5 s by default, shorter while deadlocks are frequent), and none on MySQL and MariaDB with
 InnoDB's deadlock detection on, the default. Pinned by `TestReviveVsTerminate_Overlapping` (both wait orders held on
 PostgreSQL, each requiring the database to see a deadlock), `TestDeadline_ACompletionCutOffAtItsCallerLeavesTheChildOpen`,
 `TestCompleteFlow_TransientReviveErrorIsRetriedNotLost` and the process-kill test's `caller_revived` point.
-
-**Cancel's mark crosses the same two writes, so it retries its own contention.** The mark runs outside any
-transaction, a statement per chunk of the tree's flows (`updateFlowSteps`; on SQL Server an id read, then updates by
-id), and it can lock a parked caller before its child's steps while the child's completion or failure holds the
-child's step and goes for the caller. MySQL and MariaDB lock in the flow index's order, the parent's flow first; SQL
-Server in ascending step id, which puts a caller before its child's steps; PostgreSQL in its plan's order, so there
-the cycle forms only when the plan reaches the caller first.
-- **A failing step is still `running` in its committed version**, so the mark waits on it on PostgreSQL, MySQL and
-  MariaDB at any isolation level.
-- **A completed step is `completed` in its committed version.** PostgreSQL's mark reads that version and passes the
-  step by. MySQL and MariaDB wait on it at READ COMMITTED too: InnoDB reads a committed version past a row lock (its
-  semi-consistent read) only on a scan of the primary key, and the mark scans the flow index.
-- **Either outcome settles.** The mark's retry (`retryContention`; marking a step again changes nothing) marks the
-  caller the child settled, and the child's retry settles a caller already marked. A caller that runs to its end in
-  the retry's backoff is left as it ended, as a step that ends before the mark is.
-- **Without the retry the deadlock is Cancel's error whenever the database ends the mark.** InnoDB ends the
-  transaction that weighs less, by the rows it changed and the locks it holds. For a child of one step that is the
-  mark at READ COMMITTED, and the child's transaction at REPEATABLE READ, where the mark also holds its subquery's
-  shared lock on the parent's flow row and the flow index's gap locks. A failure that climbs nested fan-outs bumps
-  a spawn row per level in the transaction that delivers it, and from two levels up the mark is the lighter at
-  REPEATABLE READ too.
-
-Pinned by `TestCancelMarkVsChildEnd_Overlapping`: a completion, a failure, and a failure three fan-outs deep, each held
-on PostgreSQL, MySQL and MariaDB and attributed to its own two transactions by seam visits (a second mark attempt, or
-a second pass of the child's transaction). The nested arm requires InnoDB to end the mark, so it fails without the
-retry at either isolation level.
 
 **Failure back to the parent (a subgraph child fails exactly like a top-level flow, never eagerly).** When a
 task inside a subgraph child errors with no `onError`, the child's failure is surfaced to the parent's
@@ -2725,7 +2756,7 @@ tree first, so each walk works whether its starting flow is the root or a mid-tr
 
 - `allDescendantSubgraphFlows` (`Fingerprint`) - BFS *down* from the given flow over the loaded rows (any
   status). Delete needs no walk: it marks the root, and the janitor deletes by `root_flow_id`.
-- `allSubgraphFlows` (the descendant set of `terminateSubtree` and of `Cancel`) - BFS *down* through
+- `allSubgraphFlows` (the descendant set of `terminateSubtree`) - BFS *down* through
   **non-terminal** nodes only, stopping at a terminal node. Started from a mid-tree flow, as the orphan sweep
   does, it means "descendants of *this* node", not "the whole tree."
 - `interruptedSubgraphChain` (Resume's *down*-walk) - one tree scan plus **one** batched query for every flow's
@@ -4770,7 +4801,7 @@ sized in the claim CAS - see "Time Budgets") lapses, and `recoverExpiredLeases` 
      another.
    - **The task's own output is not merged into its input a second time.** A re-run would see its previous
      `changes` as `priorChanges`, so a task computing `x = state.x + 1` would apply twice.
-   - **A Cancel that marked the rewound step lands at the completion write**, as for a step that was running when
+   - **A Cancel that covers the rewound step lands at the completion write**, as for a step that was running when
      Cancel landed: its changes stand and it routes to its `onError` handler, or is cancelled without one.
      Preempting it at the claim would treat a step that ran as one that never did. A step already error-routed
      needs nothing more, the same as on the live path.
