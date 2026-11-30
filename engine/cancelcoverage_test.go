@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -84,6 +85,13 @@ func (b *blocking) run() int {
 
 // let releases the first run.
 func (b *blocking) let() { b.once.Do(func() { close(b.release) }) }
+
+// count is how many runs have started.
+func (b *blocking) count() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.runs
+}
 
 // counter counts the runs of tasks by name.
 type counter struct {
@@ -194,6 +202,8 @@ func TestCancelCoverage_ARunningStepPassesItOn(t *testing.T) {
 			} else {
 				assert.Equal(workflow.StatusCancelled, out.Status)
 				assert.Equal("stop now", out.CancelReason)
+				assert.Equal(1, treeRows(t, e, fk, true, "s.task_name='B' AND s.status='"+workflow.StatusCancelled+"' AND s.cancelling=1"),
+					"a step preempted with no handler records that the cancellation reached it")
 			}
 		})
 	}
@@ -492,8 +502,8 @@ func TestCancelCoverage_ACoveredSpawnStartsNoChild(t *testing.T) {
 			call := newBlocking()
 			defer call.let()
 			var c counter
-			var sawCancel bool
-			subgraph := func(url string, wait func(), saw *bool) func(ctx context.Context, f *workflow.Flow) error {
+			var sawCancel atomic.Bool
+			subgraph := func(url string, wait func(), saw *atomic.Bool) func(ctx context.Context, f *workflow.Flow) error {
 				return func(ctx context.Context, f *workflow.Flow) error {
 					wait()
 					yield, err := f.Subgraph(url, nil, nil)
@@ -501,7 +511,7 @@ func TestCancelCoverage_ACoveredSpawnStartsNoChild(t *testing.T) {
 						return nil
 					}
 					if saw != nil {
-						*saw = workflow.IsCancelled(err)
+						saw.Store(workflow.IsCancelled(err))
 					}
 					return err
 				}
@@ -523,8 +533,8 @@ func TestCancelCoverage_ACoveredSpawnStartsNoChild(t *testing.T) {
 			assert.Equal("not started", out.CancelReason)
 			assert.Zero(c.of("X"), "the subgraph's task never runs")
 			assert.Zero(treeRows(t, e, fk, false, "f.workflow_url='spawncov/child'"), "no child is created")
-			assert.Equal(2, call.runs, "the caller runs once more, as after a failed spawn")
-			assert.True(sawCancel, "flow.Subgraph returns the cancellation")
+			assert.Equal(2, call.count(), "the caller runs once more, as after a failed spawn")
+			assert.True(sawCancel.Load(), "flow.Subgraph returns the cancellation")
 			assert.Equal(len(levels)-2, treeRows(t, e, fk, false, "f.surgraph_flow_id<>0 AND f.status='"+workflow.StatusCancelled+"'"), "every child closes cancelled")
 			enginetest.AssertInvariants(t, e)
 		})
