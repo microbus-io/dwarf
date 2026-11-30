@@ -255,68 +255,6 @@ func TestCancelCoverage_APendingStepAtOrUnderTheCutoffIsPreempted(t *testing.T) 
 	assert.Zero(c.of("After"))
 }
 
-// TestCancelCoverage_AMarkReadWithAnOlderRootReadsTheRootAgain pins the claim's re-read of its root: a step whose claim
-// reads it marked and its root without the cancel bit - as a PostgreSQL claim does when it re-checks a row the stops job
-// marked while its root join keeps a snapshot from before the Cancel - takes the cancellation with the root's reason,
-// read again. The test forges that read: B is marked while its root carries no bit, and the root is stamped once B's
-// claim has read both rows. Without the re-read, B's handler receives a cancellation with no reason.
-func TestCancelCoverage_AMarkReadWithAnOlderRootReadsTheRootAgain(t *testing.T) {
-	t.Parallel()
-	assert := testarossa.For(t)
-	ctx := t.Context()
-	mux := hosts.NewMux()
-	g := workflow.NewGraph("SplitRead")
-	g.SetURL("A", "splitread/A")
-	g.SetURL("B", "splitread/B")
-	g.SetURL("H", "splitread/H")
-	g.AddTransition("A", "B")
-	g.AddTransition("B", workflow.End)
-	g.AddTransitionOnError("B", "H")
-	g.AddTransition("H", workflow.End)
-	assert.Must(assert.NoError(g.Validate()))
-	mux.HandleGraph("splitread/g", g)
-	var c counter
-	mux.HandleTask("splitread/A", func(ctx context.Context, f *workflow.Flow) error { f.Sleep(time.Hour); return nil })
-	mux.HandleTask("splitread/B", c.task("B", noopTask))
-	mux.HandleTask("splitread/H", c.task("H", func(ctx context.Context, f *workflow.Flow) error {
-		var te errors.TracedError
-		_, _ = f.Get("onErr", &te)
-		f.SetBool("cancelled", workflow.IsCancelled(&te))
-		f.SetString("caught", te.Error())
-		return nil
-	}))
-	e := coverageEngine(t, mux)
-
-	fk, err := e.Create(ctx, "splitread/g", nil, nil)
-	assert.Must(assert.NoError(err))
-	deadline := time.Now().Add(time.Minute * enginetest.TimeoutScale())
-	for treeRows(t, e, fk, true, "s.task_name='B' AND s.status='pending'") == 0 {
-		if time.Now().After(deadline) {
-			t.Fatal("B was never inserted")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	db := firstShard(e).DB()
-	var bID int
-	assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE task_name='B'").Scan(&bID)))
-	claimRead := diagnostics.Join(diagnostics.CheckpointClaimRead, strconv.Itoa(firstShard(e).Index()), strconv.Itoa(bID))
-	seams := e.diags.Seams()
-	seams.Break(claimRead)
-	defer seams.Resume(claimRead)
-	_, err = db.ExecContext(ctx, "UPDATE dwarf_steps SET cancelling=1, not_before=NOW_UTC() WHERE step_id=?", bID)
-	assert.Must(assert.NoError(err))
-	assert.Must(assert.True(seams.WaitTimeout(ctx, claimRead, 10*time.Second*enginetest.TimeoutScale()), "B was never claimed"))
-	stampCancel(t, e, fk, "read again")
-	seams.Resume(claimRead)
-
-	out, err := e.Await(ctx, fk)
-	assert.Must(assert.NoError(err))
-	assert.Equal(workflow.StatusCompleted, out.Status, "B's handler recovers the flow")
-	assert.Zero(c.of("B"), "B is preempted")
-	assert.True(out.State.GetBool("cancelled"))
-	assert.Contains(out.State.GetString("caught"), "read again", "the handler receives the root's reason")
-}
-
 // TestCancelCoverage_AChildStepInheritsAndItsCallerTakesTheCancellation pins coverage in a child flow: a child step
 // completing unmarked passes the cancellation to its successor, which inherits it at its claim and is preempted with
 // the root's reason, the child closes cancelled, and its caller - at or under the cutoff - is revived holding the
@@ -1189,4 +1127,107 @@ func TestCancelCoverage_AFanInReachedOnlyThroughHandlersRuns(t *testing.T) {
 	assert.Equal(1, c.of("J"), "every exit a handler of the Cancel: the fan-in runs")
 	assert.Equal(workflow.StatusCompleted, out.Status)
 	enginetest.AssertInvariants(t, e)
+}
+
+// TestClaim_ACoveredFanInHeldBehindARivalClaimIsLost pins the argument that lets a claim read a step's mark and its
+// root's bits once: the only transaction that can update a covered fan-in's fresh row while a claim of it waits is a
+// rival claim, and a claim that waited behind one finds the row no longer pending and takes nothing - it never acts on
+// the mark with a root read from before the wait. Dispatch is driven by hand (no workers). Where no lock wait is
+// visible (SQLite) it is skipped.
+func TestClaim_ACoveredFanInHeldBehindARivalClaimIsLost(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx := context.Background()
+	mux := hosts.NewMux()
+	g := workflow.NewGraph("RivalClaim")
+	for _, n := range []string{"Src", "A", "B", "J"} {
+		g.SetURL(n, "rivalclaim/"+n)
+	}
+	g.AddTransition("Src", "A")
+	g.AddTransition("Src", "B")
+	g.AddTransition("A", "J")
+	g.AddTransition("B", "J")
+	g.SetFanIn("J")
+	g.AddTransition("J", workflow.End)
+	assert.Must(assert.NoError(g.Validate()))
+	mux.HandleGraph("rivalclaim/g", g)
+	var c counter
+	for _, n := range []string{"Src", "A", "B", "J"} {
+		mux.HandleTask("rivalclaim/"+n, c.task(n, noopTask))
+	}
+	e := NewEngineUnderTest(t.Name())
+	defer e.Shutdown(ctx)
+	e.SetHost(mux)
+	assert.NoError(e.SetWorkers(0))
+	assert.Must(assert.NoError(e.Startup(t.Context())))
+	waiting := lockWaitsSQL(firstShard(e).DB().DriverName())
+	if waiting == "" {
+		t.Skip("no lock wait to observe on " + firstShard(e).DB().DriverName())
+	}
+
+	fk, err := e.Create(ctx, "rivalclaim/g", nil, nil)
+	assert.Must(assert.NoError(err))
+	shard, _, flowID, _, err := keys.ParseFlowKey(fk)
+	assert.Must(assert.NoError(err))
+	db := firstShard(e).DB()
+	stepOf := func(task string) int {
+		var id int
+		assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE flow_id=? AND task_name=?", flowID, task).Scan(&id)))
+		return id
+	}
+	noTurn := func() {}
+	for _, task := range []string{"Src", "A", "B"} {
+		assert.Must(assert.NoError(e.processStep(ctx, shard, stepOf(task), noTurn)))
+	}
+	jID := stepOf("J")
+	// J stands as a fan-in its cohort's resolution covered: marked, under its root's cancel bit.
+	stampCancel(t, e, fk, "rival")
+	_, err = db.ExecContext(ctx, "UPDATE dwarf_steps SET cancelling=1 WHERE step_id=?", jID)
+	assert.Must(assert.NoError(err))
+
+	// The rival claims J and holds its row while this engine's claim of it waits.
+	rival, err := db.BeginTx(ctx, nil)
+	assert.Must(assert.NoError(err))
+	defer rival.Rollback()
+	_, err = rival.ExecContext(ctx, "UPDATE dwarf_steps SET status='"+workflow.StatusRunning+"', lease_seq=lease_seq+1, lease_expires=DATE_ADD_MILLIS(NOW_UTC(), 600000) WHERE step_id=?", jID)
+	assert.Must(assert.NoError(err))
+	claimed := make(chan error, 1)
+	go func() { claimed <- e.processStep(ctx, shard, jID, noTurn) }()
+	// The wait is read on the rival's own connection: with no workers the pool has none to spare while the rival and
+	// the waiting claim each hold one. PostgreSQL keeps a transaction's view of pg_stat_activity until it is cleared.
+	deadline := time.Now().Add(30 * time.Second * enginetest.TimeoutScale())
+	for {
+		select {
+		case err := <-claimed:
+			t.Fatalf("the claim returned without waiting on the rival's row: %v", err)
+		default:
+		}
+		if db.DriverName() == "pgx" {
+			_, err := rival.ExecContext(ctx, "SELECT pg_stat_clear_snapshot()")
+			assert.Must(assert.NoError(err))
+		}
+		var n int
+		assert.Must(assert.NoError(rival.QueryRowContext(ctx, waiting).Scan(&n)))
+		if n > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the claim never waited on the rival's row")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	assert.Must(assert.NoError(rival.Commit()))
+
+	select {
+	case err := <-claimed:
+		assert.NoError(err)
+	case <-time.After(30 * time.Second * enginetest.TimeoutScale()):
+		t.Fatal("the claim never returned")
+	}
+	assert.Zero(c.of("J"), "the waiting claim takes nothing")
+	var status string
+	var cancelling int
+	assert.NoError(db.QueryRowContext(ctx, "SELECT status, cancelling FROM dwarf_steps WHERE step_id=?", jID).Scan(&status, &cancelling))
+	assert.Equal(workflow.StatusRunning, status, "the row stands as the rival claimed it")
+	assert.Equal(1, cancelling)
 }
