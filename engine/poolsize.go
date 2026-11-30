@@ -150,7 +150,7 @@ standalone completion write, then the transition transaction. Multiplied by the 
 half of the completion cost.
 
 It is counted, not fitted, and it differs by driver:
-  - PostgreSQL 4: the completion write (RETURNING), BEGIN, the transition's one pipelined batch, COMMIT.
+  - PostgreSQL 4: the completion write, BEGIN, the transition's one pipelined batch, COMMIT.
   - SQLite 6: the completion write, BEGIN, lock grab, successor INSERT, fenced own-row write, COMMIT.
   - MySQL 6: as SQLite. Each statement counts once, as with interpolateParams=true in the DSN; without it the driver
     prepares every parameterized statement in a round trip of its own.
@@ -158,7 +158,8 @@ It is counted, not fitted, and it differs by driver:
 
 Recount whenever a statement moves into or out of the post-task phase. TestRoundTrips_LinearStep measures the
 whole step, which is this count plus the claim and the flow read: one round trip on PostgreSQL, whose claim
-returns the flow row (on a graph-cache hit; a miss reads the graph separately), and two elsewhere.
+returns the flow row (on a graph-cache hit; a miss reads the graph separately), three on MySQL and MariaDB - the claim
+UPDATE, the read of the step fenced on its generation, and the flow read - and two elsewhere.
 */
 func completionRoundTrips(driver string) int {
 	switch driver {

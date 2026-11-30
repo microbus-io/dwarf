@@ -528,13 +528,27 @@ func (e *Engine) claim(ctx context.Context, d *dispatch) (done bool, err error) 
 		return true, errors.Trace(err)
 	}
 
-	// The step's mark and its root's bits are read together, and need no second read of the root: a claim never sees a
-	// mark newer than the bit. A mark is written at a fan-in's insert, after its resolving arrival read the bit, so after
-	// the Cancel committed, and any claim that sees the row has a root join at least that new; or by the run that ends
-	// the row, which leaves it unclaimable but to its replay, and the covered run's claim read the bit before. A
-	// PostgreSQL claim re-checks a step row against a newer version only when another transaction updated it while the
-	// claim waited, and for a fresh fan-in row that transaction is a rival claim, which leaves the row no longer pending
-	// and the claim with nothing (TestClaim_ACoveredFanInHeldBehindARivalClaimIsLost).
+	e.diags.CheckpointBy(ctx, diagnostics.CheckpointClaimRead, d.shard, d.stepID)
+	// A step marked covered whose claim read no cancel bit read its root from an older snapshot than its own row. A mark
+	// is written at a fan-in's insert, after its resolving arrival read the bit, or by the run that ends the row, after a
+	// claim that read it, so the split takes a PostgreSQL claim that re-checks a newer version of the row while its root
+	// join keeps the statement's snapshot, from before the Cancel. For a fresh fan-in that newer version is a rival's
+	// claim, which leaves the row no longer pending (TestClaim_ACoveredFanInHeldBehindARivalClaimIsLost); but a covered
+	// run's row can be pending again at once - its dispatch's recovery (recoverStep) re-pends it after its completion,
+	// with no lease to wait out - and pass the claim's due checks within the database millisecond the claim began in.
+	// So the root is read again, its bits, reason and cutoff in one row, before they are read below.
+	if d.row.stepCancelling && d.row.rootStops&stopCancel == 0 {
+		rootPass := database.WaitTurn(ctx)
+		dbCtx, dbCancel := sh.DeadlineShort(ctx)
+		err = db.QueryRowContext(dbCtx, "SELECT r.parked, r.cancel_reason, r.cancel_watermark FROM dwarf_flows f JOIN dwarf_flows r ON r.flow_id=f.root_flow_id WHERE f.flow_id=?",
+			d.row.flowID).Scan(&d.row.rootStops, &d.row.rootCancelReason, &d.row.rootCutoff)
+		err = database.Deadlined(dbCtx, err)
+		dbCancel()
+		rootPass.Return()
+		if err != nil {
+			return true, errors.Trace(err)
+		}
+	}
 	// A step of a terminating tree is preempted before the format check: the preemption reads no payload and writes
 	// none - the step's status, and a terminated flow's empty final state - so a replica stops a flow it cannot read.
 	if d.row.rootStops&stopTerminate != 0 {
@@ -796,8 +810,8 @@ func (e *Engine) execute(ctx context.Context, d *dispatch) (execErr error, hostC
 	// verdict its run recorded (claimCoverage), finishing the cancellation in complete when the run was covered.
 	preempted := false
 	if !d.row.replaying && d.covered {
-		// The claim read the root's bits and reason in one row, and one statement writes both, so the reason is the
-		// Cancel's.
+		// The claim read the root's bits and reason in one row, and one statement writes both - read again for a step
+		// marked whose claim read no bit (claim) - so the reason is the Cancel's.
 		d.row.flowCancelReason = d.row.rootCancelReason
 		if d.row.subgraphDone {
 			d.flow.SetCancellation(cancelmarker.New(d.row.flowCancelReason))

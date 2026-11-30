@@ -106,25 +106,27 @@ or call an operation between executions. What follows is what the code alone doe
   mark and runs to its end under it.
 - **The stops job's walk is the driver's** (`walkStops`), run once right after a mark - after the execution, across
   one - and, for a Terminate, while the driver waits for the tree to close. A Cancel's tree is walked only while its
-  work is due, as the janitor lists it, so a repeat Cancel walks nothing. Run right after a Terminate's mark, it takes back every execution still running, held or at the door, so the
-  model can say which writes are fenced: each such step's preemption is a dispatch of its own, counted beside its
-  worker's. Run right after a Cancel's, it marks every covered execution, which runs on and is rerouted at its
-  completion write. Left to the janitor's pace, whether a held execution's write lands before or after the walk would
-  be the scheduler's choice.
+  work is due, as the janitor lists it, so a repeat Cancel walks nothing. Run right after a Terminate's mark, it takes
+  back every execution still running, held or at the door, so the model can say which writes are fenced: each such
+  step's preemption is a dispatch of its own, counted beside its worker's. Run right after a Cancel's, it wakes the
+  covered waits and leaves every execution alone, so whether a prompt an execution raises is withdrawn depends only on
+  whether it was raised before the walk. Left to the janitor's pace, whether an execution's write lands before or after
+  the walk would be the scheduler's choice.
 - **A sleep is an hour, and the driver ends it where the model wakes the step** - `not_before` brought to now, and
   the step offered to the dispatcher, whose piston would otherwise look again only an hour on. A sleep short enough
   to wait out makes an operation meant to land while the step sleeps race its wake, and lose under load.
 - **Before an operation lands, every step the engine has claimed is pulled to the door.** A pending step that is
-  awake is claimed within moments; an operation racing that claim would find it pending (a Cancel preempts it) or
-  running (a Cancel covers its completion), and the model cannot say which. At the door it is running, always.
-- **A preemption is the engine's own dispatch, so the driver waits for it.** The model cancels a marked step the
-  moment it is marked; the engine does it at the step's next claim, a sleeping step's once it wakes - so the driver
-  wakes a marked sleeper at once. Measured: without the wait, a Terminate in the next event found a preempted branch
+  awake is claimed within moments; a Cancel racing that claim would find it pending, and its claim preempts it, or
+  claimed before the bit, and it runs as its own - and the model cannot say which. At the door it is claimed, always,
+  and runs as its own.
+- **A preemption is the engine's own dispatch, so the driver waits for it.** The model preempts a covered step the
+  moment it is claimed; the engine does it at the step's claim, a sleeping step's once it wakes - so the driver wakes a
+  covered sleeper at once. Measured: without the wait, a Terminate in the next event found a preempted branch
   still pending under parallel sweeps, while the same history replayed alone passed. A trunk step's preemption
   closes the flow, and the wait for the close hid it.
 - **A delayed worker is let go only after its step is claimed again.** Lease recovery re-pends the step without a
   new generation; the next claim makes one, and fences every write the worker makes after. Measured: let go before
-  the claim that preempted a marked branch, the worker's completion landed on the re-pended row.
+  the claim that preempted a covered branch, the worker's completion landed on the re-pended row.
 - **Two executions are admitted together only where the history's order decides.** Racing, two interrupts do not
   lead to one place - the first to commit is the one Resume addresses first - so two interrupting branches are held
   before their transactions and released in order. A history that let them race was unreplayable when the engine

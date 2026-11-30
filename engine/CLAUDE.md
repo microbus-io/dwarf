@@ -517,8 +517,9 @@ it writes the mark with its outcome. Pinned by `TestCancelInTransitionGap` (and 
 
 `cancelling` means **the cancellation reached this step**. It is written at a covered fan-in's insert (below), and
 when a run its claim covered ends: the preemption's route to its handler, a held caller's completion write, and every
-step `failStep` settles `cancelled`. **Do not write it to a running or pending row**: the claim reads it once beside
-its root's bits (below), and a mark newer than the bit breaks that.
+step `failStep` settles `cancelled`. **Do not write it to a running or pending row**: the claim reads it beside its
+root's bits (below), and a mark newer than the bit read with it takes a re-read of the root, which covers only the
+one path that can split them.
 
 - **A covered step is preempted**: `ExecuteTask` is skipped and `cancelmarker.New(reason)`, the root's reason read
   with the bit, takes the path a task error would - its `onError`, else `failStep` as `cancelled`. Every covered step
@@ -577,13 +578,17 @@ its root's bits (below), and a mark newer than the bit breaks that.
   arrival orders, and the fan-in's own handler recovering), `TestCancelCoverage_ABatchedResolutionIsDecidedOverEveryExit`,
   `TestCancelCoverage_AChildFanInResolvedAboveTheCutoffIsDecidedOverEveryExit` and
   `TestCancelCoverage_AFanInReachedOnlyThroughHandlersRuns` (exits, not every member).
-- **The claim reads the step's mark and its root's bits, reason and C once** (`claimFlowFrom`, joined into
-  PostgreSQL's claim as the terminate bit is), and needs no second read of the root: a claim never sees a mark newer
-  than the bit. A mark is written at a fan-in's insert, after its resolving arrival read the bit, so after the Cancel
-  committed; or by the run that ends the row, which leaves it unclaimable but to its replay, after a claim that read
-  the bit. A PostgreSQL claim re-checks a step row against a newer version only when another transaction updated it
-  while the claim waited, and for a fresh fan-in that is a rival claim, which leaves the row no longer pending. Pinned
-  by `TestClaim_ACoveredFanInHeldBehindARivalClaimIsLost`.
+- **The claim reads the step's mark and its root's bits, reason and C together** (`claimFlowFrom`, joined into
+  PostgreSQL's claim as the terminate bit is), and **a mark read with no cancel bit reads the root again**. A mark is
+  written at a fan-in's insert, after its resolving arrival read the bit, or by the run that ends the row, after a
+  claim that read it; but a PostgreSQL claim re-checks a step row another transaction changed while its root join
+  keeps the statement's snapshot, from before the Cancel. For a fresh fan-in that change is a rival's claim, which
+  leaves the row no longer pending (`TestClaim_ACoveredFanInHeldBehindARivalClaimIsLost`). A covered run's row is
+  pending again at once when its dispatch's recovery (`recoverStep`) re-pends it after its completion, with no lease to
+  wait out, and passes the claim's due checks within the database millisecond the claim began in: read from the old
+  snapshot, its replay would deliver a cancellation with no reason. **Do not drop the re-read on the strength of the
+  lease**: that reset waits out none. Pinned by `TestCancelCoverage_AMarkReadWithAnOlderRootReadsTheRootAgain` (the
+  split forged at `CheckpointClaimRead`; without the re-read the handler receives no reason).
 
 *The stops job wakes the covered waits, and does nothing else* (`cancelSteps`, under the cancel bit without the
 terminate bit; its discovery and pace are `internal/janitor/CLAUDE.md`'s): a sleep, a Retry's or a Redeliver's
