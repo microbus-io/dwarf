@@ -89,8 +89,9 @@ recorded outcomes, or both. The file's opening comment explains its mechanism; t
 ## Generated histories
 
 `engine/histories_test.go` explains what a history is and how one runs; `engine/historymodel_test.go` holds the
-model's rules. Four shapes - a linear flow, a two-branch cohort, a caller with one subgraph child, a step with an
-error handler - and events that run an execution (complete, sleep, retry, interrupt, fail, spawn), land Cancel or
+model's rules. Five shapes - a linear flow, a two-branch cohort, a caller with one subgraph child, a step with an
+error handler, and a two-branch cohort whose one branch has an error handler that arrives at the fan-in for it, which
+is where a Cancel's fan-in is decided over its exits - and events that run an execution (complete, sleep, retry, interrupt, fail, spawn), land Cancel or
 Terminate at a point of it or across it, lapse its lease, lose the reply to its commit, admit two branches together,
 or call an operation between executions. What follows is what the code alone does not tell you.
 

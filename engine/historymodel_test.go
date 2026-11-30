@@ -41,8 +41,9 @@ import (
 //     spawn, a held run and a retry write the result; a failure writes nothing; a write Terminate fenced writes
 //     nothing.
 //   - A successor starts from its source's state followed by its changes. A fan-out's branches each start from the
-//     source's; the fan-in starts from the source's followed by every branch's changes, in declaration order. A
-//     subgraph child starts empty.
+//     source's; the fan-in starts from the source's followed by every branch's changes, in declaration order, each
+//     branch's steps in its order - a branch step's handler goes on in its branch, after the step that routed to it,
+//     and arrives at the fan-in for it. A subgraph child starts empty.
 //   - A closed flow's final state is frozen at the close: its tail's state followed by its changes, or, while a
 //     cohort is open, the fan-out source's followed by every branch's changes - a branch that failed, was
 //     cancelled, terminated or is interrupted contributes what its runs stored, as a lost tail does. A flow closed
@@ -108,6 +109,8 @@ const (
 	hChild   hShape = "child"   // P -> C -> Q -> END, C running sub as a subgraph; C's error handler G -> Q
 	hSub     hShape = "sub"     // X -> Y -> END, the child
 	hRecover hShape = "recover" // S -> T -> U -> END, T's error handler H -> U
+	// E -> {L, R} -> J -> END, J the fan-in; L's error handler K -> J, inside L's branch
+	hCohortRecover hShape = "cohortrecover"
 )
 
 // hGraph is a graph's tasks and edges as the model reads them.
@@ -128,6 +131,8 @@ var hGraphs = map[hShape]hGraph{
 	hSub: {tasks: []string{"X", "Y"}, next: map[string]string{"X": "Y"}},
 	hRecover: {tasks: []string{"S", "T", "H", "U"}, next: map[string]string{"S": "T", "T": "U", "H": "U"},
 		onError: map[string]string{"T": "H"}},
+	hCohortRecover: {tasks: []string{"E", "L", "R", "K", "J"}, branches: map[string][]string{"E": {"L", "R"}}, fanIn: "J",
+		next: map[string]string{"K": "J"}, onError: map[string]string{"L": "K"}},
 }
 
 // hBehavior is what one execution of a task does after it contributes its token.
@@ -240,6 +245,7 @@ type mStep struct {
 	status        string
 	pred          *mStep // the step whose transition inserted it; nil for an entry step
 	born          bool   // inserted marked: a fan-in its cohort's resolution covered
+	handler       *mStep // the handler it routed to, for a branch step: the next step of its branch
 	cancelling    bool   // its claim covered it: it is preempted, or runs held
 	claimed       bool   // claimed, its verdict fixed for the run that follows: pending and awake, or held
 	sawBit        bool   // its claim read the root's cancel bit
@@ -407,11 +413,15 @@ func (m *hModel) close(f *mFlow, status, by string) {
 	m.claim(c)
 }
 
-// cohortFold is the fan-out source's state and changes followed by every branch's changes, in declaration order.
+// cohortFold is the fan-out source's state and changes followed by every branch's changes, in declaration order: each
+// branch's steps in its order, a handler after the step that routed to it, as the engine folds a cohort's rows by
+// their branch's ordinal, then by depth.
 func cohortFold(f *mFlow) []string {
 	out := f.spawn.merged()
 	for _, b := range f.members {
-		out = append(out, b.changes...)
+		for s := b; s != nil; s = s.handler {
+			out = append(out, s.changes...)
+		}
 	}
 	return out
 }
@@ -753,6 +763,11 @@ func (m *hModel) transition(s *mStep) {
 	if s.routeTo != "" {
 		h := m.insert(f, s.routeTo, s.merged())
 		h.pred, h.onErr = s, s.routedBy
+		// A branch step's handler goes on in its branch, and arrives at the fan-in for it.
+		h.branch = s.branch
+		if s.branch {
+			s.handler = h
+		}
 		if s.routedBy == workflow.StatusFailed && m.covers(h) {
 			m.notes = append(m.notes, "preempted the handler of an error")
 		}
@@ -807,6 +822,9 @@ func (m *hModel) resolve(f *mFlow, last *mStep) {
 	j.born = last.sawBit && !m.terminating && slices.ContainsFunc(f.exits, func(x *mStep) bool {
 		return !x.covered && x.idx <= m.root.watermark
 	})
+	if j.born && !(last.idx <= m.root.watermark && !last.covered) {
+		m.notes = append(m.notes, "a fan-in covered by its exits") // its predecessor alone would have left it uncovered
+	}
 	m.claim(j)
 }
 

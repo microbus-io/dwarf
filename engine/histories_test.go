@@ -1359,6 +1359,12 @@ var hFloor = map[hShape][]string{
 		`run \w+ \+cancel@across`, `run ok \+leaseExpiry@midTask`, `run fail \+orphanRepair@beforeTransition`,
 		`the reply to its advance lost`,
 	},
+	hCohortRecover: {
+		`closed completed`, `closed failed by cohort failed`, `closed cancelled by cohort cancelled`, `closed terminated`,
+		`routed to a handler by an error$`, `routed to a handler by a preemption`, `preempted the handler of an error`,
+		`a fan-in covered by its exits`, `together \w+ & \w+$`, `run \w+ \+cancel@across`,
+		`run ok \+leaseExpiry@midTask`, `run fail \+orphanRepair@beforeTransition`, `the reply to its advance lost`,
+	},
 }
 
 // checkFloor fails the test for every pattern of shape's floor that no situation the run reached matches.
@@ -1434,4 +1440,9 @@ func TestHistories_Child(t *testing.T) {
 func TestHistories_Recover(t *testing.T) {
 	t.Parallel()
 	runHistories(t, hRecover)
+}
+
+func TestHistories_CohortRecover(t *testing.T) {
+	t.Parallel()
+	runHistories(t, hCohortRecover)
 }

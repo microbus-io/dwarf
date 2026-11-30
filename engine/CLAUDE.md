@@ -577,7 +577,9 @@ one path that can split them.
   arrival both resolve through `resolveCohort`. Pinned by `TestCancelCoverage_AFanInIsDecidedOverEveryExit` (both
   arrival orders, and the fan-in's own handler recovering), `TestCancelCoverage_ABatchedResolutionIsDecidedOverEveryExit`,
   `TestCancelCoverage_AChildFanInResolvedAboveTheCutoffIsDecidedOverEveryExit` and
-  `TestCancelCoverage_AFanInReachedOnlyThroughHandlersRuns` (exits, not every member).
+  `TestCancelCoverage_AFanInReachedOnlyThroughHandlersRuns` (exits, not every member), and the generated histories of
+  a cohort whose branch has a handler (`TestHistories_CohortRecover`), whose floor requires a fan-in only its exits
+  cover.
 - **The claim reads the step's mark and its root's bits, reason and C together** (`claimFlowFrom`, joined into
   PostgreSQL's claim as the terminate bit is), and **a mark read with no cancel bit reads the root again**. A mark is
   written at a fan-in's insert, after its resolving arrival read the bit, or by the run that ends the row, after a
