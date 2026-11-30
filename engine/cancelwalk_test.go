@@ -18,6 +18,7 @@ package engine
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -38,19 +39,18 @@ func listedRoot(t *testing.T, e *Engine, rootKey string) janitor.StoppingRoot {
 		t.Fatal(err)
 	}
 	r := janitor.StoppingRoot{FlowID: rootID}
-	err = firstShard(e).DB().QueryRowContext(t.Context(), "SELECT created_hour, flow_token, parked, cancel_watermark, unpark_seq FROM dwarf_flows WHERE flow_id=?",
-		rootID).Scan(&r.CreatedHour, &r.Token, &r.Parked, &r.Cutoff, &r.Seq)
+	err = firstShard(e).DB().QueryRowContext(t.Context(), "SELECT created_hour, flow_token, parked, cancel_watermark FROM dwarf_flows WHERE flow_id=?",
+		rootID).Scan(&r.CreatedHour, &r.Token, &r.Parked, &r.Cutoff)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return r
 }
 
-// beginWalk begins a walk of root as the stops job does, recording the root's stops and generation, and takes its
-// first budget rows.
+// beginWalk begins a walk of root as the stops job does, recording the root's stops, and takes its first budget rows.
 func beginWalk(t *testing.T, e *Engine, root janitor.StoppingRoot, budget int) *janitor.StopWalk {
 	t.Helper()
-	walk := &janitor.StopWalk{Parked: root.Parked, Seq: root.Seq}
+	walk := &janitor.StopWalk{Parked: root.Parked}
 	if _, err := e.stopPass(1)(t.Context(), root, walk, budget); err != nil {
 		t.Fatal(err)
 	}
@@ -70,18 +70,18 @@ func finishWalk(t *testing.T, e *Engine, root janitor.StoppingRoot, walk *janito
 	return read
 }
 
-// rootWork reads the root's janitor work: its due time and its generation.
-func rootWork(t *testing.T, e *Engine, rootKey string) (unparkAfterMs int, seq int64) {
+// rootWork reads the root's janitor work: its due time.
+func rootWork(t *testing.T, e *Engine, rootKey string) (unparkAfterMs int) {
 	t.Helper()
 	_, _, rootID, _, err := keys.ParseFlowKey(rootKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = firstShard(e).DB().QueryRowContext(t.Context(), "SELECT unpark_after_ms, unpark_seq FROM dwarf_flows WHERE flow_id=?", rootID).Scan(&unparkAfterMs, &seq)
+	err = firstShard(e).DB().QueryRowContext(t.Context(), "SELECT unpark_after_ms FROM dwarf_flows WHERE flow_id=?", rootID).Scan(&unparkAfterMs)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return unparkAfterMs, seq
+	return unparkAfterMs
 }
 
 // awaitRows waits for a count of rootKey's tree's steps matching cond to reach want.
@@ -143,7 +143,7 @@ func TestCancelWalk_WakesTheCoveredWaitsAndLeavesTheExecuting(t *testing.T) {
 	root := listedRoot(t, e, fk)
 	finishWalk(t, e, root, beginWalk(t, e, root, 4000))
 
-	unpark, _ := rootWork(t, e, fk)
+	unpark := rootWork(t, e, fk)
 	assert.Zero(unpark, "the walk ends the root's work")
 	assert.Equal(1, treeRows(t, e, fk, false, "f.surgraph_flow_id=0 AND (f.parked&2)<>0"), "its cancel bit stays, for coverage")
 	assert.Equal(1, treeRows(t, e, fk, true, "s.task_name='Hold' AND s.status='running' AND s.cancelling=0"), "the executing step is left alone")
@@ -163,7 +163,7 @@ func TestCancelWalk_WakesTheCoveredWaitsAndLeavesTheExecuting(t *testing.T) {
 
 // TestCancelWalk_LeavesARecoveredHandlersWaitsAlone pins that the walk acts on covered steps alone: a handler that
 // caught the cancellation keeps its own sleep, and its own interrupt waits for its human - neither woken by a walk,
-// and the interrupt, its claim having read the cancel bit and found it uncovered, re-arms nothing.
+// and the root's work stays cleared.
 func TestCancelWalk_LeavesARecoveredHandlersWaitsAlone(t *testing.T) {
 	t.Parallel()
 	for _, wait := range []string{"sleep", "interrupt"} {
@@ -215,7 +215,7 @@ func TestCancelWalk_LeavesARecoveredHandlersWaitsAlone(t *testing.T) {
 			}
 			assert.Zero(c.of("A"), "A is made due and preempted")
 
-			unpark, _ := rootWork(t, e, fk)
+			unpark := rootWork(t, e, fk)
 			assert.Zero(unpark, "the recovered handler's wait re-arms nothing")
 			root = listedRoot(t, e, fk)
 			finishWalk(t, e, root, beginWalk(t, e, root, 4000))
@@ -229,98 +229,68 @@ func TestCancelWalk_LeavesARecoveredHandlersWaitsAlone(t *testing.T) {
 	}
 }
 
-// TestCancelWalk_AMarkedStepThatInterruptsReArmsTheRoot pins the re-arm: a step running when the walk passed, and that
-// then interrupts after the walk ended the root's work, re-arms it - due at once, its generation raised - since its
-// claim read no cancel bit; the next walk wakes it, and its claim preempts it.
-func TestCancelWalk_AMarkedStepThatInterruptsReArmsTheRoot(t *testing.T) {
+// TestCancelWalk_ARunningStepsPromptInEitherOrder pins decision 3: a step running when its root is stamped that then
+// interrupts makes no progress, whichever comes first. A walk that reaches its prompt after it is raised withdraws it,
+// and the step's claim preempts it. A prompt raised after the walk passed waits for its human - the interrupt re-arms
+// nothing, so the work stays cleared and the flow rests interrupted - and the Resume's claim preempts it, by its id,
+// the resume data never reaching the task.
+func TestCancelWalk_ARunningStepsPromptInEitherOrder(t *testing.T) {
 	t.Parallel()
-	assert := testarossa.For(t)
-	ctx := t.Context()
-	mux := hosts.NewMux()
-	g := workflow.NewGraph("ReArm")
-	g.SetURL("A", "rearm/A")
-	g.AddTransition("A", workflow.End)
-	assert.Must(assert.NoError(g.Validate()))
-	mux.HandleGraph("rearm/g", g)
-	a := newBlocking()
-	defer a.let()
-	mux.HandleTask("rearm/A", func(ctx context.Context, f *workflow.Flow) error {
-		a.run()
-		_, err := f.Interrupt(map[string]any{"q": "still there?"}, nil)
-		return err
-	})
-	e := coverageEngine(t, mux)
+	for _, walkFirst := range []bool{false, true} {
+		t.Run(map[bool]string{false: "the_walk_withdraws_the_prompt", true: "the_resume_is_preempted"}[walkFirst], func(t *testing.T) {
+			t.Parallel()
+			assert := testarossa.For(t)
+			ctx := t.Context()
+			mux := hosts.NewMux()
+			g := workflow.NewGraph("RunningPrompt")
+			g.SetURL("A", "runningprompt/A")
+			g.AddTransition("A", workflow.End)
+			assert.Must(assert.NoError(g.Validate()))
+			mux.HandleGraph("runningprompt/g", g)
+			a := newBlocking()
+			defer a.let()
+			var resumed atomic.Bool
+			mux.HandleTask("runningprompt/A", func(ctx context.Context, f *workflow.Flow) error {
+				a.run()
+				var out map[string]any
+				yield, err := f.Interrupt(map[string]any{"q": "still there?"}, &out)
+				if !yield && err == nil {
+					resumed.Store(true)
+				}
+				return err
+			})
+			e := coverageEngine(t, mux)
 
-	fk, err := e.Create(ctx, "rearm/g", nil, nil)
-	assert.Must(assert.NoError(err))
-	<-a.entered
-	stampCancel(t, e, fk, "re-armed")
-	root := listedRoot(t, e, fk)
-	finishWalk(t, e, root, beginWalk(t, e, root, 4000))
-	unpark, seq := rootWork(t, e, fk)
-	assert.Zero(unpark)
-	a.let()
+			fk, err := e.Create(ctx, "runningprompt/g", nil, nil)
+			assert.Must(assert.NoError(err))
+			<-a.entered
+			stampCancel(t, e, fk, "either order")
+			root := listedRoot(t, e, fk)
+			if walkFirst {
+				finishWalk(t, e, root, beginWalk(t, e, root, 4000))
+				assert.Zero(rootWork(t, e, fk), "the walk ends the root's work")
+				a.let()
+				awaitRows(t, e, fk, 1, "s.task_name='A' AND s.status='interrupted'", "A never interrupted")
+				assert.Zero(rootWork(t, e, fk), "the interrupt re-arms nothing")
+				waiting, err := e.Poll(ctx, fk)
+				assert.Must(assert.NoError(err))
+				assert.Equal(workflow.StatusInterrupted, waiting.Status, "the prompt waits for its human")
+				assert.False(waiting.Cancelling)
+				assert.Must(assert.NoError(e.Resume(ctx, fk, map[string]any{"answer": "yes"})))
+			} else {
+				a.let()
+				awaitRows(t, e, fk, 1, "s.task_name='A' AND s.status='interrupted'", "A never interrupted")
+				finishWalk(t, e, root, beginWalk(t, e, root, 4000))
+			}
 
-	awaitRows(t, e, fk, 1, "s.task_name='A' AND s.status='interrupted'", "A never interrupted")
-	unpark, rearmed := rootWork(t, e, fk)
-	assert.Equal(1, unpark, "the interrupt makes the root's work due at once")
-	assert.Equal(seq+1, rearmed, "and raises its generation")
-	root = listedRoot(t, e, fk)
-	finishWalk(t, e, root, beginWalk(t, e, root, 4000))
-
-	out, err := e.Await(ctx, fk)
-	assert.Must(assert.NoError(err))
-	assert.Equal(workflow.StatusCancelled, out.Status)
-	assert.Equal("re-armed", out.CancelReason)
-	enginetest.AssertInvariants(t, e)
-}
-
-// TestCancelWalk_AStaleWalksClearMatchesNothing pins the generation's compare-and-clear: a walk that began before a
-// re-arm ends with a clear that matches nothing, even when another walk cleared the root in between and the work was
-// re-armed again - the root stays listed for the work re-armed since. The re-arms here write no updated_at, so they
-// share the stamp's: the generation, not a time, tells them apart.
-func TestCancelWalk_AStaleWalksClearMatchesNothing(t *testing.T) {
-	t.Parallel()
-	assert := testarossa.For(t)
-	ctx := t.Context()
-	mux := hosts.NewMux()
-	g := workflow.NewGraph("Stale")
-	g.SetURL("A", "stale/A")
-	g.AddTransition("A", workflow.End)
-	assert.Must(assert.NoError(g.Validate()))
-	mux.HandleGraph("stale/g", g)
-	a := newBlocking()
-	defer a.let()
-	mux.HandleTask("stale/A", func(ctx context.Context, f *workflow.Flow) error { a.run(); return nil })
-	e := coverageEngine(t, mux)
-
-	fk, err := e.Create(ctx, "stale/g", nil, nil)
-	assert.Must(assert.NoError(err))
-	<-a.entered
-	stampCancel(t, e, fk, "stale")
-	_, _, rootID, _, err := keys.ParseFlowKey(fk)
-	assert.Must(assert.NoError(err))
-	rearm := func() {
-		_, err := firstShard(e).DB().ExecContext(ctx, "UPDATE dwarf_flows SET unpark_after_ms=1, unpark_seq=unpark_seq+1 WHERE flow_id=?", rootID)
-		assert.Must(assert.NoError(err))
+			out, err := e.Await(ctx, fk)
+			assert.Must(assert.NoError(err))
+			assert.Equal(workflow.StatusCancelled, out.Status)
+			assert.Equal("either order", out.CancelReason)
+			assert.False(resumed.Load(), "the resume data never reaches the task")
+			enginetest.AssertInvariants(t, e)
+		})
 	}
-
-	stale := listedRoot(t, e, fk)
-	old := beginWalk(t, e, stale, 2) // its ends read, its walk not yet ended
-	rearm()
-	fresh := listedRoot(t, e, fk)
-	finishWalk(t, e, fresh, beginWalk(t, e, fresh, 4000))
-	unpark, _ := rootWork(t, e, fk)
-	assert.Zero(unpark, "a walk begun after the re-arm clears the root")
-	rearm()
-	finishWalk(t, e, stale, old)
-	unpark, _ = rootWork(t, e, fk)
-	assert.Equal(1, unpark, "the stale walk's clear matches nothing: the root stays listed")
-
-	a.let()
-	out, err := e.Await(ctx, fk)
-	assert.Must(assert.NoError(err))
-	assert.Equal(workflow.StatusCompleted, out.Status, "the root's last step, running at the Cancel, completes it")
 }
 
 // TestCancelWalk_ATerminateAsTheWalkEndsKeepsTheRootListed pins the clear's terminate guard: a Terminate marking the
@@ -348,7 +318,7 @@ func TestCancelWalk_ATerminateAsTheWalkEndsKeepsTheRootListed(t *testing.T) {
 	walk := beginWalk(t, e, root, 2)
 	markTerminating(t, e, fk, "terminate after", stopCancel|stopTerminate)
 	finishWalk(t, e, root, walk)
-	unpark, _ := rootWork(t, e, fk)
+	unpark := rootWork(t, e, fk)
 	assert.Equal(1, unpark, "the Terminate keeps the root listed")
 
 	a.let()
@@ -395,7 +365,7 @@ func TestCancelWalk_EndsAtItsFixedEnd(t *testing.T) {
 	}
 	read := finishWalk(t, e, root, walk)
 	assert.True(read < added, "the walk reads no step past its end", read)
-	unpark, _ := rootWork(t, e, fk)
+	unpark := rootWork(t, e, fk)
 	assert.Zero(unpark, "and ends the root's work")
 }
 
@@ -480,7 +450,7 @@ func TestCancelWalk_ReadsASharedPredecessorOnce(t *testing.T) {
 	a.let()
 	awaitRows(t, e, fk, width, "s.task_name='B' AND s.status='pending' AND s.not_before>NOW_UTC()", "the branches never fell asleep")
 	root := listedRoot(t, e, fk)
-	read := finishWalk(t, e, root, &janitor.StopWalk{Parked: root.Parked, Seq: root.Seq})
+	read := finishWalk(t, e, root, &janitor.StopWalk{Parked: root.Parked})
 	// The walk's ends (2), the root flow's steps (A and the branches), the next-flow probe (1) and A's mark (1).
 	assert.Equal(2+1+width+1+1, read, "the shared predecessor is read once")
 
@@ -626,7 +596,7 @@ func TestCancelWalk_KeepsAPageAndItsPredecessorsInTheBudget(t *testing.T) {
 	}
 
 	root := listedRoot(t, e, fk)
-	walk := &janitor.StopWalk{Parked: root.Parked, Seq: root.Seq}
+	walk := &janitor.StopWalk{Parked: root.Parked}
 	const budget = 30
 	for walk.Done.IsZero() {
 		read, err := e.stopPass(1)(ctx, root, walk, budget)

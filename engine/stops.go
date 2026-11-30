@@ -107,8 +107,7 @@ func rootStops(ctx context.Context, q sequel.Executor, flowID int) (stops int, r
 
 // cancellingNow reports whether Cancel's work on the tree of a flow of status is under way, from its root's stops and
 // unpark_after_ms: the flow open, its root carrying the cancel bit without the terminate bit - a Terminate's is its
-// own, and Terminating - and the stops job's work on it due. Its walk ends the work, and an interrupt it may need to
-// reach re-arms it.
+// own, and Terminating - and the stops job's work on it due. Its walk ends the work, and nothing makes it due again.
 func cancellingNow(status string, rootStops, rootUnpark int) bool {
 	return !workflow.IsTerminalStatus(status) && rootStops&stopCancel != 0 && rootStops&stopTerminate == 0 && rootUnpark > 0
 }
@@ -150,8 +149,8 @@ const stopWalkSteps = 500
 // Each write is guarded on what the walk read, so a step that moved since, or a second walker, changes nothing twice.
 //
 // A Cancel's walk (the cancel bit without the terminate bit) acts only on the steps the Cancel covers
-// (cancelSteps), and ends by clearing the root's work - the root left listed if its work was re-armed since the walk
-// began (clearCancelWork). A Terminate's acts on every open step, and its root stays listed until it closes.
+// (cancelSteps), and ends by clearing the root's work (clearCancelWork). A Terminate's acts on every open step, and its
+// root stays listed until it closes.
 //
 // Each walk has a fixed end: the shard's highest step and flow ids when it begins. A tree adding steps or children
 // as fast as the walk reads them would otherwise keep it from its end. What lands past the end came after the stop was
@@ -230,7 +229,7 @@ func (e *Engine) stopPass(shard int) janitor.StopPass {
 				read++
 				if err == sql.ErrNoRows {
 					if cancelling {
-						if err := e.clearCancelWork(ctx, db, root.FlowID, walk.Seq); err != nil {
+						if err := e.clearCancelWork(ctx, db, root.FlowID); err != nil {
 							return read, errors.Trace(err)
 						}
 					}
@@ -255,13 +254,13 @@ func (e *Engine) stopPass(shard int) janitor.StopPass {
 }
 
 // clearCancelWork ends a Cancel's work on root: due no more, so the job lists it no more, its cancel bit and cutoff left
-// where coverage reads them. It matches only the generation seq the walk began with, the root open with the cancel bit
-// and not the terminate bit: an interrupt that re-armed the work since the walk began - even after another walk's
-// clear - raised the generation, so a stale walk, a janitor's from before an ownership handoff included, leaves the
-// root listed; a Terminate since keeps it for its own work; and a root that closed keeps the stamp its close set.
-func (e *Engine) clearCancelWork(ctx context.Context, db *sequel.DB, rootID int, seq int64) error {
-	_, err := db.ExecContext(ctx, "UPDATE dwarf_flows SET unpark_after_ms=0 WHERE flow_id=? AND unpark_seq=? AND status NOT IN ("+database.TerminalStatusesSQL+")"+
-		" AND (parked&"+strconv.Itoa(stopCancel)+")<>0 AND (parked&"+strconv.Itoa(stopTerminate)+")=0", rootID, seq)
+// where coverage reads them. It matches the root open with the cancel bit and not the terminate bit: a Terminate since
+// keeps it for its own work, and a root that closed keeps the stamp its close set. Nothing makes the work due again, so
+// a walk at its end clears it whenever it began: a stale walk, a janitor's from before an ownership handoff, clears work
+// the current walk is also doing, and a wait begun between the two waits its time, as one begun after any walk does.
+func (e *Engine) clearCancelWork(ctx context.Context, db *sequel.DB, rootID int) error {
+	_, err := db.ExecContext(ctx, "UPDATE dwarf_flows SET unpark_after_ms=0 WHERE flow_id=? AND status NOT IN ("+database.TerminalStatusesSQL+")"+
+		" AND (parked&"+strconv.Itoa(stopCancel)+")<>0 AND (parked&"+strconv.Itoa(stopTerminate)+")=0", rootID)
 	return errors.Trace(err)
 }
 

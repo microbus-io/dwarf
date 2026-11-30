@@ -248,7 +248,7 @@ const archivedStepColumns = "step_id, flow_id, step_depth, step_token, task_name
 // the table.
 const archivedFlowColumns = "flow_id, flow_token, workflow_url, workflow_name, graph, graph_bytes, graph_hash, payload_ver," +
 	" baggage, baggage_bytes, status, stopped_step_id, surgraph_flow_id, surgraph_step_id, root_flow_id, depth, forked_from_step," +
-	" trace_parent, delete_on_completion, unpark_after_ms, parked, unpark_seq, final_state, final_state_bytes, error, cancel_reason," +
+	" trace_parent, delete_on_completion, unpark_after_ms, parked, final_state, final_state_bytes, error, cancel_reason," +
 	" cancel_watermark, priority, fairness_key, fairness_weight, time_budget_ms, engine_id, created_hour, created_at," +
 	" started_at, updated_at, touch, archive_attempt_at"
 

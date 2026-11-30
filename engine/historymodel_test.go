@@ -68,8 +68,8 @@ import (
 //     above it, its predecessor at or under it and not reached by the cancellation (preempted, or held). A covered
 //     step is preempted at its claim: it never runs, and is cancelled or routes to its handler, which runs. A step
 //     claimed before the bit runs and finishes as its own: its completion, its error and its retry, its successors
-//     covered at their claims. Its interrupt re-arms the Cancel's work, so the walk wakes it and its claim preempts
-//     it, and a Resume of a covered interrupt the walk did not reach is preempted. A subgraph it asks for after the
+//     covered at their claims. Its interrupt waits for its human, re-arming nothing: a walk that reaches it after it
+//     is raised wakes it, and a Resume of it is preempted, either way by its id. A subgraph it asks for after the
 //     bit is not started: the spawn fails with the cancellation, and the caller runs once more, held. A flow whose
 //     last step completes uncovered completes. A fan-in whose cohort resolves on an arrival claimed under the bit is
 //     inserted covered when an exit existed at the Cancel and ran uncovered, whatever the arrival's own coverage.
@@ -718,12 +718,6 @@ func (m *hModel) finish(s *mStep, b hBehavior, tok string, rewindOp hOp) (comple
 		}
 		m.interrupts = append(m.interrupts, s)
 		m.settleStatus()
-		if m.root.watermark >= 0 && !m.terminating && !s.sawBit {
-			// Its claim read no cancel bit, so its interrupt re-arms the Cancel's work, and the stops job's walk wakes
-			// it: its claim covers it by its id, and preempts it.
-			m.wakeLeaf(s)
-			m.claim(s)
-		}
 	case hSpawn:
 		s.changes = append(s.changes, tok)
 		if m.spawnRefused(s) {

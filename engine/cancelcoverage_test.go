@@ -36,7 +36,7 @@ import (
 )
 
 // stampCancel marks the root of rootKey cancelling: the cancel bit, the shard's highest step id as its cutoff, the
-// reason, and the janitor's work due at once, its generation raised. It returns the cutoff.
+// reason, and the janitor's work due at once. It returns the cutoff.
 func stampCancel(t *testing.T, e *Engine, rootKey, reason string) (cutoff int) {
 	t.Helper()
 	cutoff, err := highestID(t.Context(), firstShard(e).DB(), "dwarf_steps", "step_id")
@@ -57,7 +57,7 @@ func stampCancelAt(t *testing.T, e *Engine, rootKey, reason string, cutoff int) 
 	}
 	db := firstShard(e).DB()
 	_, err = db.ExecContext(t.Context(),
-		"UPDATE dwarf_flows SET cancel_watermark=?, cancel_reason=?, unpark_after_ms=1, unpark_seq=unpark_seq+1, touch=1-touch,"+
+		"UPDATE dwarf_flows SET cancel_watermark=?, cancel_reason=?, unpark_after_ms=1, touch=1-touch,"+
 			" parked=parked|"+strconv.Itoa(stopCancel)+" WHERE flow_id=? AND status NOT IN ('completed', 'failed', 'terminated', 'cancelled')",
 		cutoff, reason, rootID)
 	if err != nil {
@@ -645,7 +645,7 @@ func TestCancelCoverage_AReplayKeepsItsRunsVerdict(t *testing.T) {
 				cutoff, err := highestID(t.Context(), db, "dwarf_steps", "step_id")
 				assert.Must(assert.NoError(err))
 				_, err = db.ExecContext(t.Context(),
-					"UPDATE dwarf_flows SET cancel_watermark=?, cancel_reason='replayed', unpark_after_ms=1, unpark_seq=unpark_seq+1, touch=1-touch,"+
+					"UPDATE dwarf_flows SET cancel_watermark=?, cancel_reason='replayed', unpark_after_ms=1, touch=1-touch,"+
 						" parked=parked|"+strconv.Itoa(stopCancel)+" WHERE flow_id=?", cutoff, flowID)
 				assert.Must(assert.NoError(err))
 			})

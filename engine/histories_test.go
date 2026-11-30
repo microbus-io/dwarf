@@ -90,8 +90,8 @@ import (
 //   - Across. An operation is held at its own midpoint while a whole execution runs inside it: between its mark and
 //     the stops job's walk, Cancel's and Terminate's alike (runAcross).
 //   - The stops job by hand. A Cancel and a Terminate only mark the tree; the driver runs the stops job's walk itself,
-//     at once after the mark - or, across, after the execution - again after an execution whose interrupt re-armed a
-//     Cancel's work, and while it waits for the tree to stop (walkStops, walkIfRearmed).
+//     at once after the mark - or, across, after the execution - and, for a Terminate, while it waits for the tree to
+//     stop (walkStops). A Cancel's walk clears its work, and nothing makes it due again, so its tree is walked once.
 //   - Claimed before an operation lands. A pending step that is awake is claimed within moments, and an operation
 //     racing that claim finds it pending or running, which the model cannot predict; so every such step is pulled
 //     to the door first (ensureAtDoor), and the operation finds it running.
@@ -534,8 +534,13 @@ func (r *hRunner) lostReplyOf(kind, task string, a *hArrival, child string) (l *
 func (r *hRunner) afterOp(op hOp, held ...*mStep) {
 	r.t.Helper()
 	if op == hCancel {
-		// The stops job's walk of the cancelled tree: it wakes the covered waits, and leaves what is executing alone.
-		r.walkStops()
+		// The stops job's walk of the cancelled tree, while its work is due - as the janitor lists it - so a repeat
+		// Cancel, which makes nothing due, walks nothing: it wakes the covered waits, and leaves what is executing alone.
+		due := enginetest.CountRows(r.t, r.e, r.shard, "SELECT COUNT(*) FROM dwarf_flows WHERE flow_id=? AND (parked&"+strconv.Itoa(stopCancel)+")<>0"+
+			" AND (parked&"+strconv.Itoa(stopTerminate)+")=0 AND unpark_after_ms>0", r.flowID)
+		if due > 0 {
+			r.walkStops()
+		}
 		return
 	}
 	if op != hTerminate || !r.m.terminating {
@@ -563,32 +568,17 @@ func (r *hRunner) walkStops() {
 		r.t.Fatal(err)
 	}
 	root := janitor.StoppingRoot{FlowID: r.flowID}
-	err = sh.DB().QueryRowContext(r.t.Context(), "SELECT created_hour, flow_token, parked, cancel_watermark, unpark_seq FROM dwarf_flows WHERE flow_id=?",
-		r.flowID).Scan(&root.CreatedHour, &root.Token, &root.Parked, &root.Cutoff, &root.Seq)
+	err = sh.DB().QueryRowContext(r.t.Context(), "SELECT created_hour, flow_token, parked, cancel_watermark FROM dwarf_flows WHERE flow_id=?",
+		r.flowID).Scan(&root.CreatedHour, &root.Token, &root.Parked, &root.Cutoff)
 	if err != nil {
 		r.t.Fatal(err)
 	}
 	pass := r.e.stopPass(r.shard)
-	for walk := (&janitor.StopWalk{Parked: root.Parked, Seq: root.Seq}); walk.Done.IsZero(); {
+	for walk := (&janitor.StopWalk{Parked: root.Parked}); walk.Done.IsZero(); {
 		if _, err := pass(r.t.Context(), root, walk, 4096); err != nil {
 			r.t.Fatal(err)
 		}
 	}
-}
-
-// walkIfRearmed runs the stops job's walk while the root's Cancel work is due: a covered step that interrupted after
-// the last walk re-armed it, as the janitor would find within its idle wait.
-func (r *hRunner) walkIfRearmed() {
-	r.t.Helper()
-	for range 4 {
-		due := enginetest.CountRows(r.t, r.e, r.shard, "SELECT COUNT(*) FROM dwarf_flows WHERE flow_id=? AND (parked&"+strconv.Itoa(stopCancel)+")<>0"+
-			" AND (parked&"+strconv.Itoa(stopTerminate)+")=0 AND unpark_after_ms>0", r.flowID)
-		if due == 0 {
-			return
-		}
-		r.walkStops()
-	}
-	r.t.Fatal("the root's Cancel work stayed due through four walks")
 }
 
 // admit lets a's execution of s in with d, counting its dispatch.
@@ -845,7 +835,6 @@ func (r *hRunner) runOne(ev hEvent) {
 	if fault != "" {
 		r.assertTrippedSince(fault, tripped)
 	}
-	r.walkIfRearmed()
 	r.awaitPreempted()
 	r.awaitReleased()
 	r.settle()
@@ -894,7 +883,6 @@ func (r *hRunner) runAcross(ev hEvent) {
 	r.admit(s, a, d)
 	r.awaitDispatches(s)
 	r.afterOp(ev.Op)
-	r.walkIfRearmed()
 	r.awaitPreempted()
 	r.awaitReleased()
 	r.settle()
@@ -950,7 +938,6 @@ func (r *hRunner) runTogether(ev hEvent) {
 	}
 	r.awaitDispatches(sa)
 	r.awaitDispatches(sb)
-	r.walkIfRearmed()
 	r.awaitPreempted()
 	r.awaitReleased()
 	r.settle()
@@ -980,10 +967,10 @@ func (r *hRunner) settle() {
 	var outcome *workflow.FlowOutcome
 	for outcome == nil {
 		// A terminating tree closes once the stops job has woken what dispatch alone would not reach: a step the
-		// walk after the mark could not see yet, slept or interrupted since. A cancelled one stops once its walks
-		// have reached what its Cancel covers.
+		// walk after the mark could not see yet, slept or interrupted since. A Cancel's tree is not walked again: a
+		// prompt raised after its walk waits for its human.
 		var walk <-chan time.Time
-		if r.m.terminating || r.m.root.watermark >= 0 {
+		if r.m.terminating {
 			walk = time.After(20 * time.Millisecond)
 		}
 		select {

@@ -885,10 +885,9 @@ func (e *Engine) terminate(ctx context.Context, flowKey string, reason string) (
 }
 
 // cancel asks a flow's tree to be cancelled, gracefully, and returns: the root is marked - the cancel bit in its
-// parked, the cutoff in cancel_watermark, the reason in cancel_reason, and the stops job's work due at once with its
-// generation raised - and nothing else is written. A step the Cancel covers (coveredByCutoff) takes the cancellation
-// at its next checkpoint - preempted at its claim, rerouted at its completion write - and the stops job wakes and marks
-// the covered steps that would not come up on their own (stops.go). Root-only, as Terminate. A root closed, archived,
+// parked, the cutoff in cancel_watermark, the reason in cancel_reason, and the stops job's work due at once - and
+// nothing else is written. A step the Cancel covers (coveredByCutoff) takes the cancellation at its claim, and the
+// stops job wakes the covered waits that would not come up on their own (stops.go). Root-only, as Terminate. A root closed, archived,
 // already cancelled or being stopped otherwise is a no-op returning nil: one cancel per flow, the first reason kept,
 // so a repeat, or a retry after a lost reply, changes nothing.
 //
@@ -959,7 +958,7 @@ func (e *Engine) cancel(ctx context.Context, flowKey string, reason string) (err
 		}
 		// parked is assigned last: MySQL evaluates SET assignments left to right.
 		_, err = tx.ExecContext(ctx,
-			"UPDATE dwarf_flows SET cancel_reason=?, cancel_watermark=?, unpark_after_ms=1, unpark_seq=unpark_seq+1, touch=1-touch,"+
+			"UPDATE dwarf_flows SET cancel_reason=?, cancel_watermark=?, unpark_after_ms=1, touch=1-touch,"+
 				" parked=parked|"+strconv.Itoa(stopCancel)+" WHERE flow_id=?",
 			reason, cutoff, flowID)
 		return errors.Trace(err)
