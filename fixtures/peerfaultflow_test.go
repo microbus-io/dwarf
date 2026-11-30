@@ -154,17 +154,34 @@ func TestPeerRegistryBlindflow(t *testing.T) {
 	// all three - reads only. Their beats still land, so this is a fleet that cannot LOOK, not one that has
 	// stopped existing.
 	drainFlows(t, 30*time.Second, creator, name, 4)
-	for _, e := range []*engine.Engine{creator, eng1, eng2} {
+	fleet := map[string]*engine.Engine{"creator": creator, "eng1": eng1, "eng2": eng2}
+	for _, e := range fleet {
 		accessors.Seams(e).InjectN(diagnostics.FaultPeerReadErr, 1<<20)
+	}
+
+	// The drain runs with the whole fleet already blind. Nothing in the drain waits for a reading, so a replica
+	// whose next pass came round only after a fast drain was never blind during it. Passes run one at a time, so
+	// a second one beginning after the arming means a read failed on the fault, and the shard reports no residue
+	// class once the grace of the last good reading runs out.
+	pass := diagnostics.Join(diagnostics.CheckpointPeerPass, "1")
+	for replica, e := range fleet {
+		enginetest.AwaitVisits(t, accessors.Seams(e), 2, 30*time.Second, pass)
+		assert.True(accessors.Seams(e).Trips(diagnostics.FaultPeerReadErr) > 0, "%s read the registry without the fault", replica)
+		sh, err := accessors.DB(e).Shard(1)
+		if !assert.NoError(err) {
+			return
+		}
+		blind := enginetest.WaitUntil(t, 30*time.Second, func() bool {
+			_, _, ok := sh.Residency()
+			return !ok
+		})
+		assert.Must(assert.True(blind, "%s still partitions with the registry unreadable", replica))
 	}
 
 	before := ran["1"].Load() + ran["2"].Load()
 	drainFlows(t, 60*time.Second, creator, name, 20)
 	assert.Equal(before+40, ran["1"].Load()+ran["2"].Load(), "every step of every flow ran exactly once")
 	assert.Equal(int64(0), ran["0"].Load(), "and the await-only replica ran none of them")
-	for _, e := range []*engine.Engine{creator, eng1, eng2} {
-		assert.True(accessors.Seams(e).Trips(diagnostics.FaultPeerReadErr) > 0, "a replica never read the registry")
-	}
 }
 
 // TestPeerStalledDispatcherflow pins the takeover, which is the failure the work divisor exists to survive:
