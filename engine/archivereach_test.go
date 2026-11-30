@@ -540,12 +540,35 @@ func readsWhileTreesMove(t *testing.T, day time.Duration) {
 			}
 		}
 	}
+	// The directory names a flow by the day its hour began, not by its age: with short days every flow moved more than a
+	// day after its hour began is named, so a run within the first two days of an hour names none. Each flow is held to
+	// the rule rather than the whole run to a count.
 	if day > 0 {
 		sh, err := e.db.Shard(1)
 		assert.Must(assert.NoError(err))
-		var named int
-		assert.NoError(sh.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM "+archiver.DirectoryTable).Scan(&named))
-		assert.True(named > 0, "no tree was archived far enough from its creation to be named in the directory")
+		named := 0
+		for _, tr := range all {
+			if tr.doomed.Load() != 0 {
+				continue
+			}
+			for _, key := range tr.flowKeys {
+				_, hour, id, _, err := keys.ParseFlowKey(key)
+				assert.Must(assert.NoError(err))
+				at, err := located(t, e, key)
+				if !assert.NoError(err, key) {
+					continue
+				}
+				var rows int
+				assert.NoError(sh.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM "+archiver.DirectoryTable+" WHERE flow_id=?", id).Scan(&rows))
+				want := 0
+				if before, from := e.archiveOn(1).DirectoryHours(at); hour < before || hour >= from {
+					want = 1
+				}
+				assert.Equal(want, rows, "directory rows of %s, created in hour %d and archived on day %d", key, hour, at)
+				named += rows
+			}
+		}
+		t.Logf("%d flows named in the directory", named)
 	}
 
 	// Every outcome recorded before the moves left the live tables, each with a tree whose reads were checked above.
