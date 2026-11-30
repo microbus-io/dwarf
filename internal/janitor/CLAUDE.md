@@ -552,7 +552,7 @@ The job that does the janitor's work on the roots asked to stop (`JobStops`): a 
 `parked`, with its `unpark_after_ms` the work's due time (`internal/migrations/CLAUDE.md`). **The work is the
 engine's** (`StopPass`, the engine's `stopPass`): what a step of a stopping tree needs is dispatch's business - which
 steps dispatch would not come to on its own, how an interrupted chain is woken, whether an executing step is taken
-back (a Terminate's) or marked (a Cancel's). What the job owns is the discovery, the residue class, the positions and
+back (a Terminate's) or left to run (a Cancel's). What the job owns is the discovery, the residue class, the positions and
 the pace.
 
 - **A fast job, with a 1 s idle wait**, so a new mark is found within a second. Not a direct call from the operation
@@ -590,17 +590,14 @@ the pace.
   rewinds a row in place, an interrupt rewrites a leaf and its callers in place, and a flow already walked gains steps -
   all behind the position. Walked every round instead, a tree of a million steps would be read every second. **A
   Cancel's root is listed only while its work is due**: the engine's walk ends the work as it reaches the tree's end, so
-  the root leaves the listing and the backstop never reaches it, until a re-arm or a Terminate lists it again.
-- **But at once when the root's stops or work generation differ from those its walk began with** (`StopWalk.Parked`,
-  `Seq`, recorded from the listing as the walk begins): a stop asked since - a Terminate after a Cancel - or work
-  re-armed, which the engine does when a cancelling tree's covered step interrupts after a walk ended its work. Waiting
-  out the backstop there would hold that wake for 30 s. The listing reads the root's `cancel_watermark` and
-  `unpark_seq` for the pass beside its bits (`StoppingRoot.Cutoff`, `Seq`). Pinned by
-  `TestStops_AChangedMarkIsWalkedAgainAtOnce`.
+  the root leaves the listing and the backstop never reaches it; nothing but a Terminate lists it again.
+- **But at once when the root's stops differ from those its walk began with** (`StopWalk.Parked`, recorded from the
+  listing as the walk begins): a stop asked since - a Terminate after a Cancel. Waiting out the backstop there would
+  hold that walk for 30 s. The listing reads the root's `cancel_watermark` for the pass beside its bits
+  (`StoppingRoot.Cutoff`). Pinned by `TestStops_AChangedMarkIsWalkedAgainAtOnce`.
 - **A walk under way starts over when its root's stops change**, so a Terminate asked during a Cancel's walk reaches
-  the waits the Cancel's walk passed without waiting for the rest of it. **Not when the generation changes**: a busy
-  tree re-arms as fast as its steps interrupt, and restarted at each re-arm its walk might never reach its end; the
-  walk goes on, and is walked again once it ends. Pinned by `TestStops_AStopAskedMidWalkStartsItOver`.
+  the waits the Cancel's walk passed without waiting for the rest of it. Pinned by
+  `TestStops_AStopAskedMidWalkStartsItOver`.
 - **A walk that runs out the batch's deadline ends the round there** - one blocked on a held lock, which SQL Server
   waits on without bound. Past the deadline every statement fails, so going on would pass the rest of the page over
   on a dead context and, at a short page, end the lap: the next round would start at the blocked root again, and the

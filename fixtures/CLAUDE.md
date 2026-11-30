@@ -39,10 +39,9 @@ and calls `Startup` itself.
   what dispatch would not reach: a test waits for a Terminate's close with `enginetest.AwaitDrained`, which drains
   every job between its waits, within its own deadline - or, when the drain is what it pins,
   `AwaitDrainedKinds(..., janitor.JobStops)`, which drains the stops job alone, so no repair job closes a tree the
-  stops job left. A plain Await there waits out its ctx. A Cancel's covered waits are woken by the same walk, and a
-  task executing across a Cancel is marked by it: a test that releases such a task first drives the walk with
-  `enginetest.AwaitCancelWalked`, or the task completes unmarked and the test exercises its successor's inheritance
-  instead of its own reroute.
+  stops job left. A plain Await there waits out its ctx. A Cancel's covered waits are woken by the same walk, which
+  leaves a task executing across the Cancel alone: a test that releases such a task drives the walk first
+  (`enginetest.AwaitCancelWalked`), so it pins that the walk passing the task changes nothing.
 - **`DWARF_TESTING_STAGE_ROWS=<n>` runs the suite with staged archival on every tree over `n` rows** (and
   `DWARF_TESTING_STAGE_BYTES` a payload size beside it): `NewEngineUnderTest` reads them into `reapStageRows` and
   `reapStageBytes` (`internal/janitor/CLAUDE.md`), so a test that sets its own threshold overrides them. `1` stages

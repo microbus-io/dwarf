@@ -1396,29 +1396,31 @@ func (e *Engine) Terminate(ctx context.Context, flowKey string, reason string) (
 }
 
 // Cancel requests graceful cancellation of a flow, addressed by its root flow key. It returns once the request is
-// recorded, not when the flow stops; use Await for that. The cancellation covers every step of the tree in progress
-// when Cancel is called - pending, running, sleeping or backing off, parked on a subgraph, or interrupted - and the
-// step after one that finished just before. A covered step receives it as an error on its task's onError transition,
-// where workflow.IsCancelled reports true; a handler that catches it carries the flow on, and neither the handler nor
-// the steps after it are covered. With no onError transition the step is lost, and the flow ends cancelled when every
-// unrecovered loss in it was a cancellation, failed if a real error is mixed in.
+// recorded, not when the flow stops; use Await for that. Cancel stops the flow from progressing: every step of the tree
+// that starts after the call is covered - one pending, sleeping, backing off or interrupted when Cancel is called, and
+// the step after one still running. A covered step does not run its task: it receives the cancellation as an error on
+// its onError transition, where workflow.IsCancelled reports true; a handler that catches it runs and carries the flow
+// on, neither it nor the steps after it covered. With no onError transition the step is lost, and the flow ends
+// cancelled when every unrecovered loss in it was a cancellation, failed if a real error is mixed in.
 //
-// A covered step not yet started is skipped. One sleeping, backing off or interrupted when Cancel is called is woken
-// by a replica that dispatches the flow's shard - within about a second when it is idle, later behind a backlog of
-// stopping trees - and skipped the same way, while a covered step that begins a sleep or a backoff after the engine
-// passed it is skipped when the sleep or backoff ends: an interrupted step's prompt is withdrawn, and resume data given after Cancel is not acted on.
-// A step already running finishes first: its changes are kept, and the cancellation takes the place of its next
-// transition. An error the task itself returns wins over the cancellation and takes the ordinary error path. A subgraph
-// caller runs once more when its child returns, so it sees the child's result - a cancelled child's error is one
-// workflow.IsCancelled recognizes - before its own cancellation is delivered. A subgraph a covered step arms is born
-// cancelled: its first task does not run, and the child delivers the cancellation as any covered step does - to that
-// task's onError transition, which can carry the child on, or as the child's cancelled outcome, which reaches the
-// caller as its subgraph's error. A step that finishes in the moments before the cancellation reaches it passes the
-// cancellation to the step after it; in a subgraph, a step started in those moments can run on until its flow
-// returns to its caller, which takes the cancellation then. While the engine is still waking the waiting steps the
-// cancellation covers and marking the running ones, the flow reports Cancelling, and Await does not return it
-// interrupted. Cancelling false does not mean every covered step has the cancellation: a covered task still running
-// receives it when it finishes, and a covered sleep or backoff begun after the engine passed it when it ends.
+// A step already running finishes, its changes and its result kept, and the step after it is covered; a flow whose
+// last step is running completes. A running task's own error routes to its onError handler, which is covered like any
+// next step: the handler's own onError receives the cancellation, and the error stays on the failing step, as Step
+// shows it. A step sleeping, backing off or interrupted when Cancel is called is woken by a replica that dispatches the
+// flow's shard - within about a second when it is idle, later behind a backlog of stopping trees - and covered the
+// same way: an interrupted step's prompt is withdrawn. A prompt raised by a task that was running when Cancel was
+// called can wait for its human; its Resume is then covered, and the resume data is not acted on. A fan-in whose
+// branches were under way is covered, whichever branch arrives last, unless every branch reached it through a handler
+// of the cancellation.
+//
+// A subgraph asked for after Cancel is not started: the task that asked runs once more, flow.Subgraph returns the
+// cancellation, and its onError receives it. A task waiting on a subgraph runs once more when its child returns, so it
+// sees what the child did, and its onError then receives the cancellation whatever it returns, an error of its own kept
+// on its step. In a subgraph, a step started in the moments Cancel is called can run on until its flow returns to its
+// caller, which receives the cancellation then. While the engine is still waking the waiting steps the cancellation
+// covers, the flow reports Cancelling, and Await does not return it interrupted. Cancelling false does not mean nothing
+// more will receive the cancellation: the step after a task still running receives it when that task finishes, and a
+// sleep or backoff begun after the engine woke the waiting steps when it ends.
 //
 // A flow is cancelled once. Calling Cancel again on a flow already cancelled, or on one that has closed, is a no-op
 // that returns nil: the first reason stands, and a flow whose handler caught the first cancellation and carried on is

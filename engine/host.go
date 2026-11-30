@@ -66,8 +66,8 @@ type Host interface {
 	//	return errors.New("no worker for %s", taskURL, http.StatusServiceUnavailable)
 	//
 	// The step comes back as it stands - its resume data, its subgraph's result, its attempt - and the wait counts
-	// toward flow.Redeliveries. A host that drops Redeliver's error and returns its own fails a cancelled flow's step
-	// instead of cancelling it.
+	// toward flow.Redeliveries. A host that drops Redeliver's error and returns its own leaves that error on the step,
+	// which receives the cancellation all the same.
 	//
 	// Redeliver is the host's alone. After the task ran, the host checks what it returned with
 	// workflow.ValidateResult and returns that error as the task's, so a task that armed Redeliver fails. The check

@@ -97,11 +97,11 @@ type Snapshotter interface {
 }
 
 // AwaitCancelWalked drives the stops job until the Cancel on flowKey's tree has done its work - its outcome no longer
-// Cancelling - as the janitor would within its idle wait. A test that cancels a tree while a step of it still
-// executes calls it before letting the step go, so the stops job has marked the step and its completion is covered;
-// without it the step completes unmarked and passes the cancellation on to its successor. The root's work comes due
-// a millisecond after its mark, so a drain may find nothing yet, and the helper drives again until the work is done or
-// timeout passes, which bounds the drains and reads too.
+// Cancelling - as the janitor would within its idle wait: the covered waits woken, an executing step left alone. A
+// test that cancels a tree while a step of it still executes can call it before letting the step go, so the walk has
+// passed the step when it completes. The root's work comes due a millisecond after its mark, so a drain may find
+// nothing yet, and the helper drives again until the work is done or timeout passes, which bounds the drains and reads
+// too.
 func AwaitCancelWalked(t *testing.T, e Snapshotter, flowKey string, timeout time.Duration) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), timeout*testTimeoutScale)

@@ -580,8 +580,9 @@ Tasks signal the engine via control methods on the `Flow` carrier (distinct from
   the host returns as the task's error: the step fails, or takes its `onError` handler, as for any task error.
   `hosts.Mux` calls it after the handler, `hosts.Remote` after decoding a reply; the `ResultCarrier` decode keeps
   reading `redeliver` so the check can see it. **It returns its own error even when the flow carries a
-  cancellation, and the flow then ends `failed`**: a task that arms `Redeliver` has a bug, and a real error wins
-  over a cancellation. Do not return the flow's cancellation from it (the cancellation is a request-only field, which
+  cancellation**: a task that arms `Redeliver` has a bug, and its error is kept - on the step of the held caller that
+  carries a cancellation, which takes the cancellation on its `onError` whatever it returns (`engine/CLAUDE.md`,
+  "Cancel"). Do not return the flow's cancellation from it (the cancellation is a request-only field, which
   a host decoding the reply with the full `Flow.UnmarshalJSON` overwrites from the reply), and do not have the engine
   recognize its error to substitute one (an `errors.Is` match does not survive a hop over the wire).
   - **Two calls arm nothing, and so pass**: a Go task's `Redeliver` in a step of a cancelled flow returns the
@@ -593,15 +594,15 @@ Tasks signal the engine via control methods on the `Flow` carrier (distinct from
     it as the task's, turning every unreachable-server wait into a 400.
 
   Pinned by `TestValidateResult`, `redeliverflow_test.go`'s `a_task_that_calls_redeliver` and
-  `a_checked_reply_that_redelivers_fails_even_when_cancelled`, and `hosts`' `TestRemote_MapsReplies` (a raw reply,
+  `a_checked_reply_that_redelivers_is_cancelled_keeping_its_error`, and `hosts`' `TestRemote_MapsReplies` (a raw reply,
   so a `Remote` without its own check fails it).
 - **A cancelled flow cannot back off: `Retry` and `Redeliver` return its cancellation and arm nothing.** The engine
   sets it on the carrier (`RawFlow.SetCancellation`, the request's `cancelledError`, an error object as
-  `subgraphError` is) for the one marked step it still runs, the subgraph caller exempt at the claim. A `Redeliver`
+  `subgraphError` is) for the one covered step it still runs, the subgraph caller revived after its child. A `Redeliver`
   keeps the child's result and so the exemption, so without this a caller its host keeps redelivering would run past
   the Cancel at every claim. The error is handed out as a copy, as `Subgraph`'s is. A host that arms one anyway, past
-  the carrier's refusal, is the engine's to refuse (`engine/CLAUDE.md`, "A Redeliver re-pends the step as it
-  stands"). Pinned by `TestFlow_RetryAndRedeliverReturnTheCancellation`, the `cancelled` golden files and
+  the carrier's refusal, is the engine's to refuse: it honours no request of a held run (`engine/CLAUDE.md`, "A
+  Redeliver re-pends the step as it stands"). Pinned by `TestFlow_RetryAndRedeliverReturnTheCancellation`, the `cancelled` golden files and
   `redeliverflow_test.go`'s `a_cancelled_caller_stops_redelivering` (a host that returns the cancellation, one that
   ignores it and runs the task, and one whose caller routes it to `onError`; each fails with the carrier left unset).
 - **No jitter on retry backoff:** the worker pool already throttles per-replica concurrency, so simultaneous retries
