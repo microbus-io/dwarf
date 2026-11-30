@@ -58,8 +58,8 @@ import (
 //
 //	A:ok                          A runs and completes
 //	B:interrupt                   B runs and interrupts the flow
-//	cancel                        Cancel lands while the flow waits
-//	resume                        Resume re-pends B, which Cancel has marked: it must be cancelled, not run
+//	cancel                        Cancel lands while the flow waits: the stops job wakes B, and its claim cancels it
+//	resume                        Resume finds nothing waiting: refused
 //
 // A history is data (hHistory, JSON), so it can be printed, edited and replayed. The generator draws one from a seed
 // by running the model forward, each event chosen at random among those the model allows at that moment, so every
@@ -87,10 +87,11 @@ import (
 //   - Holds. Something lands at a point by holding the execution there: inside the task (the handler waits), or at
 //     a targeted checkpoint - after the completion write, before a retry's rewind, before an interrupt's transaction
 //     - armed for that step alone (holdAt). Two branches can be held at once and released in the event's order.
-//   - Across. An operation is held at its own midpoint while a whole execution runs inside it: Cancel between its
-//     watermark's commit and its mark, Terminate between its mark and the stops job's walk (runAcross).
-//   - The stops job by hand. A Terminate only marks the tree; the driver runs the stops job's walk itself, at once
-//     after the mark - or, across, after the execution - and again while it waits for the tree to close (walkStops).
+//   - Across. An operation is held at its own midpoint while a whole execution runs inside it: between its mark and
+//     the stops job's walk, Cancel's and Terminate's alike (runAcross).
+//   - The stops job by hand. A Cancel and a Terminate only mark the tree; the driver runs the stops job's walk itself,
+//     at once after the mark - or, across, after the execution - again after an execution whose interrupt re-armed a
+//     Cancel's work, and while it waits for the tree to stop (walkStops, walkIfRearmed).
 //   - Claimed before an operation lands. A pending step that is awake is claimed within moments, and an operation
 //     racing that claim finds it pending or running, which the model cannot predict; so every such step is pulled
 //     to the door first (ensureAtDoor), and the operation finds it running.
@@ -99,6 +100,8 @@ import (
 //     (recover). Neither races a clock.
 //   - Every dispatch awaited. An event's checks wait for each dispatch it set going - the execution it admitted, each
 //     preemption (a dispatch of its own), each execution a Terminate's walk took back - by counting ClaimedDispatchDone.
+//     A sleeper the model preempts is woken for it, as the walk would; the model, not the row, says which is covered,
+//     since a successor inherits its coverage at its claim (wakeSleepersOf).
 //
 // # Coverage, the floor, replay and minimizing
 //
@@ -335,11 +338,28 @@ func (r *hRunner) timeout() time.Duration { return 10 * time.Second }
 // scaled is timeout as a wait of the driver's own takes it.
 func (r *hRunner) scaled() time.Duration { return r.timeout() * enginetest.TimeoutScale() }
 
-// wakeSleepers ends the sleeps of the tree's pending steps - only the marked ones, with marked - where the model
-// wakes them: their not_before comes to now, as if the hour had passed, so an operation that must land while a step
-// sleeps cannot race the clock. Each is offered to the dispatcher as a step coming due would be: the piston
+// wakeAllSleepers ends the sleeps of the tree's pending steps where the model wakes them (wakeSleepers).
+func (r *hRunner) wakeAllSleepers() { r.wakeSleepers(true, nil) }
+
+// wakeSleepersOf ends the sleeps of the steps of steps' tasks: the ones the model preempts, whose preemption the
+// engine makes at a claim once they are due. A covered step is not always marked - a successor inherits its
+// coverage at its claim - so the model, not the row, says which.
+func (r *hRunner) wakeSleepersOf(steps []*mStep) {
+	if len(steps) == 0 {
+		return
+	}
+	tasks := make([]string, len(steps))
+	for i, s := range steps {
+		tasks[i] = s.task
+	}
+	r.wakeSleepers(false, tasks)
+}
+
+// wakeSleepers ends the sleeps of the tree's pending steps - every one with all, else those of tasks - where the
+// model wakes them: their not_before comes to now, as if the hour had passed, so an operation that must land while a
+// step sleeps cannot race the clock. Each is offered to the dispatcher as a step coming due would be: the piston
 // schedules its next look by the earliest not_before it saw, an hour off.
-func (r *hRunner) wakeSleepers(marked bool) {
+func (r *hRunner) wakeSleepers(all bool, tasks []string) {
 	r.t.Helper()
 	ctx := r.t.Context()
 	sh, err := r.e.db.Shard(r.shard)
@@ -347,9 +367,16 @@ func (r *hRunner) wakeSleepers(marked bool) {
 		r.t.Fatal(err)
 	}
 	db := sh.DB()
-	rows, err := db.QueryContext(ctx,
-		"SELECT step_id, priority FROM dwarf_steps WHERE status='"+workflow.StatusPending+"' AND not_before>NOW_UTC()"+
-			" AND flow_id IN (SELECT flow_id FROM dwarf_flows WHERE root_flow_id=?) AND (cancelling=1 OR ?=0)", r.flowID, map[bool]int{true: 1}[marked])
+	query := "SELECT step_id, priority FROM dwarf_steps WHERE status='" + workflow.StatusPending + "' AND not_before>NOW_UTC()" +
+		" AND flow_id IN (SELECT flow_id FROM dwarf_flows WHERE root_flow_id=?)"
+	args := []any{r.flowID}
+	if !all {
+		query += " AND task_name IN (" + strings.TrimSuffix(strings.Repeat("?, ", len(tasks)), ", ") + ")"
+		for _, t := range tasks {
+			args = append(args, t)
+		}
+	}
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		r.t.Fatal(err)
 	}
@@ -506,6 +533,11 @@ func (r *hRunner) lostReplyOf(kind, task string, a *hArrival, child string) (l *
 // anything.
 func (r *hRunner) afterOp(op hOp, held ...*mStep) {
 	r.t.Helper()
+	if op == hCancel {
+		// The stops job's walk of the cancelled tree: it marks what is executing, which runs on, and wakes what waits.
+		r.walkStops()
+		return
+	}
 	if op != hTerminate || !r.m.terminating {
 		return
 	}
@@ -523,20 +555,40 @@ func (r *hRunner) afterOp(op hOp, held ...*mStep) {
 }
 
 // walkStops runs the stops job's walk of the tree once, from its start to its end, as the janitor does for a root it
-// found marked.
+// found marked: the root as it is listed, its stops, cutoff and generation read from its row.
 func (r *hRunner) walkStops() {
 	r.t.Helper()
-	_, hour, _, token, err := keys.ParseFlowKey(r.flowKey)
+	sh, err := r.e.db.Shard(r.shard)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	root := janitor.StoppingRoot{FlowID: r.flowID}
+	err = sh.DB().QueryRowContext(r.t.Context(), "SELECT created_hour, flow_token, parked, cancel_watermark, unpark_seq FROM dwarf_flows WHERE flow_id=?",
+		r.flowID).Scan(&root.CreatedHour, &root.Token, &root.Parked, &root.Cutoff, &root.Seq)
 	if err != nil {
 		r.t.Fatal(err)
 	}
 	pass := r.e.stopPass(r.shard)
-	root := janitor.StoppingRoot{FlowID: r.flowID, CreatedHour: hour, Parked: stopTerminate, Token: token}
-	for walk := (&janitor.StopWalk{}); walk.Done.IsZero(); {
+	for walk := (&janitor.StopWalk{Parked: root.Parked, Seq: root.Seq}); walk.Done.IsZero(); {
 		if _, err := pass(r.t.Context(), root, walk, 4096); err != nil {
 			r.t.Fatal(err)
 		}
 	}
+}
+
+// walkIfRearmed runs the stops job's walk while the root's Cancel work is due: a covered step that interrupted after
+// the last walk re-armed it, as the janitor would find within its idle wait.
+func (r *hRunner) walkIfRearmed() {
+	r.t.Helper()
+	for range 4 {
+		due := enginetest.CountRows(r.t, r.e, r.shard, "SELECT COUNT(*) FROM dwarf_flows WHERE flow_id=? AND (parked&"+strconv.Itoa(stopCancel)+")<>0"+
+			" AND (parked&"+strconv.Itoa(stopTerminate)+")=0 AND unpark_after_ms>0", r.flowID)
+		if due == 0 {
+			return
+		}
+		r.walkStops()
+	}
+	r.t.Fatal("the root's Cancel work stayed due through four walks")
 }
 
 // admit lets a's execution of s in with d, counting its dispatch.
@@ -568,7 +620,7 @@ func (r *hRunner) awaitReleased() {
 // once it wakes, which the model's preemption stands for - so an event that follows must not land before it.
 func (r *hRunner) awaitPreempted() {
 	r.t.Helper()
-	r.wakeSleepers(true)
+	r.wakeSleepersOf(r.m.preempted)
 	for _, s := range r.m.preempted {
 		r.awaitPreemption(s)
 	}
@@ -692,7 +744,7 @@ func (r *hRunner) restOp(ev hEvent) {
 		r.assertTrippedSince(fault, tripped)
 	}
 	r.afterOp(ev.Op)
-	r.wakeSleepers(false)
+	r.wakeAllSleepers()
 	r.awaitPreempted()
 	r.awaitReleased()
 	r.settle()
@@ -703,7 +755,7 @@ func (r *hRunner) runOne(ev hEvent) {
 	r.t.Helper()
 	seams := r.e.diags.Seams()
 	r.m.wake()
-	r.wakeSleepers(false)
+	r.wakeAllSleepers()
 	s, err := r.m.runnableTask(ev.Task, ev.Behavior)
 	if err != nil {
 		r.t.Fatalf("event %s: %v", ev, err)
@@ -793,6 +845,7 @@ func (r *hRunner) runOne(ev hEvent) {
 	if fault != "" {
 		r.assertTrippedSince(fault, tripped)
 	}
+	r.walkIfRearmed()
 	r.awaitPreempted()
 	r.awaitReleased()
 	r.settle()
@@ -816,16 +869,14 @@ func (r *hRunner) awaitHold(ev hEvent, hold string) {
 	}
 }
 
-// runAcross runs one execution while an operation is held midway: Cancel between its watermark's commit and its
-// mark, Terminate between its mark and the stops job's walk. The execution starts after the operation's first half
-// and ends before its second, which is the overlap neither half alone produces: a successor inserted after the
-// watermark; under the terminate mark, an execution claimed before it that runs to its end, its successors and its
-// child preempted.
+// runAcross runs one execution while an operation is held midway, between its mark and the stops job's walk: an
+// execution claimed before the mark runs to its end under it, which neither half alone produces. Under Cancel's, its
+// completion is uncovered and a successor it inserts inherits the cancellation; under Terminate's, its successors and
+// its child are preempted.
 func (r *hRunner) runAcross(ev hEvent) {
 	r.t.Helper()
-	seams := r.e.diags.Seams()
 	r.m.wake()
-	r.wakeSleepers(false)
+	r.wakeAllSleepers()
 	s, err := r.m.runnableTask(ev.Task, ev.Behavior)
 	if err != nil {
 		r.t.Fatalf("event %s: %v", ev, err)
@@ -834,47 +885,16 @@ func (r *hRunner) runAcross(ev hEvent) {
 	others := r.others(ev.Task)
 	a := r.takeArrival(ev.Task)
 	r.ensureAtDoor(others)
-	if ev.Op == hTerminate {
-		// The mark is one statement, so nothing holds it: it lands with the execution claimed at the door, and the
-		// walk follows the execution's dispatch.
-		if _, err := r.m.apply(ev); err != nil {
-			r.t.Fatal(err)
-		}
-		r.applyOp(ev.Op, false)
-		r.admit(s, a, d)
-		r.awaitDispatches(s)
-		r.afterOp(ev.Op)
-		r.awaitReleased()
-		r.settle()
-		return
-	}
-	hold := diagnostics.CheckpointCancelBeforeMark
-	seams.Break(hold)
-	r.t.Cleanup(func() { seams.Resume(hold) })
+	// The mark is one statement, so nothing holds it: it lands with the execution claimed at the door, and the walk
+	// follows the execution's dispatch.
 	if _, err := r.m.apply(ev); err != nil {
 		r.t.Fatal(err)
 	}
-	answered := make(chan error, 1)
-	go func() { answered <- r.callOp(r.t.Context(), ev.Op) }()
-	r.awaitHold(ev, hold)
+	r.applyOp(ev.Op, false)
 	r.admit(s, a, d)
 	r.awaitDispatches(s)
-	// What the execution itself preempted - a successor inserted marked after Cancel's watermark - goes now, a
-	// sleeper woken for it; then every step at the door is claimed before the second half lands, as it would be
-	// before any operation.
-	r.wakeSleepers(true)
-	for _, p := range r.m.midPreempt {
-		r.awaitPreemption(p)
-	}
-	r.ensureAtDoor(r.m.midDoor)
-	seams.Resume(hold)
-	select {
-	case err := <-answered:
-		r.checkAnswer(ev.Op, false, false, err)
-	case <-time.After(r.scaled()):
-		r.t.Fatalf("event %s: %s never returned", ev, ev.Op)
-	}
 	r.afterOp(ev.Op)
+	r.walkIfRearmed()
 	r.awaitPreempted()
 	r.awaitReleased()
 	r.settle()
@@ -886,7 +906,7 @@ func (r *hRunner) runTogether(ev hEvent) {
 	r.t.Helper()
 	seams := r.e.diags.Seams()
 	r.m.wake()
-	r.wakeSleepers(false)
+	r.wakeAllSleepers()
 	sa, err := r.m.runnableTask(ev.Task, ev.Behavior)
 	if err != nil {
 		r.t.Fatalf("event %s: %v", ev, err)
@@ -930,6 +950,7 @@ func (r *hRunner) runTogether(ev hEvent) {
 	}
 	r.awaitDispatches(sa)
 	r.awaitDispatches(sb)
+	r.walkIfRearmed()
 	r.awaitPreempted()
 	r.awaitReleased()
 	r.settle()
@@ -959,9 +980,10 @@ func (r *hRunner) settle() {
 	var outcome *workflow.FlowOutcome
 	for outcome == nil {
 		// A terminating tree closes once the stops job has woken what dispatch alone would not reach: a step the
-		// walk after the mark could not see yet, slept or interrupted since.
+		// walk after the mark could not see yet, slept or interrupted since. A cancelled one stops once its walks
+		// have reached what its Cancel covers.
 		var walk <-chan time.Time
-		if r.m.terminating {
+		if r.m.terminating || r.m.root.watermark >= 0 {
 			walk = time.After(20 * time.Millisecond)
 		}
 		select {

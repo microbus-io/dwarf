@@ -102,16 +102,16 @@ jobs:
           test "$level" = READ-COMMITTED
       - name: Test (MySQL)
         run: go test ./... -count=1 -timeout 10m
-      # REPEATABLE-READ is the server's default, and InnoDB settles the Cancel overlap differently there, so that
-      # fixture runs at it too.
-      - name: Test the Cancel overlap at REPEATABLE-READ (MySQL)
+      # REPEATABLE-READ is the server's default, where InnoDB fixes a transaction's snapshot at its first plain read, so
+      # Cancel's lock and cutoff run at it too.
+      - name: Test Cancel's lock at REPEATABLE-READ (MySQL)
         run: |
           docker exec ${{ job.services.mysql.id }} mysql -uroot -proot \
             -e "SET GLOBAL transaction_isolation = 'REPEATABLE-READ'"
           level=$(docker exec ${{ job.services.mysql.id }} mysql -uroot -proot -N -B \
             -e "SELECT @@GLOBAL.transaction_isolation")
           test "$level" = REPEATABLE-READ
-          go test ./fixtures/ -run '^TestCancelMarkVsChildEnd_Overlapping$' -count=1 -timeout 10m
+          go test ./engine/ -run '^(TestCancel_TakesNoStepLock|TestCancel_TheCutoffCoversAStepCommittedWhileItWaited)$' -count=1 -timeout 10m
 
   # The mariadb:// DSN makes sequel report the `mariadb` driver name, which this job exists to exercise; the MySQL job
   # covers the MySQL driver's own DSN form. 10.6 is the oldest MariaDB the docs support (SKIP LOCKED).
@@ -149,14 +149,14 @@ jobs:
       - name: Test (MariaDB)
         run: go test ./... -count=1 -timeout 10m
       # REPEATABLE-READ, as for MySQL.
-      - name: Test the Cancel overlap at REPEATABLE-READ (MariaDB)
+      - name: Test Cancel's lock at REPEATABLE-READ (MariaDB)
         run: |
           docker exec ${{ job.services.mariadb.id }} mariadb -uroot -proot \
             -e "SET GLOBAL tx_isolation = 'REPEATABLE-READ'"
           level=$(docker exec ${{ job.services.mariadb.id }} mariadb -uroot -proot -N -B \
             -e "SELECT @@GLOBAL.tx_isolation")
           test "$level" = REPEATABLE-READ
-          go test ./fixtures/ -run '^TestCancelMarkVsChildEnd_Overlapping$' -count=1 -timeout 10m
+          go test ./engine/ -run '^(TestCancel_TakesNoStepLock|TestCancel_TheCutoffCoversAStepCommittedWhileItWaited)$' -count=1 -timeout 10m
 
   sqlserver:
     name: SQL Server

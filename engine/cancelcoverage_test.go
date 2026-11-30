@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/microbus-io/dwarf/hosts"
+	"github.com/microbus-io/dwarf/internal/diagnostics"
 	"github.com/microbus-io/dwarf/internal/enginetest"
 	"github.com/microbus-io/dwarf/internal/keys"
 	"github.com/microbus-io/dwarf/workflow"
@@ -232,6 +233,68 @@ func TestCancelCoverage_APendingStepAtOrUnderTheCutoffIsPreempted(t *testing.T) 
 	assert.Equal(workflow.StatusCancelled, out.Status)
 	assert.Equal("no more naps", out.CancelReason)
 	assert.Zero(c.of("After"))
+}
+
+// TestCancelCoverage_AMarkReadWithAnOlderRootReadsTheRootAgain pins the claim's re-read of its root: a step whose claim
+// reads it marked and its root without the cancel bit - as a PostgreSQL claim does when it re-checks a row the stops job
+// marked while its root join keeps a snapshot from before the Cancel - takes the cancellation with the root's reason,
+// read again. The test forges that read: B is marked while its root carries no bit, and the root is stamped once B's
+// claim has read both rows. Without the re-read, B's handler receives a cancellation with no reason.
+func TestCancelCoverage_AMarkReadWithAnOlderRootReadsTheRootAgain(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx := t.Context()
+	mux := hosts.NewMux()
+	g := workflow.NewGraph("SplitRead")
+	g.SetURL("A", "splitread/A")
+	g.SetURL("B", "splitread/B")
+	g.SetURL("H", "splitread/H")
+	g.AddTransition("A", "B")
+	g.AddTransition("B", workflow.End)
+	g.AddTransitionOnError("B", "H")
+	g.AddTransition("H", workflow.End)
+	assert.Must(assert.NoError(g.Validate()))
+	mux.HandleGraph("splitread/g", g)
+	var c counter
+	mux.HandleTask("splitread/A", func(ctx context.Context, f *workflow.Flow) error { f.Sleep(time.Hour); return nil })
+	mux.HandleTask("splitread/B", c.task("B", noopTask))
+	mux.HandleTask("splitread/H", c.task("H", func(ctx context.Context, f *workflow.Flow) error {
+		var te errors.TracedError
+		_, _ = f.Get("onErr", &te)
+		f.SetBool("cancelled", workflow.IsCancelled(&te))
+		f.SetString("caught", te.Error())
+		return nil
+	}))
+	e := coverageEngine(t, mux)
+
+	fk, err := e.Create(ctx, "splitread/g", nil, nil)
+	assert.Must(assert.NoError(err))
+	deadline := time.Now().Add(time.Minute * enginetest.TimeoutScale())
+	for treeRows(t, e, fk, true, "s.task_name='B' AND s.status='pending'") == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("B was never inserted")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	db := firstShard(e).DB()
+	var bID int
+	assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE task_name='B'").Scan(&bID)))
+	claimRead := diagnostics.Join(diagnostics.CheckpointClaimRead, strconv.Itoa(firstShard(e).Index()), strconv.Itoa(bID))
+	seams := e.diags.Seams()
+	seams.Break(claimRead)
+	defer seams.Resume(claimRead)
+	_, err = db.ExecContext(ctx, "UPDATE dwarf_steps SET cancelling=1, not_before=NOW_UTC() WHERE step_id=?", bID)
+	assert.Must(assert.NoError(err))
+	assert.Must(assert.True(seams.WaitTimeout(ctx, claimRead, 10*time.Second*enginetest.TimeoutScale()), "B was never claimed"))
+	stampCancel(t, e, fk, "read again")
+	seams.Resume(claimRead)
+
+	out, err := e.Await(ctx, fk)
+	assert.Must(assert.NoError(err))
+	assert.Equal(workflow.StatusCompleted, out.Status, "B's handler recovers the flow")
+	assert.Zero(c.of("B"), "B is preempted")
+	assert.True(out.State.GetBool("cancelled"))
+	assert.Contains(out.State.GetString("caught"), "read again", "the handler receives the root's reason")
 }
 
 // TestCancelCoverage_AChildStepInheritsAndItsCallerTakesTheCancellation pins coverage in a child flow: a child step

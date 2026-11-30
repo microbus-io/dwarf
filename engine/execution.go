@@ -71,15 +71,6 @@ func (e *Engine) deliveredError(err error) *errors.TracedError {
 	return &delivered
 }
 
-// readCancelReason reads a flow's cancel reason fresh. A step that sees its cancel mark may hold a flow row read
-// before the reason was written (Cancel writes the reason before the mark), so the reason is re-read rather than
-// taken from that row.
-func readCancelReason(ctx context.Context, db sequel.Executor, flowID int) (string, error) {
-	var reason string
-	err := db.QueryRowContext(ctx, "SELECT cancel_reason FROM dwarf_flows WHERE flow_id=?", flowID).Scan(&reason)
-	return reason, errors.Trace(err)
-}
-
 // errLeaseLapsed is the cause of a dispatch's context once the step's lease has run out (processStep).
 var errLeaseLapsed = errors.New("step lease ran out")
 

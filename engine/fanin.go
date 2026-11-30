@@ -114,7 +114,7 @@ func bumpCohortArrivals(ctx context.Context, tx *sequel.Tx, spawnID, n, stepID, 
 func (e *Engine) fireFanInDirect(ctx context.Context, d *dispatch, fanInTarget string) error {
 	shardNum, db, flowID, flowHour, flowToken := d.shard, d.db, d.row.flowID, d.row.createdHour, d.row.flowToken
 	stepID, leaseSeq, stepDepth, lineageID, fanOutOrdinal := d.stepID, d.row.leaseSeq, d.row.stepDepth, d.row.lineageID, d.row.fanOutOrdinal
-	workflowURL, graph, sleepDur, inheritCancel := d.row.workflowURL, d.graph, d.sleep, d.inheritCancel
+	workflowURL, graph, sleepDur := d.row.workflowURL, d.graph, d.sleep
 	priority, fairnessKey, fairnessWeight, timeBudgetMs := d.row.flowPriority, d.row.flowFairnessKey, d.row.flowFairnessWeight, d.row.flowTimeBudgetMs
 	fanInURL := dispatchURLOf(graph, fanInTarget)
 	var fanInStepID int64
@@ -184,7 +184,6 @@ func (e *Engine) fireFanInDirect(ctx context.Context, d *dispatch, fanInTarget s
 		var err error
 		fanInStepID, err = tx.InsertReturnID(dbCtx, "step_id", successorInsertSQL,
 			flowID, nextStepDepth, keys.RandomIdentifier(16), fanInTarget, fanInURL, mergedJSON, len(mergedJSON), refsJSON, emptyJSON, workflow.StatusPending, parkedNone, timeBudgetMs, lineageID, fanOutOrdinal, stepID, sleepMs, priority, fairnessKey, fairnessWeight, e.engineID, flowHour,
-			inheritCancel, stepID, flowID,
 		)
 		if err != nil {
 			return errors.Trace(err)

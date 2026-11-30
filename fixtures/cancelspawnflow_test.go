@@ -21,12 +21,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/microbus-io/dwarf/engine"
 	"github.com/microbus-io/dwarf/hosts"
-	"github.com/microbus-io/dwarf/internal/accessors"
-	"github.com/microbus-io/dwarf/internal/diagnostics"
 	"github.com/microbus-io/dwarf/internal/enginetest"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/errors"
@@ -79,13 +76,10 @@ func TestCancelSpawnflow(t *testing.T) {
 			_, err := f.Interrupt(map[string]any{"ask": "proceed?"}, nil)
 			return err
 		})
-		// A step before the caller, so the child flow's id and its entry step's differ.
 		g := workflow.NewGraph("Caller")
-		g.SetURL("Start", "cancelspawnflow.verify:428/start")
 		g.SetURL("Call", "cancelspawnflow.verify:428/call-ask")
-		g.AddTransitionChain("Start", "Call", workflow.End)
+		g.AddTransition("Call", workflow.End)
 		mux.HandleGraph("cancelspawnflow.verify:428/caller-ask", g)
-		mux.HandleTask("cancelspawnflow.verify:428/start", func(ctx context.Context, f *workflow.Flow) error { return nil })
 		h := newHeld()
 		mux.HandleTask("cancelspawnflow.verify:428/call-ask", call(h, "cancelspawnflow.verify:428/ask-child", returnErr))
 
@@ -112,11 +106,10 @@ func TestCancelSpawnflow(t *testing.T) {
 			assert.Equal(workflow.StatusCancelled, childOutcome.Status)
 			assert.Equal("stop", childOutcome.CancelReason, "the child carries the Cancel's reason")
 		}
-		// The child is cancelled once, at its entry step: its watermark is that step's id, not the flow's.
+		// The child is born cancelled by its entry step's mark alone: the child's own row carries no cancellation.
 		childFlowID := enginetest.CountRows(t, e, 1, "SELECT flow_id FROM dwarf_flows WHERE surgraph_flow_id<>0")
-		entryStepID := enginetest.CountRows(t, e, 1, "SELECT MIN(step_id) FROM dwarf_steps WHERE flow_id=?", childFlowID)
-		assert.NotEqual(childFlowID, entryStepID, "the ids differ, so binding the wrong one shows")
-		assert.Equal(entryStepID, enginetest.CountRows(t, e, 1, "SELECT cancel_watermark FROM dwarf_flows WHERE flow_id=?", childFlowID))
+		assert.Equal(1, enginetest.CountRows(t, e, 1, "SELECT cancelling FROM dwarf_steps WHERE step_id=(SELECT MIN(step_id) FROM dwarf_steps WHERE flow_id=?)", childFlowID))
+		assert.Zero(enginetest.CountRows(t, e, 1, "SELECT cancel_watermark+parked FROM dwarf_flows WHERE flow_id=?", childFlowID))
 		enginetest.AssertInvariants(t, e)
 	})
 
@@ -243,7 +236,7 @@ func TestCancelSpawnflow(t *testing.T) {
 		enginetest.AssertInvariants(t, e)
 	})
 
-	t.Run("the_caller_is_marked_before_the_cancels_mark_pass", func(t *testing.T) {
+	t.Run("a_caller_that_swallows_its_childs_cancellation_is_cancelled", func(t *testing.T) {
 		assert := testarossa.For(t)
 		mux := hosts.NewMux()
 		child := workflow.NewGraph("Quick")
@@ -270,8 +263,6 @@ func TestCancelSpawnflow(t *testing.T) {
 
 		e := engine.NewEngineUnderTest(t.Name())
 		defer e.Shutdown(ctx)
-		seams := accessors.Seams(e)
-		defer seams.Resume(diagnostics.CheckpointCancelBeforeMark)
 		defer h.once.Do(func() { close(h.release) })
 		e.SetHost(mux)
 		assert.Must(assert.NoError(e.Startup(t.Context())))
@@ -279,22 +270,14 @@ func TestCancelSpawnflow(t *testing.T) {
 		flowKey, err := e.Create(ctx, "cancelspawnflow.verify:428/caller-quick", nil, nil)
 		assert.Must(assert.NoError(err))
 		<-h.started
-		// Cancel commits its watermark and is held before its mark pass.
-		seams.Break(diagnostics.CheckpointCancelBeforeMark)
-		cancelled := make(chan error, 1)
-		go func() { cancelled <- e.Cancel(ctx, flowKey, "stop") }()
-		assert.Must(assert.True(seams.WaitTimeout(ctx, diagnostics.CheckpointCancelBeforeMark, 10*time.Second*enginetest.TimeoutScale()),
-			"Cancel never reached its mark pass"))
-		// The caller spawns, its child is cancelled at once, and the caller is revived and completes - all before
-		// the mark pass.
+		assert.NoError(e.Cancel(ctx, flowKey, "stop"))
+		// The caller spawns, its child is cancelled at once, and the caller is revived: covered by its own claim, it
+		// runs holding the cancellation, completes, and its completion write reroutes it.
 		h.once.Do(func() { close(h.release) })
-		enginetest.AwaitFlowStatus(t, e, flowKey, workflow.StatusCancelled, 10*time.Second)
-		seams.Resume(diagnostics.CheckpointCancelBeforeMark)
-		assert.NoError(<-cancelled)
 
 		outcome, err := enginetest.BoundedAwait(t, e, flowKey)
 		assert.Must(assert.NoError(err))
-		assert.Equal(workflow.StatusCancelled, outcome.Status, "the spawn marked the caller")
+		assert.Equal(workflow.StatusCancelled, outcome.Status, "the caller is covered though it swallowed its child's cancellation")
 		assert.True(consumed.Load(), "the caller saw its child's cancellation")
 		assert.Equal(int32(0), quickRan.Load())
 		enginetest.AssertInvariants(t, e)

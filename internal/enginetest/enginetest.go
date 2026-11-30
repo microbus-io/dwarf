@@ -36,6 +36,7 @@ import (
 
 	"github.com/microbus-io/dwarf/internal/accessors"
 	"github.com/microbus-io/dwarf/internal/diagnostics"
+	"github.com/microbus-io/dwarf/internal/janitor"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/seamster"
 	"github.com/microbus-io/testarossa"
@@ -87,6 +88,41 @@ func AwaitDrained(t *testing.T, e Engine, flowKey, want string, timeout time.Dur
 func AwaitDrainedKinds(t *testing.T, e Engine, flowKey, want string, timeout time.Duration, kinds ...string) {
 	t.Helper()
 	awaitDrained(t, e, flowKey, want, timeout, func(ctx context.Context) { accessors.DrainJanitorKinds(e, ctx, kinds...) })
+}
+
+// Snapshotter is an Engine whose flows a helper reads the outcome of.
+type Snapshotter interface {
+	Engine
+	Snapshot(ctx context.Context, flowKey string) (*workflow.FlowOutcome, error)
+}
+
+// AwaitCancelWalked drives the stops job until the Cancel on flowKey's tree has done its work - its outcome no longer
+// Cancelling - as the janitor would within its idle wait. A test that cancels a tree while a step of it still
+// executes calls it before letting the step go, so the stops job has marked the step and its completion is covered;
+// without it the step completes unmarked and passes the cancellation on to its successor. The root's work comes due
+// a millisecond after its mark, so a drain may find nothing yet, and the helper drives again until the work is done or
+// timeout passes, which bounds the drains and reads too.
+func AwaitCancelWalked(t *testing.T, e Snapshotter, flowKey string, timeout time.Duration) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), timeout*testTimeoutScale)
+	defer cancel()
+	for {
+		accessors.DrainJanitorKinds(e, ctx, janitor.JobStops)
+		out, err := e.Snapshot(ctx, flowKey)
+		if err == nil && !out.Cancelling {
+			return
+		}
+		if ctx.Err() != nil {
+			t.Fatalf("the Cancel's work on %s never ended within %s", flowKey, timeout*testTimeoutScale)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
 }
 
 // awaitDrained waits for flowKey to reach want, running drain between waits.

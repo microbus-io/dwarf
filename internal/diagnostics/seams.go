@@ -54,7 +54,6 @@ const (
 	// Dispatch:
 	FaultDropDoorbell        = "dropDoorbell"        // the local work doorbell is dropped, so the step waits for a refiller scan
 	FaultClaimReadContention = "claimReadContention" // per attempt: the MySQL/MariaDB post-claim read returns lock contention before scanning a row
-	FaultCancelReasonReadErr = "cancelReasonReadErr" // per attempt: a Cancel-preempted step's re-read of the cancel reason returns a non-contention database error
 	FaultStateRefsDeadline   = "stateRefsDeadline"   // per attempt: a dispatch's resolve of its state refs runs past its database deadline
 	FaultProbeLeaseErr       = "probeLeaseErr"       // per attempt: persist's payload-free probe write returns a database error, as during an outage
 	FaultPanicBatchLeader    = "panicBatchLeader"    // an arrival batch's leader panics once it holds the stripe, as a bug in its work would
@@ -95,7 +94,6 @@ const (
 	FaultDeliverFailureErr       = "deliverFailureErr"       // bare and by the parked caller's task, for per-level control: deliverFlowFailureToParent drops the caller's re-dispatch (lost delivery)
 
 	// Cancel, Terminate, Resume and Fork:
-	FaultCancelMarkErr   = "cancelMarkErr"   // per attempt: a chunk of Cancel's step mark errors before it runs, after the watermark committed
 	FaultTerminateCommit = "terminateCommit" // Terminate's mark transaction errors
 	FaultExpireTerminate = "expireTerminate" // the expiration pass's mark of a root fails, rolled back
 	FaultResumeCommit    = "resumeCommit"    // the Resume transaction errors
@@ -184,6 +182,7 @@ const (
 
 	// Step execution:
 	CheckpointClaimBeforeRead         = "claimBeforeRead"         // by (shard, step id, the generation it claimed): the MySQL/MariaDB claim, after its CAS committed and before it reads the row back
+	CheckpointClaimRead               = "claimRead"               // bare and by (shard, step id): a claim has read its step's row and its flow's, before anything acts on them
 	CheckpointBeforeCancelRoute       = "beforeCancelRoute"       // after the completion write of a step Cancel marked while it ran, before it is routed to its handler or failed as cancelled
 	CheckpointBeforeTransitionTx      = "beforeTransitionTx"      // bare and by (shard, step id): after the step is marked completed, before whichever transaction transitions it
 	CheckpointBeforeRetryRewind       = "beforeRetryRewind"       // bare and by (shard, step id): before the flow.Retry rewind transaction
@@ -226,8 +225,6 @@ const (
 	CheckpointResumeLeafSelected        = "resumeLeafSelected"        // Resume, after it selected the leaf interrupt and before it reads the leaf's park record
 	CheckpointResumeBeforeFlowWrite     = "resumeBeforeFlowWrite"     // Resume, just before its transaction's flow-status gate write
 	CheckpointCancelBeforeWatermark     = "cancelBeforeWatermark"     // Cancel, after its read of the tree, before its watermark transaction
-	CheckpointCancelBeforeMark          = "cancelBeforeMark"          // Cancel, after its watermark transaction commits, before it marks the steps
-	CheckpointCancelMarkAttempt         = "cancelMarkAttempt"         // Cancel, at each attempt of a chunk's step mark, its contention retries included; counted with Visits
 	CheckpointTerminateAfterScan        = "terminateAfterScan"        // terminateSubtree, after its pre-transaction scan of the tree, before its transaction
 	CheckpointTerminateAfterStepsLocked = "terminateAfterStepsLocked" // terminateSubtree, in its transaction, after its first step UPDATE and before it locks the flow rows
 	CheckpointTerminateAfterRescan      = "terminateAfterRescan"      // terminateSubtree, in its transaction, after its scan for children spawned since the first scan
@@ -303,6 +300,6 @@ const (
 const VariablePoolIdle = "poolIdle"
 
 // VariableLockOrder is the flow-id list a tree operation's chunked lock passes bind, targeted by the operation
-// (Join(VariableLockOrder, "cancel") or Join(VariableLockOrder, "terminate")), recorded as a copy on each run of
+// (Join(VariableLockOrder, "terminate")), recorded as a copy on each run of
 // the passes. The order the statements took their rows in is in no row, so this is its only witness.
 const VariableLockOrder = "lockOrder"

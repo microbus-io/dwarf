@@ -18,7 +18,6 @@ package engine
 
 import (
 	"context"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -27,15 +26,17 @@ import (
 	"github.com/microbus-io/dwarf/hosts"
 	"github.com/microbus-io/dwarf/internal/diagnostics"
 	"github.com/microbus-io/dwarf/internal/enginetest"
+	"github.com/microbus-io/dwarf/internal/janitor"
+	"github.com/microbus-io/dwarf/internal/keys"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/testarossa"
 )
 
-// TestCancelInTransitionGap pins the one window Cancel's per-step mark cannot reach: a step whose completion
-// write has landed (so it is terminal, never marked) but whose successor is not inserted yet (so there is
-// nothing to mark). Without the flow-level cancel_watermark the successor is inserted unmarked and the flow
-// runs to completed although Cancel returned nil; with it, the successor inherits the mark and is preempted.
-// A and the Cancel routinely land in the same millisecond here, which is what a timestamp comparison lost.
+// TestCancelInTransitionGap pins the window between a step's completion write and its transition: Cancel lands with A
+// completed (terminal, so no mark reaches it) and B not inserted yet. B is inserted above the cutoff with A at or
+// under it and uncovered, so B inherits the cancellation at its claim and is preempted, and the flow ends cancelled
+// although nothing covered A. A and the Cancel routinely land in the same millisecond here, which is what a timestamp
+// comparison lost.
 func TestCancelInTransitionGap(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
@@ -79,8 +80,8 @@ func TestCancelInTransitionGap(t *testing.T) {
 
 // TestCancelInTransitionGap_WideFanOut is the transition-gap Cancel on a fan-out wide enough to be inserted in
 // several multi-row chunks - on PostgreSQL, a full array statement and a remainder of one row, which takes the
-// single-row INSERT: every branch takes its mark from the watermark the transition's lock grab read, so every branch
-// must be preempted and the flow must resolve cancelled.
+// single-row INSERT: every branch is inserted unmarked and inherits the cancellation at its claim from the source,
+// at or under the cutoff and uncovered, so every branch must be preempted and the flow must resolve cancelled.
 func TestCancelInTransitionGap_WideFanOut(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
@@ -125,81 +126,6 @@ func TestCancelInTransitionGap_WideFanOut(t *testing.T) {
 	}
 	assert.Equal(workflow.StatusCancelled, outcome.Status, "every branch must inherit the cancellation")
 	assert.Equal(int32(0), workRan.Load(), "every branch must be preempted, not run")
-}
-
-// TestCancelMarkSparesAHandlerInsertedAfterTheWatermark pins that Cancel's step mark stops at the watermark.
-// The mark runs after the watermark commits, and in between a step can be preempted and route to its onError
-// handler: the handler is inserted above the watermark, unmarked on purpose, since its source was covered.
-// An unbounded mark then caught the handler and delivered the cancellation a second time - to the step
-// written to catch it - and the flow settled cancelled instead of recovering.
-func TestCancelMarkSparesAHandlerInsertedAfterTheWatermark(t *testing.T) {
-	t.Parallel()
-	assert := testarossa.For(t)
-	ctx := context.Background()
-
-	aStarted, aGo := make(chan struct{}), make(chan struct{})
-	hStarted, hGo := make(chan struct{}), make(chan struct{})
-	var bRan atomic.Int32
-	mux := hosts.NewMux()
-	g := workflow.NewGraph("CancelMarkWindow")
-	g.SetURL("A", "cmark/a")
-	g.SetURL("B", "cmark/b")
-	g.SetURL("H", "cmark/h")
-	g.AddTransition("A", "B")
-	g.AddTransition("B", workflow.End)
-	g.AddTransitionOnError("B", "H")
-	g.AddTransition("H", workflow.End)
-	assert.NoError(g.Validate())
-	mux.HandleGraph("cmark/g", g)
-	mux.HandleTask("cmark/a", func(ctx context.Context, f *workflow.Flow) error {
-		close(aStarted)
-		<-aGo
-		return nil
-	})
-	mux.HandleTask("cmark/b", func(ctx context.Context, f *workflow.Flow) error { bRan.Add(1); return nil })
-	mux.HandleTask("cmark/h", func(ctx context.Context, f *workflow.Flow) error {
-		close(hStarted)
-		<-hGo
-		f.SetBool("recovered", true)
-		return nil
-	})
-
-	e := NewEngineUnderTest(t.Name())
-	defer e.Shutdown(ctx)
-	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
-
-	fk, err := e.Create(ctx, "cmark/g", nil, nil)
-	assert.NoError(err)
-	<-aStarted
-
-	// Cancel commits its watermark while A is running, and is held before it marks anything.
-	e.diags.Seams().Break(diagnostics.CheckpointCancelBeforeMark)
-	cancelled := make(chan error, 1)
-	go func() { cancelled <- e.Cancel(ctx, fk, "window") }()
-	assert.True(e.diags.Seams().WaitTimeout(ctx, diagnostics.CheckpointCancelBeforeMark, 10*time.Second), "Cancel never reached its mark")
-
-	// A finishes unmarked; B inherits the cancellation (A is at or below the watermark and was not covered),
-	// is preempted, and routes to H - inserted above the watermark, unmarked.
-	close(aGo)
-	select {
-	case <-hStarted:
-	case <-time.After(10 * time.Second * enginetest.TimeoutScale()):
-		t.Fatal("the handler never started")
-	}
-
-	// Now the mark runs, with H in flight.
-	e.diags.Seams().Resume(diagnostics.CheckpointCancelBeforeMark)
-	assert.NoError(<-cancelled)
-	close(hGo)
-
-	outcome, err := e.Await(ctx, fk)
-	if !assert.NoError(err) {
-		return
-	}
-	assert.Equal(int32(0), bRan.Load(), "B was preempted")
-	assert.Equal(workflow.StatusCompleted, outcome.Status, "the handler that caught the cancellation recovers the flow")
-	assert.True(outcome.State.GetBool("recovered"))
 }
 
 // TestCancelOncePerFlow pins that a flow is cancelled once. A handler catches the first cancellation and the
@@ -264,180 +190,175 @@ func TestCancelOncePerFlow(t *testing.T) {
 	assert.True(outcome.State.GetBool("carriedOn"))
 }
 
-// TestCancel_RetryFinishesAFailedMark pins that a Cancel whose mark failed after its watermark committed is
-// finished by the retry. The steps it left unmarked would otherwise run on, and a flow whose last step was among
-// them completes uncancelled while the retry, finding the watermark set, reports success.
-func TestCancel_RetryFinishesAFailedMark(t *testing.T) {
+// TestCancel_TakesNoStepLock pins that Cancel's mark waits on no step: every step row of the tree and the child's flow
+// row held by another transaction, Cancel locks the root, reads the cutoff - a consistent read - and marks the root,
+// and returns; the tree then closes cancelled once let go. A step lock in its path would meet a completion, a revive or
+// a spawn in a lock order.
+func TestCancel_TakesNoStepLock(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
-	aStarted, aGo := make(chan struct{}), make(chan struct{})
 	mux := hosts.NewMux()
-	g := workflow.NewGraph("CancelRetry")
-	g.SetURL("A", "cretry/a")
-	g.AddTransition("A", workflow.End) // A is the last step: no successor can inherit the mark
-	mux.HandleGraph("cretry/g", g)
-	mux.HandleTask("cretry/a", func(ctx context.Context, f *workflow.Flow) error {
-		close(aStarted)
-		<-aGo
-		return nil
+	root := workflow.NewGraph("CancelNoStepLock")
+	root.SetURL("Call", "cancelnosteplock/call")
+	root.AddTransition("Call", workflow.End)
+	mux.HandleGraph("cancelnosteplock/root", root)
+	child := workflow.NewGraph("CancelNoStepLockChild")
+	child.SetURL("Work", "cancelnosteplock/work")
+	child.AddTransition("Work", workflow.End)
+	mux.HandleGraph("cancelnosteplock/child", child)
+	mux.HandleTask("cancelnosteplock/call", func(ctx context.Context, f *workflow.Flow) error {
+		_, err := f.Subgraph("cancelnosteplock/child", nil, nil)
+		return err
 	})
-
-	e := NewEngineUnderTest(t.Name())
-	defer e.Shutdown(ctx)
-	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
-	release := sync.OnceFunc(func() { close(aGo) })
-	defer release() // below the Shutdown defer, so it unwinds first
-
-	fk, err := e.Create(ctx, "cretry/g", nil, nil)
-	if !assert.NoError(err) {
-		return
-	}
-	select {
-	case <-aStarted:
-	case <-time.After(10 * time.Second * enginetest.TimeoutScale()):
-		t.Fatal("A never started")
-	}
-
-	e.diags.Seams().Inject(diagnostics.FaultCancelMarkErr)
-	assert.Error(e.Cancel(ctx, fk, "stop"), "the mark failed after the watermark committed")
-	assert.NoError(e.Cancel(ctx, fk, "again"), "the retry finishes the mark")
-	release()
-
-	outcome, err := e.Await(ctx, fk)
-	if !assert.NoError(err) {
-		return
-	}
-	assert.Equal(workflow.StatusCancelled, outcome.Status, "A was marked by the retry, so its completion is cancelled")
-	assert.Equal("stop", outcome.CancelReason, "the first call's reason stands")
-}
-
-// TestCancelPreempt_ReasonReadErrorReleasesTheInFlightGauges pins that a Cancel-preempted step whose re-read of the
-// cancel reason fails takes its bytes and step back out of the held-state gauges. The gauges count from before the
-// read, and a return that skipped the decrement left them high for the life of the process.
-func TestCancelPreempt_ReasonReadErrorReleasesTheInFlightGauges(t *testing.T) {
-	t.Parallel()
-	assert := testarossa.For(t)
-	ctx := context.Background()
-
-	var bRan atomic.Int32
-	mux := hosts.NewMux()
-	g := workflow.NewGraph("CancelReasonRead")
-	g.SetURL("A", "creason/a")
-	g.SetURL("B", "creason/b")
-	g.AddTransition("A", "B")
-	g.AddTransition("B", workflow.End)
-	mux.HandleGraph("creason/g", g)
-	// A's sleep holds B pending, so the Cancel marks B before it is claimed: its claim is the preempt. The sleep
-	// outlasts the test and B is made due by hand once the mark has landed: a sleep sized to cover the Cancel is
-	// outrun by a slow server, and B then runs unmarked.
-	mux.HandleTask("creason/a", func(ctx context.Context, f *workflow.Flow) error {
-		f.Sleep(time.Hour)
-		return nil
-	})
-	mux.HandleTask("creason/b", func(ctx context.Context, f *workflow.Flow) error { bRan.Add(1); return nil })
-
-	e := NewEngineUnderTest(t.Name())
-	defer e.Shutdown(ctx)
-	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
-	e.diags.Seams().InjectN(diagnostics.FaultCancelReasonReadErr, 1)
-
-	aDone := e.diags.Seams().Waiter(diagnostics.CheckpointClaimedDispatchDone)
-	fk, err := e.Create(ctx, "creason/g", map[string]any{"doc": "held"}, nil)
-	if !assert.NoError(err) {
-		return
-	}
-	select {
-	case <-aDone:
-	case <-time.After(30 * time.Second * enginetest.TimeoutScale()):
-		t.Fatal("A was never dispatched")
-	}
-	bIDs := stepIDsByTask(t, e, "B")
-	if !assert.Len(bIDs, 1) {
-		return
-	}
-	assert.NoError(e.Cancel(ctx, fk, "stop"))
-	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
-	db := sh.DB()
-	bDone := e.diags.Seams().Waiter(diagnostics.Join(diagnostics.CheckpointClaimedDispatchDone, "1", strconv.Itoa(bIDs[0])))
-	_, err = db.ExecContext(ctx, "UPDATE dwarf_steps SET not_before=NOW_UTC() WHERE step_id=?", bIDs[0])
-	assert.NoError(err)
-	select {
-	case <-bDone:
-	case <-time.After(30 * time.Second * enginetest.TimeoutScale()):
-		t.Fatal("B was never dispatched")
-	}
-
-	assert.Equal(int64(0), e.inFlightStateSteps.Load(), "the failed dispatch still counts a step in flight")
-	assert.Equal(int64(0), e.inFlightStateBytes.Load(), "the failed dispatch still counts its state bytes")
-	assert.Equal(int32(0), bRan.Load(), "a preempted step runs no task")
-	// The read failed, so the dispatch returned before preempting: B is left running, for lease recovery.
-	var status string
-	assert.NoError(db.QueryRowContext(ctx, "SELECT status FROM dwarf_steps WHERE step_id=?", bIDs[0]).Scan(&status))
-	assert.Equal(workflow.StatusRunning, status)
-}
-
-// TestCancelWatermark_TakesNoStepLocks pins that Cancel's watermark transaction reads the steps without locking
-// them. The orphan sweep's termination (terminateSubtree) locks steps, then flows; the watermark transaction locks
-// flows, so a read of the steps that took shared locks there - as a subquery inside MySQL DML does - waits on the
-// termination while holding the flow rows it wants next: a deadlock. Here the termination is held after locking its
-// steps, and Cancel's watermark transaction must still commit. Meaningful on MySQL and Postgres; SQLite serializes the two writers outright,
-// and SQL Server's plain reads take shared locks without READ_COMMITTED_SNAPSHOT.
-func TestCancelWatermark_TakesNoStepLocks(t *testing.T) {
-	t.Parallel()
-	assert := testarossa.For(t)
-	ctx := context.Background()
-
-	mux := hosts.NewMux()
-	g := workflow.NewGraph("CancelLocks")
-	g.SetURL("A", "cancellocks/a")
-	g.AddTransition("A", workflow.End)
-	mux.HandleGraph("cancellocks/g", g)
-	started, release := make(chan struct{}, 1), make(chan struct{})
-	mux.HandleTask("cancellocks/a", func(ctx context.Context, f *workflow.Flow) error {
+	working := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	letGo := func() { releaseOnce.Do(func() { close(release) }) }
+	mux.HandleTask("cancelnosteplock/work", func(ctx context.Context, f *workflow.Flow) error {
 		select {
-		case started <- struct{}{}:
+		case working <- struct{}{}:
 		default:
 		}
 		<-release
 		return nil
 	})
-
 	e := NewEngineUnderTest(t.Name())
-	defer e.Shutdown(ctx)
+	defer e.Shutdown(context.Background())
+	defer letGo() // below the Shutdown defer, so it unwinds first
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
-	defer close(release)
-	sh, err := e.db.Shard(1)
+	assert.Must(assert.NoError(e.Startup(ctx)))
+	db := firstShard(e).DB()
+	if driver := db.DriverName(); driver != "pgx" && driver != "mysql" && driver != "mariadb" {
+		t.Skip("the writers serialize, or plain reads lock, on " + driver)
+	}
+
+	fk, err := e.Create(ctx, "cancelnosteplock/root", nil, nil)
 	assert.Must(assert.NoError(err))
-	db := sh.DB()
-	if driver := db.DriverName(); driver != "mysql" && driver != "mariadb" && driver != "pgx" {
-		t.Skip("the two writers serialize, or plain reads lock, on " + driver)
-	}
-
-	fk, err := e.Create(ctx, "cancellocks/g", nil, nil)
-	assert.NoError(err)
-	<-started
-
-	e.diags.Seams().Break(diagnostics.CheckpointTerminateAfterStepsLocked)
-	terminated := make(chan error, 1)
-	go func() { terminated <- terminateTree(ctx, e, fk, "test") }()
-	assert.True(e.diags.Seams().WaitTimeout(ctx, diagnostics.CheckpointTerminateAfterStepsLocked, 10*time.Second*enginetest.TimeoutScale()),
-		"the termination never locked the steps")
-
-	marking := e.diags.Seams().Waiter(diagnostics.CheckpointCancelBeforeMark)
-	cancelled := make(chan error, 1)
-	go func() { cancelled <- e.Cancel(ctx, fk, "test") }()
 	select {
-	case <-marking:
-	case <-time.After(10 * time.Second * enginetest.TimeoutScale()):
-		assert.True(false, "Cancel's watermark transaction waited on Terminate's step locks")
+	case <-working:
+	case <-time.After(30 * time.Second * enginetest.TimeoutScale()):
+		t.Fatal("the child's task never ran")
 	}
-	e.diags.Seams().Resume(diagnostics.CheckpointTerminateAfterStepsLocked)
-	assert.NoError(<-terminated)
-	assert.NoError(<-cancelled)
+	_, _, rootID, _, err := keys.ParseFlowKey(fk)
+	assert.Must(assert.NoError(err))
+	var childID int
+	assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT flow_id FROM dwarf_flows WHERE root_flow_id=? AND flow_id<>?", rootID, rootID).Scan(&childID)))
+
+	// Each table locked on its own: a locking read over a join locks the joined rows too, the root's among them.
+	holder, err := db.BeginTx(ctx, nil)
+	assert.Must(assert.NoError(err))
+	defer holder.Rollback()
+	_, err = holder.ExecContext(ctx, "SELECT step_id FROM dwarf_steps WHERE flow_id IN (?, ?) FOR UPDATE", rootID, childID)
+	assert.Must(assert.NoError(err))
+	_, err = holder.ExecContext(ctx, "SELECT flow_id FROM dwarf_flows WHERE flow_id=? FOR UPDATE", childID)
+	assert.Must(assert.NoError(err))
+
+	cancelled := make(chan error, 1)
+	go func() { cancelled <- e.Cancel(ctx, fk, "stop gently") }()
+	select {
+	case err := <-cancelled:
+		assert.NoError(err)
+	case <-time.After(10 * time.Second * enginetest.TimeoutScale()):
+		holder.Rollback()
+		t.Fatal("Cancel waited on a lock the tree's steps hold")
+	}
+	assert.NoError(holder.Rollback())
+	letGo()
+	enginetest.AwaitDrainedKinds(t, e, fk, workflow.StatusCancelled, time.Minute, janitor.JobStops)
+}
+
+// TestCancel_TheCutoffCoversAStepCommittedWhileItWaited pins that Cancel reads its cutoff after it holds the root's
+// row: a transaction holding that row inserts a step and commits while Cancel waits for the row, and the cutoff covers
+// the step. At REPEATABLE READ, MySQL and MariaDB fix a transaction's snapshot at its first plain read, so a plain read
+// ahead of the lock would take the cutoff from before the step committed; CI runs the test at that level too. The test
+// commits only once the database shows Cancel waiting on a lock.
+func TestCancel_TheCutoffCoversAStepCommittedWhileItWaited(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx := t.Context()
+
+	mux := hosts.NewMux()
+	g := workflow.NewGraph("CutoffHandoff")
+	g.SetURL("Hold", "cutoffhandoff/hold")
+	g.AddTransition("Hold", workflow.End)
+	mux.HandleGraph("cutoffhandoff/g", g)
+	hold := newBlocking()
+	mux.HandleTask("cutoffhandoff/hold", func(ctx context.Context, f *workflow.Flow) error { hold.run(); return nil })
+	e := NewEngineUnderTest(t.Name())
+	defer e.Shutdown(context.Background())
+	defer hold.let() // below the Shutdown defer, so it unwinds first
+	e.SetHost(mux)
+	assert.Must(assert.NoError(e.Startup(ctx)))
+	db := firstShard(e).DB()
+	waiting := lockWaitsSQL(db.DriverName())
+	if waiting == "" {
+		t.Skip("no lock wait to observe on " + db.DriverName())
+	}
+
+	fk, err := e.Create(ctx, "cutoffhandoff/g", nil, nil)
+	assert.Must(assert.NoError(err))
+	select {
+	case <-hold.entered:
+	case <-time.After(30 * time.Second * enginetest.TimeoutScale()):
+		t.Fatal("Hold never ran")
+	}
+	_, _, rootID, _, err := keys.ParseFlowKey(fk)
+	assert.Must(assert.NoError(err))
+
+	holder, err := db.BeginTx(ctx, nil)
+	assert.Must(assert.NoError(err))
+	defer holder.Rollback()
+	locked, err := lockFlowRows(ctx, holder, "flow_id=?", rootID)
+	assert.Must(assert.NoError(err))
+	assert.Must(assert.Equal(int64(1), locked))
+	var inserted int64
+	b := newTxBatch(ctx, holder)
+	queueInsertID(b, "step_id", func(v int64) { inserted = v },
+		"INSERT INTO dwarf_steps (flow_id, step_depth, step_token, task_name, task_url, status, time_budget_ms, flow_created_hour)"+
+			" VALUES (0, 1, ?, 'Late', 'cutoffhandoff/late', '"+workflow.StatusCompleted+"', 1, 0)", keys.RandomIdentifier(16))
+	assert.Must(assert.NoError(b.flush()))
+
+	cancelled := make(chan error, 1)
+	go func() { cancelled <- e.Cancel(ctx, fk, "after the insert") }()
+	deadline := time.Now().Add(30 * time.Second * enginetest.TimeoutScale())
+	for {
+		select {
+		case err := <-cancelled:
+			t.Fatal("Cancel returned while the root's row was held", err)
+		default:
+		}
+		var n int
+		assert.Must(assert.NoError(db.QueryRowContext(ctx, waiting).Scan(&n)))
+		if n > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("Cancel never waited on the root's row")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	assert.Must(assert.NoError(holder.Commit()))
+	select {
+	case err := <-cancelled:
+		assert.Must(assert.NoError(err))
+	case <-time.After(30 * time.Second * enginetest.TimeoutScale()):
+		t.Fatal("Cancel never returned")
+	}
+	var cutoff int64
+	assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT cancel_watermark FROM dwarf_flows WHERE flow_id=?", rootID).Scan(&cutoff)))
+	assert.True(cutoff >= inserted, "the cutoff covers the step committed while Cancel waited", cutoff, inserted)
+}
+
+// lockWaitsSQL counts the transactions of this database waiting on a lock, or is empty where the test does not read it.
+func lockWaitsSQL(driver string) string {
+	switch driver {
+	case "pgx":
+		return "SELECT COUNT(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock'"
+	case "mysql", "mariadb":
+		return "SELECT COUNT(*) FROM information_schema.INNODB_TRX WHERE trx_state='LOCK WAIT'" +
+			" AND trx_mysql_thread_id IN (SELECT ID FROM information_schema.PROCESSLIST WHERE DB=DATABASE())"
+	}
+	return ""
 }

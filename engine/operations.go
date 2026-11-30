@@ -23,7 +23,6 @@ import (
 	"encoding/json"
 	"math"
 	"net/http"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -168,14 +167,9 @@ type flowSeed struct {
 	fairnessWeight     int
 	engineID           int64 // creator stamp: the inserting engine's random id (provenance, unindexed)
 
-	// cancelled makes the flow a subgraph child born cancelled: its caller was covered by a Cancel, so the child
-	// takes cancelReason, its entry step is inserted marked, and its cancel_watermark is that step - it counts as
-	// cancelled once, and every step after it sits above the watermark, so a handler of the child can recover.
-	// Its own flag, since a Cancel's reason may be empty.
-	cancelled    bool
-	cancelReason string
-	// entryCovered makes the flow a subgraph child born cancelled under its root's cancel bit: its entry step is
-	// inserted marked, and nothing else is written - the entry step's claim preempts it with the root's reason.
+	// entryCovered makes the flow a subgraph child born cancelled: its caller is covered by its root's Cancel, so its
+	// entry step is inserted marked, and nothing else is written - the entry step's claim preempts it with the root's
+	// reason, and a handler of the child, its predecessor covered, recovers as any.
 	entryCovered bool
 }
 
@@ -192,9 +186,6 @@ func (e *Engine) insertFlowTx(ctx context.Context, tx *sequel.Tx, s flowSeed) (n
 	columns := "flow_token, workflow_url, workflow_name, graph, graph_bytes, graph_hash, baggage, baggage_bytes, trace_parent, status, surgraph_flow_id, surgraph_step_id, depth, delete_on_completion, priority, fairness_key, fairness_weight, time_budget_ms, engine_id, payload_ver, started_at"
 	values := "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW_UTC()"
 	args := []any{s.flowToken, s.workflowURL, s.workflowName, s.graphJSON, len(s.graphJSON), s.graphHash, s.baggageJSON, len(s.baggageJSON), s.traceParent, workflow.StatusRunning, s.surgraphFlowID, s.surgraphStepID, s.depth, s.deleteOnCompletion, s.priority, s.fairnessKey, s.fairnessWeight, s.timeBudgetMs, s.engineID, payloadVer}
-	if s.cancelled {
-		columns, values, args = columns+", cancel_reason", values+", ?", append(args, s.cancelReason)
-	}
 	var self []string
 	if s.rootFlowID == 0 {
 		self = append(self, "root_flow_id")
@@ -219,7 +210,7 @@ func (e *Engine) insertFlowTx(ctx context.Context, tx *sequel.Tx, s flowSeed) (n
 	}
 
 	cancelling := 0
-	if s.cancelled || s.entryCovered {
+	if s.entryCovered {
 		cancelling = 1
 	}
 	// Entry step is pending and immediately claimable (not_before=NOW, lease_expires=NOW). Its depth
@@ -231,19 +222,6 @@ func (e *Engine) insertFlowTx(ctx context.Context, tx *sequel.Tx, s flowSeed) (n
 			" VALUES ("+flowID+", ?, ?, ?, ?, ?, ?, ?, ?, NOW_UTC(), NOW_UTC(), ?, ?, ?, ?, ?, "+flowHour+")",
 		append(append(append([]any{}, flowArgs...), s.callerStepDepth+1, s.stepToken, s.entryPoint, s.entryURL, s.stateJSON, len(s.stateJSON), workflow.StatusPending, s.timeBudgetMs, s.priority, s.fairnessKey, s.fairnessWeight, s.engineID, cancelling), flowHourArgs...)...,
 	)
-	if s.cancelled {
-		// The watermark is the entry step, whose id the step's INSERT generated: currval on PostgreSQL, read back
-		// elsewhere. Not the flow's own id, which is the one selfFlowInsertSQL supplies.
-		stepID, stepArgs, err := batch.insertedID(lastStepIDSQL, func() any { return newStepID })
-		if err != nil {
-			return 0, 0, 0, err
-		}
-		where, whereArgs := "flow_id=(SELECT "+lastFlowIDSQL+")", []any(nil)
-		if tx.DriverName() != "pgx" {
-			where, whereArgs = "flow_id=?", []any{newFlowID}
-		}
-		batch.queue(execOnly, "UPDATE dwarf_flows SET cancel_watermark="+stepID+" WHERE "+where, append(stepArgs, whereArgs...)...)
-	}
 	if fixup != "" {
 		// Only where the INSERT could not name its own id, which insertedID has therefore already read.
 		batch.queue(execOnly, fixup, selfFlowFixupArgs(newFlowID, len(self))...)
@@ -917,36 +895,26 @@ func (e *Engine) terminate(ctx context.Context, flowKey string, reason string) (
 	return errors.Trace(err)
 }
 
-// cancel marks every pending, running or interrupted step in the tree with cancelling=1. Each marked step
-// consumes its own mark at its next checkpoint - the claim (preempted without running) or the completion
-// write after a dispatch that was already under way - so Cancel itself touches nothing but these two writes.
+// cancel asks a flow's tree to be cancelled, gracefully, and returns: the root is marked - the cancel bit in its
+// parked, the cutoff in cancel_watermark, the reason in cancel_reason, and the stops job's work due at once with its
+// generation raised - and nothing else is written. A step the Cancel covers (coveredByCutoff) takes the cancellation
+// at its next checkpoint - preempted at its claim, rerouted at its completion write - and the stops job wakes and marks
+// the covered steps that would not come up on their own (stops.go). Root-only, as Terminate. A root closed, archived,
+// already cancelled or being stopped otherwise is a no-op returning nil: one cancel per flow, the first reason kept,
+// so a repeat, or a retry after a lost reply, changes nothing.
 //
-// Parked subgraph callers are marked like any other running step. A caller's cancellation is its own, not
-// its child's to decide: when the child returns, the caller runs once more to see the child's result, and is
-// then redirected by the mark. Excluding parked callers would lose the caller's cancellation whenever it lands
-// while the child's last step sits between its completion write and the child's completion: that step is
-// terminal, so the mark skips it as it skips the caller, and the completion then revives an unmarked caller.
+// The mark is one write-first transaction of its own: the root's lock, the cutoff's read, the mark. The cutoff is the
+// shard's highest step id (highestID), read after the lock in a statement of its own and bound into the mark. Every
+// root-flow insert holds the root's lock, so a root-flow step committed before the mark is at or under the cutoff,
+// and one inserted after it sees the bit at its claim. Do not read the cutoff in a subquery of the UPDATE: on
+// PostgreSQL an UPDATE's subquery reads the snapshot taken before the statement waited for the root's lock, missing a
+// successor the transaction it waited for committed; on MySQL and MariaDB a subquery inside DML share-locks the steps
+// it reads, after the root's lock - the reverse of the steps-then-flows order the lifecycle mutations take. The read
+// after the lock is also the transaction's first plain read, which MySQL fixes its snapshot at under REPEATABLE READ.
 //
-// The first write is to the flow rows - the reason, and cancel_watermark - and must come BEFORE the mark.
-// A step claimed between the two reads the reason off its flow row, and the opposite order hands it an empty
-// one. cancel_watermark (the flow's highest step_id at the Cancel) closes the one gap the mark cannot reach: a
-// step whose completion write has landed but whose successors are not yet inserted is terminal and so unmarked,
-// and its successors do not exist yet. The transition that inserts them holds the flow row's lock, so this write
-// either lands before it - and the successors inherit a mark, their source being at or below the watermark - or
-// waits for it to commit, after which the mark below finds them pending. Every step inserted after the Cancel
-// sits above the watermark, which is what keeps a handler that caught the cancellation from passing it on.
-//
-// ONE CANCEL PER FLOW: a nonzero cancel_watermark means the flow was already cancelled, and a repeat call
-// writes no reason and no watermark. Not cancel_reason, which may be empty and is shared with Terminate. A
-// repeat does re-apply the mark, which is what makes a Cancel that failed after its watermark committed safe to
-// retry: otherwise the steps it left unmarked run on, and a flow whose last step was among them completes
-// uncancelled while the retry reports success. Re-applying it reaches only steps at or below each flow's
-// watermark, so it cannot touch the onError handler that caught the first cancellation, or anything else
-// inserted after it, and a flow that recovered is left alone; a flow that recovered and must still stop is
-// Terminated. Raising the watermark again would reach that handler, which is why a repeat never does. The
-// watermark write is itself guarded on cancel_watermark=0, so two concurrent calls that both read zero raise
-// it once. A no-op on a closed flow, rather than a 409: the flow write is guarded to open flows, so
-// it can never rewrite a recorded outcome.
+// It waits for the root's lock behind any transaction holding the root's row, which can run to the medium deadline,
+// and takes no step lock, so it meets no completion, revive or spawn in a lock order. Its cost is independent of the
+// tree.
 func (e *Engine) cancel(ctx context.Context, flowKey string, reason string) (err error) {
 	if err := checkReason(reason); err != nil {
 		return errors.Trace(err)
@@ -966,12 +934,12 @@ func (e *Engine) cancel(ctx context.Context, flowKey string, reason string) (err
 	ctx, endDeadline := e.opDeadline(ctx, shardNum, (*database.Shard).DeadlineMedium)
 	defer endDeadline(&err)
 
-	var surgraphFlowID, watermark, stops int
+	var surgraphFlowID int
 	var status string
 	err = db.QueryRowContext(ctx,
-		"SELECT surgraph_flow_id, cancel_watermark, status, parked FROM dwarf_flows WHERE flow_id=? AND flow_token=? AND created_hour=?",
+		"SELECT surgraph_flow_id, status FROM dwarf_flows WHERE flow_id=? AND flow_token=? AND created_hour=?",
 		flowID, flowToken, flowHour,
-	).Scan(&surgraphFlowID, &watermark, &status, &stops)
+	).Scan(&surgraphFlowID, &status)
 	if err == sql.ErrNoRows {
 		// An archived flow is closed, so it answers below as any closed flow does: a no-op.
 		_, status, surgraphFlowID, err = e.archivedFlowRow(ctx, db, shardNum, flowID, flowToken, flowHour)
@@ -983,140 +951,31 @@ func (e *Engine) cancel(ctx context.Context, flowKey string, reason string) (err
 		return errors.New("cannot cancel a subgraph child; use the root flow key", http.StatusBadRequest)
 	}
 	if workflow.IsTerminalStatus(status) {
-		return nil // already closed - see above. The writes below re-guard it.
+		return nil // already closed: cancelling a closed flow is a no-op. The mark below re-guards it.
 	}
-	if stops&stopTerminate != 0 {
-		// Being terminated: a no-op, as on a closed flow. A Terminate landing after this read finds the marks this
-		// Cancel writes harmless - a step under the terminate bit is preempted terminated at its claim, whatever its
-		// mark.
-		return nil
-	}
-
-	// Same tree-membership shape terminateSubtree's descendant walk uses (root_flow_id scan, non-terminal nodes
-	// only) - a terminal descendant's steps are already all-terminal (step immutability), so it would
-	// contribute nothing to the mark below even if included; excluding it here is just one fewer flow_id
-	// in the IN-list.
-	descendantFlowIDs, _, _, err := e.allSubgraphFlows(ctx, db, shardNum, flowID)
-	if err != nil {
-		return errors.Trace(err)
-	}
-	// Ascending, so the chunked lock passes below take their rows in the order terminateSubtree's do (lockOrder).
-	allFlowIDs := lockOrder(append([]any{flowID}, descendantFlowIDs...))
-	if e.diags.Seams().Enabled() {
-		e.diags.Seams().Variable(diagnostics.Join(diagnostics.VariableLockOrder, "cancel"), slices.Clone(allFlowIDs))
-	}
-
 	reason = strings.TrimSpace(reason)
-	// The watermark is read by a statement AFTER the one that takes the flow rows' locks. On Postgres an UPDATE's
-	// subquery reads the snapshot taken before the statement waited for its row lock, so a single statement would
-	// miss a successor that a transition committed while holding that lock - and that successor could then run to
-	// completion before the mark below, unmarked, and pass nothing on. Every lock is taken before any watermark is
-	// read. The flow-id lists are chunked: a tree can hold more flows than a statement can bind. A repeat
-	// Cancel skips it and only re-applies the mark (see "one cancel per flow" above).
-	//
-	// The watermarks are read by a plain SELECT and bound into the UPDATE, not computed by a subquery inside it:
-	// on MySQL a subquery inside DML takes shared locks on the steps it reads, after this transaction's flow-row
-	// locks - the reverse of the steps-then-flows order of Resume's wake and terminateSubtree, a deadlock (measured
-	// against a held terminateSubtree).
-	// A plain SELECT is a consistent read there and takes none. It is also this transaction's first
-	// consistent read, after the locking reads, so its snapshot postdates every lock and sees every successor
-	// a transition committed before the lock was granted.
-	settled := false
-	if watermark == 0 {
-		descendants := slices.DeleteFunc(slices.Clone(allFlowIDs), func(id any) bool { return id.(int) == flowID })
-		e.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointCancelBeforeWatermark)
-		err = db.Transact(ctx, func(tx *sequel.Tx) error {
-			settled = false
-			// The root first, alone, and only while it is open and not being terminated: one that closed since the read
-			// above, or left the live tables - archived, deleted - has nothing left to cancel, as a closed flow has
-			// not. A Terminate that marked it since has its reason in cancel_reason, which the watermark write below
-			// would overwrite, so the tree would close terminated with this Cancel's reason. The lock tests the bit on
-			// the row it waited for, so a Terminate either committed first and is seen, or waits for this transaction
-			// and writes its reason after. The root is the tree's lowest id, so the locks keep their ascending order.
-			locked, err := lockFlowRows(ctx, tx, "flow_id=? AND status NOT IN ("+database.TerminalStatusesSQL+") AND (parked&"+strconv.Itoa(stopTerminate)+")=0", flowID)
-			if err != nil {
-				return errors.Trace(err)
-			}
-			if locked == 0 {
-				settled = true
-				return nil
-			}
-			for chunk := range slices.Chunk(descendants, inListChunk) {
-				ph, ids := inList(chunk)
-				if _, err := lockFlowRows(ctx, tx, "flow_id IN ("+ph+") AND status NOT IN ("+database.TerminalStatusesSQL+")", ids...); err != nil {
-					return errors.Trace(err)
-				}
-			}
-			for chunk := range slices.Chunk(allFlowIDs, inListChunk) {
-				ph, ids := inList(chunk)
-				maxStep := map[int]int{}
-				rows, err := tx.QueryContext(ctx,
-					"SELECT flow_id, MAX(step_id) FROM dwarf_steps WHERE flow_id IN ("+ph+") GROUP BY flow_id", ids...)
-				if err != nil {
-					return errors.Trace(err)
-				}
-				for rows.Next() {
-					var fid, sid int
-					if err := rows.Scan(&fid, &sid); err != nil {
-						rows.Close()
-						return errors.Trace(err)
-					}
-					maxStep[fid] = sid
-				}
-				rows.Close()
-				if err := rows.Err(); err != nil {
-					return errors.Trace(err)
-				}
-				// One CASE arm per flow of the chunk (2 binds each, under SQL Server's ceiling at inListChunk).
-				// Every flow has an entry step, so each watermark is at least 1 and the guard below marks it once.
-				args := []any{reason}
-				for _, id := range chunk {
-					args = append(args, id, maxStep[id.(int)])
-				}
-				args = append(args, ids...)
-				tx.ExecContext(ctx,
-					"UPDATE dwarf_flows SET cancel_reason=?, cancel_watermark=CASE flow_id"+strings.Repeat(" WHEN ? THEN ?", len(chunk))+" ELSE cancel_watermark END, touch=1-touch"+
-						" SEEK_FROM(dwarf_flows, 1(flow_id)) WHERE flow_id IN ("+ph+") AND status NOT IN ("+database.TerminalStatusesSQL+") AND cancel_watermark=0",
-					args...,
-				)
-			}
-			return nil
-		})
+	e.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointCancelBeforeWatermark)
+	err = db.Transact(ctx, func(tx *sequel.Tx) error {
+		// The root alone, open, asked nothing yet and never cancelled: a root that closed since the read above, left
+		// the live tables, was marked by a Terminate or an expiration, or was cancelled before locks no row, and the
+		// Cancel is a no-op. The lock re-tests the predicate on the row it waited for, so a Terminate either committed
+		// first and is seen, or waits for this transaction and marks the root after it.
+		locked, err := lockFlowRows(ctx, tx, "flow_id=? AND surgraph_flow_id=0 AND status NOT IN ("+database.TerminalStatusesSQL+") AND parked=0 AND cancel_watermark=0", flowID)
+		if err != nil || locked == 0 {
+			return errors.Trace(err)
+		}
+		cutoff, err := highestID(ctx, tx, "dwarf_steps", "step_id")
 		if err != nil {
 			return errors.Trace(err)
 		}
-		if settled {
-			return nil // being terminated, closed or gone, as above
-		}
-	}
-	e.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointCancelBeforeMark)
-	// The mark reaches only steps at or below their flow's watermark. A step above it was inserted after the
-	// watermark committed, and its insert already decided its mark - inherited if its source was reached by
-	// this Cancel, not if its source was covered. Unbounded, the mark would catch the onError handler of a
-	// step preempted in the window between that commit and this statement, and deliver the cancellation a
-	// second time to the handler written to catch it. A chunk holds whole flows; on SQL Server a flow of many steps is
-	// marked a list of steps at a time (updateFlowSteps).
-	//
-	// The mark locks a parked caller before its child's steps, and a child's completion or failure locks them the
-	// other way round, so the two can deadlock (TestCancelMarkVsChildEnd_Overlapping). The mark is not in a
-	// transaction, so it retries its own contention; marking a step again changes nothing.
-	for chunk := range slices.Chunk(allFlowIDs, inListChunk) {
-		if e.diags.Seams().IsFault(diagnostics.FaultCancelMarkErr) {
-			return errors.New("injected fault: " + diagnostics.FaultCancelMarkErr)
-		}
-		err = retryContention(ctx, func() error {
-			e.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointCancelMarkAttempt)
-			_, err := updateFlowSteps(ctx, db, "cancelling=1", nil, chunk,
-				"status IN ('"+workflow.StatusPending+"', '"+workflow.StatusRunning+"', '"+workflow.StatusInterrupted+"')"+
-					" AND step_id <= (SELECT f.cancel_watermark FROM dwarf_flows f WHERE f.flow_id=dwarf_steps.flow_id)",
-			)
-			return err
-		})
-		if err != nil {
-			return errors.Trace(err)
-		}
-	}
-	return nil
+		// parked is assigned last: MySQL evaluates SET assignments left to right.
+		_, err = tx.ExecContext(ctx,
+			"UPDATE dwarf_flows SET cancel_reason=?, cancel_watermark=?, unpark_after_ms=1, unpark_seq=unpark_seq+1, touch=1-touch,"+
+				" parked=parked|"+strconv.Itoa(stopCancel)+" WHERE flow_id=?",
+			reason, cutoff, flowID)
+		return errors.Trace(err)
+	})
+	return errors.Trace(err)
 }
 
 // deleteFlow removes a closed flow and its subgraph subtree. A live one is marked for deletion - its rows are not

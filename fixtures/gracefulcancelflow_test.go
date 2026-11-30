@@ -231,6 +231,7 @@ func TestGracefulCancelFlow(t *testing.T) {
 		}
 		awaitSignal(t, running, "C starting")
 		assert.NoError(eng.Cancel(ctx, flowKey, "test reason"))
+		enginetest.AwaitCancelWalked(t, eng, flowKey, time.Minute) // the stops job marks the running step before it ends
 		releaseOnce.Do(func() { close(release) })
 
 		outcome, err := eng.Await(ctx, flowKey)
@@ -294,6 +295,7 @@ func TestGracefulCancelFlow(t *testing.T) {
 		}
 		awaitSignal(t, running, "C starting")
 		assert.NoError(eng.Cancel(ctx, flowKey, "test reason"))
+		enginetest.AwaitCancelWalked(t, eng, flowKey, time.Minute) // the stops job marks the running step before it ends
 		releaseOnce.Do(func() { close(release) })
 
 		outcome, err := eng.Await(ctx, flowKey)
@@ -351,6 +353,7 @@ func TestGracefulCancelFlow(t *testing.T) {
 		}
 		awaitSignal(t, running, "G starting")
 		assert.NoError(eng.Cancel(ctx, flowKey, "test reason"))
+		enginetest.AwaitCancelWalked(t, eng, flowKey, time.Minute) // the stops job marks the running step before it ends
 		releaseOnce.Do(func() { close(release) })
 
 		outcome, err := eng.Await(ctx, flowKey)
@@ -422,6 +425,7 @@ func TestGracefulCancelFlow(t *testing.T) {
 		}
 		awaitSignal(t, running, "E starting")
 		assert.NoError(eng.Cancel(ctx, flowKey, "test reason"))
+		enginetest.AwaitCancelWalked(t, eng, flowKey, time.Minute) // the stops job marks the running step before it ends
 		releaseOnce.Do(func() { close(release) })
 
 		outcome, err := eng.Await(ctx, flowKey)
@@ -494,6 +498,7 @@ func TestGracefulCancelFlow(t *testing.T) {
 		}
 		awaitSignal(t, running, "the child's step starting")
 		assert.NoError(eng.Cancel(ctx, flowKey, "test reason"))
+		enginetest.AwaitCancelWalked(t, eng, flowKey, time.Minute) // the stops job marks the running step before it ends
 		releaseOnce.Do(func() { close(release) })
 
 		outcome, err := eng.Await(ctx, flowKey)
@@ -625,6 +630,7 @@ func TestGracefulCancelFlow(t *testing.T) {
 		}
 		awaitBranches(t, running, 2)
 		assert.NoError(eng.Cancel(ctx, flowKey, "test reason"))
+		enginetest.AwaitCancelWalked(t, eng, flowKey, time.Minute) // the stops job marks the running step before it ends
 		releaseOnce.Do(func() { close(release) })
 
 		outcome, err := eng.Await(ctx, flowKey)
@@ -669,6 +675,7 @@ func TestGracefulCancelFlow(t *testing.T) {
 		}
 		awaitBranches(t, running, 2)
 		assert.NoError(eng.Cancel(ctx, flowKey, "test reason"))
+		enginetest.AwaitCancelWalked(t, eng, flowKey, time.Minute) // the stops job marks the running step before it ends
 		releaseOnce.Do(func() { close(release) })
 
 		outcome, err := eng.Await(ctx, flowKey)
@@ -750,6 +757,7 @@ func TestGracefulCancelFlow(t *testing.T) {
 		}
 		awaitSignal(t, running, "the child's step starting")
 		assert.NoError(eng.Cancel(ctx, flowKey, "test reason"))
+		enginetest.AwaitCancelWalked(t, eng, flowKey, time.Minute) // the stops job marks the running step before it ends
 		releaseOnce.Do(func() { close(release) })
 
 		outcome, err := eng.Await(ctx, flowKey)

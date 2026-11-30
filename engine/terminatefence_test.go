@@ -175,8 +175,9 @@ func TestTerminate_FencesACancelRoute(t *testing.T) {
 			case <-time.After(10 * time.Second * enginetest.TimeoutScale()):
 				t.Fatal("A never started")
 			}
-			// Cancel marks A while it runs; A's completion write then finds the mark.
+			// Cancel's stops job marks A while it runs; A's completion write then finds the mark.
 			assert.NoError(e.Cancel(ctx, fk, "withdrawn"))
+			enginetest.AwaitCancelWalked(t, e, fk, time.Minute)
 			e.diags.Seams().Break(diagnostics.CheckpointBeforeCancelRoute)
 			releaseA()
 			assert.Must(assert.True(e.diags.Seams().WaitTimeout(ctx, diagnostics.CheckpointBeforeCancelRoute, 10*time.Second), "A never reached its cancel route"))

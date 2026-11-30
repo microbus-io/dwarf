@@ -42,8 +42,8 @@ func TestLockOrder_AscendingCopy(t *testing.T) {
 	assert.Equal([]any{7, 3, 1025, 512, 3, 1}, ids)
 }
 
-// TestLockOrder_TreeOperationsLockAscending pins lockOrder at its call sites: Cancel's and the tree termination's
-// (terminateSubtree) chunked lock passes bind the tree's flow ids ascending. The tree is built so the tree walk does not already yield them
+// TestLockOrder_TreeOperationsLockAscending pins lockOrder at its call site: the tree termination's (terminateSubtree)
+// chunked lock passes bind the tree's flow ids ascending. The tree is built so the tree walk does not already yield them
 // in that order: two branches of the root each call a subgraph, and the first child spawns a grandchild before
 // the second child exists, so the walk lists the second child (a higher id) ahead of the grandchild.
 func TestLockOrder_TreeOperationsLockAscending(t *testing.T) {
@@ -136,8 +136,6 @@ func TestLockOrder_TreeOperationsLockAscending(t *testing.T) {
 		}
 		return v.([]any)
 	}
-	assert.NoError(e.Cancel(ctx, flowKey, "lock order"))
-	assert.Equal(lockOrder(walked), captured("cancel"))
 	assert.NoError(terminateTree(ctx, e, flowKey, "lock order"))
 	assert.Equal(lockOrder(walked), captured("terminate"))
 }

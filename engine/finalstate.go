@@ -779,8 +779,8 @@ func (e *Engine) completeFlow(ctx context.Context, shardNum int, flowID int, ste
 			return nil
 		}
 		// The caller's revive commits with its child's completion, never after it. Its lock comes after the child's
-		// flow row and step, the order terminateSubtree and Cancel's mark cross; Transact retries the deadlock
-		// (TestReviveVsTerminate_Overlapping), and the mark retries its own (TestCancelMarkVsChildEnd_Overlapping).
+		// flow row and step, the order terminateSubtree crosses; Transact retries the deadlock
+		// (TestReviveVsTerminate_Overlapping).
 		if !reviveLostRead {
 			reviveLostRead = true
 			reviveLost = e.diags.Seams().IsFault(diagnostics.FaultSubgraphReviveLost)

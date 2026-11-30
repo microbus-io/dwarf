@@ -210,11 +210,10 @@ func testTerminateLeavesTheTablesUnlocked(t *testing.T, advancing bool) {
 	}
 }
 
-// TestCancel_AWideOpenFanOutMarksWithoutEscalating cancels a flow of 8,192 open steps. Cancel marks them outside a
-// transaction, a statement at a time, so no lock of it is held for a test to meet. On SQL Server the test reads how
-// many times a lock on dwarf_steps escalated while the Cancel ran, which must be none; on every dialect, that each
-// step was marked.
-func TestCancel_AWideOpenFanOutMarksWithoutEscalating(t *testing.T) {
+// TestCancel_AWideOpenFanOutWritesOnlyTheRoot cancels a flow of 8,192 open steps. Cancel marks the root and no step:
+// the steps are the stops job's and dispatch's, a row at a time. On SQL Server the test reads how many times a lock on
+// dwarf_steps escalated while the Cancel ran, which must be none; on every dialect, that no step was written.
+func TestCancel_AWideOpenFanOutWritesOnlyTheRoot(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
 	ctx := t.Context()
@@ -224,10 +223,13 @@ func TestCancel_AWideOpenFanOutMarksWithoutEscalating(t *testing.T) {
 
 	before := stepEscalations(t, db)
 	assert.Must(assert.NoError(e.Cancel(ctx, wideKey, "wide")))
-	assert.Equal(before, stepEscalations(t, db), "the Cancel's mark escalated its row locks on dwarf_steps to a table lock")
-	var unmarked int
-	assert.NoError(db.QueryRowContext(ctx, "SELECT COUNT(*) FROM dwarf_steps WHERE flow_id=? AND cancelling=0", wide).Scan(&unmarked))
-	assert.Zero(unmarked, "every open step of the flow is marked")
+	assert.Equal(before, stepEscalations(t, db), "the Cancel escalated row locks on dwarf_steps to a table lock")
+	var marked int
+	assert.NoError(db.QueryRowContext(ctx, "SELECT COUNT(*) FROM dwarf_steps WHERE flow_id=? AND cancelling<>0", wide).Scan(&marked))
+	assert.Zero(marked, "Cancel writes no step")
+	var stops int
+	assert.NoError(db.QueryRowContext(ctx, "SELECT parked FROM dwarf_flows WHERE flow_id=?", wide).Scan(&stops))
+	assert.Equal(stopCancel, stops, "Cancel marks the root")
 }
 
 // stepEscalations is how many times a lock on dwarf_steps has escalated to a table lock, on SQL Server; elsewhere 0.

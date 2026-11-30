@@ -1393,31 +1393,35 @@ func (e *Engine) Terminate(ctx context.Context, flowKey string, reason string) (
 	return e.terminate(ctx, flowKey, reason)
 }
 
-// Cancel requests graceful cancellation of a flow, addressed by its root flow key. Every step in progress
-// when it is called - pending, running, parked on a subgraph, or interrupted - is covered, as is a step that
-// finished just before and is handing over to its next one: a step not yet started is skipped, and a step
-// already running finishes before the cancellation takes effect. A subgraph a covered step arms is born
-// cancelled: its first task does not run, and the child delivers the cancellation as any covered step does - to
-// that task's onError transition, which can carry the child on, or as the child's cancelled outcome, which reaches
-// the caller as its subgraph's error. A subgraph armed while Cancel is still recording the request, before it
-// returns, can still start as an ordinary child, which Terminate stops. A covered step receives the cancellation as
-// an error on its task's onError transition, where workflow.IsCancelled reports true and the task's own
-// changes are preserved. An error the task itself returns wins over the cancellation: it takes the ordinary
-// error path instead. If a covered step has no onError transition, the flow ends cancelled when every
-// unrecovered loss in it was a cancellation, and failed if a real error is mixed in. A subgraph caller runs
-// once more when its child returns, so it sees the child's result - a cancelled child's error is one
-// workflow.IsCancelled recognizes - before its own cancellation is delivered. An interrupted step is cancelled
-// when it is next resumed, and its resume data is not acted on. Cancel returns once the request is recorded,
-// not when the flow stops; use Await for that. Terminate is the unconditional alternative, and a Cancel of a flow
-// being terminated is a no-op that returns nil: the flow ends terminated, with Terminate's reason.
+// Cancel requests graceful cancellation of a flow, addressed by its root flow key. It returns once the request is
+// recorded, not when the flow stops; use Await for that. The cancellation covers every step of the tree in progress
+// when Cancel is called - pending, running, sleeping or backing off, parked on a subgraph, or interrupted - and the
+// step after one that finished just before. A covered step receives it as an error on its task's onError transition,
+// where workflow.IsCancelled reports true; a handler that catches it carries the flow on, and neither the handler nor
+// the steps after it are covered. With no onError transition the step is lost, and the flow ends cancelled when every
+// unrecovered loss in it was a cancellation, failed if a real error is mixed in.
 //
-// A flow is cancelled once. Calling Cancel again on a flow already cancelled records nothing new: the first
-// reason stands, and a flow whose handler caught the first cancellation and carried on is left alone. It does
-// finish delivering the first cancellation to the steps it covered, so a Cancel that returned an error, or
-// whose response was lost, is safe to retry. To stop a flow that recovered from its cancellation, Terminate it.
+// A covered step not yet started is skipped. One sleeping, backing off or interrupted is woken by a replica that
+// dispatches the flow's shard - within about a second when it is idle, later behind a backlog of stopping trees - and
+// skipped the same way: an interrupted step's prompt is withdrawn, and resume data given after Cancel is not acted on.
+// A step already running finishes first: its changes are kept, and the cancellation takes the place of its next
+// transition. An error the task itself returns wins over the cancellation and takes the ordinary error path. A subgraph
+// caller runs once more when its child returns, so it sees the child's result - a cancelled child's error is one
+// workflow.IsCancelled recognizes - before its own cancellation is delivered. A subgraph a covered step arms is born
+// cancelled: its first task does not run, and the child delivers the cancellation as any covered step does - to that
+// task's onError transition, which can carry the child on, or as the child's cancelled outcome, which reaches the
+// caller as its subgraph's error. A step that finishes in the moments before the cancellation reaches it passes the
+// cancellation to the step after it; in a subgraph, a step started in those moments can run on until its flow
+// returns to its caller, which takes the cancellation then. Until the cancellation has reached every step it covers,
+// the flow reports Cancelling, and Await does not return it interrupted.
 //
-// The reason is a human-readable note of at most 4,096 bytes of UTF-8 text with no NUL; any other reason is
-// refused with a 400.
+// A flow is cancelled once. Calling Cancel again on a flow already cancelled, or on one that has closed, is a no-op
+// that returns nil: the first reason stands, and a flow whose handler caught the first cancellation and carried on is
+// left alone. So a Cancel whose response was lost is safe to retry. To stop a flow that recovered from its
+// cancellation, Terminate it. Terminate is the unconditional alternative and wins over a Cancel: a Cancel of a flow
+// being terminated is a no-op that returns nil, and the flow ends terminated, with Terminate's reason. An unknown flow
+// is a 404, and a subgraph child's key a 400. The reason is a human-readable note of at most 4,096 bytes of UTF-8 text
+// with no NUL; any other reason is refused with a 400.
 func (e *Engine) Cancel(ctx context.Context, flowKey string, reason string) (err error) {
 	ctx, release, err := e.admitIngress(ctx, "cancel")
 	if err != nil {

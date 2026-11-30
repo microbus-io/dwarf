@@ -27,7 +27,7 @@ import (
 
 // successorBatchMax is the largest number of successor rows one INSERT carries. Chunks are powers of two up to
 // it, so the statement texts a transition can produce are a fixed handful rather than one per fan-out width.
-// At 24 binds per row, 64 rows stay under SQL Server's 2,100-parameter ceiling, the tightest of the dialects.
+// At 21 binds per row, 64 rows stay under SQL Server's 2,100-parameter ceiling, the tightest of the dialects.
 const successorBatchMax = 64
 
 // successorArrayMax is the largest number of successor rows one PostgreSQL INSERT carries, as arrays
@@ -35,31 +35,13 @@ const successorBatchMax = 64
 // power-of-two chunks; it is bounded for the transition's memory and the statement's size, with maxBytes.
 const successorArrayMax = 4096
 
-/*
-successorRowSQL is one successor row's VALUES, in successorCols order. Its last column, the Cancel mark, is decided
-by the row itself: the successor is marked when its source step already existed when the flow was cancelled (its
-id is at or below the flow's cancel_watermark) and the source was not itself covered (the inherit argument, 1 or
-0). That reaches the one step Cancel's own mark cannot - a source whose completion write landed before Cancel,
-with its successors still to be inserted - while the successor of a step inserted after the Cancel, such as a
-handler that caught the cancellation and everything it leads to, stays unmarked, which is what lets a flow
-recover. Every insert of a step holds the flow row's lock, and Cancel writes the watermark only under it, so the
-read cannot race it. Arguments: the twenty-one step columns in order, then the inherit flag, the source step id and
-the flow id.
-
-A flow carrying the cancel bit (2, stopCancel) - a root a Cancel marked, whose cancel_watermark holds its tree's
-cutoff - marks no successor: there coverage is decided at the successor's claim (claimCoverage), and a mark here
-would decide it twice.
-
-Do not compare timestamps here (the flow's cancel time against the source's started_at). Three dialects store
-milliseconds, and a source that starts in the same millisecond as the Cancel reads as not-before it, losing the
-Cancel - measured at ~1 in 4 runs of TestCancelInTransitionGap on SQLite. Making it inclusive only moves the tie to
-the handler, whose successors would then be cancelled too.
-*/
-const successorRowSQL = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, DATE_ADD_MILLIS(NOW_UTC(), ?), ?, ?, ?, ?, ?," +
-	" (SELECT CASE WHEN ?=1 AND ? <= w.cancel_watermark AND (w.parked&2)=0 THEN 1 ELSE 0 END FROM dwarf_flows w WHERE w.flow_id=?))"
+// successorRowSQL is one successor row's VALUES, in successorCols order: its twenty-one step columns. A successor is
+// inserted unmarked: whether a Cancel covers it is decided at its claim (claimCoverage), from its root's cutoff and
+// its predecessor's mark.
+const successorRowSQL = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, DATE_ADD_MILLIS(NOW_UTC(), ?), ?, ?, ?, ?, ?)"
 
 // successorCols is a successor row's column list, shared by the single-row and multi-row INSERTs.
-const successorCols = "flow_id, step_depth, step_token, task_name, task_url, state, state_bytes, state_refs, state_reduced, status, parked, time_budget_ms, lineage_id, fan_out_ordinal, predecessor_id, not_before, priority, fairness_key, fairness_weight, engine_id, flow_created_hour, cancelling"
+const successorCols = "flow_id, step_depth, step_token, task_name, task_url, state, state_bytes, state_refs, state_reduced, status, parked, time_budget_ms, lineage_id, fan_out_ordinal, predecessor_id, not_before, priority, fairness_key, fairness_weight, engine_id, flow_created_hour"
 
 // successorInsertSQL inserts one successor row (successorRowSQL).
 const successorInsertSQL = "INSERT INTO dwarf_steps (" + successorCols + ") VALUES " + successorRowSQL
@@ -67,9 +49,8 @@ const successorInsertSQL = "INSERT INTO dwarf_steps (" + successorCols + ") VALU
 /*
 successorArraySQL inserts any number of successor rows on PostgreSQL in one statement, with the columns that differ
 between rows passed as arrays and expanded by unnest. A multi-row VALUES list costs the server a parse, a plan and a
-bind per row, and a Cancel mark subquery per row; here the statement is one plan whatever the count, and the mark,
-the same for every row of a transition, is one InitPlan. Its arguments are the shared columns in the order they
-appear, then the Cancel mark's three, then the eight arrays (arrayArgs).
+bind per row; here the statement is one plan whatever the count. Its arguments are the shared columns in the order
+they appear, then the eight arrays (arrayArgs).
 
 The same rows as successorRowSQL, column for column. Every scalar is cast: unnest's output and the select list do not
 take a parameter's type from the column it lands in. The payloads travel as BYTEA arrays of the rows' own slices and
@@ -80,9 +61,7 @@ const successorArraySQL = "INSERT INTO dwarf_steps (" + successorCols + ")" +
 	" convert_from(u.state, 'UTF8'), u.state_bytes, convert_from(u.state_refs, 'UTF8')," +
 	" convert_from(u.state_reduced, 'UTF8'), CAST(? AS VARCHAR), CAST(? AS SMALLINT), CAST(? AS INT)," +
 	" CAST(? AS BIGINT), u.fan_out_ordinal, CAST(? AS BIGINT), DATE_ADD_MILLIS(NOW_UTC(), CAST(? AS BIGINT)), CAST(? AS INT)," +
-	" CAST(? AS VARCHAR), CAST(? AS INT), CAST(? AS BIGINT), CAST(? AS INT)," +
-	" (SELECT CASE WHEN CAST(? AS INT)=1 AND CAST(? AS BIGINT) <= w.cancel_watermark AND (w.parked&2)=0 THEN 1 ELSE 0 END" +
-	" FROM dwarf_flows w WHERE w.flow_id=CAST(? AS BIGINT))" +
+	" CAST(? AS VARCHAR), CAST(? AS INT), CAST(? AS BIGINT), CAST(? AS INT)" +
 	" FROM unnest(CAST(? AS TEXT[]), CAST(? AS TEXT[]), CAST(? AS TEXT[]), CAST(? AS BYTEA[]), CAST(? AS INT[])," +
 	" CAST(? AS BYTEA[]), CAST(? AS BYTEA[]), CAST(? AS INT[]))" +
 	" AS u(step_token, task_name, task_url, state, state_bytes, state_refs, state_reduced, fan_out_ordinal)" +
@@ -125,7 +104,6 @@ type successorBatch struct {
 	fairnessKey    string
 	fairnessWeight int
 	engineID       int64
-	inheritCancel  int
 	maxBytes       int  // the payload bytes past which the pending rows are flushed (add)
 	arrays         bool // insert several rows by arrays (successorArraySQL), on PostgreSQL
 	rows           []successorRow
@@ -206,7 +184,7 @@ func (s *successorBatch) queue(b *txBatch, ids *[]int) {
 			continue
 		}
 		tokens := make([]string, n)
-		args := make([]any, 0, n*23)
+		args := make([]any, 0, n*21)
 		for i, r := range rest[:n] {
 			tokens[i] = keys.RandomIdentifier(16)
 			args = append(args, s.rowArgs(r, tokens[i])...)
@@ -266,7 +244,6 @@ func (s *successorBatch) arrayArgs(rows []successorRow, tokens []string) []any {
 	return []any{
 		s.flowID, s.stepDepth, workflow.StatusPending, parkedNone, s.timeBudgetMs, s.lineageID, s.predecessorID, s.sleepMs,
 		s.priority, s.fairnessKey, s.fairnessWeight, s.engineID, s.flowHour,
-		s.inheritCancel, s.predecessorID, s.flowID,
 		tokens, taskNames, taskURLs, states, stateBytes, refs, reduced, ordinals,
 	}
 }
@@ -275,7 +252,6 @@ func (s *successorBatch) arrayArgs(rows []successorRow, tokens []string) []any {
 func (s *successorBatch) rowArgs(r successorRow, token string) []any {
 	return []any{
 		s.flowID, s.stepDepth, token, r.taskName, r.taskURL, r.stateJSON, len(r.stateJSON), r.refsJSON, orEmptyJSON(r.reducedJSON), workflow.StatusPending, parkedNone, s.timeBudgetMs, s.lineageID, r.ordinal, s.predecessorID, s.sleepMs, s.priority, s.fairnessKey, s.fairnessWeight, s.engineID, s.flowHour,
-		s.inheritCancel, s.predecessorID, s.flowID,
 	}
 }
 
