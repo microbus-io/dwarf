@@ -268,11 +268,13 @@ func TestCancelWalk_ARunningStepsPromptInEitherOrder(t *testing.T) {
 			root := listedRoot(t, e, fk)
 			if walkFirst {
 				finishWalk(t, e, root, beginWalk(t, e, root, 4000))
-				assert.Zero(rootWork(t, e, fk), "the walk ends the root's work")
+				assert.Must(assert.Zero(rootWork(t, e, fk), "the walk ends the root's work"))
 				a.let()
 				awaitRows(t, e, fk, 1, "s.task_name='A' AND s.status='interrupted'", "A never interrupted")
-				assert.Zero(rootWork(t, e, fk), "the interrupt re-arms nothing")
-				waiting, err := e.Poll(ctx, fk)
+				assert.Must(assert.Zero(rootWork(t, e, fk), "the interrupt re-arms nothing"))
+				pollCtx, cancel := context.WithTimeout(ctx, 10*time.Second*enginetest.TimeoutScale())
+				waiting, err := e.Poll(pollCtx, fk)
+				cancel()
 				assert.Must(assert.NoError(err))
 				assert.Equal(workflow.StatusInterrupted, waiting.Status, "the prompt waits for its human")
 				assert.False(waiting.Cancelling)
@@ -283,7 +285,7 @@ func TestCancelWalk_ARunningStepsPromptInEitherOrder(t *testing.T) {
 				finishWalk(t, e, root, beginWalk(t, e, root, 4000))
 			}
 
-			out, err := e.Await(ctx, fk)
+			out, err := enginetest.BoundedAwait(t, e, fk)
 			assert.Must(assert.NoError(err))
 			assert.Equal(workflow.StatusCancelled, out.Status)
 			assert.Equal("either order", out.CancelReason)
