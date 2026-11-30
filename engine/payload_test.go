@@ -154,9 +154,9 @@ func TestPayloadSize_RefsCarryStateTheFinalStateCannotHold(t *testing.T) {
 	assert.Equal(0, outcome.State.Len(), "a final state too large to store is stored empty")
 }
 
-// TestPayloadSize_CancelRerouteIsChecked pins the check on the changes a Cancel-covered step is rerouted with.
-// The task's own changes fit, but the onErr carrying the cancel reason takes them over the limit: the step fails
-// on the size, once, and the handler never runs.
+// TestPayloadSize_CancelRerouteIsChecked pins the check on the changes a held caller - revived after its child, covered
+// by the Cancel that landed while the child ran - is rerouted with. The task's own changes fit, but the onErr carrying
+// the cancel reason takes them over the limit: the step fails on the size, once, and the handler never runs.
 func TestPayloadSize_CancelRerouteIsChecked(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -174,12 +174,25 @@ func TestPayloadSize_CancelRerouteIsChecked(t *testing.T) {
 	g.AddTransition("Handler", workflow.End)
 	assert.NoError(g.Validate())
 	mux.HandleGraph("ps/reroute/wf", g)
+	child := workflow.NewGraph("PayloadSizeChild")
+	child.SetURL("X", "ps/reroute/x")
+	child.AddTransition("X", workflow.End)
+	mux.HandleGraph("ps/reroute/child", child)
 	mux.HandleTask("ps/reroute/work", func(ctx context.Context, f *workflow.Flow) error {
-		if workRuns.Add(1) == 1 {
-			close(started)
+		workRuns.Add(1)
+		yield, err := f.Subgraph("ps/reroute/child", nil, nil)
+		if yield || err != nil {
+			return err
 		}
-		<-release
 		f.SetString("big", strings.Repeat("b", 800))
+		return nil
+	})
+	var xRuns atomic.Int32
+	mux.HandleTask("ps/reroute/x", func(ctx context.Context, f *workflow.Flow) error {
+		if xRuns.Add(1) == 1 {
+			close(started)
+			<-release
+		}
 		return nil
 	})
 	mux.HandleTask("ps/reroute/handler", func(ctx context.Context, f *workflow.Flow) error {
@@ -210,7 +223,7 @@ func TestPayloadSize_CancelRerouteIsChecked(t *testing.T) {
 	assert.Equal(workflow.StatusFailed, out.Status, "a real error wins over the cancellation")
 	assert.Contains(out.Error, "changes of task 'Work'")
 	assert.Contains(out.Error, "over the 1000-byte limit")
-	assert.Equal(int32(1), workRuns.Load(), "the task must run exactly once")
+	assert.Equal(int32(2), workRuns.Load(), "the spawn and the held run, and no more")
 	assert.Equal(int32(0), handlerRuns.Load())
 }
 

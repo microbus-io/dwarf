@@ -397,10 +397,11 @@ func TestPersist_FencedRerouteWriteAbandons(t *testing.T) {
 	assert.NoError(e.Terminate(ctx, fk, "done"))
 }
 
-// TestPersist_CancelRerouteWriteIsPersisted pins that the follow-up write of a step Cancel covered while its task
-// ran - the one recording its route to the onError handler - goes through persist like the completion write. A
-// blip is retried in place (dwarf_steps_write_retried), and a write that never lands fails the step through the
-// classifier (dwarf_steps_write_failed) instead of being replayed forever; the task runs once either way.
+// TestPersist_CancelRerouteWriteIsPersisted pins that the follow-up write of a held caller - revived after its child,
+// covered by the Cancel that landed while the child ran - recording its route to the onError handler goes through
+// persist like the completion write. A blip is retried in place (dwarf_steps_write_retried), and a write that never
+// lands fails the step through the classifier (dwarf_steps_write_failed) instead of being replayed forever; the task
+// runs no more than its spawn and its held run either way.
 func TestPersist_CancelRerouteWriteIsPersisted(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -418,11 +419,24 @@ func TestPersist_CancelRerouteWriteIsPersisted(t *testing.T) {
 		g.AddTransitionOnError("Work", "Handler")
 		g.AddTransition("Handler", workflow.End)
 		mux.HandleGraph("p/reroute/wf", g)
+		child := workflow.NewGraph("RerouteChild")
+		child.SetURL("X", "p/reroute/x")
+		child.AddTransition("X", workflow.End)
+		mux.HandleGraph("p/reroute/child", child)
 		mux.HandleTask("p/reroute/work", func(ctx context.Context, f *workflow.Flow) error {
-			if workRuns.Add(1) == 1 {
-				close(started)
+			workRuns.Add(1)
+			yield, err := f.Subgraph("p/reroute/child", nil, nil)
+			if yield {
+				return nil
 			}
-			<-release
+			return err
+		})
+		var xRuns atomic.Int32
+		mux.HandleTask("p/reroute/x", func(ctx context.Context, f *workflow.Flow) error {
+			if xRuns.Add(1) == 1 {
+				close(started)
+				<-release
+			}
 			return nil
 		})
 		mux.HandleTask("p/reroute/handler", func(ctx context.Context, f *workflow.Flow) error {
@@ -444,11 +458,11 @@ func TestPersist_CancelRerouteWriteIsPersisted(t *testing.T) {
 		}
 		<-started
 		// The flow stops when failStep commits, and the classifier counts dwarf_steps_write_failed only after
-		// that, so Await can return before the count. Work's dispatch returning is what follows both.
+		// that, so Await can return before the count. Work's second dispatch - its held run - returning is what
+		// follows both.
 		shard, _, _, _, err := keys.ParseFlowKey(fk)
 		assert.NoError(err)
 		_, _, workStepID := flowRows(t, e, fk)
-		dispatched := e.diags.Seams().Waiter(diagnostics.Join(diagnostics.CheckpointClaimedDispatchDone, strconv.Itoa(shard), strconv.Itoa(workStepID)))
 		assert.NoError(e.Cancel(ctx, fk, "stop"))
 		close(release)
 		awaitCtx, cancel := context.WithTimeout(ctx, 30*time.Second*enginetest.TimeoutScale())
@@ -457,11 +471,7 @@ func TestPersist_CancelRerouteWriteIsPersisted(t *testing.T) {
 		if !assert.NoError(err) || !assert.NotNil(out) {
 			t.FailNow()
 		}
-		select {
-		case <-dispatched:
-		case <-awaitCtx.Done():
-			t.Fatal("the Work dispatch never returned")
-		}
+		enginetest.AwaitVisitCount(t, e.diags.Seams(), 2, 30*time.Second, diagnostics.Join(diagnostics.CheckpointClaimedDispatchDone, strconv.Itoa(shard), strconv.Itoa(workStepID)))
 		var rm metricdata.ResourceMetrics
 		assert.NoError(reader.Collect(ctx, &rm))
 		return out, workRuns.Load(), handlerRuns.Load(), rm
@@ -471,7 +481,7 @@ func TestPersist_CancelRerouteWriteIsPersisted(t *testing.T) {
 		assert := testarossa.For(t)
 		out, workRuns, handlerRuns, rm := run(t, 1)
 		assert.Equal(workflow.StatusCompleted, out.Status, "the handler caught the cancellation")
-		assert.Equal(int32(1), workRuns)
+		assert.Equal(int32(2), workRuns, "the spawn and the held run, and no more")
 		assert.Equal(int32(1), handlerRuns)
 		retried, _ := sumCounter(rm, "dwarf_steps_write_retried", "", "")
 		assert.Equal(int64(1), retried, "the failed write was retried by persist")
@@ -482,7 +492,7 @@ func TestPersist_CancelRerouteWriteIsPersisted(t *testing.T) {
 		out, workRuns, handlerRuns, rm := run(t, 1000)
 		assert.Equal(workflow.StatusFailed, out.Status, "the classifier fails the step rather than replaying it")
 		assert.Contains(out.Error, diagnostics.FaultRerouteWriteErr)
-		assert.Equal(int32(1), workRuns)
+		assert.Equal(int32(2), workRuns, "the spawn and the held run, and no more")
 		assert.Equal(int32(0), handlerRuns)
 		failed, _ := sumCounter(rm, "dwarf_steps_write_failed", "", "")
 		assert.Equal(int64(1), failed)

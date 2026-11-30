@@ -70,9 +70,9 @@ import (
 //     claimed before the bit runs and finishes as its own: its completion, its error and its retry, its successors
 //     covered at their claims. Its interrupt re-arms the Cancel's work, so the walk wakes it and its claim preempts
 //     it, and a Resume of a covered interrupt the walk did not reach is preempted. A subgraph it asks for after the
-//     bit is not started: the spawn fails with the cancellation, and the caller runs once more, held. A root's last
-//     step at or under the cutoff that completes uncovered does not complete the root: it routes to its handler, or
-//     is cancelled.
+//     bit is not started: the spawn fails with the cancellation, and the caller runs once more, held. A flow whose
+//     last step completes uncovered completes. A fan-in whose cohort resolves on an arrival claimed under the bit is
+//     inserted covered when an exit existed at the Cancel and ran uncovered, whatever the arrival's own coverage.
 //   - Terminate marks the tree, and the stops job walks it at once. Under the mark every pending step - awake, asleep,
 //     a caller revived after its child - is preempted at its claim and terminated, routed to no handler; an executing
 //     step is taken back from its worker and preempted, its later writes fenced; an interrupted leaf is woken, each
@@ -219,6 +219,7 @@ type mFlow struct {
 
 	spawn                             *mStep   // the fan-out source, once it fanned out
 	members                           []*mStep // its branches, in declaration order
+	exits                             []*mStep // the steps that arrived at its fan-in, in arrival order
 	arrivals, failures, cancellations int
 }
 
@@ -238,6 +239,7 @@ type mStep struct {
 	branch        bool
 	status        string
 	pred          *mStep // the step whose transition inserted it; nil for an entry step
+	born          bool   // inserted marked: a fan-in its cohort's resolution covered
 	cancelling    bool   // its claim covered it: it is preempted, or runs held
 	claimed       bool   // claimed, its verdict fixed for the run that follows: pending and awake, or held
 	sawBit        bool   // its claim read the root's cancel bit
@@ -543,12 +545,7 @@ func (m *hModel) lostCommit(s *mStep, b hBehavior) string {
 		return "failStep"
 	case hOK, hSleep:
 		_, hasNext := s.flow.g.next[s.task]
-		// A root's last step at or under the cutoff does not complete the root: covered as it completes.
-		refused := !hasNext && !s.branch && s.flow.g.branches[s.task] == nil && s.flow.caller == nil && s.flow.watermark >= s.idx
-		switch {
-		case refused && !handler:
-			return "failStep"
-		case refused, s.branch, s.flow.g.branches[s.task] != nil:
+		if s.branch || s.flow.g.branches[s.task] != nil {
 			return "advance"
 		}
 		if hasNext {
@@ -782,24 +779,12 @@ func (m *hModel) transition(s *mStep) {
 	}
 	if s.branch {
 		f.arrivals++
+		f.exits = append(f.exits, s)
 		m.resolve(f, s)
 		return
 	}
 	next, ok := f.g.next[s.task]
 	if !ok {
-		if f == m.root && f.watermark >= s.idx && !m.terminating {
-			// A root's last step at or under the cutoff, completing uncovered, does not complete the root: it is
-			// covered as it completes, and routes to its handler or is cancelled.
-			if handler := f.g.onError[s.task]; handler != "" {
-				s.routeTo, s.covered, s.routedBy = handler, true, workflow.StatusCancelled
-				m.routes = append(m.routes, "a refused completion")
-				m.transition(s)
-				return
-			}
-			s.status = workflow.StatusCancelled
-			m.lose(s, true)
-			return
-		}
 		m.close(f, workflow.StatusCompleted, "completed")
 		return
 	}
@@ -823,6 +808,11 @@ func (m *hModel) resolve(f *mFlow, last *mStep) {
 	}
 	j := m.insert(f, f.g.fanIn, cohortFold(f))
 	j.pred, j.sleeping = last, last.slept
+	// Decided over every exit when the resolving arrival's claim read the bit: one that existed at the Cancel and ran
+	// uncovered covers the fan-in. An arrival claimed before the bit is such an exit itself, and the fan-in inherits.
+	j.born = last.sawBit && !m.terminating && slices.ContainsFunc(f.exits, func(x *mStep) bool {
+		return !x.covered && x.idx <= m.root.watermark
+	})
 	m.claim(j)
 }
 
@@ -875,7 +865,7 @@ func (m *hModel) covers(s *mStep) bool {
 	switch {
 	case cutoff < 0:
 		return false
-	case s.idx <= cutoff:
+	case s.born, s.idx <= cutoff:
 		return true
 	}
 	return s.pred != nil && s.pred.idx <= cutoff && !s.pred.covered

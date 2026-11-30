@@ -204,12 +204,15 @@ func TestTelemetry_CarriesNoKeyToken(t *testing.T) {
 	mux.HandleTask("tk/risky", func(ctx context.Context, f *workflow.Flow) error { record(f); return errors.New("risky") })
 	mux.HandleTask("tk/handler", func(ctx context.Context, f *workflow.Flow) error { record(f); return nil })
 
-	// A task held while a Cancel or a Terminate lands, and one whose lease lapses while it runs.
+	// A task held while a Cancel or a Terminate lands - its successor preempted - and one whose lease lapses while it
+	// runs.
 	hold := workflow.NewGraph("TK-Hold")
 	hold.SetURL("Hold", "tk/hold")
-	hold.AddTransition("Hold", workflow.End)
+	hold.SetURL("After", "tk/after")
+	hold.AddTransitionChain("Hold", "After", workflow.End)
 	assert.NoError(hold.Validate())
 	mux.HandleGraph("tk/hold", hold)
+	mux.HandleTask("tk/after", func(ctx context.Context, f *workflow.Flow) error { record(f); return nil })
 	mux.HandleTask("tk/hold", func(ctx context.Context, f *workflow.Flow) error {
 		record(f)
 		holdStarted <- struct{}{}

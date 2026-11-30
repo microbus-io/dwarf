@@ -130,8 +130,8 @@ func TestCancelInTransitionGap_WideFanOut(t *testing.T) {
 
 // TestCancelOncePerFlow pins that a flow is cancelled once. A handler catches the first cancellation and the
 // flow carries on; a second Cancel - a host retrying a call whose response it lost - must not reach the
-// recovered flow, so it neither re-marks the step now running nor overwrites the recorded reason. A re-mark
-// would cancel a flow its author had recovered.
+// recovered flow, so it neither covers the step the recovered flow starts after it nor overwrites the recorded
+// reason. A re-mark would cancel a flow its author had recovered.
 func TestCancelOncePerFlow(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
@@ -142,12 +142,13 @@ func TestCancelOncePerFlow(t *testing.T) {
 	mux := hosts.NewMux()
 	g := workflow.NewGraph("CancelOnce")
 	g.SetURL("A", "conce/a")
+	g.SetURL("B", "conce/b")
 	g.SetURL("H", "conce/h")
 	g.SetURL("C", "conce/c")
-	g.AddTransition("A", workflow.End)
-	g.AddTransitionOnError("A", "H")
-	g.AddTransition("H", "C")
-	g.AddTransition("C", workflow.End)
+	g.SetURL("D", "conce/d")
+	g.AddTransitionChain("A", "B", workflow.End)
+	g.AddTransitionOnError("B", "H")
+	g.AddTransitionChain("H", "C", "D", workflow.End)
 	assert.NoError(g.Validate())
 	mux.HandleGraph("conce/g", g)
 	mux.HandleTask("conce/a", func(ctx context.Context, f *workflow.Flow) error {
@@ -155,10 +156,15 @@ func TestCancelOncePerFlow(t *testing.T) {
 		<-aGo
 		return nil
 	})
+	mux.HandleTask("conce/b", func(ctx context.Context, f *workflow.Flow) error { return nil })
 	mux.HandleTask("conce/h", func(ctx context.Context, f *workflow.Flow) error { return nil })
 	mux.HandleTask("conce/c", func(ctx context.Context, f *workflow.Flow) error {
 		close(cStarted)
 		<-cGo
+		return nil
+	})
+	// D starts after the second Cancel, from C, which ran across it: a re-mark would preempt it.
+	mux.HandleTask("conce/d", func(ctx context.Context, f *workflow.Flow) error {
 		f.SetBool("carriedOn", true)
 		return nil
 	})
@@ -172,7 +178,7 @@ func TestCancelOncePerFlow(t *testing.T) {
 	assert.NoError(err)
 	<-aStarted
 	assert.NoError(e.Cancel(ctx, fk, "first"))
-	close(aGo) // A finishes covered and routes to H, which recovers the flow into C
+	close(aGo) // A completes, and B, the step after it, is preempted to H, which recovers the flow into C
 	select {
 	case <-cStarted:
 	case <-time.After(10 * time.Second * enginetest.TimeoutScale()):
@@ -187,7 +193,12 @@ func TestCancelOncePerFlow(t *testing.T) {
 		return
 	}
 	assert.Equal(workflow.StatusCompleted, outcome.Status, "the second Cancel must not reach the recovered flow")
-	assert.True(outcome.State.GetBool("carriedOn"))
+	assert.True(outcome.State.GetBool("carriedOn"), "the step after the second Cancel runs")
+	_, _, rootID, _, err := keys.ParseFlowKey(fk)
+	assert.Must(assert.NoError(err))
+	var reason string
+	assert.Must(assert.NoError(firstShard(e).DB().QueryRowContext(ctx, "SELECT cancel_reason FROM dwarf_flows WHERE flow_id=?", rootID).Scan(&reason)))
+	assert.Equal("first", reason, "the second Cancel leaves the recorded reason")
 }
 
 // TestCancel_TakesNoStepLock pins that Cancel's mark waits on no step: every step row of the tree and the child's flow

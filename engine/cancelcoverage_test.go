@@ -39,15 +39,23 @@ import (
 // reason, and the janitor's work due at once, its generation raised. It returns the cutoff.
 func stampCancel(t *testing.T, e *Engine, rootKey, reason string) (cutoff int) {
 	t.Helper()
+	cutoff, err := highestID(t.Context(), firstShard(e).DB(), "dwarf_steps", "step_id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stampCancelAt(t, e, rootKey, reason, cutoff)
+	return cutoff
+}
+
+// stampCancelAt marks the root of rootKey cancelling as stampCancel does, with the cutoff given: below a step's id, it
+// stands for a step inserted between a Cancel's read of its cutoff and its commit.
+func stampCancelAt(t *testing.T, e *Engine, rootKey, reason string, cutoff int) {
+	t.Helper()
 	_, _, rootID, _, err := keys.ParseFlowKey(rootKey)
 	if err != nil {
 		t.Fatal(err)
 	}
 	db := firstShard(e).DB()
-	cutoff, err = highestID(t.Context(), db, "dwarf_steps", "step_id")
-	if err != nil {
-		t.Fatal(err)
-	}
 	_, err = db.ExecContext(t.Context(),
 		"UPDATE dwarf_flows SET cancel_watermark=?, cancel_reason=?, unpark_after_ms=1, unpark_seq=unpark_seq+1, touch=1-touch,"+
 			" parked=parked|"+strconv.Itoa(stopCancel)+" WHERE flow_id=? AND status NOT IN ('completed', 'failed', 'terminated', 'cancelled')",
@@ -55,7 +63,6 @@ func stampCancel(t *testing.T, e *Engine, rootKey, reason string) (cutoff int) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return cutoff
 }
 
 // blocking is a task that signals entered and waits for release, once: a later run returns at once.
@@ -386,22 +393,21 @@ func TestCancelCoverage_AChildStepInheritsAndItsCallerTakesTheCancellation(t *te
 	}
 }
 
-// TestCancelCoverage_ARootsLastStepDoesNotCompleteIt pins completeFlow's refusal: a root's last step, running when the
-// root is stamped and completing unmarked, does not complete the root. Without a handler it fails cancelled; with one
-// its handler runs; with an onError straight to End the reroute ends the root once, completed. A real error routed
-// straight to End completes the root as declared, its cancellation not delivered over it.
-func TestCancelCoverage_ARootsLastStepDoesNotCompleteIt(t *testing.T) {
+// TestCancelCoverage_ARootsRunningLastStepCompletesIt pins that a Cancel stops a flow from progressing and lets one
+// already done complete: a root's last step, running when the root is stamped - the walk passing it - completes as its
+// own, and with no step after it the root completes, its handler never run and no cancellation delivered. A real error
+// routed straight to End completes the root as declared.
+func TestCancelCoverage_ARootsRunningLastStepCompletesIt(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
 		name      string
 		handler   string // the onError target: "", "H" or End
 		realError bool
-		want      string
 	}{
-		{"no_handler", "", false, workflow.StatusCancelled},
-		{"handler", "H", false, workflow.StatusCompleted},
-		{"handler_is_end", workflow.End, false, workflow.StatusCompleted},
-		{"real_error_to_end", workflow.End, true, workflow.StatusCompleted},
+		{"no_handler", "", false},
+		{"handler", "H", false},
+		{"handler_is_end", workflow.End, false},
+		{"real_error_to_end", workflow.End, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -438,18 +444,15 @@ func TestCancelCoverage_ARootsLastStepDoesNotCompleteIt(t *testing.T) {
 			assert.Must(assert.NoError(err))
 			<-a.entered
 			stampCancel(t, e, fk, "before the end")
+			root := listedRoot(t, e, fk)
+			finishWalk(t, e, root, beginWalk(t, e, root, 4000)) // the walk passes A while it runs, and leaves it alone
 			a.let()
 
 			out, err := e.Await(ctx, fk)
 			assert.Must(assert.NoError(err))
-			assert.Equal(tc.want, out.Status)
-			if tc.want == workflow.StatusCancelled {
-				assert.Equal("before the end", out.CancelReason)
-			}
-			if tc.handler == "H" {
-				assert.Equal(1, c.of("H"), "the handler runs")
-			}
-			assert.Equal(1, treeRows(t, e, fk, true, "s.task_name='A'"), "the reroute ends the root once")
+			assert.Equal(workflow.StatusCompleted, out.Status, "a flow already done completes")
+			assert.Zero(c.of("H"), "no cancellation is delivered")
+			assert.Equal(1, treeRows(t, e, fk, true, "s.task_name='A' AND s.cancelling=0"), "A completed as its own")
 			hist, err := e.History(ctx, fk)
 			assert.Must(assert.NoError(err))
 			for _, s := range hist {
@@ -460,13 +463,11 @@ func TestCancelCoverage_ARootsLastStepDoesNotCompleteIt(t *testing.T) {
 				assert.Must(assert.NoError(err))
 				var te errors.TracedError
 				_, _ = full.Changes.Get("onErr", &te)
-				switch {
-				case tc.realError:
+				if tc.realError {
 					assert.Contains(te.Error(), "a real error", "the real error stands")
 					assert.False(workflow.IsCancelled(&te))
-				case tc.handler != "":
-					assert.True(workflow.IsCancelled(&te), "the cancellation reaches the step's handler")
-					assert.Contains(te.Error(), "before the end")
+				} else {
+					assert.False(full.Changes.Has("onErr"), "no cancellation is delivered to A")
 				}
 			}
 		})
@@ -889,4 +890,303 @@ func TestCancelCoverage_AHeldCallerLostBeforeItsRouteIsFinishedByTheReplay(t *te
 			})
 		}
 	}
+}
+
+// TestCancelCoverage_AFanInIsDecidedOverEveryExit pins decision 8: a fan-in whose cohort was open at the Cancel is born
+// covered when an exit existed at the Cancel and ran uncovered, whichever branch arrives last. Branch A runs at the
+// Cancel and completes as its own; branch B, asleep then, is woken by the walk and preempted to its handler HB, which
+// runs and arrives. With A arriving last the fan-in inherits from A; with HB arriving last its predecessor is a handler
+// of the Cancel, and only the cohort's other exit, A, covers it. Either way the fan-in is preempted: the flow is
+// cancelled, or the fan-in's own handler receives the cancellation and recovers.
+func TestCancelCoverage_AFanInIsDecidedOverEveryExit(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name        string
+		handlerLast bool
+		fanInOnErr  bool
+	}{
+		{"the_running_branch_arrives_last", false, false},
+		{"the_handler_arrives_last", true, false},
+		{"the_fan_ins_handler_recovers", true, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			assert := testarossa.For(t)
+			ctx := t.Context()
+			mux := hosts.NewMux()
+			g := workflow.NewGraph("FanInOverExits")
+			for _, n := range []string{"Src", "A", "Nap", "B", "HB", "J"} {
+				g.SetURL(n, "faninexits/"+n)
+			}
+			g.AddTransition("Src", "A")
+			g.AddTransition("Src", "Nap")
+			g.AddTransition("Nap", "B")
+			g.AddTransition("A", "J")
+			g.AddTransition("B", "J")
+			g.AddTransitionOnError("B", "HB")
+			g.AddTransition("HB", "J")
+			g.SetFanIn("J")
+			g.AddTransition("J", workflow.End)
+			if tc.fanInOnErr {
+				g.SetURL("JH", "faninexits/JH")
+				g.AddTransitionOnError("J", "JH")
+				g.AddTransition("JH", workflow.End)
+			}
+			assert.Must(assert.NoError(g.Validate()))
+			mux.HandleGraph("faninexits/g", g)
+			a := newBlocking()
+			defer a.let()
+			var c counter
+			caught := func(ctx context.Context, f *workflow.Flow) error {
+				var te errors.TracedError
+				_, _ = f.Get("onErr", &te)
+				f.SetBool("sawCancel", workflow.IsCancelled(&te))
+				return nil
+			}
+			mux.HandleTask("faninexits/Src", noopTask)
+			mux.HandleTask("faninexits/A", func(ctx context.Context, f *workflow.Flow) error { a.run(); return nil })
+			mux.HandleTask("faninexits/Nap", func(ctx context.Context, f *workflow.Flow) error { f.Sleep(time.Hour); return nil })
+			mux.HandleTask("faninexits/B", c.task("B", noopTask))
+			mux.HandleTask("faninexits/HB", c.task("HB", caught))
+			mux.HandleTask("faninexits/J", c.task("J", noopTask))
+			mux.HandleTask("faninexits/JH", c.task("JH", caught))
+			e := coverageEngine(t, mux)
+
+			fk, err := e.Create(ctx, "faninexits/g", nil, nil)
+			assert.Must(assert.NoError(err))
+			<-a.entered
+			awaitRows(t, e, fk, 1, "s.task_name='B' AND s.status='pending' AND s.not_before>NOW_UTC()", "B never fell asleep")
+			stampCancel(t, e, fk, "over every exit")
+			root := listedRoot(t, e, fk)
+			walk := func() { finishWalk(t, e, root, beginWalk(t, e, root, 4000)) }
+			if tc.handlerLast {
+				a.let()
+				awaitRows(t, e, fk, 1, "s.task_name='Src' AND s.cohort_arrivals=1", "A never arrived")
+				walk()
+			} else {
+				walk()
+				awaitRows(t, e, fk, 1, "s.task_name='Src' AND s.cohort_arrivals=1", "HB never arrived")
+				a.let()
+			}
+
+			out, err := e.Await(ctx, fk)
+			assert.Must(assert.NoError(err))
+			assert.Zero(c.of("B"), "B is preempted")
+			assert.Equal(1, c.of("HB"), "B's handler runs")
+			assert.Zero(c.of("J"), "the fan-in is preempted")
+			assert.Equal(1, treeRows(t, e, fk, true, "s.task_name='J' AND s.cancelling=1"))
+			if tc.fanInOnErr {
+				assert.Equal(workflow.StatusCompleted, out.Status, "the fan-in's own handler recovers")
+				assert.Equal(1, c.of("JH"))
+				assert.True(out.State.GetBool("sawCancel"), "the fan-in's handler receives the cancellation")
+			} else {
+				assert.Equal(workflow.StatusCancelled, out.Status)
+				assert.Equal("over every exit", out.CancelReason)
+			}
+			enginetest.AssertInvariants(t, e)
+		})
+	}
+}
+
+// TestCancelCoverage_ABatchedResolutionIsDecidedOverEveryExit pins decision 8 on the batched arrival path: the last
+// arrivals of a forEach cohort - the handlers of two branches the Cancel preempted - land together in one batch behind
+// the cohort's stripe, and the batch's resolution covers the fan-in through the two branches that ran uncovered.
+func TestCancelCoverage_ABatchedResolutionIsDecidedOverEveryExit(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx := t.Context()
+	mux := hosts.NewMux()
+	g := workflow.NewGraph("BatchedOverExits")
+	for _, n := range []string{"Seed", "Pre", "Work", "Fix", "Join"} {
+		g.SetURL(n, "batchexits/"+n)
+	}
+	g.SetFanIn("Join")
+	g.AddTransitionForEach("Seed", "Pre", "items", "item")
+	g.AddTransition("Pre", "Work")
+	g.AddTransition("Work", "Join")
+	g.AddTransitionOnError("Work", "Fix")
+	g.AddTransition("Fix", "Join")
+	g.AddTransition("Join", workflow.End)
+	assert.Must(assert.NoError(g.Validate()))
+	mux.HandleGraph("batchexits/g", g)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	var working atomic.Int32
+	var c counter
+	mux.HandleTask("batchexits/Seed", func(ctx context.Context, f *workflow.Flow) error {
+		return f.Set("items", []int{0, 1, 2, 3})
+	})
+	// Branches 2 and 3 sleep before Work, so their Work is pending at the Cancel; 0 and 1 run Work across it.
+	mux.HandleTask("batchexits/Pre", func(ctx context.Context, f *workflow.Flow) error {
+		if f.GetInt("item") >= 2 {
+			f.Sleep(time.Hour)
+		}
+		return nil
+	})
+	mux.HandleTask("batchexits/Work", c.task("Work", func(ctx context.Context, f *workflow.Flow) error {
+		working.Add(1)
+		<-release
+		return nil
+	}))
+	mux.HandleTask("batchexits/Fix", c.task("Fix", noopTask))
+	mux.HandleTask("batchexits/Join", c.task("Join", noopTask))
+	e := coverageEngine(t, mux)
+	defer releaseOnce.Do(func() { close(release) })
+
+	fk, err := e.Create(ctx, "batchexits/g", nil, nil)
+	assert.Must(assert.NoError(err))
+	assert.Must(assert.True(enginetest.WaitUntil(t, 10*time.Second, func() bool { return working.Load() == 2 }), "the running branches never started"))
+	awaitRows(t, e, fk, 2, "s.task_name='Work' AND s.status='pending' AND s.not_before>NOW_UTC()", "the sleeping branches' Work never fell asleep")
+	stampCancel(t, e, fk, "batched")
+	root := listedRoot(t, e, fk)
+	releaseOnce.Do(func() { close(release) })
+	awaitRows(t, e, fk, 1, "s.task_name='Seed' AND s.cohort_arrivals=2", "the running branches never arrived")
+
+	shard, _, _, _, err := keys.ParseFlowKey(fk)
+	assert.Must(assert.NoError(err))
+	var spawnID int
+	assert.Must(assert.NoError(firstShard(e).DB().QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE task_name='Seed'").Scan(&spawnID)))
+	stripe := &e.cohortLocks[cohortLockStripe(shard, spawnID)]
+	assert.Must(assert.True(stripe.lock(time.Time{})))
+	finishWalk(t, e, root, beginWalk(t, e, root, 4000))
+	waitQueued(t, stripe, 1)
+	waitBatched(t, stripe, shard, spawnID, 2)
+	stripe.mu.Lock()
+	b := stripe.batches[arrivalKey{shard: shard, spawn: spawnID}]
+	stripe.mu.Unlock()
+	stripe.unlock()
+
+	out, err := e.Await(ctx, fk)
+	assert.Must(assert.NoError(err))
+	<-b.done
+	assert.Equal([]arrivalOutcome{arrivalLanded, arrivalLanded}, b.outcomes, "the handlers land in one batch")
+	assert.Equal(workflow.StatusCancelled, out.Status)
+	assert.Equal("batched", out.CancelReason)
+	assert.Equal(2, c.of("Work"), "only the running branches' Work runs: the sleeping ones' is preempted")
+	assert.Equal(2, c.of("Fix"))
+	assert.Zero(c.of("Join"), "the fan-in is preempted")
+	enginetest.AssertInvariants(t, e)
+}
+
+// TestCancelCoverage_AChildFanInResolvedAboveTheCutoffIsDecidedOverEveryExit pins decision 8 in a child flow whose
+// resolving arrival was claimed before the cancel bit and sits above the cutoff - inserted between a Cancel's read of
+// its cutoff and its commit, forged here by a cutoff just below it. The fan-in cannot inherit from it, so the
+// resolution reads the root's bits and cutoff itself, and the cohort's other exit, at or under the cutoff and run
+// uncovered, covers the fan-in.
+func TestCancelCoverage_AChildFanInResolvedAboveTheCutoffIsDecidedOverEveryExit(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx := t.Context()
+	mux := hosts.NewMux()
+	root := workflow.NewGraph("ChildFanInRoot")
+	root.SetURL("Call", "childfanin/call")
+	root.AddTransition("Call", workflow.End)
+	assert.Must(assert.NoError(root.Validate()))
+	mux.HandleGraph("childfanin/root", root)
+	child := workflow.NewGraph("ChildFanIn")
+	for _, n := range []string{"Src", "A", "B", "J"} {
+		child.SetURL(n, "childfanin/"+n)
+	}
+	child.AddTransition("Src", "A")
+	child.AddTransition("Src", "B")
+	child.AddTransition("A", "J")
+	child.AddTransition("B", "J")
+	child.SetFanIn("J")
+	child.AddTransition("J", workflow.End)
+	assert.Must(assert.NoError(child.Validate()))
+	mux.HandleGraph("childfanin/child", child)
+	a, b := newBlocking(), newBlocking()
+	defer a.let()
+	defer b.let()
+	var c counter
+	mux.HandleTask("childfanin/call", func(ctx context.Context, f *workflow.Flow) error {
+		yield, err := f.Subgraph("childfanin/child", nil, nil)
+		if yield {
+			return nil
+		}
+		return err
+	})
+	mux.HandleTask("childfanin/Src", noopTask)
+	mux.HandleTask("childfanin/A", func(ctx context.Context, f *workflow.Flow) error { a.run(); return nil })
+	mux.HandleTask("childfanin/B", func(ctx context.Context, f *workflow.Flow) error { b.run(); return nil })
+	mux.HandleTask("childfanin/J", c.task("J", noopTask))
+	e := coverageEngine(t, mux)
+
+	fk, err := e.Create(ctx, "childfanin/root", nil, nil)
+	assert.Must(assert.NoError(err))
+	<-a.entered
+	<-b.entered
+	db := firstShard(e).DB()
+	var aID, bID int
+	assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE task_name='A'").Scan(&aID)))
+	assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE task_name='B'").Scan(&bID)))
+	first, last := a, b
+	cutoff := aID
+	if bID < aID {
+		first, last, cutoff = b, a, bID
+	}
+	stampCancelAt(t, e, fk, "above the cutoff", cutoff) // the last arrival is above it, claimed before the bit
+	first.let()
+	awaitRows(t, e, fk, 1, "s.task_name='Src' AND s.cohort_arrivals=1", "the first branch never arrived")
+	last.let()
+
+	out, err := e.Await(ctx, fk)
+	assert.Must(assert.NoError(err))
+	assert.Zero(c.of("J"), "the fan-in is covered by the exit at or under the cutoff")
+	assert.Equal(1, treeRows(t, e, fk, true, "s.task_name='J' AND s.cancelling=1"))
+	assert.Equal(workflow.StatusCancelled, out.Status)
+	enginetest.AssertInvariants(t, e)
+}
+
+// TestCancelCoverage_AFanInReachedOnlyThroughHandlersRuns pins that only a cohort's exits decide its fan-in: every
+// branch finished a step before the Cancel and then reached the fan-in through a handler of the Cancel - its next step,
+// asleep at the Cancel, preempted to that handler. The earlier steps are members at or under the cutoff, run
+// uncovered, but not exits, so the fan-in, every exit a handler, runs and the flow completes.
+func TestCancelCoverage_AFanInReachedOnlyThroughHandlersRuns(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx := t.Context()
+	mux := hosts.NewMux()
+	g := workflow.NewGraph("ThroughHandlers")
+	for _, n := range []string{"Src", "A1", "A2", "HA", "B1", "B2", "HB", "J"} {
+		g.SetURL(n, "throughhandlers/"+n)
+	}
+	g.AddTransition("Src", "A1")
+	g.AddTransition("Src", "B1")
+	for _, br := range []string{"A", "B"} {
+		g.AddTransition(br+"1", br+"2")
+		g.AddTransition(br+"2", "J")
+		g.AddTransitionOnError(br+"2", "H"+br)
+		g.AddTransition("H"+br, "J")
+	}
+	g.SetFanIn("J")
+	g.AddTransition("J", workflow.End)
+	assert.Must(assert.NoError(g.Validate()))
+	mux.HandleGraph("throughhandlers/g", g)
+	var c counter
+	nap := func(ctx context.Context, f *workflow.Flow) error { f.Sleep(time.Hour); return nil }
+	mux.HandleTask("throughhandlers/Src", noopTask)
+	mux.HandleTask("throughhandlers/A1", nap)
+	mux.HandleTask("throughhandlers/B1", nap)
+	for _, n := range []string{"A2", "B2", "HA", "HB", "J"} {
+		mux.HandleTask("throughhandlers/"+n, c.task(n, noopTask))
+	}
+	e := coverageEngine(t, mux)
+
+	fk, err := e.Create(ctx, "throughhandlers/g", nil, nil)
+	assert.Must(assert.NoError(err))
+	awaitRows(t, e, fk, 2, "s.task_name IN ('A2', 'B2') AND s.status='pending' AND s.not_before>NOW_UTC()", "the second steps never fell asleep")
+	stampCancel(t, e, fk, "through handlers")
+	root := listedRoot(t, e, fk)
+	finishWalk(t, e, root, beginWalk(t, e, root, 4000))
+
+	out, err := e.Await(ctx, fk)
+	assert.Must(assert.NoError(err))
+	assert.Zero(c.of("A2")+c.of("B2"), "the sleeping steps are preempted")
+	assert.Equal(1, c.of("HA"))
+	assert.Equal(1, c.of("HB"))
+	assert.Equal(1, c.of("J"), "every exit a handler of the Cancel: the fan-in runs")
+	assert.Equal(workflow.StatusCompleted, out.Status)
+	enginetest.AssertInvariants(t, e)
 }

@@ -1518,28 +1518,6 @@ func (e *Engine) rerouteCancelled(ctx context.Context, d *dispatch, reason strin
 	return false, nil
 }
 
-// completeOrReroute completes the flow from the step that ended it, or, where completeFlow finds the step covered by its
-// root's Cancel (a *completionCovered), delivers the cancellation to the step and routes it on: to its handler, by the
-// transition, or failed cancelled.
-func (e *Engine) completeOrReroute(ctx context.Context, d *dispatch) error {
-	var covered *completionCovered
-	err := e.persistStepYielding(ctx, d, heldAdvancing, func() error {
-		covered = nil
-		err := e.completeFlowSequential(ctx, d.shard, d.row.flowID, d.stepID, d.row.leaseSeq, d.row.createdHour, d.row.flowToken, d.row.workflowURL, d.errorRouted)
-		if errors.As(err, &covered) {
-			return nil // rolled back: nothing landed, and the step is routed below
-		}
-		return err
-	})
-	if err != nil || covered == nil {
-		return err
-	}
-	if done, err := e.rerouteCancelled(ctx, d, covered.reason); done {
-		return err
-	}
-	return e.transition(ctx, d)
-}
-
 // transition routes the completed step: a fan-out source straight to its own fan-in, a step with nowhere to go to
 // the flow's completion, and everything else to its successors and cohort arrivals (advance).
 func (e *Engine) transition(ctx context.Context, d *dispatch) error {
@@ -1622,7 +1600,9 @@ func (e *Engine) transition(ctx context.Context, d *dispatch) error {
 			}
 			return e.failAndReturn(ctx, d, errors.New("fan-out source '%s' is inside a cohort but %s", taskName, reason))
 		}
-		return e.completeOrReroute(ctx, d)
+		return e.persistStepYielding(ctx, d, heldAdvancing, func() error {
+			return e.completeFlowSequential(ctx, d.shard, d.row.flowID, d.stepID, d.row.leaseSeq, d.row.createdHour, d.row.flowToken, d.row.workflowURL)
+		})
 	}
 
 	if d.cohortSize == 0 {
@@ -1639,7 +1619,9 @@ func (e *Engine) transition(ctx context.Context, d *dispatch) error {
 			return e.failAndReturn(ctx, d,
 				errors.New("task '%s' is inside a fan-out cohort but matched no onward transition; every branch must reach a fan-in task", taskName))
 		}
-		return e.completeOrReroute(ctx, d)
+		return e.persistStepYielding(ctx, d, heldAdvancing, func() error {
+			return e.completeFlowSequential(ctx, d.shard, d.row.flowID, d.stepID, d.row.leaseSeq, d.row.createdHour, d.row.flowToken, d.row.workflowURL)
+		})
 	}
 
 	d.cohortSpawnID = lineageID
@@ -2130,9 +2112,8 @@ func (e *Engine) resolveCohort(ctx context.Context, d *dispatch, tx *sequel.Tx, 
 	// taken now, before either. A zero-row match means the flow closed first: bail as a clean no-op, which still
 	// commits the bump (arrivals then equals size, never exceeds it). terminateSubtree never reaches it, as it fences
 	// the arrival before the bump; the bail covers any other close. A graceful Cancel that landed while this step sat
-	// between its completion write and here found every member completed - its covered steps uncovered at their
-	// completion writes - so it reaches the flow through the fan-in, which inherits from this step at its claim.
-	// Pinned by TestCancelVsLastCohortArrival_Deterministic.
+	// between its completion write and here leaves it as its own, and reaches the flow through the fan-in, covered at
+	// its claim (below). Pinned by TestCancelVsLastCohortArrival_Deterministic.
 	//
 	// The cohort's reads go out in the same batch as the grab. They are reads, so a bail that commits the
 	// bump commits nothing else.
@@ -2140,8 +2121,21 @@ func (e *Engine) resolveCohort(ctx context.Context, d *dispatch, tx *sequel.Tx, 
 	if pureArrival {
 		e.queueFlowGrab(ctx, d, batch, nil)
 	}
+	// A child's arrival whose claim read no cancel bit reads its root's bits and cutoff, for the fan-in's coverage
+	// (below), by a plain read batched with the cohort's, as completeFlow reads a child's root.
+	readRoot := failures == 0 && !d.sawCancel && d.row.flowDepth > 0
+	var rootStops, rootCutoff int
 	if failures == 0 {
 		queueCohortRead(batch, d.row.flowID, d.cohortSpawnID, &cohort)
+		if readRoot {
+			batch.queue(func(res *sequel.BatchResults) error {
+				err := res.QueryRow().Scan(&rootStops, &rootCutoff)
+				if err == sql.ErrNoRows {
+					return nil // no root: no Cancel
+				}
+				return errors.Trace(err)
+			}, "SELECT r.parked, r.cancel_watermark FROM dwarf_flows f JOIN dwarf_flows r ON r.flow_id=f.root_flow_id WHERE f.flow_id=?", d.row.flowID)
+		}
 	}
 	if err := batch.flush(); err != nil {
 		return err
@@ -2150,7 +2144,26 @@ func (e *Engine) resolveCohort(ctx context.Context, d *dispatch, tx *sequel.Tx, 
 		return nil
 	}
 	if failures == 0 {
-		row, depth, exits, fanInBytes, err := e.fanInRow(ctx, tx, d.shard, d.row.flowToken, d.row.stepDepth+1, d.cohortSpawnID, &cohort, d.fanInTaskName, d.graph, d.row.workflowURL)
+		// A fan-in whose cohort was open at the Cancel is decided over every exit, not from the arrival that resolved
+		// it, its recorded predecessor: it is born covered when an exit existed at the Cancel and ran uncovered, so it
+		// runs only if every branch reached it through a handler of the Cancel or a step after one. Decided from the
+		// inheritance alone, the outcome would turn on which branch arrived last. The bits and cutoff are the ones this
+		// arrival's claim read with the cancel bit. A root-flow arrival claimed before the bit is at or under the
+		// cutoff - every root-flow insert and the Cancel hold the root's lock - and ran uncovered, so the fan-in
+		// inherits from it at its claim, and needs no mark. A child's can be above it, inserted between the read of the
+		// cutoff and the Cancel's commit and claimed before the bit: its root is read now (above). Under the terminate
+		// bit the fan-in is preempted terminated whatever it carries.
+		stops, cutoff := 0, 0
+		switch {
+		case d.sawCancel:
+			stops, cutoff = d.row.rootStops, d.row.rootCutoff
+		case readRoot:
+			stops, cutoff = rootStops, rootCutoff
+		}
+		if stops&(stopCancel|stopTerminate) != stopCancel {
+			cutoff = 0
+		}
+		row, depth, exits, covered, fanInBytes, err := e.fanInRow(ctx, tx, d.shard, d.row.flowToken, d.row.stepDepth+1, d.cohortSpawnID, &cohort, d.fanInTaskName, d.graph, d.row.workflowURL, cutoff)
 		if err != nil {
 			return errors.Trace(err)
 		}
@@ -2172,6 +2185,15 @@ func (e *Engine) resolveCohort(ctx context.Context, d *dispatch, tx *sequel.Tx, 
 			ph, ids := inList(chunk)
 			batch.queue(execOnly, "UPDATE dwarf_steps SET successor_id="+fanInID+" SEEK_FROM(dwarf_steps, 1(step_id)) WHERE step_id IN ("+ph+")",
 				append(append([]any{}, fanInArgs...), ids...)...)
+		}
+		if covered {
+			// The mark is written in the insert's transaction, before any claim can see the row. PostgreSQL compares
+			// with currval as a scalar subquery, so the step is found by its primary key.
+			where := "step_id=" + fanInID
+			if batch.tx.DriverName() == "pgx" {
+				where = "step_id=(SELECT " + fanInID + ")"
+			}
+			batch.queue(execOnly, "UPDATE dwarf_steps SET cancelling=1 WHERE "+where, fanInArgs...)
 		}
 		return nil
 	}

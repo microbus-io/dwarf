@@ -320,7 +320,7 @@ func TestCancelWalk_AStaleWalksClearMatchesNothing(t *testing.T) {
 	a.let()
 	out, err := e.Await(ctx, fk)
 	assert.Must(assert.NoError(err))
-	assert.Equal(workflow.StatusCancelled, out.Status, "the step the walks marked reroutes at its completion")
+	assert.Equal(workflow.StatusCompleted, out.Status, "the root's last step, running at the Cancel, completes it")
 }
 
 // TestCancelWalk_ATerminateAsTheWalkEndsKeepsTheRootListed pins the clear's terminate guard: a Terminate marking the
