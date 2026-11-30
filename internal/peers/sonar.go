@@ -774,7 +774,9 @@ func (s *Sonar) pass(ctx context.Context) {
 	// the read hands back rows that keep a connection until they are scanned. A pass must not queue behind
 	// ordinary work: a Sonar that cannot beat reads as blind, and a blind Sonar makes its replica stop
 	// partitioning and hold its last fleet count, so a pass throttled by load would let load reshape the fleet.
-	// It cannot flood the band either, since it runs on a fixed cadence.
+	// It cannot flood the band either, since it runs on a fixed cadence. The turn puts it ahead of the common band
+	// only: it still waits at the pool beside the turns already granted, and the pool hands connections out in no
+	// order, so behind slow statements the pass is slow however small its own two are.
 	ctx, turn := s.sh.WaitPriorityTurn(ctx)
 	defer turn.Return()
 	now := s.now()

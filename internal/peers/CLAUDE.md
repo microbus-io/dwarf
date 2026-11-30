@@ -548,8 +548,13 @@ thresholds. A **lone** slow pass among fast ones trips at `pass > scan`: the pre
 interval old when this one starts, so its age at publication is `scan + pass`. A **sustained** slow pass
 settles at `pass > 1.75 × scan`, because the floor takes over the pacing and the period becomes
 `pass + scan/4`. Both are a genuinely sick database at a 250ms interval, and all three consequences remain
-fail-safe. `InCut` stays live through it only because a gapped cut is held against the previous raw reading
-(see above); held against the published value it would freeze, and a frozen cut strands work.
+fail-safe. **A slow pass is mostly the wait for a connection, not its two statements.** The priority turn puts it
+ahead of the common band, not ahead of the turns already granted: it waits at the pool beside them, and the pool
+hands connections out in no order, so statements slow enough to hold every connection make every pass slow. A
+test reaches this regime on a loaded machine - a 4-connection test pool and the test cadence's 100ms grace - so a
+test that needs a reading to land waits for `CheckpointPeerPass` rather than for a stretch of work to outlast one.
+`InCut` stays live through it only because a gapped cut is held against the previous raw reading (see above); held
+against the published value it would freeze, and a frozen cut strands work.
 
 The beat rides the *read's* cadence when the evidence bit **flips**. A starting replica's first turn lands
 milliseconds after it starts, long before its next beat is due, and until it is published the replica is
