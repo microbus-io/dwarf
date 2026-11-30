@@ -471,3 +471,129 @@ func loseDeliveryUnderTheMark(t *testing.T, fault, childStatus string) {
 	assert.Equal(1, treeRows(t, e, rootKey, true, "s.task_name='Call' AND s.status='"+workflow.StatusTerminated+"'"), "the caller was preempted")
 	enginetest.AssertInvariants(t, e)
 }
+
+// awaitLockWait waits until the database shows a transaction of this test's database waiting on a lock, or done
+// delivers first: a writer the test started has reached the row another transaction holds. It skips the test on a
+// dialect where the wait cannot be read.
+func awaitLockWait(t *testing.T, e *Engine, done <-chan error) (returned bool, err error) {
+	t.Helper()
+	waiting := lockWaitsSQL(firstShard(e).DB().DriverName())
+	if waiting == "" {
+		t.Skip("no lock wait to observe on " + firstShard(e).DB().DriverName())
+	}
+	deadline := time.Now().Add(30 * time.Second * enginetest.TimeoutScale())
+	for {
+		select {
+		case err := <-done:
+			return true, err
+		default:
+		}
+		var n int
+		if err := firstShard(e).DB().QueryRowContext(t.Context(), waiting).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n > 0 {
+			return false, nil
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no transaction ever waited on the held row")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestTerminateDrain_ADeleteDuringTheRootsCloseIsKept pins that a terminating root's last loss decides under the
+// root's own lock (lockRootStops): a Delete asked while the close is held after its root read waits for the close and
+// finds the root closed, so the tree is deleted, not archived. Read without the lock, the Delete lands mid-close and
+// returns nil, and the close writes its unpark_after_ms from the bits it read before - the tree is archived.
+func TestTerminateDrain_ADeleteDuringTheRootsCloseIsKept(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx := t.Context()
+	mux := hosts.NewMux()
+	g := workflow.NewGraph("DeleteDuringClose")
+	g.SetURL("Hold", "deleteduringclose/hold")
+	g.AddTransition("Hold", workflow.End)
+	mux.HandleGraph("deleteduringclose/root", g)
+	hold := newBlocking()
+	defer hold.let()
+	mux.HandleTask("deleteduringclose/hold", func(ctx context.Context, f *workflow.Flow) error {
+		hold.run()
+		return errors.New("boom")
+	})
+	e := drainEngine(t, mux, true)
+	if lockWaitsSQL(firstShard(e).DB().DriverName()) == "" {
+		t.Skip("no lock wait to observe on " + firstShard(e).DB().DriverName())
+	}
+
+	fk, err := e.Create(ctx, "deleteduringclose/root", nil, nil)
+	assert.Must(assert.NoError(err))
+	<-hold.entered
+	assert.Must(assert.NoError(e.Terminate(ctx, fk, "stop")))
+	seams := e.diags.Seams()
+	seams.Break(diagnostics.CheckpointLossRootRead)
+	defer seams.Resume(diagnostics.CheckpointLossRootRead)
+	hold.let()
+	assert.Must(assert.True(seams.WaitTimeout(ctx, diagnostics.CheckpointLossRootRead, 10*time.Second*enginetest.TimeoutScale()), "the loss never read its root"))
+	deleted := make(chan error, 1)
+	go func() { deleted <- e.Delete(ctx, fk) }()
+	returned, err := awaitLockWait(t, e, deleted)
+	seams.Resume(diagnostics.CheckpointLossRootRead)
+	if !returned {
+		err = <-deleted
+	}
+	assert.Must(assert.NoError(err))
+	enginetest.AwaitFlowStatus(t, e, fk, workflow.StatusTerminated, time.Minute)
+	_, _, rootID, _, err := keys.ParseFlowKey(fk)
+	assert.Must(assert.NoError(err))
+	assert.Equal(1, treeRows(t, e, fk, false, "f.flow_id=? AND f.unpark_after_ms>0", rootID), "the Delete that returned nil is kept: the closed root is stamped for deletion")
+}
+
+// TestTerminateDrain_ATakeBackLosesToAParkCommittedFirst pins the take-back's parked=0 (stopSteps): a spawn holds its
+// caller parked inside its transaction while the stops job's walk reads the caller running and unparked, and the
+// take-back waits on the caller's row. The park commits first and wins: a spawn's park bumps no generation, so without
+// the guard the take-back writes the parked caller pending, which nothing claims or recovers, and the tree never closes.
+func TestTerminateDrain_ATakeBackLosesToAParkCommittedFirst(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx := t.Context()
+	mux := hosts.NewMux()
+	parent := workflow.NewGraph("TakeBackPark")
+	parent.SetURL("Call", "takebackpark/call")
+	parent.AddTransition("Call", workflow.End)
+	mux.HandleGraph("takebackpark/root", parent)
+	child := workflow.NewGraph("TakeBackParkChild")
+	child.SetURL("Work", "takebackpark/work")
+	child.AddTransition("Work", workflow.End)
+	mux.HandleGraph("takebackpark/child", child)
+	mux.HandleTask("takebackpark/call", func(ctx context.Context, f *workflow.Flow) error {
+		_, err := f.Subgraph("takebackpark/child", nil, nil)
+		return err
+	})
+	mux.HandleTask("takebackpark/work", noopTask)
+	e := drainEngine(t, mux, true)
+	if lockWaitsSQL(firstShard(e).DB().DriverName()) == "" {
+		t.Skip("no lock wait to observe on " + firstShard(e).DB().DriverName())
+	}
+
+	seams := e.diags.Seams()
+	seams.Break(diagnostics.CheckpointSubgraphSpawnParked)
+	defer seams.Resume(diagnostics.CheckpointSubgraphSpawnParked)
+	fk, err := e.Create(ctx, "takebackpark/root", nil, nil)
+	assert.Must(assert.NoError(err))
+	assert.Must(assert.True(seams.WaitTimeout(ctx, diagnostics.CheckpointSubgraphSpawnParked, 10*time.Second*enginetest.TimeoutScale()), "the caller never parked"))
+	assert.Must(assert.NoError(e.Terminate(ctx, fk, "stop")))
+	walked := make(chan error, 1)
+	go func() {
+		e.drainJanitorKinds(ctx, janitor.JobStops)
+		walked <- nil
+	}()
+	returned, _ := awaitLockWait(t, e, walked)
+	seams.Resume(diagnostics.CheckpointSubgraphSpawnParked)
+	if !returned {
+		<-walked
+	}
+	enginetest.AwaitDrainedKinds(t, e, fk, workflow.StatusTerminated, time.Minute, janitor.JobStops)
+	assert.Zero(treeRows(t, e, fk, true, "s.status='"+workflow.StatusPending+"' AND s.parked<>0"), "no caller left pending and parked")
+	enginetest.AssertInvariants(t, e)
+}

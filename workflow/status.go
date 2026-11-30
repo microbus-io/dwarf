@@ -23,7 +23,7 @@ const (
 	StatusInterrupted = "interrupted" // Flow is paused, waiting for external input
 	StatusCompleted   = "completed"   // Flow has finished successfully
 	StatusFailed      = "failed"      // Flow has failed with an error
-	StatusTerminated  = "terminated"  // Flow was forcefully, unconditionally stopped by Terminate; in-flight work was abandoned, not awaited
+	StatusTerminated  = "terminated"  // Flow was forcefully, unconditionally stopped by Terminate or its expiration, taking no onError transition
 	StatusCancelled   = "cancelled"   // Flow was gracefully stopped by Cancel: every unrecovered loss in it was a cancellation
 )
 

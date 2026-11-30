@@ -1325,7 +1325,8 @@ func (e *Engine) Create(ctx context.Context, workflowURL string, initialState an
 // reason - a terminated flow has no final state, and its State is empty. For an interrupted flow, State is the state at
 // the interrupt and InterruptPayload what flow.Interrupt was passed - of the interrupt the next Resume resolves, when
 // several are pending. A running flow has an empty State: the state of work in progress is not assembled. An open flow
-// whose tree is being terminated reports Terminating. Any flow key works, a subgraph child's included, and so does an
+// whose tree is being terminated reports Terminating, and one whose tree a Cancel is still reaching reports
+// Cancelling. Any flow key works, a subgraph child's included, and so does an
 // archived flow's, or one marked for deletion until it is removed. Returns 404 for an unknown key, including a
 // deleted flow, and 400 for a malformed one.
 func (e *Engine) Snapshot(ctx context.Context, flowKey string) (outcome *workflow.FlowOutcome, err error) {
@@ -1338,9 +1339,9 @@ func (e *Engine) Snapshot(ctx context.Context, flowKey string) (outcome *workflo
 }
 
 // Fingerprint returns a short digest of a flow's progress and its status, for a caller polling for change: the
-// fingerprint differs whenever the flow's status does, its tree is asked to terminate, or a step of the flow or of any
-// subgraph beneath it is created or changes, and is the same while nothing does, so a caller can poll it and read Snapshot or History only when it
-// moves. Errors as Snapshot.
+// fingerprint differs whenever the flow's status does, its tree is asked to terminate, its Cancelling changes, or a
+// step of the flow or of any subgraph beneath it is created or changes, and is the same while nothing does, so a
+// caller can poll it and read Snapshot or History only when it moves. Errors as Snapshot.
 func (e *Engine) Fingerprint(ctx context.Context, flowKey string) (fingerprint string, status string, err error) {
 	ctx, release, err := e.admitIngress(ctx, "fingerprint")
 	if err != nil {
@@ -1377,7 +1378,8 @@ func (e *Engine) Resume(ctx context.Context, flowKey string, resumeData any) (er
 // Terminate is called either finishes first, its result recorded and every step after it stopped, or is taken from
 // its worker, which runs on until the task returns or its time budget ends, with nothing it writes recorded: what the
 // task did outside the engine stands, as with any task the engine runs again. The flows close from the bottom of the tree
-// up, the root last, each "terminated" with the reason given and no final state. Until the root closes, the flow
+// up, the root last, each "terminated" with the reason given and no final state - a child already closing as Terminate
+// is called keeps the outcome it reached, and the root still closes terminated. Until the root closes, the flow
 // reports Terminating, and an interrupted one waits for no Resume.
 //
 // Terminating a flow already being terminated, or one that has already closed, is a no-op that returns nil: the first
@@ -1401,9 +1403,10 @@ func (e *Engine) Terminate(ctx context.Context, flowKey string, reason string) (
 // the steps after it are covered. With no onError transition the step is lost, and the flow ends cancelled when every
 // unrecovered loss in it was a cancellation, failed if a real error is mixed in.
 //
-// A covered step not yet started is skipped. One sleeping, backing off or interrupted is woken by a replica that
-// dispatches the flow's shard - within about a second when it is idle, later behind a backlog of stopping trees - and
-// skipped the same way: an interrupted step's prompt is withdrawn, and resume data given after Cancel is not acted on.
+// A covered step not yet started is skipped. One sleeping, backing off or interrupted when Cancel is called is woken
+// by a replica that dispatches the flow's shard - within about a second when it is idle, later behind a backlog of
+// stopping trees - and skipped the same way, while a covered step that begins a sleep or a backoff after the engine
+// passed it is skipped when the sleep or backoff ends: an interrupted step's prompt is withdrawn, and resume data given after Cancel is not acted on.
 // A step already running finishes first: its changes are kept, and the cancellation takes the place of its next
 // transition. An error the task itself returns wins over the cancellation and takes the ordinary error path. A subgraph
 // caller runs once more when its child returns, so it sees the child's result - a cancelled child's error is one
@@ -1412,8 +1415,10 @@ func (e *Engine) Terminate(ctx context.Context, flowKey string, reason string) (
 // task's onError transition, which can carry the child on, or as the child's cancelled outcome, which reaches the
 // caller as its subgraph's error. A step that finishes in the moments before the cancellation reaches it passes the
 // cancellation to the step after it; in a subgraph, a step started in those moments can run on until its flow
-// returns to its caller, which takes the cancellation then. Until the cancellation has reached every step it covers,
-// the flow reports Cancelling, and Await does not return it interrupted.
+// returns to its caller, which takes the cancellation then. While the engine is still waking the waiting steps the
+// cancellation covers and marking the running ones, the flow reports Cancelling, and Await does not return it
+// interrupted. Cancelling false does not mean every covered step has the cancellation: a covered task still running
+// receives it when it finishes, and a covered sleep or backoff begun after the engine passed it when it ends.
 //
 // A flow is cancelled once. Calling Cancel again on a flow already cancelled, or on one that has closed, is a no-op
 // that returns nil: the first reason stands, and a flow whose handler caught the first cancellation and carried on is
@@ -1629,7 +1634,8 @@ func (e *Engine) ShardInfo(ctx context.Context) (shards []ShardSummary, err erro
 }
 
 // Await blocks until a flow stops, then returns its outcome: it closes, or it is interrupted and waits for a Resume
-// (FlowOutcome.Stopped). An interrupted flow being terminated waits for no Resume, so Await waits for it to close.
+// (FlowOutcome.Stopped). An interrupted flow being terminated waits for no Resume, so Await waits for it to close; one
+// that is Cancelling may have its prompt withdrawn, so Await waits until it is not.
 // Running out of time is an error; the flow is unaffected and keeps running, and the caller still holds the key to
 // Await/Snapshot/Terminate it later.
 //

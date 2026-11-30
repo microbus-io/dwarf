@@ -114,7 +114,7 @@ func (s *Stops) round(ctx context.Context, batch batchFunc) (progress bool) {
 		budget := s.batch
 		walked := false
 		where, args := s.restriction()
-		for page := 0; page < stopPagesPerRound && budget > 0 && !stopped(ctx); page++ {
+		for page := 0; page < stopPagesPerRound && budget > 0 && ctx.Err() == nil; page++ {
 			if s.lapEnd == 0 {
 				// A lap begins, its end fixed now: roots marked after it wait for the next, so a run of them cannot
 				// hold off a root behind the position, or one due its backstop, for ever.
@@ -139,7 +139,9 @@ func (s *Stops) round(ctx context.Context, batch batchFunc) (progress bool) {
 			}
 			budget -= max(len(roots), 1)
 			for _, r := range roots {
-				if (budget <= 0 && walked) || stopped(ctx) {
+				// The batch's context ends at a stop or at its deadline: a walk that ran the deadline out leaves the
+				// rest of the page untouched, so the next round goes on after it rather than passing them over.
+				if (budget <= 0 && walked) || ctx.Err() != nil {
 					return nil
 				}
 				s.lap[r.FlowID] = true

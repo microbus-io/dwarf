@@ -384,7 +384,8 @@ func (m *hModel) close(f *mFlow, status, by string) {
 	c.status = workflow.StatusPending
 	c.subgraphDone = true
 	c.claimed = true // a caller resuming after its child is not preempted
-	c.heldCancel = c.cancelling
+	// Its claim covers it by its own mark or by the cutoff, read at the claim, after the mark landed.
+	c.heldCancel = c.cancelling || c.flow.watermark >= c.idx
 	switch status {
 	case workflow.StatusCompleted:
 		c.childOutcome = strings.Join(f.final, ".")
@@ -714,7 +715,10 @@ func (m *hModel) finish(s *mStep, b hBehavior, tok string, rewindOp hOp) (comple
 		}
 	case hOK, hSleep:
 		s.changes = append(s.changes, tok)
-		if s.cancelling {
+		// A step marked while it ran, its claim before the Cancel, reads the root's bits at its completion: a terminate
+		// bit there skips the reroute, and its transition runs. A revived caller's claim read the cancel bit, and takes
+		// its cancellation whatever lands after.
+		if s.cancelling && !(m.terminating && !held) {
 			if handler != "" {
 				s.status, s.routeTo, s.covered, s.routedBy = workflow.StatusCompleted, handler, true, workflow.StatusCancelled
 				m.routes = append(m.routes, "a covered completion")

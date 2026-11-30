@@ -47,7 +47,10 @@ type FlowOutcome struct {
 	// flow is still running or interrupted, and it goes back to false once that work is done, though a flow that
 	// recovers from the cancellation may run on long after. It can come back while the flow runs on, for a moment,
 	// when a step the Cancel covers parks on a prompt. An interrupted flow that is Cancelling may be waiting for no one:
-	// its prompt may be about to be withdrawn.
+	// its prompt may be about to be withdrawn: Snapshot still reports its State and InterruptPayload, and an outcome
+	// Poll returns at its deadline carries neither. False does not mean every covered step has the cancellation: a
+	// covered task still running receives it when it finishes, and a covered sleep or backoff begun after the engine
+	// passed it when it ends.
 	Cancelling bool `json:"cancelling,omitzero"`
 }
 

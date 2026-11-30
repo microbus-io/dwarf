@@ -598,8 +598,9 @@ the ordinary error path; with `onError` its handler receives that error and the 
 control. Preempting the handler instead would hide the real error.
 
 *A retry or interrupt request made by a covered step is honored, not intercepted.* Its next claim decides its
-coverage again, the same: a rewound retry is preempted a backoff later (the walk makes it due), an interrupted step
-when the walk wakes it or a Resume does. Do not intercept each request kind at its own write (a CASE on the park, on
+coverage again, the same: a rewound retry is preempted when its backoff ends - made due by a walk that reaches it,
+while one begun after the last walk passed waits its time, since only an interrupt re-arms the root - and an
+interrupted step when the walk wakes it or a Resume does. Do not intercept each request kind at its own write (a CASE on the park, on
 the rewind, a rollback on the interrupt chain): built, it multiplied dialect branches at four sites, and its
 conditional writes are the class that breaks the MySQL fence.
 
@@ -616,15 +617,19 @@ conditional writes are the class that breaks the MySQL fence.
 *The accepted races* - each a step whose claim read the root before the Cancel committed, or that completed before the
 walk marked it, so it proceeds uncovered:
 - **The cancellation reaches the tree through what it left**: its successors by inheritance, a child it closes through
-  its caller, a cohort through its other branches or its fan-in. Within about a second and a walk.
+  its caller, a cohort through its other branches or its fan-in. Within about a second and a walk - unless the step
+  that takes it sleeps or backs off after the last walk passed: only an interrupt re-arms the root, so that sleep or
+  backoff waits its time, with `Cancelling` already false.
 - **Root-flow and child-flow steps do not race alike.** Cancel holds the root's row, so a root-flow step committed
   before Cancel commits is at or under C. A child-flow successor can commit between the read of C and Cancel's commit,
   above C, and run before the bit is visible; inheritance is one hop, so its own successors inherit nothing, and the
   child's line runs on until the child closes and its covered caller takes the cancellation - unbounded if the line
   reaches an uncovered interrupt or a long sleep. A spawn whose read came before the Cancel committed is the same: its
   child is ordinary and runs to its end. The window is one `UPDATE` and its commit.
-- **A cohort can lose it.** A covered branch whose claim read the root just before Cancel committed arrives normally,
-  and a non-final arrival takes no flow-row lock by design (the deferred grab). Usually another covered branch, or
+- **A cohort can lose it.** A covered branch arrives normally when its claim read the root just before Cancel
+  committed, or when it was running then and completes before the walk marks it - about a second, with no race on the
+  commit: the completion write reads only the step's own mark. A non-final arrival takes no flow-row lock by design (the
+  deferred grab). Usually another covered branch, or
   the fan-in the resolving arrival inserts naming a covered predecessor, takes the cancellation. It is lost when the
   resolving arrival is a branch whose exit is an `onError` handler that caught the cancellation: the fan-in names that
   handler, which inheritance exempts, and the flow runs on past the fan-in uncancelled. A raced branch and one that
@@ -698,8 +703,10 @@ of the tree up, so the root closes last.
   decides under its own row's lock** - `failFlowTx` takes it first (`lockRootStops`), `completeFlow` reads the bits
   back from its grab - and its closing write clears every bit, `parked` last (MySQL evaluates `SET` left to right),
   and sets `unpark_after_ms` from them (`closedUnpark`: due for deletion when asked, else none, a completed
-  DeleteOnCompletion root its grace). Decided from an earlier read, a root failing as the mark lands would close
-  `failed` with its bit still set: never archived, never deleted. A child reads its root's bits with a plain read
+  DeleteOnCompletion root its grace). Decided from an earlier read, a root failing as a mark lands would close
+  `failed` after the Terminate committed, and a Delete or an expiration asking for deletion once stopped would return
+  while the close went on from the bits it had read: the tree archived, not deleted
+  (`TestTerminateDrain_ADeleteDuringTheRootsCloseIsKept`). A child reads its root's bits with a plain read
   (`rootStops`): one closing in the instant of the mark keeps its own outcome, a true one, and the root still closes
   `terminated`. A flow whose last step completes under the bit closes `terminated` too, not `completed`: a root
   from its grab's read, a child from the plain read of its root that `completeFlow` batches with the grab, its
@@ -710,7 +717,9 @@ of the tree up, so the root closes last.
   re-parked only once its child holds no interrupted step and a caller is never claimed before its child closes -
   every flow keeping the step it records it stopped at and every caller its prompt (`keepStopped`); an
   executing step taken back from its worker, with lease recovery's fence (`takeBack`: the run and the generation read,
-  a new generation, and `parked=0`, so a park its worker lands first wins). A parked or interrupted caller is left to
+  a new generation, and `parked=0`, so a park its worker lands first wins - a park bumps no generation, so without it
+  the take-back writes the parked caller pending, which nothing claims or recovers:
+  `TestTerminateDrain_ATakeBackLosesToAParkCommittedFirst`). A parked or interrupted caller is left to
   its child, and a step pending and due to dispatch. The task of a step taken back runs on to its end or its budget,
   its writes fenced. **The job cannot set pending steps `terminated` itself:** a cohort resolves only when every
   branch has been counted, which only `failStep` does.

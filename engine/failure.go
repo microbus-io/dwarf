@@ -261,8 +261,8 @@ type flowLoss struct {
 // final state, keeping the step it recorded, not stoppedStepID, and a child delivers the termination to its caller,
 // which is preempted at its claim. The root decides
 // that under its own row's lock (lockRootStops), and its closing write clears every stop bit: a stop's mark can land
-// any time before the lock, and a closing write that decided from an earlier read would close the root failed with
-// its bit still set - never archived, never deleted. A child reads its root's bits with a plain read: one that closes
+// any time before the lock, and a close decided from an earlier read would close the root failed after a Terminate
+// committed, or lose a deletion asked once it stopped, the tree archived instead. A child reads its root's bits with a plain read: one that closes
 // as the mark lands keeps its own outcome, a true one, and its root still closes terminated.
 func (e *Engine) failFlowTx(ctx context.Context, tx sequel.Executor, shardNum, flowID, flowHour int, flowToken string, cancelled bool, lastLoss error, parentStepID int, stoppedStepID int) (flowLoss, error) {
 	loss := flowLoss{status: workflow.StatusFailed, parentStepID: parentStepID}

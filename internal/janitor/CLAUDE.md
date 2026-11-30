@@ -601,6 +601,11 @@ the pace.
   the waits the Cancel's walk passed without waiting for the rest of it. **Not when the generation changes**: a busy
   tree re-arms as fast as its steps interrupt, and restarted at each re-arm its walk might never reach its end; the
   walk goes on, and is walked again once it ends. Pinned by `TestStops_AStopAskedMidWalkStartsItOver`.
+- **A walk that runs out the batch's deadline ends the round there** - one blocked on a held lock, which SQL Server
+  waits on without bound. Past the deadline every statement fails, so going on would pass the rest of the page over
+  on a dead context and, at a short page, end the lap: the next round would start at the blocked root again, and the
+  roots after it would never have a turn. Ended there, the next round goes on after the blocked root
+  (`TestStops_AWalkThatRunsOutTheDeadlineLeavesTheRestTheirTurn`).
 - **Progress is a walk that read a step.** A round over trees all waiting for their backstop makes none, and the job
   idles.
 

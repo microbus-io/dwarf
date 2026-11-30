@@ -57,7 +57,8 @@ type dispatch struct {
 
 	// Set by claim. row holds the claimed step's columns and its flow's (a value, so the claim scans into it
 	// without a heap allocation per column). row.leaseSeq is this dispatch's lease generation, 0 until the claim
-	// captures it; every post-execution write to the step is fenced on it. complete re-reads row.flowCancelReason.
+	// captures it; every post-execution write to the step is fenced on it. A covered step's cancellation carries the
+	// root's reason, read with the cancel bit at the claim or, for a step marked while it ran, by the late reroute.
 	row     claimRow
 	claimed bool
 	// covered is the claim's verdict that a Cancel covers the step (claimCoverage), and sawCancel that the claim read

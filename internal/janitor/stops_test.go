@@ -75,6 +75,33 @@ func TestStops_EveryRootTakesItsTurn(t *testing.T) {
 	}
 }
 
+// TestStops_AWalkThatRunsOutTheDeadlineLeavesTheRestTheirTurn pins that a walk spending the batch's whole deadline -
+// a statement blocked on a held lock - ends the round there: the roots after it are not passed over on the dead
+// context, and the next round gives them their turn rather than the blocked root again.
+func TestStops_AWalkThatRunsOutTheDeadlineLeavesTheRestTheirTurn(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx := t.Context()
+	r := newRig(t, 30)
+	roots := stoppingRoots(t, r, 2)
+	r.shard.SetTimeoutLong(300 * time.Millisecond)
+	var turns []int
+	j := stopsJanitor(t, r, func(ctx context.Context, root StoppingRoot, walk *StopWalk, budget int) (int, error) {
+		if root.FlowID == roots[0] {
+			<-ctx.Done() // blocked until the batch's deadline ends it
+			return 0, ctx.Err()
+		}
+		if ctx.Err() == nil { // a pass on a dead context fails at its first statement: no turn
+			turns = append(turns, root.FlowID)
+		}
+		walk.Done = time.Now()
+		return 1, nil
+	}, 10_000)
+	j.round(ctx, j.jobs[0])
+	j.round(ctx, j.jobs[0])
+	assert.Equal([]int{roots[1]}, turns, "the root after the blocked one has its turn in the next round")
+}
+
 // TestStops_ATreeSpendingTheBudgetTakesTurns pins that a round whose budget one tree's walk spends goes on, the next
 // round, with the root after it, wrapping past the last, so no root waits behind another's walk for more than a lap.
 func TestStops_ATreeSpendingTheBudgetTakesTurns(t *testing.T) {
