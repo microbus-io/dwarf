@@ -151,11 +151,10 @@ half of the completion cost.
 
 It is counted, not fitted, and it differs by driver:
   - PostgreSQL 4: the completion write (RETURNING), BEGIN, the transition's one pipelined batch, COMMIT.
-  - SQLite 6: the completion write (RETURNING), BEGIN, lock grab, successor INSERT, fenced own-row write, COMMIT.
+  - SQLite 6: the completion write, BEGIN, lock grab, successor INSERT, fenced own-row write, COMMIT.
+  - MySQL 6: as SQLite. Each statement counts once, as with interpolateParams=true in the DSN; without it the driver
+    prepares every parameterized statement in a round trip of its own.
   - SQL Server 7: as SQLite, plus the SET XACT_ABORT ON that sequel issues at the start of every transaction.
-  - MySQL 7: as SQLite, but the completion write is an UPDATE and a SELECT, for want of RETURNING. Each statement
-    counts once, as with interpolateParams=true in the DSN; without it the driver prepares every parameterized
-    statement in a round trip of its own.
 
 Recount whenever a statement moves into or out of the post-task phase. TestRoundTrips_LinearStep measures the
 whole step, which is this count plus the claim and the flow read: one round trip on PostgreSQL, whose claim
@@ -165,7 +164,7 @@ func completionRoundTrips(driver string) int {
 	switch driver {
 	case "pgx":
 		return 4
-	case "mysql", "mariadb", "mssql":
+	case "mssql":
 		return 7
 	}
 	return 6

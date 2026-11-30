@@ -765,8 +765,8 @@ func TestPoolSizing_NoOpenShardsIs503(t *testing.T) {
 }
 
 // TestPoolSizing_WorkerCeiling pins the completion-storm ceiling: N_max = M x margin / txTime x safety,
-// with txTime = k x RTT + 3ms, where k is the driver's completion round trips (4 on PostgreSQL, 6 on SQLite, 7
-// on MySQL and SQL Server).
+// with txTime = k x RTT + 3ms, where k is the driver's completion round trips (4 on PostgreSQL, 6 on SQLite and
+// MySQL, 7 on SQL Server).
 // Every input is engine-visible (the pool, the engine's own 30s margin, the driver, and the RTT probed at
 // Startup) - no task duration appears, which is the property that makes it a derivable default rather than a
 // guess.
@@ -782,8 +782,8 @@ func TestPoolSizing_WorkerCeiling(t *testing.T) {
 	assert.Equal(37499, workerCeiling(48, 1.1, "sqlite"))
 	// A high-latency link is dominated by the round trips: RTT 5ms -> txTime 33ms.
 	assert.Equal(10909, workerCeiling(48, 5, "sqlite"))
-	// MySQL and SQL Server make one more: txTime = 7*0.3 + 3 = 5.1ms -> 70,588.
-	assert.Equal(70588, workerCeiling(48, 0.3, "mysql"))
+	// MySQL makes as many as SQLite; SQL Server one more: txTime = 7*0.3 + 3 = 5.1ms -> 70,588.
+	assert.Equal(75000, workerCeiling(48, 0.3, "mysql"))
 	assert.Equal(70588, workerCeiling(48, 0.3, "mssql"))
 	// PostgreSQL pipelines the transition: txTime = 4*0.3 + 3 = 4.2ms -> 85,714, and at RTT 5ms 23ms -> 15,652.
 	assert.Equal(85714, workerCeiling(48, 0.3, "pgx"))
