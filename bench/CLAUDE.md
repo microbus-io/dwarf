@@ -784,8 +784,8 @@ retention drops whole days. Four things about it:
 - **Percentiles do not add up across intervals or replicas, so every latency is also kept as a histogram**
   (`latencyHist`, buckets 10% apart: bucket b holds [1.1^b, 1.1^(b+1)) ms). Sum the buckets over a minute, a phase
   or both replicas, then read the percentile; it is within 10%. Never average two p99s.
-- **Steps by class are closed flows x steps per flow**, because the engine counts executed steps by task name and
-  the classes share task names. They lag executed steps by the flows in flight, so they agree over a run, not
+- **Steps by class are closed flows x steps per flow**, because the engine counts executed steps by status and shard
+  only, never by task or workflow. They lag executed steps by the flows in flight, so they agree over a run, not
   over a burst. The backlog by band is reported by the shard's backlog leader alone, refreshed every 30 s: take a
   fleet's reading as the max over its processes.
 - **SIGTERM is a graceful stop** (stop creating, write the artifact, let the engines drain), which is what a

@@ -91,9 +91,9 @@ func newAttrOpts(attrs ...attribute.KeyValue) *attrOpts {
 	return &attrOpts{add: []metric.AddOption{opt}, rec: []metric.RecordOption{opt}}
 }
 
-// measureOptsCap bounds each memo. The attribute values come from the host's graphs (workflow URLs, task
-// names), so a host minting them per flow could grow a memo without limit; past the cap a tuple is built per
-// call, which is what every call cost before the memo.
+// measureOptsCap bounds each memo. Some attribute values come from the host (workflow URLs), so a host minting
+// them per flow could grow a memo without limit; past the cap a tuple is built per call, which is what every call
+// cost before the memo.
 const measureOptsCap = 4096
 
 // measureOpts memoizes attrOpts per attribute tuple, so the hot-path recorders allocate nothing per call:
