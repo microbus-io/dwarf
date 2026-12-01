@@ -24,16 +24,14 @@ import (
 	"github.com/microbus-io/dwarf/engine"
 	"github.com/microbus-io/dwarf/hosts"
 	"github.com/microbus-io/dwarf/internal/accessors"
+	"github.com/microbus-io/dwarf/internal/enginetest"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/testarossa"
 )
 
 // TestFanIn_GotoLoopBranchKeepsInteriorDAGEdges pins the execution DAG for a fan-out branch that LOOPS through
-// its exit task via flow.Goto before reaching the fan-in. The looping node shares its task name with the fan-in's
-// exit task, so fanInRow's search for exits (an exit task name with no successor yet) must not tag the interior
-// loop iterations as exit steps and overwrite their successor_id with the fan-in id - only the iteration that
-// actually transitioned to the fan-in (successor_id still 0) is an exit. Branch lengths are asymmetric (one branch
-// loops, one does not), so the fan-in also exercises deterministic reducer folding across uneven branches.
+// its exit task via flow.Goto before reaching the fan-in. Only the iteration that actually arrives is a
+// branch exit. Earlier iterations keep their direct edges to the next Work step.
 func TestFanIn_GotoLoopBranchKeepsInteriorDAGEdges(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -90,24 +88,34 @@ func TestFanIn_GotoLoopBranchKeepsInteriorDAGEdges(t *testing.T) {
 	sh, err := accessors.DB(eng).Shard(shard)
 	assert.Must(assert.NoError(err))
 	db := sh.DB()
-	var joinStepID int
+	var joinStepID, spawnID, spawnJoinID int
 	assert.NoError(db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE task_name='Join'").Scan(&joinStepID))
+	assert.NoError(db.QueryRowContext(ctx,
+		"SELECT step_id, fan_in_step_id FROM dwarf_steps WHERE task_name='Split'").Scan(&spawnID, &spawnJoinID))
+	assert.Equal(joinStepID, spawnJoinID)
+	assert.Equal(2, enginetest.CountRows(t, eng, shard, "SELECT COUNT(*) FROM dwarf_steps WHERE task_name='Work' AND successor_id=0 AND branch_exit=1 AND lineage_id=?", spawnID))
+	assert.Equal(2, enginetest.CountRows(t, eng, shard, "SELECT COUNT(*) FROM dwarf_steps WHERE task_name='Work' AND successor_id>0 AND successor_id<>? AND branch_exit=0", joinStepID))
 
-	rows, err := db.QueryContext(ctx, "SELECT step_id, successor_id FROM dwarf_steps WHERE task_name='Work' ORDER BY step_id")
-	assert.NoError(err)
-	defer rows.Close()
-	total, pointingAtJoin := 0, 0
-	for rows.Next() {
-		var id, succ int
-		assert.NoError(rows.Scan(&id, &succ))
-		total++
-		if succ == joinStepID {
-			pointingAtJoin++
+	history, err := eng.History(ctx, flowKey)
+	assert.Must(assert.NoError(err))
+	var joinKey string
+	for _, step := range history {
+		if step.TaskName == "Join" {
+			joinKey = step.StepKey
 		}
 	}
-	// 1 Work (branch a) + 3 Work (branch b: iter 0,1,2) = 4 steps; only the two real exits point at the fan-in.
-	assert.Equal(4, total)
-	assert.Equal(2, pointingAtJoin, "only the exit Work of each branch points at the fan-in; loop iterations keep their forward edge to the next Work")
+	assert.Must(assert.NotEqual("", joinKey))
+	exits := 0
+	for _, step := range history {
+		if step.TaskName == "Work" && step.SuccessorKey == joinKey {
+			exits++
+			detail, err := eng.Step(ctx, step.StepKey)
+			assert.Must(assert.NoError(err))
+			assert.Equal(joinKey, detail.SuccessorKey)
+			assert.Equal(joinKey, detail.NextKey)
+		}
+	}
+	assert.Equal(2, exits)
 }
 
 // parseFlowShard parses the leading shard number from a "{shard}-{hour}-{id}-{token}" key.

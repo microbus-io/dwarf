@@ -1454,7 +1454,7 @@ not parallelism:
 - **A fan-in arrival flushes the transition first**: the cohort bump runs alone, on no open batch, because whether
   the cohort resolved is decided from it. The ARRIVAL THAT RESOLVES the cohort then sends [the deferred flow-row
   grab + the spawn read + the cohort-members read (`queueCohortRead`)], folds them in Go (`fanInRow`), and queues
-  [the fan-in INSERT + the cohort-exit `successor_id` write], naming the fan-in step by
+  [the fan-in INSERT + the spawn's `fan_in_step_id` write], naming the fan-in step by
   `insertedID`. A pure resolving arrival is BEGIN, bump, two batches, COMMIT: 5 round trips on PostgreSQL. The
   deferred grab's terminal bail **returns nil, committing the bump**, which is sound because everything batched
   with the grab is a read (arrivals then equals size, never exceeds it); those reads still run before the bail, on
@@ -1529,7 +1529,7 @@ task. It is a defensive fallback, not the documented behavior of an empty array.
 
 **A task name read back from a step row matches the graph exactly - never normalize it.** `Validate` refuses a
 name with leading or trailing whitespace, since a SQL comparison on MySQL or SQL Server ignores trailing spaces and
-a Go map does not; past it, `IsFanIn`, the cohort's exit-task set and `stripForEachBookkeeping` look the stored
+a Go map does not; past it, `IsFanIn`, Fork's fan-in edge lookup and `stripForEachBookkeeping` look the stored
 name up as it is. A `TrimSpace` at one of those lookups is a no-op for every valid graph, and if the rule is ever
 relaxed it misses the task at that site alone: a padded inner fan-in's cohort dropped out of the outer fold.
 
@@ -2237,41 +2237,44 @@ and reads no payload - Create stamping and Fork copying the version,
 and the schedule's arithmetic. The deferral write's `lease_seq` fence and `running` guard are not pinned
 separately; they are the same predicate as the retry rewind's.
 
-### Execution-DAG edges (`predecessor_id` / `successor_id`)
+### Execution-DAG edges (`predecessor_id`, `successor_id`, `branch_exit`, `fan_in_step_id`)
 
-`lineage_id` is a cohort-counting device, not a DAG: a `forEach` source applies one `childLineageID` to every branch,
-so an entire per-element sub-pipeline collapses into a single lineage and cannot reconstruct true parent/child
-structure.
+`lineage_id` is a cohort-counting device, not a DAG: every step of a per-element sub-pipeline inherits its spawn's
+lineage, so it cannot reconstruct parent/child structure. The edges are *recorded*, not reconstructed, each on at
+least one endpoint:
 
-`dwarf_steps.predecessor_id` and `successor_id` record the actual execution edges, so the DAG
-is *recorded*, not *reconstructed*. Every edge lands on at least one endpoint:
+- **Linear** `X->Y`: the insert sets `Y.predecessor_id=X` and the transition sets `X.successor_id=Y`.
+- **Fan-out** `X->{Yi}`: each branch head has `predecessor_id=X`. `X.successor_id` names the first branch only.
+- **Fan-in** `{Yi}->Z`: `Z.predecessor_id` names the resolving arrival. The exits' edges are recorded once, on the
+  spawn: each arrival sets `branch_exit=1` on its own row in the fenced write it already makes (`bumpCohortArrivals`,
+  `arrivalBatchTx`), and the resolution sets the spawn's `fan_in_step_id=Z` in the transaction that inserts `Z`. An
+  exit's forward edge is the `fan_in_step_id` of the spawn its `lineage_id` names: `0` until `Z` exists, and for good
+  when the cohort fails. **Do not write `Z`'s id onto each exit when the cohort resolves**: that is a row write per
+  branch inside the resolving transaction, which holds the flow row's and the spawn row's locks while `Z` waits to be
+  dispatched, so a wide fan-in's join grows with its width.
+  - The arrival flags itself, so the flag marks exactly the steps that transitioned into the fan-in: one that reached
+    it by `Goto` or `onError` (unflagged, it stays a tail and `final_state` loses the fan-in's output;
+    `fixtures/overridefaninflow_test.go`), and never a loop iteration through the exit task that continued the loop
+    (`forEach->{Work -Goto-> Work -> J}`), which keeps its direct edge (`TestFanIn_GotoLoopBranchKeepsInteriorDAGEdges`).
+  - A source arriving at its own fan-in is its own spawn and is not flagged: its `lineage_id` names the enclosing
+    cohort. An empty fan-out, or a source routed straight to its fan-in (`fireFanInDirect`), writes a direct edge.
+  - The resolution decides Cancel coverage over the flagged members (`fanInRow`).
+- **flow.Retry** and **flow.Redeliver** re-pend the step in place, so its `predecessor_id` is kept. **Entry and
+  subgraph-entry steps** have `predecessor_id=0`.
 
-- **Linear** `X->Y`: `Y.predecessor_id=X` (at insert) and `X.successor_id=Y` (post-loop UPDATE in `processStep`).
-- **Fan-out** `X->{Yi}`: every `Yi.predecessor_id=X`; `X.successor_id` = the first child only (the full set recovered
-  from the children's `predecessor_id`).
-- **Fan-in** `{Yi}->Z`: `Z.predecessor_id` = the last cohort member to finish; every cohort *exit* step gets
-  `successor_id=Z`. The exit set is `lineage_id == cohortSpawnID AND task_name IN` the graph-predecessor tasks of
-  the fan-in (by an edge of ANY kind - a branch reaching the fan-in only by `Goto` or `onError` is an exit too, or
-  its step stays a tail and `final_state` loses the fan-in's output; `fixtures/overridefaninflow_test.go`) **AND `successor_id == 0`** - **not** the whole lineage, so `A`/`B` in `forEach->{A->B->C}->J` are
-  excluded and only the `C`s point at `J`. The `successor_id == 0` conjunct is load-bearing, not incidental: a
-  branch that LOOPS through its exit task via `flow.Goto` (`forEach->{Work -Goto-> Work -> J}`) leaves several
-  `Work` steps in the cohort, but only the last transitioned to the fan-in - the earlier iterations already wrote
-  a forward edge to their next loop step. A step that transitions *into* a fan-in inserts no successor of its own
-  (the fan-in step is created here; an earlier arriver's transition was only a counter bump), so its `successor_id`
-  is still 0, while a loop iteration or a multi-step branch's interior step set `successor_id` when it created that
-  successor. Without the conjunct, the task-name match alone overwrote those interior edges with the fan-in id,
-  corrupting the recorded DAG (spurious `step -> fan-in` edges in `History` and its rendered diagram). Pinned by
-  `TestFanIn_GotoLoopBranchKeepsInteriorDAGEdges`. The `successor_id` write targets the exit steps **by primary
-  key** (ids collected from `queueCohortRead`'s cohort-member read), not by the
-  `(flow_id, lineage_id, task_name)` predicate - which is unindexed and deadlocked concurrent fan-ins on SQL Server
-  (the deadlock story is at that write in `dispatch.go`).
-- **flow.Retry** and **flow.Redeliver**: re-pend the step in place (same row), so `predecessor_id` is preserved. (A `Fork` copies the
-  step into a new row and remaps `predecessor_id` to the cloned predecessor.)
-- **Entry / subgraph-entry steps**: `predecessor_id` defaults to 0.
+Every reader of a forward edge follows a flagged exit to its spawn: `History` from the spawn rows its tree scan already
+loaded; `Step` (its own row and its caller's) and Fork's descendant walk in SQL (`effectiveSuccessorSQL`); and the
+tail reads, the final state's and `Step`'s backward skip out of a subgraph (`tailStepSQL`). A new reader of
+`successor_id` must too, or it reads every exit as a tail. The renderer ignores
+`step_depth` and `lineage_id` and draws the deduped union of `PredecessorKey` and `SuccessorKey` edges; heads are
+nodes with no incoming edge, tails with no outgoing.
 
-The Mermaid renderer ignores `step_depth` and `lineage_id`: it draws the deduped union of `{predecessor_id -> step}`
-and `{step -> successor_id}`, exact for arbitrary nesting. Heads are nodes with no incoming edge, tails with no
-outgoing.
+**Fork** remaps a kept spawn's `fan_in_step_id` to the clone's fan-in, or to `0` when the fan-in was pruned, so kept
+exits link to the fan-in the clone inserts. Fork counts a kept completed branch as arrived even when its transition
+never committed - the flow closed first and fenced it - and no arrival flagged that step, so Fork flags its clone when
+the step's task has an edge into the fan-in of its own cohort, found from the task of the spawn its `lineage_id` names
+(`faninmap`). Unflagged, the branch is counted but its step stays a tail, and the fork's `final_state` loses the
+fan-in's output. Pinned by `TestFork_ReconnectsCompletedSiblingWithFencedArrival`.
 
 **A failed fan-out's terminal state is rebuilt the way the convergence would have built it, not from the tails.**
 When the merge base tail is a cohort member (`lineage_id != 0`), the cohort resolved with failures and never reached
@@ -2302,15 +2305,13 @@ terminal path only. Pinned by
 `TestForEachStrip_FailedNestedFanOutMatchesConvergence` (three levels, failed at the innermost and the middle
 level, with and without a write to an inner `as` name; it fails against either shortcut above).
 
-`computeFinalState` also reads the DAG, not `step_depth`. The terminal state is the merge of the tail steps -
-completed steps with `successor_id = 0` (`mergeTerminalSteps`) - for a flow that is *not* a failed fan-out. **Do not
-pick the terminal step by `MAX(step_depth)`**: it is wrong for
-any graph where a `flow.Goto` self-loop sits inside a fan-out: each loop iteration pushes
-`step_depth + 1`, so the looping branch can outrun the fan-in/terminal step in depth, and `MAX(step_depth)` selected
-the dangling loop step (empty state). The tail-step merge is depth-agnostic: loop iterations carry
-`successor_id = <fan-in step>` (set by the cohort-exit UPDATE), so only the real terminal step qualifies. Two-tier
-and depth-free: the completed tail (`successor_id = 0 AND status = completed`) for a normal finish; if none, the
-non-completed tail (`successor_id = 0`, any status) for a flow `failStep` closed before any step completed. An empty map is returned for a flow with no steps.
+`computeFinalState` also reads the DAG, not `step_depth`. For a flow that is not a failed fan-out the terminal state is
+the merge of the tails (`mergeTerminalSteps`): the completed steps with no forward edge, an exit counting as one only
+while its spawn's `fan_in_step_id` is `0` (`tailStepSQL`); if none completed, the tails of any status, for a flow
+`failStep` closed before any step completed; an empty map for a flow with no steps. **Do not pick the terminal step by
+`MAX(step_depth)`**: with a `flow.Goto` self-loop inside a fan-out each iteration pushes `step_depth + 1`, so the
+looping branch can outrun the fan-in and the terminal step in depth, and `MAX(step_depth)` selects the dangling loop
+step (empty state).
 
 ### Time Budgets
 

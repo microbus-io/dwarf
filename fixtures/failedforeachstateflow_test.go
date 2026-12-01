@@ -29,7 +29,7 @@ import (
 
 // TestFailedforeachstateflow pins the final_state of a forEach fan-out that FAILED. A failed cohort never
 // reaches its fan-in, so the flow's final_state is the merge of its tail steps - and the completed branch
-// siblings are tails (their successor_id was never set to a fan-in that never fired). Their state is a
+// siblings are tails because the spawn has no fan-in step. Their state is a
 // BRANCH-local snapshot, so the terminal state must be reconciled to what a fan-out's state means once the
 // cohort is behind it, exactly as a converging fan-in does:
 //

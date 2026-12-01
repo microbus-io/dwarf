@@ -20,9 +20,8 @@ limitations under the License.
 //	fanIn := faninmap.New(graph)
 //	target := fanIn.For(sourceTask) // "" when the source converges nowhere
 //
-// It answers the one question an EMPTY fan-out cohort raises - a cohort with no branches has nobody to
-// arrive at the fan-in, so the engine routes it there directly. A populated cohort converges through
-// ordinary arrival accounting and never asks.
+// A fan-out with no branches uses the map to route directly to its fan-in. Fork uses it to identify
+// the fan-in for a kept completed branch whose transition was fenced before recording an exit.
 //
 // The map is a pure function of the graph's structure, so it is derived rather than stored: build it once
 // per parsed graph and keep it beside that parse. It expects a graph that has already passed

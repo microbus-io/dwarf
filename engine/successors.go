@@ -25,6 +25,13 @@ import (
 	"github.com/microbus-io/sequel"
 )
 
+// effectiveSuccessorSQL resolves the forward edge of a step aliased as s. Only a branch exit
+// looks up its spawn. A zero fan-in ID means the exit is still a tail.
+func effectiveSuccessorSQL(steps string) string {
+	return "CASE WHEN s.branch_exit=1 THEN COALESCE((SELECT spawn.fan_in_step_id FROM " + steps +
+		" spawn WHERE spawn.step_id=s.lineage_id AND spawn.flow_id=s.flow_id), 0) ELSE s.successor_id END"
+}
+
 // successorBatchMax is the largest number of successor rows one INSERT carries. Chunks are powers of two up to
 // it, so the statement texts a transition can produce are a fixed handful rather than one per fan-out width.
 // At 21 binds per row, 64 rows stay under SQL Server's 2,100-parameter ceiling, the tightest of the dialects.

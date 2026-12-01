@@ -214,6 +214,27 @@ func TestForkCohort_RewindMidBranchExcludesWholeBranch(t *testing.T) {
 	assert.Equal(2, size)
 	assert.Equal(2, arrivals) // 1 cloned-as-arrived + the rewound branch re-arriving; its kept Cell is not an arrival
 
+	// The fork keeps the other exit and links it to the new fan-in.
+	forkHistory, err := eng.History(ctx, forkKey)
+	assert.Must(assert.NoError(err))
+	var joinKey string
+	joins := 0
+	for _, step := range forkHistory {
+		if step.TaskName == "J" {
+			joins++
+			joinKey = step.StepKey
+		}
+	}
+	assert.Equal(1, joins)
+	exits := 0
+	for _, step := range forkHistory {
+		if step.TaskName == "Enrich" {
+			exits++
+			assert.Equal(joinKey, step.SuccessorKey)
+		}
+	}
+	assert.Equal(2, exits)
+
 	enginetest.AssertInvariants(t, eng)
 }
 

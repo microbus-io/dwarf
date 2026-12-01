@@ -47,18 +47,25 @@ func (e *Engine) completeFlowSequential(ctx context.Context, shardNum int, flowI
 	return errors.Trace(err)
 }
 
-// completedTailsSQL selects a flow's completed tail steps (successor_id=0) for its final state; anyTailsSQL is the
+// tailStepSQL selects steps with no forward edge, including exits whose cohort never made a fan-in.
+func tailStepSQL(steps string) string {
+	return "s.successor_id=0 AND NOT EXISTS (SELECT 1 FROM " + steps +
+		" spawn WHERE s.branch_exit=1 AND spawn.flow_id=s.flow_id AND spawn.step_id=s.lineage_id AND spawn.fan_in_step_id>0)"
+}
+
+// completedTailsSQL selects a flow's completed tail steps for its final state. anyTailsSQL is the
 // fallback when it finds none. Each carries the flow's payload_ver, because the final state is computed for flows
 // this replica did not check at a claim (the wedge sweep, a failStep past the deferral bound); the join
 // puts the check on a read it makes anyway. Snapshot, Step and Fork check on their own reads.
 //
 // firstCompletedTailSQL and firstAnyTailSQL read only the first tail's lineage, which decides whether the tail rows
 // are needed at all (readTerminalTails).
-const (
-	completedTailsSQL     = "SELECT s.state, s.changes, s.state_refs, s.lineage_id, f.payload_ver FROM dwarf_steps s JOIN dwarf_flows f ON f.flow_id=s.flow_id WHERE s.flow_id=? AND s.successor_id=0 AND s.status='" + workflow.StatusCompleted + "' ORDER BY s.step_id"
-	anyTailsSQL           = "SELECT s.state, s.changes, s.state_refs, s.lineage_id, f.payload_ver FROM dwarf_steps s JOIN dwarf_flows f ON f.flow_id=s.flow_id WHERE s.flow_id=? AND s.successor_id=0 ORDER BY s.step_id"
-	firstCompletedTailSQL = "SELECT s.lineage_id, f.payload_ver FROM dwarf_steps s JOIN dwarf_flows f ON f.flow_id=s.flow_id WHERE s.flow_id=? AND s.successor_id=0 AND s.status='" + workflow.StatusCompleted + "' ORDER BY s.step_id LIMIT_OFFSET(1, 0)"
-	firstAnyTailSQL       = "SELECT s.lineage_id, f.payload_ver FROM dwarf_steps s JOIN dwarf_flows f ON f.flow_id=s.flow_id WHERE s.flow_id=? AND s.successor_id=0 ORDER BY s.step_id LIMIT_OFFSET(1, 0)"
+var (
+	tailFrom              = " FROM dwarf_steps s JOIN dwarf_flows f ON f.flow_id=s.flow_id WHERE s.flow_id=? AND " + tailStepSQL("dwarf_steps")
+	completedTailsSQL     = "SELECT s.state, s.changes, s.state_refs, s.lineage_id, f.payload_ver" + tailFrom + " AND s.status='" + workflow.StatusCompleted + "' ORDER BY s.step_id"
+	anyTailsSQL           = "SELECT s.state, s.changes, s.state_refs, s.lineage_id, f.payload_ver" + tailFrom + " ORDER BY s.step_id"
+	firstCompletedTailSQL = "SELECT s.lineage_id, f.payload_ver" + tailFrom + " AND s.status='" + workflow.StatusCompleted + "' ORDER BY s.step_id LIMIT_OFFSET(1, 0)"
+	firstAnyTailSQL       = "SELECT s.lineage_id, f.payload_ver" + tailFrom + " ORDER BY s.step_id LIMIT_OFFSET(1, 0)"
 )
 
 // terminalTails is a flow's tail steps as read for its final state: the first tail's state is the merge base,

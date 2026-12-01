@@ -56,8 +56,10 @@ the fan-in and everything after it. Pinned by `TestFanInMap_OverrideEdgeIsTheOnl
 
 The engine's **direct fan-in** (`fireFanInDirect`): a fan-out source whose fan-in converges at once on the
 source's own state, with no cohort spawned. Two shapes reach it - an **empty** `forEach`, and a source that
-routes STRAIGHT to its own fan-in task by a `Goto`, `onError`, `when` or `switch` edge. A cohort that is
-spawned reaches its fan-in through ordinary cohort accounting and never asks. So `For` returning `""` means
+routes STRAIGHT to its own fan-in task by a `Goto`, `onError`, `when` or `switch` edge. A spawned
+cohort resolves through ordinary arrival accounting. `For` returning `""` means
 "this source converges nowhere", and the engine's empty-cohort path treats that as complete-the-flow — an arm
 that is effectively unreachable for any graph `Validate` accepted, and is a defensive fallback rather than
 documented behavior.
+
+Fork uses the map to find the fan-in task of a kept completed branch whose transition was fenced.

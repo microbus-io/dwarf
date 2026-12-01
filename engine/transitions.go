@@ -144,21 +144,6 @@ func evaluateTransitions(graph *workflow.Graph, currentTask string, flow *workfl
 	return candidates, nil
 }
 
-// fanInPredecessorTasks returns the distinct task names that transition into fanInTask, by an edge of any
-// kind. A goto or onError edge into a fan-in is a cohort arrival like any other, so a branch whose only route
-// to the fan-in is one of those must still be linked to the fan-in step as a cohort exit.
-func fanInPredecessorTasks(graph *workflow.Graph, fanInTask string) []string {
-	seen := map[string]bool{}
-	var names []string
-	for _, tr := range graph.Transitions() {
-		if tr.To == fanInTask && !seen[tr.From] {
-			seen[tr.From] = true
-			names = append(names, tr.From)
-		}
-	}
-	return names
-}
-
 // stripProto removes the scheme prefix from a URL-like string for cleaner error messages.
 func stripProto(s string) string {
 	var x string

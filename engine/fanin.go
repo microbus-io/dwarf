@@ -31,9 +31,9 @@ import (
 )
 
 // bumpCohortArrivals adds n arrivals to the cohort spawned by spawnID and returns the spawn row's counters as
-// updated. The same statement clears the arriving step's advancing flag, fenced on leaseSeq and on the flag still
-// being set (see the successor write in processStep for why both); a fenced arrival returns errLeaseFenced (the
-// caller's transaction must roll back, undoing the bump), and a missing spawn row returns sql.ErrNoRows.
+// updated. The same statement records a branch exit and clears the arriving step's advancing flag, fenced on
+// leaseSeq and on the flag still being set. A fenced arrival returns errLeaseFenced and the caller rolls back
+// the bump. A missing spawn row returns sql.ErrNoRows.
 //
 // One statement covers two rows rather than adding a second one for the arriving step, because the bump holds
 // the spawn row's lock until commit and every sibling of the cohort queues on it. The arriving row is its own
@@ -41,10 +41,12 @@ import (
 // order is the one every other writer takes. A fan-out source arriving at its own fan-in is its own spawn
 // (spawnID == stepID): the one row takes both writes, and the source's own fenced write has already run.
 func bumpCohortArrivals(ctx context.Context, tx *sequel.Tx, spawnID, n, stepID, leaseSeq int) (arrivals, size, failures, cancellations, spawnLineageID int, err error) {
-	const set = "SET cohort_arrivals = cohort_arrivals + CASE WHEN step_id=? THEN ? ELSE 0 END, advancing = CASE WHEN step_id=? THEN 0 ELSE advancing END"
+	const set = "SET cohort_arrivals = cohort_arrivals + CASE WHEN step_id=? THEN ? ELSE 0 END," +
+		" advancing = CASE WHEN step_id=? THEN 0 ELSE advancing END," +
+		" branch_exit = CASE WHEN step_id=? AND step_id<>? THEN 1 ELSE branch_exit END"
 	const where = " SEEK_FROM(dwarf_steps, 1(step_id)) WHERE step_id IN (?, ?) AND (step_id=? OR (lease_seq=? AND advancing=1))"
 	const cols = "step_id, cohort_arrivals, cohort_size, cohort_failures, cohort_cancellations, lineage_id"
-	args := []any{spawnID, n, stepID, spawnID, stepID, spawnID, leaseSeq}
+	args := []any{spawnID, n, stepID, stepID, spawnID, spawnID, stepID, spawnID, leaseSeq}
 	var rows *sequel.Rows
 	switch tx.DriverName() {
 	case "pgx", "sqlite":
@@ -260,13 +262,13 @@ type cohortRead struct {
 // row is read, and only for a completed member - the only kind whose changes the fold takes. cancelling is its mark:
 // the cancellation reached it.
 type cohortMember struct {
-	stepID      int
-	taskName    string
-	completed   bool
-	cancelling  bool
-	changes     workflow.Changes
-	depth       int
-	successorID int
+	stepID     int
+	taskName   string
+	completed  bool
+	cancelling bool
+	changes    workflow.Changes
+	depth      int
+	branchExit bool
 }
 
 // queueCohortRead queues the reads of a resolving arrival's cohort into c.
@@ -284,10 +286,11 @@ func queueCohortRead(b *txBatch, flowID, cohortSpawnID int, c *cohortRead) {
 			var m cohortMember
 			var status string
 			var changesJSON []byte
-			var cancelling int
-			if err := rows.Scan(&m.stepID, &m.taskName, &status, &changesJSON, &m.depth, &m.successorID, &cancelling); err != nil {
+			var branchExit, cancelling int
+			if err := rows.Scan(&m.stepID, &m.taskName, &status, &changesJSON, &m.depth, &branchExit, &cancelling); err != nil {
 				return errors.Trace(err)
 			}
+			m.branchExit = branchExit == 1
 			m.cancelling = cancelling != 0
 			c.changesRead += len(changesJSON)
 			if m.completed = status == workflow.StatusCompleted; m.completed {
@@ -298,7 +301,7 @@ func queueCohortRead(b *txBatch, flowID, cohortSpawnID int, c *cohortRead) {
 			c.members = append(c.members, m)
 		}
 		return errors.Trace(rows.Err())
-	}, "SELECT step_id, task_name, status, changes, step_depth, successor_id, cancelling FROM dwarf_steps WHERE flow_id=? AND lineage_id=? ORDER BY fan_out_ordinal, step_depth, step_id", flowID, cohortSpawnID)
+	}, "SELECT step_id, task_name, status, changes, step_depth, branch_exit, cancelling FROM dwarf_steps WHERE flow_id=? AND lineage_id=? ORDER BY fan_out_ordinal, step_depth, step_id", flowID, cohortSpawnID)
 }
 
 // fanInBase is a fan-in's accumulator base: the spawn's changes folded onto its state, the value every branch
@@ -338,31 +341,30 @@ func (e *Engine) fanInBase(ctx context.Context, tx sequel.Executor, shardNum int
 }
 
 // fanInRow folds a resolved cohort, as read by queueCohortRead, into its fan-in step's row. It returns the row,
-// the fan-in's step_depth, the cohort-exit steps whose successor_id must point at the fan-in step, and the state
-// bytes it moved (read: spawn snapshot + every cohort member's changes; written: the merged fan-in snapshot),
-// which the caller emits after its transaction commits.
+// the fan-in's step_depth, whether Cancel covers the fan-in, and the state bytes it moved. The caller emits
+// those byte counts after committing.
 //
 // cutoff is the cutoff of the Cancel the cohort resolves under, or 0. covered reports that an exit existed at the Cancel
 // and ran uncovered - at or under the cutoff, unmarked - so the fan-in is born covered.
-func (e *Engine) fanInRow(ctx context.Context, tx sequel.Executor, shardNum int, flowToken string, nextStepDepth, cohortSpawnID int, c *cohortRead, fanInTaskName string, graph *workflow.Graph, workflowURL string, cutoff int) (row successorRow, depth int, exitStepIDs []int, covered bool, bytes stateByteCount, err error) {
+func (e *Engine) fanInRow(ctx context.Context, tx sequel.Executor, shardNum int, flowToken string, nextStepDepth, cohortSpawnID int, c *cohortRead, fanInTaskName string, graph *workflow.Graph, workflowURL string, cutoff int) (row successorRow, depth int, covered bool, bytes stateByteCount, err error) {
 	bytes = stateByteCount{stateRead: len(c.spawnStateJSON), changesRead: len(c.spawnChangesJSON) + c.changesRead}
 	spawnState, err := workflow.NewState(c.spawnStateJSON)
 	if err != nil {
-		return row, 0, nil, false, bytes, errors.Trace(&permanentError{err})
+		return row, 0, false, bytes, errors.Trace(&permanentError{err})
 	}
 	spawnChanges, err := changesOf(c.spawnChangesJSON)
 	if err != nil {
-		return successorRow{}, 0, nil, false, stateByteCount{}, errors.Trace(err)
+		return successorRow{}, 0, false, stateByteCount{}, errors.Trace(err)
 	}
 	spawnRefs, err := staterefs.Parse(c.spawnRefsJSON)
 	if err != nil {
-		return successorRow{}, 0, nil, false, stateByteCount{}, errors.Trace(&permanentError{err})
+		return successorRow{}, 0, false, stateByteCount{}, errors.Trace(&permanentError{err})
 	}
 	reducers := graph.Reducers()
 	// The members' contributions fold onto this base in branch order.
 	merged, err := e.fanInBase(ctx, tx, shardNum, flowToken, spawnState, spawnChanges, spawnRefs, reducers, workflowURL)
 	if err != nil {
-		return successorRow{}, 0, nil, false, stateByteCount{}, errors.Trace(err)
+		return successorRow{}, 0, false, stateByteCount{}, errors.Trace(err)
 	}
 	// Fields a cohort MEMBER contributed. Their bytes are in that member's `changes` - not in the spawn's row -
 	// and a reducer's COMBINED output exists in no row at all, so neither can be anchored at the spawn. They are
@@ -383,41 +385,20 @@ func (e *Engine) fanInRow(ctx context.Context, tx sequel.Executor, shardNum int,
 		var n int
 		parts, n, err = cohortParts(ctx, tx, ids, reducers)
 		if err != nil {
-			return successorRow{}, 0, nil, false, stateByteCount{}, errors.Trace(err)
+			return successorRow{}, 0, false, stateByteCount{}, errors.Trace(err)
 		}
 		bytes.stateRead += n
 	}
 
-	// The cohort-exit steps whose successor_id must point at the fan-in step, collected from the cohort read so
-	// the caller's write can target them by primary key.
-	//
-	// A member qualifies as an exit only if it BOTH bears a fan-in-predecessor task name AND has not already
-	// recorded a forward edge (successor_id=0). The task-name test alone is not enough: a branch that LOOPS
-	// through the exit task via flow.Goto (e.g. `Work -Goto-> Work -> Join`) leaves several `Work` steps in the
-	// cohort, but only the last one transitioned to the fan-in - the earlier iterations already point at their
-	// next loop step. A step that transitions to a fan-in inserts no successor of its own (the fan-in step is
-	// created here, or its arrival is only a counter bump), so its successor_id is still 0; a loop iteration or a
-	// multi-step branch's interior step wrote its successor_id when it created that successor. Overwriting the
-	// latter corrupts the execution DAG (spurious `step -> fan-in` edges in History).
-	exitTaskSet := make(map[string]bool)
-	for _, t := range fanInPredecessorTasks(graph, fanInTaskName) {
-		exitTaskSet[t] = true
-	}
 	maxCohortDepth := 0
 	for _, m := range c.members {
 		if m.depth > maxCohortDepth {
 			maxCohortDepth = m.depth
 		}
-		// A cohort member with an exit task name that has not yet recorded a successor is one that transitioned
-		// into the fan-in (see above); a member with the same task name that already has a successor looped or
-		// continued elsewhere and must keep its own forward edge.
-		if exitTaskSet[m.taskName] && m.successorID == 0 {
-			exitStepIDs = append(exitStepIDs, m.stepID)
-			covered = covered || cutoff > 0 && m.completed && m.stepID <= cutoff && !m.cancelling
-		}
+		covered = covered || cutoff > 0 && m.branchExit && m.completed && m.stepID <= cutoff && !m.cancelling
 		contribution, ok, cerr := memberContribution(parts[m.stepID], m.changes, reducers)
 		if cerr != nil {
-			return successorRow{}, 0, nil, false, stateByteCount{}, errors.Trace(&permanentError{cerr})
+			return successorRow{}, 0, false, stateByteCount{}, errors.Trace(&permanentError{cerr})
 		}
 		if !ok {
 			continue
@@ -434,7 +415,7 @@ func (e *Engine) fanInRow(ctx context.Context, tx sequel.Executor, shardNum int,
 	// The fan-in takes its spawn's lineage.
 	rec, err := foldCohort(merged, contributions, reducers, c.spawnLineageID != 0)
 	if err != nil {
-		return successorRow{}, 0, nil, false, stateByteCount{}, errors.Trace(&permanentError{err})
+		return successorRow{}, 0, false, stateByteCount{}, errors.Trace(&permanentError{err})
 	}
 
 	// The fan-in sits one level below the DEEPEST cohort branch, not merely below the last sibling to
@@ -470,12 +451,12 @@ func (e *Engine) fanInRow(ctx context.Context, tx sequel.Executor, shardNum int,
 	}
 	mergedJSON, refsJSON, err := e.linkerFor(shardNum).Mint(merged, spawnChanges, spawnRefs, cohortSpawnID, staterefs.Linear, withoutKeys(memberWrites, folds), nil, folds)
 	if err != nil {
-		return successorRow{}, 0, nil, false, stateByteCount{}, errors.Trace(err)
+		return successorRow{}, 0, false, stateByteCount{}, errors.Trace(err)
 	}
 	// The fold is where a cohort's contributions meet: an append over N branches can outgrow the column though no
 	// branch wrote that much.
 	if err := e.checkPayload("fan-in state of task '"+stripProto(fanInTaskName)+"'", mergedJSON); err != nil {
-		return successorRow{}, 0, nil, false, stateByteCount{}, err
+		return successorRow{}, 0, false, stateByteCount{}, err
 	}
 	bytes.stateWritten = len(mergedJSON)
 	bytes.refsWritten = len(refsJSON)
@@ -483,5 +464,5 @@ func (e *Engine) fanInRow(ctx context.Context, tx sequel.Executor, shardNum int,
 		taskName: fanInTaskName, taskURL: dispatchURLOf(graph, fanInTaskName),
 		stateJSON: mergedJSON, refsJSON: refsJSON, reducedJSON: reducedColumn(rec), ordinal: c.spawnFanOutOrdinal,
 	}
-	return row, depth, exitStepIDs, covered, bytes, nil
+	return row, depth, covered, bytes, nil
 }

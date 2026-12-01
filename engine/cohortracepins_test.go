@@ -86,7 +86,11 @@ func newCohortRaceRig(t *testing.T, prefix string) *cohortRaceRig {
 	}
 	mux.HandleTask(prefix+"/x", hold(xStarted, xGate))
 	mux.HandleTask(prefix+"/y", hold(yStarted, yGate))
-	mux.HandleTask(prefix+"/j", func(ctx context.Context, f *workflow.Flow) error { r.jRuns.Add(1); return nil })
+	mux.HandleTask(prefix+"/j", func(ctx context.Context, f *workflow.Flow) error {
+		r.jRuns.Add(1)
+		f.SetString("joined", "yes")
+		return nil
+	})
 
 	r.e = NewEngineUnderTest(t.Name())
 	assert.NoError(r.e.SetWorkers(4)) // both branches must be in their tasks at once
@@ -162,7 +166,7 @@ func (r *cohortRaceRig) releaseFenced(t *testing.T, task string) {
 	r.e.diags.Seams().Resume(diagnostics.CheckpointBeforeTransitionTx)
 	enginetest.AwaitVisitCount(t, r.e.diags.Seams(), base+1, 10*time.Second, done)
 	assert.Equal(1, enginetest.CountRows(t, r.e, r.shard, "SELECT COUNT(*) FROM dwarf_steps WHERE step_id=? AND status='"+
-		workflow.StatusCompleted+"' AND advancing=1", stepID), "the fenced arrival changed its step")
+		workflow.StatusCompleted+"' AND advancing=1 AND branch_exit=0", stepID), "the fenced arrival changed its step")
 }
 
 func (r *cohortRaceRig) stepCount(t *testing.T) int {
@@ -229,7 +233,7 @@ func TestTerminateVsLastCohortArrival_Deterministic(t *testing.T) {
 	assert.Equal(2, size)
 	assert.Equal(1, arrivals)
 	assert.Equal(0, enginetest.CountRows(t, r.e, r.shard, "SELECT COUNT(*) FROM dwarf_steps WHERE flow_id=? AND task_name='J'", r.flowID))
-	assert.Equal(0, enginetest.CountRows(t, r.e, r.shard, "SELECT COUNT(*) FROM dwarf_steps WHERE flow_id=? AND task_name='Y' AND successor_id<>0", r.flowID))
+	assert.Equal(1, enginetest.CountRows(t, r.e, r.shard, "SELECT COUNT(*) FROM dwarf_steps WHERE flow_id=? AND task_name='A' AND fan_in_step_id=0", r.flowID))
 	assert.Equal(before, r.flowRow(t)) // nothing reached the flow row
 	assert.Equal(stepsBefore, r.stepCount(t))
 	assert.Equal(int32(0), r.jRuns.Load())
@@ -271,4 +275,59 @@ func TestCancelVsLastCohortArrival_Deterministic(t *testing.T) {
 		assert.Equal("withdrawn", out.CancelReason)
 	}
 	enginetest.AssertInvariants(t, r.e)
+}
+
+// Terminate can fence a completed sibling's arrival. If Fork counts that sibling as arrived,
+// the fork must link it to the new fan-in and keep the fan-in's output in its final state.
+func TestFork_ReconnectsCompletedSiblingWithFencedArrival(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second*enginetest.TimeoutScale())
+	defer cancel()
+	r := newCohortRaceRig(t, "forkfencedarrival")
+
+	r.releaseX()
+	r.awaitArrivals(t, 1)
+	seams := r.e.diags.Seams()
+	seams.Break(diagnostics.CheckpointBeforeTransitionTx)
+	defer seams.Resume(diagnostics.CheckpointBeforeTransitionTx)
+	r.releaseY()
+	assert.Must(assert.True(seams.WaitTimeout(ctx, diagnostics.CheckpointBeforeTransitionTx, 10*time.Second*enginetest.TimeoutScale())))
+	assert.Must(assert.NoError(terminateTree(ctx, r.e, r.fk, "test")))
+	r.releaseFenced(t, "Y")
+
+	steps, err := r.e.History(ctx, r.fk)
+	assert.Must(assert.NoError(err))
+	var xKey string
+	for _, step := range steps {
+		if step.TaskName == "X" {
+			xKey = step.StepKey
+		}
+	}
+	assert.Must(assert.NotEqual("", xKey))
+	forkKey, err := r.e.Fork(ctx, xKey, nil)
+	assert.Must(assert.NoError(err))
+	out, err := r.e.Await(ctx, forkKey)
+	assert.Must(assert.NoError(err))
+	assert.Equal(workflow.StatusCompleted, out.Status)
+	assert.Equal(int32(1), r.jRuns.Load())
+	assert.Equal("yes", out.State.GetString("joined"), "the fan-in's output must reach the final state")
+
+	forkHistory, err := r.e.History(ctx, forkKey)
+	assert.Must(assert.NoError(err))
+	var ySuccessor, joinKey string
+	for _, step := range forkHistory {
+		switch step.TaskName {
+		case "Y":
+			ySuccessor = step.SuccessorKey
+		case "J":
+			joinKey = step.StepKey
+		}
+	}
+	assert.Must(assert.NotEqual("", joinKey))
+	assert.Equal(joinKey, ySuccessor, "the kept sibling must link to the new fan-in")
+	_, _, forkID, _, err := keys.ParseFlowKey(forkKey)
+	assert.Must(assert.NoError(err))
+	assert.Equal(1, enginetest.CountRows(t, r.e, r.shard,
+		"SELECT COUNT(*) FROM dwarf_steps WHERE flow_id=? AND task_name='Y' AND branch_exit=1 AND successor_id=0", forkID))
 }

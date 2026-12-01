@@ -144,15 +144,16 @@ func (e *Engine) loadSubgraphChildren(ctx context.Context, db *sequel.DB, t flow
 // treeStep is one step loaded by loadTreeSteps, with the step_ids that History assembly keys on.
 type treeStep struct {
 	id, predID, succID int
+	branchSpawnID      int
 	step               workflow.FlowStep
 }
 
 // loadTreeSteps loads every step of every flow in flowID's subgraph tree (one query, keyed on the
-// root_flow_id membership index), grouped by owning flow_id and ordered within each flow. DAG edges never
-// leave their flow, so every predecessor_id/successor_id resolves to a key among the loaded rows.
+// root_flow_id membership index), grouped by owning flow_id and ordered within each flow. The predecessor,
+// successor and any spawn used to resolve a branch exit are all among the loaded rows.
 func (e *Engine) loadTreeSteps(ctx context.Context, db *sequel.DB, t flowTables, shardNum int, flowID int) (map[int][]treeStep, error) {
 	rows, err := db.QueryContext(ctx,
-		"SELECT flow_id, step_id, step_token, flow_created_hour, step_depth, task_name, attempt, redeliveries, status, error, created_at, started_at, updated_at, predecessor_id, successor_id, parked, engine_id FROM "+t.steps+
+		"SELECT flow_id, step_id, step_token, flow_created_hour, step_depth, task_name, attempt, redeliveries, status, error, created_at, started_at, updated_at, predecessor_id, successor_id, CASE WHEN branch_exit=1 THEN lineage_id ELSE 0 END, fan_in_step_id, parked, engine_id FROM "+t.steps+
 			" WHERE flow_id IN (SELECT flow_id FROM "+t.flows+" WHERE root_flow_id=(SELECT root_flow_id FROM "+t.flows+" WHERE flow_id=?)) ORDER BY flow_id, step_depth, step_id",
 		flowID,
 	)
@@ -162,11 +163,12 @@ func (e *Engine) loadTreeSteps(ctx context.Context, db *sequel.DB, t flowTables,
 	defer rows.Close()
 	stepsByFlow := map[int][]treeStep{}
 	keyOf := map[int]string{}
+	fanInOf := map[int]int{}
 	for rows.Next() {
 		var step workflow.FlowStep
-		var stepFlowID, stepID, stepHour, predID, succID, parked int
+		var stepFlowID, stepID, stepHour, predID, succID, branchSpawnID, fanInID, parked int
 		var stepToken, errMsg string
-		err := rows.Scan(&stepFlowID, &stepID, &stepToken, &stepHour, &step.StepDepth, &step.TaskName, &step.Attempt, &step.Redeliveries, &step.Status, &errMsg, &step.CreatedAt, &step.StartedAt, &step.UpdatedAt, &predID, &succID, &parked, &step.EngineID)
+		err := rows.Scan(&stepFlowID, &stepID, &stepToken, &stepHour, &step.StepDepth, &step.TaskName, &step.Attempt, &step.Redeliveries, &step.Status, &errMsg, &step.CreatedAt, &step.StartedAt, &step.UpdatedAt, &predID, &succID, &branchSpawnID, &fanInID, &parked, &step.EngineID)
 		if err != nil {
 			return nil, errors.Trace(err)
 		}
@@ -174,7 +176,10 @@ func (e *Engine) loadTreeSteps(ctx context.Context, db *sequel.DB, t flowTables,
 		step.StepKey = keys.NewStepKey(shardNum, stepHour, stepFlowID, stepID, stepToken)
 		step.Error = strings.TrimSpace(errMsg)
 		keyOf[stepID] = step.StepKey
-		stepsByFlow[stepFlowID] = append(stepsByFlow[stepFlowID], treeStep{id: stepID, predID: predID, succID: succID, step: step})
+		if fanInID != 0 {
+			fanInOf[stepID] = fanInID
+		}
+		stepsByFlow[stepFlowID] = append(stepsByFlow[stepFlowID], treeStep{id: stepID, predID: predID, succID: succID, branchSpawnID: branchSpawnID, step: step})
 	}
 	if err := rows.Err(); err != nil {
 		return nil, errors.Trace(err)
@@ -182,7 +187,11 @@ func (e *Engine) loadTreeSteps(ctx context.Context, db *sequel.DB, t flowTables,
 	for _, tree := range stepsByFlow {
 		for i := range tree {
 			tree[i].step.PredecessorKey = keyOf[tree[i].predID]
-			tree[i].step.SuccessorKey = keyOf[tree[i].succID]
+			succID := tree[i].succID
+			if tree[i].branchSpawnID != 0 {
+				succID = fanInOf[tree[i].branchSpawnID]
+			}
+			tree[i].step.SuccessorKey = keyOf[succID]
 		}
 	}
 	return stepsByFlow, nil
@@ -256,7 +265,7 @@ func (e *Engine) stepIn(ctx context.Context, db *sequel.DB, t flowTables, shardN
 	var stepDepth, attempt, redeliveries, predID, succID, ver int
 	var createdAt, updatedAt time.Time
 	err := db.QueryRowContext(ctx,
-		"SELECT s.step_depth, s.task_name, s.attempt, s.redeliveries, s.state, s.changes, s.state_refs, s.interrupt_payload, s.status, s.error, s.created_at, s.updated_at, s.predecessor_id, s.successor_id, f.payload_ver, f.flow_token FROM "+t.steps+" s JOIN "+t.flows+" f ON f.flow_id=s.flow_id WHERE s.step_id=? AND s.flow_id=? AND s.step_token=? AND s.flow_created_hour=?",
+		"SELECT s.step_depth, s.task_name, s.attempt, s.redeliveries, s.state, s.changes, s.state_refs, s.interrupt_payload, s.status, s.error, s.created_at, s.updated_at, s.predecessor_id, "+effectiveSuccessorSQL(t.steps)+", f.payload_ver, f.flow_token FROM "+t.steps+" s JOIN "+t.flows+" f ON f.flow_id=s.flow_id WHERE s.step_id=? AND s.flow_id=? AND s.step_token=? AND s.flow_created_hour=?",
 		stepID, stepFlowID, stepToken, stepHour,
 	).Scan(&stepDepth, &taskName, &attempt, &redeliveries, &stateJSON, &changesJSON, &stateRefsJSON, &interruptJSON, &statusStr, &errMsg, &createdAt, &updatedAt, &predID, &succID, &ver, &flowToken)
 	if err == sql.ErrNoRows {
@@ -310,7 +319,7 @@ func (e *Engine) stepIn(ctx context.Context, db *sequel.DB, t flowTables, shardN
 	// step (parked while the subgraph runs) and isn't on the execution timeline
 	// the user wants to walk. We resolve the effective neighbor in four steps:
 	//
-	//   1. Start with the intra-flow predecessor_id / successor_id.
+	//   1. Start with the resolved intra-flow predecessor and successor IDs.
 	//   2. If the current step is a subgraph entry/exit (predID/succID == 0),
 	//      stitch across the seam to the *parent's* surgraph-step's intra-flow
 	//      neighbor (skipping the wrapper itself).
@@ -336,7 +345,7 @@ func (e *Engine) stepIn(ctx context.Context, db *sequel.DB, t flowTables, shardN
 			// intra-flow neighbor in the parent flow.
 			var parentPred, parentSucc int
 			err = db.QueryRowContext(ctx,
-				"SELECT predecessor_id, successor_id FROM "+t.steps+" WHERE step_id=?",
+				"SELECT s.predecessor_id, "+effectiveSuccessorSQL(t.steps)+" FROM "+t.steps+" s WHERE s.step_id=?",
 				surgraphStepID,
 			).Scan(&parentPred, &parentSucc)
 			if err != nil && err != sql.ErrNoRows {
@@ -475,7 +484,7 @@ func (e *Engine) skipSurgraphForward(ctx context.Context, db *sequel.DB, t flowT
 }
 
 // skipSurgraphBackward is the backward counterpart: if id is a surgraph
-// wrapper, return the subgraph's exit step (completed, with successor_id=0).
+// wrapper, return the subgraph's completed tail.
 // Loops for nested subgraphs.
 func (e *Engine) skipSurgraphBackward(ctx context.Context, db *sequel.DB, t flowTables, id int) (int, error) {
 	for id > 0 {
@@ -495,7 +504,7 @@ func (e *Engine) skipSurgraphBackward(ctx context.Context, db *sequel.DB, t flow
 		}
 		var exit int
 		err = db.QueryRowContext(ctx,
-			"SELECT step_id FROM "+t.steps+" WHERE flow_id=? AND successor_id=0 AND status='"+workflow.StatusCompleted+"' ORDER BY step_id DESC LIMIT_OFFSET(1, 0)",
+			"SELECT s.step_id FROM "+t.steps+" s WHERE s.flow_id=? AND s.status='"+workflow.StatusCompleted+"' AND "+tailStepSQL(t.steps)+" ORDER BY s.step_id DESC LIMIT_OFFSET(1, 0)",
 			childFlow,
 		).Scan(&exit)
 		if err != nil {

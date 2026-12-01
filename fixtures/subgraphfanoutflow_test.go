@@ -103,9 +103,27 @@ func TestSubgraphfanoutflow(t *testing.T) {
 	t.Run("subgraph_as_sibling_in_fan_out", func(t *testing.T) {
 		assert := testarossa.For(t)
 
-		_, outcome, err := eng.Run(ctx, "subgraphfanoutflow.verify:428/sub-fan-out", nil, nil)
+		flowKey, outcome, err := eng.Run(ctx, "subgraphfanoutflow.verify:428/sub-fan-out", nil, nil)
 		assert.NoError(err)
 		assert.Equal(workflow.StatusCompleted, outcome.Status)
 		assert.Equal("b/sub/d", stateVal(outcome.State, "result"))
+
+		history, err := eng.History(ctx, flowKey)
+		assert.Must(assert.NoError(err))
+		var joinKey, childTailKey string
+		for _, step := range history {
+			switch step.TaskName {
+			case "RunSub":
+				assert.Must(assert.Len(step.SubHistory, 2))
+				childTailKey = step.SubHistory[1].StepKey
+			case "TaskE":
+				joinKey = step.StepKey
+			}
+		}
+		assert.Must(assert.NotEqual("", joinKey))
+		assert.Must(assert.NotEqual("", childTailKey))
+		detail, err := eng.Step(ctx, childTailKey)
+		assert.Must(assert.NoError(err))
+		assert.Equal(joinKey, detail.NextKey, "the child tail follows the parent caller's indirect successor")
 	})
 }

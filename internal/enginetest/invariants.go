@@ -102,6 +102,13 @@ var invariantChecks = []invariantCheck{
 			" (s.successor_id<>0 AND EXISTS (SELECT 1 FROM dwarf_steps t WHERE t.step_id=s.successor_id AND t.flow_id<>s.flow_id))" +
 			" OR (s.predecessor_id<>0 AND EXISTS (SELECT 1 FROM dwarf_steps t WHERE t.step_id=s.predecessor_id AND t.flow_id<>s.flow_id))"},
 
+	{"invalid fan-in edge",
+		"SELECT COUNT(*) FROM dwarf_steps s WHERE" +
+			" (s.branch_exit=1 AND (s.successor_id<>0 OR s.lineage_id=0 OR EXISTS" +
+			" (SELECT 1 FROM dwarf_steps spawn WHERE spawn.step_id=s.lineage_id AND (spawn.flow_id<>s.flow_id OR spawn.step_id>=s.step_id))))" +
+			" OR (s.fan_in_step_id<>0 AND EXISTS" +
+			" (SELECT 1 FROM dwarf_steps t WHERE t.step_id=s.fan_in_step_id AND (t.flow_id<>s.flow_id OR t.lineage_id<>s.lineage_id OR t.step_id<=s.step_id)))"},
+
 	// --- One durable advancement per obligation ---
 
 	// Every transition that commits while the flow stays open clears advancing, so a survivor is a transition that

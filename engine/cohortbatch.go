@@ -222,7 +222,7 @@ func (e *Engine) setLapsedAside(b *arrivalBatch, members []*dispatch) (latest ti
 }
 
 // arrivalBatchTx lands the arrivals of members, all pure arrivals at one cohort, in one transaction: the spawn's
-// counter rises by their arrivals, each member's own row clears its advancing flag fenced on its lease generation -
+// counter rises by their arrivals, each member's own row records the exit and clears advancing under its lease fence -
 // so each arrival still commits with its own row - and the arrival that resolves the cohort, the last member not
 // fenced, resolves it as a lone arrival would (resolveCohort). fenced reports the members whose fence matched nothing;
 // their arrivals are taken back off the counter before anything reads it. Transact may run it more than once, so it
@@ -280,7 +280,7 @@ func (e *Engine) arrivalBatchTx(ctx context.Context, tx *sequel.Tx, members []*d
 		}
 		cleared, _ = clear.RowsAffected()
 		return nil
-	}, "UPDATE dwarf_steps SET advancing=0 SEEK_FROM(dwarf_steps, 1(step_id)) WHERE step_id IN ("+list+") AND advancing=1"+
+	}, "UPDATE dwarf_steps SET advancing=0, branch_exit=1 SEEK_FROM(dwarf_steps, 1(step_id)) WHERE step_id IN ("+list+") AND advancing=1"+
 		" AND lease_seq=CASE step_id"+strings.Repeat(" WHEN ? THEN ?", len(listArgs))+" ELSE lease_seq-1 END", args...)
 	var c cohortCounts
 	batch.queue(func(res *sequel.BatchResults) error {

@@ -23,7 +23,6 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
-	"slices"
 	"strconv"
 	"time"
 
@@ -2167,7 +2166,7 @@ func (e *Engine) resolveCohort(ctx context.Context, d *dispatch, tx *sequel.Tx, 
 		if stops&(stopCancel|stopTerminate) != stopCancel {
 			cutoff = 0
 		}
-		row, depth, exits, covered, fanInBytes, err := e.fanInRow(ctx, tx, d.shard, d.row.flowToken, d.row.stepDepth+1, d.cohortSpawnID, &cohort, d.fanInTaskName, d.graph, d.row.workflowURL, cutoff)
+		row, depth, covered, fanInBytes, err := e.fanInRow(ctx, tx, d.shard, d.row.flowToken, d.row.stepDepth+1, d.cohortSpawnID, &cohort, d.fanInTaskName, d.graph, d.row.workflowURL, cutoff)
 		if err != nil {
 			return errors.Trace(err)
 		}
@@ -2176,20 +2175,13 @@ func (e *Engine) resolveCohort(ctx context.Context, d *dispatch, tx *sequel.Tx, 
 		fanIn.stepDepth, fanIn.lineageID, fanIn.rows = depth, spawnLineageID, []successorRow{row}
 		d.fanInLineageID = spawnLineageID
 		fanIn.queue(batch, &d.newStepIDs)
-		// The cohort-exit -> fan-in edges take the fan-in step's id.
+		// The spawn supplies the successor for every flagged branch exit.
 		fanInID, fanInArgs, err := batch.insertedID(lastStepIDSQL, func() any { return d.newStepIDs[len(d.newStepIDs)-1] })
 		if err != nil {
 			return err
 		}
-		// The exit steps are targeted by primary key, collected from the cohort read, and reached by a seek, so the
-		// write locks only those rows: a (flow_id, lineage_id, task_name IN ...) predicate has no supporting index
-		// and scan-locked dwarf_steps, deadlocking concurrent fan-ins on SQL Server.
-		// Chunked, since a forEach has as many exits as branches; the chunks share the batch.
-		for chunk := range slices.Chunk(exits, inListChunk) {
-			ph, ids := inList(chunk)
-			batch.queue(execOnly, "UPDATE dwarf_steps SET successor_id="+fanInID+" SEEK_FROM(dwarf_steps, 1(step_id)) WHERE step_id IN ("+ph+")",
-				append(append([]any{}, fanInArgs...), ids...)...)
-		}
+		batch.queue(execOnly, "UPDATE dwarf_steps SET fan_in_step_id="+fanInID+" WHERE step_id=?",
+			append(append([]any{}, fanInArgs...), d.cohortSpawnID)...)
 		if covered {
 			// The mark is written in the insert's transaction, before any claim can see the row. PostgreSQL compares
 			// with currval as a scalar subquery, so the step is found by its primary key.
