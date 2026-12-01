@@ -151,8 +151,7 @@ type shardOperationKey struct {
 }
 
 type ingressKey struct {
-	op   string
-	code int
+	op, status string
 }
 
 type flowKeyAttrs struct {
@@ -250,7 +249,7 @@ func (e *Engine) initMetrics() error {
 	m.shardOperationSeconds = shardOperationSeconds
 	// One count per call, recorded on the way out of each exported operation, never in opTurn: a call that fails
 	// before its turn - a bad request, a failed graph load - takes none, and a call across shards takes one per shard.
-	m.ingressOperations = ctr("dwarf_ingress_operations", "Counts calls to the engine's API, by operation (op) and by how each ended (status_code): 200 for success, else the status code of the error the caller got - 4xx for the caller's request (malformed, unknown, in conflict with the flow's state), 5xx for the database or the engine, 500 for an error that carries no status, such as a lost connection. A call whose caller cancelled its context counts as 499, and one whose caller's deadline passed as 408, whatever error that produced, so a caller giving up never counts as a server error. A call made while the engine is not running - before Startup, after Shutdown - is not counted, and one Shutdown ends counts as 503. One count per call however many shards it touched, so this is the call rate, where dwarf_shard_operation_seconds is the time spent on each shard. A Create whose flow was committed but whose reply was lost counts as the error the caller saw. Await and Run return a 408 when their wait runs out, which is normal for a long flow, so split by op before alerting on errors.")
+	m.ingressOperations = ctr("dwarf_ingress_operations", "Counts calls to the engine's API, by operation (op) and by how each ended (status_code): 200 for success, else the status code of the error the caller got - 4xx for the caller's request (malformed, unknown, in conflict with the flow's state), 5xx for the database or the engine, 500 for an error that carries no status, such as a lost connection. A status the engine itself does not answer with - a host's own, carried by its graph load's error - counts as its class (4xx, 5xx), and one outside 0-999 as other, so the values stay a fixed set. A call whose caller cancelled its context counts as 499, and one whose caller's deadline passed as 408, whatever error that produced, so a caller giving up never counts as a server error. A call made while the engine is not running - before Startup, after Shutdown - is not counted, and one Shutdown ends counts as 503. One count per call however many shards it touched, so this is the call rate, where dwarf_shard_operation_seconds is the time spent on each shard. A Create whose flow was committed but whose reply was lost counts as the error the caller saw. Await and Run return a 408 when their wait runs out, which is normal for a long flow, so split by op before alerting on errors.")
 	m.turnWait = turnWait
 	m.gateWait = gateWait
 	m.stepsOffered = ctr("dwarf_steps_offered", "Counts steps admitted to this replica's candidate cache by the DOORBELL rather than selected by a refill cycle - a step whose predecessor just completed, taking the slot it vacated. Read against dwarf_refill_candidates_selected it is the share of dispatch that came from step origination instead of from the weighted fairness plan; a high share is normal under load (a partition that drains to empty between cycles admits the next step at once) and is what keeps a sequential chain from paying a cycle per hop.")
@@ -618,8 +617,8 @@ func (e *Engine) metricIngressOperation(ctx context.Context, op string, err *err
 	if e.metrics == nil {
 		return
 	}
-	opts := e.metrics.ingressOpts.get(ingressKey{op: op, code: ingressStatus(ctx, *err)}, func(k ingressKey) *attrOpts {
-		return newAttrOpts(attribute.String("op", k.op), attribute.String("status_code", strconv.Itoa(k.code)))
+	opts := e.metrics.ingressOpts.get(ingressKey{op: op, status: ingressStatusLabel(ingressStatus(ctx, *err))}, func(k ingressKey) *attrOpts {
+		return newAttrOpts(attribute.String("op", k.op), attribute.String("status_code", k.status))
 	})
 	e.metrics.ingressOperations.Add(ctx, 1, opts.add...)
 }
@@ -641,6 +640,36 @@ func ingressStatus(ctx context.Context, err error) int {
 		return http.StatusRequestTimeout
 	}
 	return errors.StatusCode(err)
+}
+
+// ingressStatusLabels are the statuses the engine itself answers an API call with, each recorded as it is.
+var ingressStatusLabels = func() map[int]string {
+	labels := map[int]string{}
+	for _, code := range []int{
+		http.StatusOK, http.StatusBadRequest, http.StatusNotFound, http.StatusRequestTimeout, http.StatusConflict,
+		http.StatusRequestEntityTooLarge, statusClientClosedRequest, http.StatusInternalServerError,
+		http.StatusNotImplemented, http.StatusServiceUnavailable, http.StatusGatewayTimeout,
+	} {
+		labels[code] = strconv.Itoa(code)
+	}
+	return labels
+}()
+
+// ingressClassLabels are the classes a status from 0 to 999 outside ingressStatusLabels is recorded as.
+var ingressClassLabels = [10]string{"0xx", "1xx", "2xx", "3xx", "4xx", "5xx", "6xx", "7xx", "8xx", "9xx"}
+
+// ingressStatusLabel is dwarf_ingress_operations' status_code for a call that ended with code: the engine's own
+// statuses as they are, any other from 0 to 999 as its class, and anything else as other. A host's code reaches a
+// caller through LoadGraph's error, so recorded as it is the label would take as many values as hosts return.
+// Every label is a constant, so the memo's key costs no allocation.
+func ingressStatusLabel(code int) string {
+	if label, ok := ingressStatusLabels[code]; ok {
+		return label
+	}
+	if code < 0 || code > 999 {
+		return "other"
+	}
+	return ingressClassLabels[code/100]
 }
 
 // metricPeerCountChanged records that one shard's observed replica count moved. Deliberately driven from

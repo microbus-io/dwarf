@@ -1336,16 +1336,47 @@ func ingressPoints(rm metricdata.ResourceMetrics) map[string]int64 {
 	return points
 }
 
+// statusGraphHost fails LoadGraph for one workflow URL with err, so a test can hand a caller a status the host chose.
+type statusGraphHost struct {
+	*hosts.Mux
+	url string
+	err error
+}
+
+func (h statusGraphHost) LoadGraph(ctx context.Context, workflowURL string) (*workflow.Graph, error) {
+	if workflowURL == h.url {
+		return nil, h.err
+	}
+	return h.Mux.LoadGraph(ctx, workflowURL)
+}
+
+// TestMetrics_IngressStatusLabel pins the fold of dwarf_ingress_operations' status_code to a fixed set: the engine's own
+// statuses as they are, any other from 0 to 999 as its class, and anything else as other.
+func TestMetrics_IngressStatusLabel(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	for code, want := range map[int]string{
+		200: "200", 400: "400", 404: "404", 408: "408", 409: "409", 413: "413", 499: "499",
+		500: "500", 501: "501", 503: "503", 504: "504",
+		401: "4xx", 418: "4xx", 302: "3xx", 502: "5xx", 508: "5xx", 0: "0xx", 99: "0xx", 999: "9xx",
+		-1: "other", 1000: "other", 100000: "other",
+	} {
+		assert.Equal(want, ingressStatusLabel(code), "status %d", code)
+	}
+}
+
 // TestMetrics_IngressOperations pins dwarf_ingress_operations: every exported operation counts exactly one call, by how
-// it ended. A Create whose database connection failed counts 500, a bad request 400, an unknown flow 404, the caller's
-// deadline and cancellation 408 and 499, and a call to a stopped engine nothing. The collected points must equal the
-// calls made, so a missing record, a second one, or a stray attribute fails it.
+// it ended. A Create whose database connection failed counts 500, a bad request 400, an unknown flow 404, a status the
+// host's graph load chose its class, the caller's deadline and cancellation 408 and 499, and a call to a stopped engine
+// nothing. The collected points must equal the calls made, so a missing record, a second one, or a stray attribute
+// fails it.
 func TestMetrics_IngressOperations(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
 	ctx := context.Background()
 
 	const flowURL, askURL, holdURL = "opcalled.verify:428/g", "opcalled.verify:428/askg", "opcalled.verify:428/holdg"
+	const deniedURL = "opcalled.verify:428/deniedg"
 	mux := hosts.NewMux()
 	g := workflow.NewGraph("Called")
 	g.SetURL("A", "opcalled.verify:428/a")
@@ -1375,12 +1406,13 @@ func TestMetrics_IngressOperations(t *testing.T) {
 
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
-	e.SetHost(mux)
+	e.SetHost(statusGraphHost{Mux: mux, url: deniedURL, err: errors.New("not allowed", http.StatusUnauthorized)})
 	reader := withManualReader(e)
 	assert.Must(assert.NoError(e.Startup(t.Context())))
 
 	want := map[string]int64{}
-	called := func(op string, code int) { want["op="+op+",status_code="+strconv.Itoa(code)]++ }
+	calledAs := func(op, status string) { want["op="+op+",status_code="+status]++ }
+	called := func(op string, code int) { calledAs(op, strconv.Itoa(code)) }
 
 	// Every operation once, succeeding.
 	flowKey, outcome, err := e.Run(ctx, flowURL, nil, nil)
@@ -1472,6 +1504,10 @@ func TestMetrics_IngressOperations(t *testing.T) {
 	_, err = e.Snapshot(ctx, keys.NewFlowKey(shardNum, hour, flowID+1_000_000, token))
 	assert.Equal(http.StatusNotFound, errors.StatusCode(err))
 	called("snapshot", 404)
+	// A status the host chose reaches the caller as it is, and is counted as its class.
+	_, err = e.Create(ctx, deniedURL, nil, nil)
+	assert.Equal(http.StatusUnauthorized, errors.StatusCode(err))
+	calledAs("create", "4xx")
 
 	// The caller giving up: a deadline that passes is 408 for Await, and none for Poll, whose budget it is; a
 	// cancelled context is 499 whatever error the cancellation produced.

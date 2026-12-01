@@ -3690,6 +3690,23 @@ and age are aggregate-only gauges, and a step a counter needs to name - one leas
 outcome could not be stored - is named in the line logged beside the count, by task name and the flow's correlation
 id.
 
+**Every instrument's attribute sets stay under the OpenTelemetry Go SDK's limit**: 2,000 per instrument and reader by
+default (`sdk/metric`'s `defaultCardinalityLimit`), one of them the overflow set, counted in each replica. A set past
+it is folded into `otel.metric.overflow=true`: totals stay right, its labels are lost, and nothing errors. The host
+can raise the limit (`OTEL_GO_X_CARDINALITY_LIMIT`, `sdkmetric.WithCardinalityLimit`), and the engine, on the metric
+API alone, cannot read it, so the engine is designed to the default.
+- **The bound is the product of an instrument's attributes**, so a new attribute, or a new value of one, is checked
+  against the product, not alone: `dwarf_flows_closed` is 4 statuses x shards x priority levels (x workflows), and
+  `dwarf_janitor_batch_seconds` up to 18 job names x 2 parts x shards. A replica that dispatches every shard reaches
+  the limit on the second at 56 shards, and on the first once shards x priority levels reach 500 (100 shards at the
+  default 5 levels).
+- **A counter or histogram never releases a set** under cumulative export (the Prometheus reader's): its count is
+  every set the replica has recorded since it started, so a shard it dispatched once stays. An observable gauge reports
+  only what its last callback observed.
+- **A new label's values are the engine's own enumeration, or bounded by its configuration.** A value a caller or host
+  chooses is folded to a fixed set, as `status_code` is (`ingressStatusLabel`), or not recorded. `workflow` is the
+  exception above, bounded only by the host.
+
 **8 counters, incremented inline** at their logical event sites: `dwarf_flows_started`
 (start path), `dwarf_flows_closed` (completeFlow), `dwarf_steps_executed` (every terminal step
 disposition - completed/failed/interrupted/subgraph/retried/deferred/error_routed), `dwarf_steps_recovered{reason,shard}`
@@ -3849,6 +3866,12 @@ calls that take no turn and still count per shard.
   deadline 408, whatever error giving up produced; otherwise `errors.StatusCode`, 500 when the error carries none.
   What a caller's timeout produces varies - a driver's error, the turnstile's, Await's 408 - so classified by the
   error alone, a caller timing out mid-query counts as the server's 500.
+- **`status_code` is a fixed set** (`ingressStatusLabel`): the statuses the engine itself answers with as they are
+  (`ingressStatusLabels`), any other from 0 to 999 as its class (`4xx`), anything else as `other`. A host's own status
+  reaches the caller through `LoadGraph`'s error, so recorded as it is the label would take as many values as hosts
+  return. A status the engine starts answering with joins `ingressStatusLabels`, or it is counted as its class. Pinned
+  by `TestMetrics_IngressStatusLabel` and `TestMetrics_IngressOperations` (a host's 401 counted as `4xx`; it fails with
+  the fold removed).
 - **No `shard` label:** a cross-shard call, and one that fails before placement, has none, so the label would cover
   some calls and not others and a sum by shard would mislead. A shard in trouble shows in
   `dwarf_peer_blind_seconds{shard}`, `dwarf_placement_skipped{shard}` and `dwarf_shard_operation_seconds{shard}`.
