@@ -33,7 +33,12 @@ context that cancels its round in flight and stops any later one, and removal wa
 (`TestJanitor_RemovingAJobEndsItsDrainedRound`).
 
 A resume starts every job over, its position and observations forgotten: a replica that dispatches the shard again
-saw nothing of what happened meanwhile, so everything it kept is a stale hint, and losing it loses no tree. Each job
+saw nothing of what happened meanwhile, so everything it kept is a stale hint, and losing it loses no tree. **A job
+forgets already as its goroutine ends at a pause** (`loop`'s deferred `reset`, under the job's lock), so a paused
+janitor holds nothing a job learned: a replica demoted from a shard by a fleet change may stay paused there until it
+restarts. A Manual janitor runs no goroutine, so its jobs forget at the resume. A reset may run while other jobs'
+goroutines still wind down: what another goroutine reads - a gauge, a sweep's boundary - is behind a mutex or an
+atomic. Pinned by `TestJanitor_PauseAndResume`. Each job
 reads its residue class from the shard at every round (`Shard.Residency`).
 
 **One goroutine per job, never one goroutine for all of them.** Each job is a loop of rounds on its own goroutine,

@@ -355,6 +355,12 @@ func (j *Janitor) JobAges(now time.Time) map[string]time.Duration {
 
 // loop is one job's goroutine: rounds, back to back while they make progress, its idle wait after one that does not.
 func (j *Janitor) loop(ctx context.Context, rn *runningJob) {
+	// The active period ended: a paused janitor holds nothing a job learned.
+	defer func() {
+		rn.mu.Lock()
+		rn.job.reset()
+		rn.mu.Unlock()
+	}()
 	idle := rn.job.idleWait()
 	if j.idle > 0 {
 		idle = j.idle

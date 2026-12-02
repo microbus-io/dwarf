@@ -353,13 +353,14 @@ func TestJanitor_PauseAndResume(t *testing.T) {
 	gone := make(chan struct{})
 	go func() { rn.done.Wait(); close(gone) }()
 	collect(t, gone, 1, "the job's goroutine ends with the pause")
+	assert.Equal(int64(2), resets.Load(), "the job forgets what it learned as its goroutine ends")
 	assert.Equal(int64(1), rounds.Load(), "no round after the pause")
 	j.Drain(t.Context())
 	assert.Equal(int64(1), rounds.Load(), "a paused janitor runs no round, a Drain's included")
 
 	j.Resume()
 	<-in
-	assert.Equal(int64(2), resets.Load(), "a resume starts the job over")
+	assert.Equal(int64(3), resets.Load(), "a resume starts the job over")
 	assert.Equal(int64(2), rounds.Load())
 }
 
