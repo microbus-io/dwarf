@@ -60,6 +60,7 @@ left behind.
 |---|---|---|
 | A closed flow holds no live step | `closed flow with a non-terminal step`, `terminal step with parked<>0` | |
 | A stop is an open root's alone; a terminate or delete-once-stopped bit keeps its janitor work stamped, a cancel bit's ends with its walk | `stop bits on a child or a closed root`, `terminate or delete bit with no janitor work stamped` | `engine/terminatedrain_test.go`, `engine/cancelwalk_test.go` |
+| A root with a due stamp and no stop bit is closed: the stamp asks for its deletion | `open root stamped for deletion` | |
 | A running flow has a step that will advance it | `running flow with zero non-terminal steps` | |
 | `created` is transient (Fork's clone only) | `flow at rest in created`, `step at rest in created` | |
 | Tree links resolve within one tree | `dangling surgraph link`, `root_flow_id not resolving to a self-root`, `cross-flow DAG edge` | |

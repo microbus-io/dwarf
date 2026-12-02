@@ -73,6 +73,10 @@ var invariantChecks = []invariantCheck{
 		"SELECT COUNT(*) FROM dwarf_flows WHERE parked<>0 AND (surgraph_flow_id<>0 OR status IN " + terminalSQL + ")"},
 	{"terminate or delete bit with no janitor work stamped",
 		"SELECT COUNT(*) FROM dwarf_flows WHERE (parked&5)<>0 AND unpark_after_ms=0"},
+	// A due stamp with no stop bit is a deletion request, which fast deletion carries out (`stampedDueSQL`): a root
+	// carrying one is closed, or an open flow would be deleted.
+	{"open root stamped for deletion",
+		"SELECT COUNT(*) FROM dwarf_flows WHERE surgraph_flow_id=0 AND parked=0 AND unpark_after_ms>0 AND status IN " + openFlowSQL},
 
 	// A running flow with every step terminal is the orphan shape: nothing will ever advance it.
 	{"running flow with zero non-terminal steps",
