@@ -178,7 +178,7 @@ matching one before working there:**
   MySQL's `JSON`, nor a cast through either, which hand back the database's own spelling. Comparing one to `'{}'`
   takes `0x7B7D` on SQL Server and `CAST(... AS TEXT)` on SQLite. (`internal/migrations/CLAUDE.md`)
 - **Stored JSON bytes are not canonical, and nothing compares them.** Every comparison decodes first (`union`
-  dedupes decoded values, numbers by value; `Fingerprint` hashes `status|count|max(updated_at)`). What JSON storage buys is Go
+  dedupes decoded values, numbers by value; `Fingerprint` hashes status, lifecycle flags, and step aggregates). What JSON storage buys is Go
   TYPE normalization, so never hand a reducer a caller's Go value that has not been marshalled.
   (`workflow/CLAUDE.md`)
 - **A step's `changes` is `workflow.Changes`; an overwrite is its field name with a `!` suffix, and an addition
