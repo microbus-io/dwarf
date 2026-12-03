@@ -1447,10 +1447,14 @@ not parallelism:
   `graph_hash` is carried verbatim by `Continue` and `Fork`, never recomputed: a copy is its source's graph and
   keeps its key.
 - **A transition's successors go in as multi-row INSERTs** (`successorBatch`), in power-of-two chunks of at
-  most 64 rows (21 binds each, under SQL Server's 2,100-parameter ceiling). The ids come back by `RETURNING`/`OUTPUT`
-  and are matched to rows by `step_token`, since neither promises VALUES order. MySQL inserts row by row: it has no
-  `RETURNING`, and under the default `innodb_autoinc_lock_mode=2` a multi-row insert's ids are not guaranteed
-  contiguous. **On PostgreSQL several successors go in by arrays** (`successorArraySQL`: the per-row columns as
+  most 64 rows (21 binds each, under SQL Server's 2,100-parameter ceiling). **A transition reads back only its first
+  successor's id**, for its successor link and the doorbell (`d.firstStepID`), and a resolving arrival its fan-in's
+  (`d.fanInStepID`). Where `RETURNING`/`OUTPUT` returns the rows, that id is matched by `step_token`, since neither
+  promises VALUES order. MySQL has no `RETURNING`; its `LastInsertId` is a multi-row INSERT's first row. **Do not
+  derive the other rows' ids from it** (under the default `innodb_autoinc_lock_mode=2` they are not guaranteed
+  contiguous), **nor insert MySQL's rows one a statement to learn them**: a spawn measured ~0.4-0.8 ms of database time
+  a branch that way on MySQL 8 and MariaDB, against ~30-70 µs in 64-row chunks (`TestRoundTrips_Spawn`, opt-in), and
+  sends 64 times the statements - each a round trip with `interpolateParams`, two without. **On PostgreSQL several successors go in by arrays** (`successorArraySQL`: the per-row columns as
   arrays, expanded by `unnest`), up to `successorArrayMax` (4,096) a statement: one text and one plan whatever the
   count. A wide spawn sends a
   statement per 4,096 branches instead of per 64. A lone successor keeps the single-row INSERT, which the next
@@ -1460,7 +1464,8 @@ not parallelism:
   PostgreSQL, other drivers run the same statements one by one). A flush happens where something must be read
   before the next statement can be written - an id, or the cohort bump - where nothing else may run while results
   are open, and every 64 successor rows (4,096 by arrays on PostgreSQL) or `maxPayloadBytes` of their payloads, to
-  bound memory and the statement (`successorBatch.full`).
+  bound memory and the statement (`successorBatch.full`) - 4 MiB on MySQL and MariaDB (`mysqlBatchBytes`), whose
+  default `max_allowed_packet` refuses a larger interpolated statement that its rows would each fit alone.
   Measured on PostgreSQL (`TestRoundTrips_*`, simulated RTT, about +-0.5): a linear step ~5 round trips, a one-step
   flow ~11, a fan-out cycle of two branches ~20.5.
 - **On PostgreSQL the claim returns the flow row too** (`UPDATE dwarf_steps s ... FROM dwarf_flows f ...
@@ -1488,9 +1493,9 @@ not parallelism:
     `insertedID`, so on PostgreSQL the transition is BEGIN, one batch, COMMIT. Pinned by
     `TestSuccessorBatch_LoneSuccessorLinks` (concurrent flows, every link checked against `predecessor_id`, every
     flow stopped at its own last step).
-  - **Several successors** are flushed and their ids read first: `successor_id` is the FIRST branch, which
-    History's step navigation follows, and no dialect's last-id names the first row of a multi-row INSERT (MySQL's
-    reports the first, the others the last). Do not replace the read with a lookup by `step_token`: the column is
+  - **Several successors** are flushed and the first one's id read: `successor_id` is the FIRST branch, which
+    History's step navigation follows, and PostgreSQL's `currval` names the last id a multi-row INSERT drew, not its
+    first row's. Do not replace the read with a lookup by `step_token`: the column is
     in no index, so the lookup visits every step of the flow created after the source - every concurrently
     committed step of a wide cohort - and run from every branch step it is quadratic.
   - The terminal-status guard is read after the statements batched with the grab ran, so a closed flow bails by

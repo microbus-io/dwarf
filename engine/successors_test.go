@@ -30,9 +30,9 @@ import (
 
 // TestSuccessorBatch_WideFanOutKeepsBranchOrder pins the multi-row successor insert across chunk boundaries. A
 // width of 150 is inserted as chunks of 64, 64, 16, 4 and 2; on PostgreSQL, which inserts by arrays, the width is
-// successorArrayMax+150, two array statements. The ids each chunk returns are matched back to their rows by token
-// rather than position - so every branch must still carry the ordinal of its own element, and an order-sensitive
-// reducer must fold in input-array order.
+// successorArrayMax+150, two array statements. Every branch must carry the ordinal of its own element, an
+// order-sensitive reducer must fold in input-array order, and the spawn's successor link must be element 0's branch:
+// the one id read back, matched by token where the INSERT returns its rows and MySQL's LastInsertId elsewhere.
 func TestSuccessorBatch_WideFanOutKeepsBranchOrder(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -108,7 +108,7 @@ func TestSuccessorBatch_WideFanOutKeepsBranchOrder(t *testing.T) {
 	assert.NoError(rows.Err())
 	assert.Equal(width, count)
 
-	// The ids are matched back to their rows by token: the spawn's successor link is the branch of element 0.
+	// The spawn's successor link is the branch of element 0.
 	var successorID, firstBranch int
 	assert.NoError(db.QueryRowContext(ctx, "SELECT successor_id FROM dwarf_steps WHERE step_id=?", seed).Scan(&successorID))
 	assert.NoError(db.QueryRowContext(ctx,
@@ -225,6 +225,24 @@ func TestSuccessorBatch_FullByRowsOrBytes(t *testing.T) {
 	assert.False(arrays.full(row(1)), "rows sent by arrays are not held to the multi-row INSERT's count")
 	arrays.rows = make([]successorRow, successorArrayMax)
 	assert.True(arrays.full(row(1)), "successorArrayMax rows are sent however small")
+}
+
+// TestSuccessorBatch_MySQLBatchesFitTheSmallestPacket pins the bound that keeps a multi-row successor INSERT within
+// MariaDB's default max_allowed_packet. Verified by hand on MariaDB at its 16 MiB default with interpolateParams=true,
+// which the test DSNs do not set: 64 rows of 512 KB batched to the payload limit dropped the connection, and the same
+// rows bounded here inserted.
+func TestSuccessorBatch_MySQLBatchesFitTheSmallestPacket(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+
+	for _, driver := range []string{"mysql", "mariadb"} {
+		assert.Equal(mysqlBatchBytes, successorBatchBytes(driver, maxPayloadBytes), driver)
+		assert.Equal(1000, successorBatchBytes(driver, 1000), "%s keeps a lower payload limit", driver)
+	}
+	for _, driver := range []string{"pgx", "mssql", "sqlite"} {
+		assert.Equal(maxPayloadBytes, successorBatchBytes(driver, maxPayloadBytes), driver)
+	}
+	assert.True(2*mysqlBatchBytes < 16<<20, "a batch escaped to twice its size stays under MariaDB's 16 MiB default")
 }
 
 // TestSuccessorBatch_ByteBoundedFanOutKeepsBranchOrder runs a fan-out whose branch states are each over half the

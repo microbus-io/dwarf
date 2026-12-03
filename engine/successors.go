@@ -37,6 +37,22 @@ func effectiveSuccessorSQL(steps string) string {
 // At 21 binds per row, 64 rows stay under SQL Server's 2,100-parameter ceiling, the tightest of the dialects.
 const successorBatchMax = 64
 
+// mysqlBatchBytes bounds the payload bytes of one successor INSERT on MySQL and MariaDB, below what full holds
+// every dialect to. Both refuse a statement over max_allowed_packet by dropping the connection, and with
+// interpolateParams, which the deployment guide asks for, the payloads travel inside the statement escaped: a JSON
+// quote takes two bytes. A quarter of MariaDB's 16 MiB default keeps a batch under it however its rows escape, so
+// rows that fit the server one at a time fit it batched. A row past the bound still goes alone.
+const mysqlBatchBytes = 4 << 20
+
+// successorBatchBytes is the payload bytes past which a successor batch is sent on driver: maxPayload, and at most
+// mysqlBatchBytes on MySQL and MariaDB.
+func successorBatchBytes(driver string, maxPayload int) int {
+	if driver == "mysql" || driver == "mariadb" {
+		return min(maxPayload, mysqlBatchBytes)
+	}
+	return maxPayload
+}
+
 // successorArrayMax is the largest number of successor rows one PostgreSQL INSERT carries, as arrays
 // (successorArraySQL). The statement's text and its binds are the same whatever the count, so it needs no
 // power-of-two chunks; it is bounded for the transition's memory and the statement's size, with maxBytes.
@@ -88,12 +104,12 @@ type successorRow struct {
 successorBatch holds the successors of one transition, which share everything but the per-row fields, and queues
 their INSERTs onto the transition's statement batch.
 
-Where the driver returns inserted rows (RETURNING on PostgreSQL and SQLite, OUTPUT on SQL Server) several rows go
-in multi-row INSERTs, so a fan-out of N costs about N/64 statements plus one per set bit of the remainder, rather
-than N - on PostgreSQL N/4,096, by arrays (successorArraySQL) - and their ids are matched back by step_token, because
-neither RETURNING nor OUTPUT promises the rows' order.
-MySQL has no RETURNING, and its multi-row insert ids are not guaranteed contiguous under the default
-innodb_autoinc_lock_mode=2, so it inserts row by row and reads each id as LastInsertId.
+Several rows go in multi-row INSERTs, so a fan-out of N costs about N/64 statements plus one per set bit of the
+remainder, rather than N - on PostgreSQL N/4,096, by arrays (successorArraySQL). A transition reads one id back: its
+first successor's, for its successor link and the doorbell. Where the driver returns inserted rows (RETURNING on
+PostgreSQL and SQLite, OUTPUT on SQL Server) it is matched back by step_token, because neither RETURNING nor OUTPUT
+promises the rows' order. MySQL has no RETURNING, and reports a multi-row INSERT's first row as LastInsertId; the
+other rows' ids are not derived from it, as they need not be contiguous under the default innodb_autoinc_lock_mode=2.
 
 Within a chunk, step ids follow VALUES order on every supported dialect in practice, but none promises it. So
 nothing that must be deterministic may order siblings by step_id: the fan-in merge and the failed-cohort merge order
@@ -141,9 +157,9 @@ func (s *successorBatch) full(r successorRow) bool {
 }
 
 // add adds r to the pending rows, first queueing and flushing those already pending if they are full.
-func (s *successorBatch) add(b *txBatch, ids *[]int, r successorRow) error {
+func (s *successorBatch) add(b *txBatch, first *int, r successorRow) error {
 	if s.full(r) {
-		s.queue(b, ids)
+		s.queue(b, first)
 		if err := b.flush(); err != nil {
 			return err
 		}
@@ -162,11 +178,16 @@ func returnsInsertedRows(driver string) bool {
 	return false
 }
 
-// queue queues the INSERTs of the pending rows onto b, whose readers append the new step ids to ids in row order,
-// and empties the pending rows. A chunk of one row - every row on MySQL - goes in by a single-row INSERT.
-func (s *successorBatch) queue(b *txBatch, ids *[]int) {
+// queue queues the INSERTs of the pending rows onto b, whose readers set *first, if it is still 0, to the id of the
+// first row inserted, and empties the pending rows. A chunk of one row goes in by a single-row INSERT.
+func (s *successorBatch) queue(b *txBatch, first *int) {
 	defer func() { s.rows, s.bytes = s.rows[:0], 0 }()
-	appendID := func(id int64) { *ids = append(*ids, int(id)) }
+	setFirst := func(id int64) {
+		if *first == 0 {
+			*first = int(id)
+		}
+	}
+	driver := b.tx.DriverName()
 	for rest := s.rows; len(rest) > 0; {
 		if s.arrays && len(rest) > 1 {
 			n := min(len(rest), successorArrayMax)
@@ -174,19 +195,16 @@ func (s *successorBatch) queue(b *txBatch, ids *[]int) {
 			for i := range tokens {
 				tokens[i] = keys.RandomIdentifier(16)
 			}
-			queueInsertedByToken(b, ids, tokens, successorArraySQL, s.arrayArgs(rest[:n], tokens)...)
+			queueFirstByToken(b, setFirst, tokens, successorArraySQL, s.arrayArgs(rest[:n], tokens)...)
 			rest = rest[n:]
 			continue
 		}
-		n := 1
-		if returnsInsertedRows(b.tx.DriverName()) {
-			n = successorBatchMax
-			for n > len(rest) {
-				n /= 2
-			}
+		n := successorBatchMax
+		for n > len(rest) {
+			n /= 2
 		}
 		if n == 1 {
-			queueInsertID(b, "step_id", appendID, successorInsertSQL, s.rowArgs(rest[0], keys.RandomIdentifier(16))...)
+			queueInsertID(b, "step_id", setFirst, successorInsertSQL, s.rowArgs(rest[0], keys.RandomIdentifier(16))...)
 			rest = rest[1:]
 			continue
 		}
@@ -197,42 +215,49 @@ func (s *successorBatch) queue(b *txBatch, ids *[]int) {
 			args = append(args, s.rowArgs(r, tokens[i])...)
 		}
 		values := strings.Repeat(successorRowSQL+",", n-1) + successorRowSQL
-		stmt := "INSERT INTO dwarf_steps (" + successorCols + ") VALUES " + values + " RETURNING step_id, step_token"
-		if b.tx.DriverName() == "mssql" {
-			stmt = "INSERT INTO dwarf_steps (" + successorCols + ") OUTPUT INSERTED.step_id, INSERTED.step_token VALUES " + values
+		switch {
+		case driver == "mssql":
+			queueFirstByToken(b, setFirst, tokens,
+				"INSERT INTO dwarf_steps ("+successorCols+") OUTPUT INSERTED.step_id, INSERTED.step_token VALUES "+values, args...)
+		case returnsInsertedRows(driver):
+			queueFirstByToken(b, setFirst, tokens,
+				"INSERT INTO dwarf_steps ("+successorCols+") VALUES "+values+" RETURNING step_id, step_token", args...)
+		default:
+			// MySQL: LastInsertId is the multi-row INSERT's first row.
+			queueInsertID(b, "step_id", setFirst, "INSERT INTO dwarf_steps ("+successorCols+") VALUES "+values, args...)
 		}
-		queueInsertedByToken(b, ids, tokens, stmt, args...)
 		rest = rest[n:]
 	}
 }
 
-// queueInsertedByToken queues an INSERT of several rows that returns each row's (step_id, step_token), and appends
-// the ids to ids in the order of tokens - neither RETURNING nor OUTPUT promises the rows' order.
-func queueInsertedByToken(b *txBatch, ids *[]int, tokens []string, stmt string, args ...any) {
+// queueFirstByToken queues an INSERT of several rows that returns each row's (step_id, step_token), and passes set
+// the id of the row of tokens[0] - neither RETURNING nor OUTPUT promises the rows' order.
+func queueFirstByToken(b *txBatch, set func(int64), tokens []string, stmt string, args ...any) {
 	b.queue(func(res *sequel.BatchResults) error {
 		rows, err := res.Query()
 		if err != nil {
 			return errors.Trace(err)
 		}
-		idByToken := make(map[string]int, len(tokens))
+		var first int64
+		n := 0
 		for rows.Next() {
-			var id int
+			var id int64
 			var token string
 			if err := rows.Scan(&id, &token); err != nil {
 				return errors.Trace(err)
 			}
-			idByToken[token] = id
+			if token == tokens[0] {
+				first = id
+			}
+			n++
 		}
 		if err := rows.Err(); err != nil {
 			return errors.Trace(err)
 		}
-		for _, token := range tokens {
-			id, ok := idByToken[token]
-			if !ok {
-				return errors.New("successor insert returned %d of %d rows", len(idByToken), len(tokens))
-			}
-			*ids = append(*ids, id)
+		if n != len(tokens) || first == 0 {
+			return errors.New("successor insert returned %d of %d rows", n, len(tokens))
 		}
+		set(first)
 		return nil
 	}, stmt, args...)
 }

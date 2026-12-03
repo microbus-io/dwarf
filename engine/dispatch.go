@@ -128,7 +128,8 @@ type dispatch struct {
 	atFanIn bool
 
 	// Set by the transition's transaction, and reset at the top of each attempt.
-	newStepIDs []int
+	firstStepID int // the first successor the transition inserted, which its successor link names
+	fanInStepID int // the fan-in step a resolving arrival inserted
 	// fanInLineageID is the lineage of the fan-in step a resolving arrival inserted: its spawn's.
 	fanInLineageID int
 	loss           flowLoss       // a cohort resolving as a loss fails the flow in the transaction
@@ -1841,20 +1842,20 @@ func (e *Engine) advanced(ctx context.Context, d *dispatch) error {
 	// from the cache on its dispatch rather than read back. Seeding from the linear mint usually covers a forEach
 	// branch's array ref too (both mint at the same width); where a branch anchors what the linear mint inlined,
 	// the branch's resolve simply misses.
-	if len(d.normalNexts) > 0 && len(d.newStepIDs) > 0 && !e.diags.Seams().IsFault(diagnostics.FaultSkipRefSeed) {
+	if d.firstStepID != 0 && !e.diags.Seams().IsFault(diagnostics.FaultSkipRefSeed) {
 		e.linkerFor(d.shard).Seed(d.row.flowToken, d.stepID, d.successorBase, d.changes, d.linearRefsJSON)
 	}
 
 	// A sleeping successor is left to the piston: its not_before is in the future, so it is invisible to
 	// selection until it comes due and then visible to the very next cycle.
-	if d.sleep == 0 && len(d.newStepIDs) > 0 {
-		// Priority is the flow's, just bound into the successor INSERTs; the sleep branch diverged above. The first
-		// new step is the first ordinary successor if there is one, else the fan-in this arrival resolved.
-		lineageID := d.fanInLineageID
-		if len(d.normalNexts) > 0 {
-			lineageID = d.childLineageID
+	if d.sleep == 0 && (d.firstStepID != 0 || d.fanInStepID != 0) {
+		// Priority is the flow's, just bound into the successor INSERTs; the sleep branch diverged above. The step
+		// offered is the first ordinary successor if there is one, else the fan-in this arrival resolved.
+		stepID, lineageID := d.firstStepID, d.childLineageID
+		if stepID == 0 {
+			stepID, lineageID = d.fanInStepID, d.fanInLineageID
 		}
-		e.enqueueStepDue(ctx, d.shard, d.newStepIDs[0], lineageID, d.row.flowPriority)
+		e.enqueueStepDue(ctx, d.shard, stepID, lineageID, d.row.flowPriority)
 	}
 	return nil
 }
@@ -1863,7 +1864,7 @@ func (e *Engine) advanced(ctx context.Context, d *dispatch) error {
 // fenced write and, for a fan-in arrival, the cohort bump and what it resolves (arriveAtCohort). Transact may run it
 // more than once, so it starts from a clean slate each time.
 func (e *Engine) transitionTx(ctx context.Context, d *dispatch, tx *sequel.Tx) error {
-	d.newStepIDs = d.newStepIDs[:0]
+	d.firstStepID, d.fanInStepID = 0, 0
 	d.fanInLineageID = 0
 	d.loss = flowLoss{}
 	d.txBytes = stateByteCount{}
@@ -1962,7 +1963,7 @@ func (e *Engine) transitionTx(ctx context.Context, d *dispatch, tx *sequel.Tx) e
 			}
 		}
 		// A wide fan-out is sent a batch at a time, so it never holds every branch's state at once.
-		err := succ.add(batch, &d.newStepIDs, successorRow{
+		err := succ.add(batch, &d.firstStepID, successorRow{
 			taskName: next.taskName, taskURL: dispatchURLOf(graph, next.taskName),
 			stateJSON: stepStateJSON, refsJSON: stepRefsJSON, ordinal: successorOrdinal,
 			lineageJSON: d.successorLineageJSON,
@@ -1973,16 +1974,16 @@ func (e *Engine) transitionTx(ctx context.Context, d *dispatch, tx *sequel.Tx) e
 		d.txBytes.stateWritten += len(stepStateJSON)
 		d.txBytes.refsWritten += len(stepRefsJSON)
 	}
-	succ.queue(batch, &d.newStepIDs)
+	succ.queue(batch, &d.firstStepID)
 
-	// The own-row write takes the new step's id. successor_id is the FIRST successor,
-	// which History's step navigation follows, and no last-id function names the first row of a multi-row
-	// INSERT, so only a lone successor can be named in SQL.
+	// The own-row write takes the new step's id. successor_id is the FIRST successor, which History's step
+	// navigation follows, and PostgreSQL's currval names the last id a multi-row INSERT drew, so only a lone
+	// successor can be named in SQL.
 	successor, successorArgs := "", []any(nil)
 	switch {
 	case len(d.normalNexts) == 1:
 		var err error
-		successor, successorArgs, err = batch.insertedID(lastStepIDSQL, func() any { return d.newStepIDs[0] })
+		successor, successorArgs, err = batch.insertedID(lastStepIDSQL, func() any { return d.firstStepID })
 		if err != nil {
 			return err
 		}
@@ -1990,7 +1991,7 @@ func (e *Engine) transitionTx(ctx context.Context, d *dispatch, tx *sequel.Tx) e
 		if err := batch.flush(); err != nil {
 			return err
 		}
-		successor, successorArgs = "?", []any{d.newStepIDs[0]}
+		successor, successorArgs = "?", []any{d.firstStepID}
 	}
 
 	// The dispatched row's own write - its successor link, its cohort size, and the advancing clear - is ONE
@@ -2043,7 +2044,7 @@ func (e *Engine) successorsOf(d *dispatch) successorBatch {
 		flowID: d.row.flowID, flowHour: d.row.createdHour, stepDepth: d.row.stepDepth + 1, timeBudgetMs: d.row.flowTimeBudgetMs, lineageID: d.childLineageID,
 		predecessorID: d.stepID, sleepMs: d.sleep.Milliseconds(), priority: d.row.flowPriority, fairnessKey: d.row.flowFairnessKey,
 		fairnessWeight: d.row.flowFairnessWeight, engineID: e.engineID,
-		maxBytes: e.maxPayloadBytes, arrays: d.db.DriverName() == "pgx",
+		maxBytes: successorBatchBytes(d.db.DriverName(), e.maxPayloadBytes), arrays: d.db.DriverName() == "pgx",
 	}
 }
 
@@ -2203,9 +2204,9 @@ func (e *Engine) resolveCohort(ctx context.Context, d *dispatch, tx *sequel.Tx, 
 		fanIn := *succ
 		fanIn.stepDepth, fanIn.lineageID, fanIn.rows = depth, spawnLineageID, []successorRow{row}
 		d.fanInLineageID = spawnLineageID
-		fanIn.queue(batch, &d.newStepIDs)
+		fanIn.queue(batch, &d.fanInStepID)
 		// The spawn supplies the successor for every flagged branch exit.
-		fanInID, fanInArgs, err := batch.insertedID(lastStepIDSQL, func() any { return d.newStepIDs[len(d.newStepIDs)-1] })
+		fanInID, fanInArgs, err := batch.insertedID(lastStepIDSQL, func() any { return d.fanInStepID })
 		if err != nil {
 			return err
 		}

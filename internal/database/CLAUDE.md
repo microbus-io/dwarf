@@ -156,8 +156,8 @@ wide flow's steps that does not go through the flow index locks every flow on th
 commits (`engine/CLAUDE.md`). Every engine transaction reruns
 on lock contention through `sequel` (`IsLockContentionError`: 1213, a deadlock, and 1205, a lock-wait timeout), so a
 short `innodb_lock_wait_timeout` turns a long wait into a rerun; only the default has run against the engine. The
-engine needs no particular `innodb_autoinc_lock_mode`: it inserts MySQL successors row by row and reads each
-`LastInsertId` (`engine/successors.go`). Per-shard databases: every shard's DB must exist before startup (the engine
+engine needs no particular `innodb_autoinc_lock_mode`: of a multi-row successor INSERT it reads only the first row's
+id, the `LastInsertId` MySQL reports, and never derives the others from it (`engine/successors.go`). Per-shard databases: every shard's DB must exist before startup (the engine
 migrates schema but does not `CREATE DATABASE`). MySQL 8.0+ or MariaDB 10.6+, for the `SKIP LOCKED` archiving uses.
 
 **MariaDB has two driver names, and every MySQL branch must answer to both.** sequel reports `mariadb` for a database

@@ -235,7 +235,7 @@ func (e *Engine) arrivalBatchTx(ctx context.Context, tx *sequel.Tx, members []*d
 	total := 0
 	for i, m := range members {
 		fenced[i] = false
-		m.newStepIDs = m.newStepIDs[:0]
+		m.firstStepID, m.fanInStepID = 0, 0
 		m.fanInLineageID = 0
 		m.loss = flowLoss{}
 		m.txBytes = stateByteCount{}

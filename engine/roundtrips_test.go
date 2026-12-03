@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -291,4 +292,89 @@ func TestRoundTrips_ForkFrame(t *testing.T) {
 	k := float64(wide-narrow) / float64(1000*perRT)
 	t.Logf("driver=%s rtt=%v per-round-trip=%v narrow=%v wide=%v k=%.2f round trips per branch",
 		db.DriverName(), rtt, perRT, narrow, wide, k)
+}
+
+// TestRoundTrips_Spawn measures what a forEach spawn costs per branch: spawns of two widths, each timed from the source
+// task's return to the first branch's start, the difference divided by the extra branches. The same two widths are
+// timed with no delay, for the database's own cost per branch, and with every call charged a simulated delay; what
+// the delay adds, divided by what it adds to one call, is the calls per branch. A call is one wire round trip on
+// PostgreSQL, SQLite and SQL Server, and on MySQL with interpolateParams; without it, as the test DSNs run, MySQL
+// sends a call with arguments as a prepare and an execute, two. The source task turns the delay on, so it is charged
+// from the source's completion on; the first branch turns it off. Opt-in (DWARF_TESTING_MEASURE_K=1).
+func TestRoundTrips_Spawn(t *testing.T) {
+	if os.Getenv("DWARF_TESTING_MEASURE_K") == "" {
+		t.Skip("set DWARF_TESTING_MEASURE_K=1 to measure")
+	}
+	assert := testarossa.For(t)
+	ctx := context.Background()
+	const rtt = 5 * time.Millisecond
+
+	e := NewEngineUnderTest(t.Name())
+	defer e.Shutdown(ctx)
+	mux := hosts.NewMux()
+	e.SetHost(mux)
+	assert.Must(assert.NoError(e.Startup(t.Context())))
+	sh, err := e.db.Shard(1)
+	assert.Must(assert.NoError(err))
+	db := sh.DB()
+
+	g := workflow.NewGraph("Spawn")
+	g.SetURL("Seed", "rt/seed")
+	g.SetURL("Cell", "rt/cell")
+	g.SetURL("J", "rt/j")
+	g.SetFanIn("J")
+	g.AddTransitionForEach("Seed", "Cell", "cells", "cell")
+	g.AddTransitionChain("Cell", "J", workflow.End)
+	assert.Must(assert.NoError(g.Validate()))
+	mux.HandleGraph("rt/spawn", g)
+	var delay, returned, started atomic.Int64
+	mux.HandleTask("rt/seed", func(context.Context, *workflow.Flow) error {
+		db.SimulateRTT(time.Duration(delay.Load()))
+		returned.Store(time.Now().UnixNano())
+		return nil
+	})
+	mux.HandleTask("rt/cell", func(context.Context, *workflow.Flow) error {
+		if started.CompareAndSwap(0, time.Now().UnixNano()) {
+			db.SimulateRTT(0)
+		}
+		return nil
+	})
+	mux.HandleTask("rt/j", func(context.Context, *workflow.Flow) error { return nil })
+
+	spawn := func(width int) time.Duration {
+		cells := make([]int, width)
+		for i := range cells {
+			cells[i] = i
+		}
+		started.Store(0)
+		_, outcome, err := e.Run(ctx, "rt/spawn", map[string]any{"cells": cells}, nil)
+		assert.Must(assert.NoError(err))
+		assert.Equal(workflow.StatusCompleted, outcome.Status)
+		return time.Duration(started.Load() - returned.Load())
+	}
+	spawn(200) // warm the statement caches on the connections before timing
+
+	// perRT is what one call costs at a delay: the timer oversleeps by an amount that varies by platform.
+	perRT := func(d time.Duration) time.Duration {
+		db.SimulateRTT(d)
+		defer db.SimulateRTT(0)
+		const probes = 30
+		start := time.Now()
+		for range probes {
+			_, err := db.ExecContext(ctx, "SELECT 1")
+			assert.NoError(err)
+		}
+		return time.Since(start) / probes
+	}
+	const narrowWidth, wideWidth = 100, 2100
+	const extra = wideWidth - narrowWidth
+	narrow, wide := spawn(narrowWidth), spawn(wideWidth)
+	perRT0 := perRT(0)
+	delay.Store(int64(rtt))
+	perRTDelayed := perRT(rtt)
+	narrowDelayed, wideDelayed := spawn(narrowWidth), spawn(wideWidth)
+	perBranch := (wide - narrow) / extra
+	k := float64((wideDelayed-narrowDelayed)-(wide-narrow)) / float64(extra) / float64(perRTDelayed-perRT0)
+	t.Logf("driver=%s per-branch=%v (narrow=%v wide=%v) rtt=%v per-call=%v (undelayed %v) narrow=%v wide=%v k=%.3f calls per branch",
+		db.DriverName(), perBranch, narrow, wide, rtt, perRTDelayed, perRT0, narrowDelayed, wideDelayed, k)
 }
