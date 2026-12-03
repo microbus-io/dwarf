@@ -234,8 +234,7 @@ func (e *Engine) listFilters(driverName string, shardIdx int, query workflow.Que
 	return conds, args
 }
 
-// openStatuses are the statuses of a flow that has not closed, each a branch of ListOpen's statement. created is not
-// among them: it is only ever seen inside Fork's uncommitted clone.
+// openStatuses are the statuses of a flow that has not closed, each a branch of ListOpen's statement.
 var openStatuses = []string{workflow.StatusRunning, workflow.StatusInterrupted}
 
 // listOpen lists the open flows - running or interrupted - in the live tables, newest updated first across shards. Its
