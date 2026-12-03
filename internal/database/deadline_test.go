@@ -98,7 +98,9 @@ func TestDeadline_OnlyADeadlinePassingIsCounted(t *testing.T) {
 	_, _, longCalls = sh.Deadlines()
 	assert.Equal(int64(0), longCalls)
 
-	// A cancellation is not a deadline.
+	// A cancellation is not a deadline. The short timeout is the default here, so its timer cannot end the call
+	// before the cancellation does.
+	sh.SetTimeoutShort(0)
 	parent, cancelParent = context.WithCancel(context.Background())
 	ctx, cancel = sh.DeadlineShort(parent)
 	cancelParent()
