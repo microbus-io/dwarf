@@ -49,6 +49,10 @@ func (e *Engine) completeFlowSequential(ctx context.Context, shardNum int, flowI
 }
 
 // tailStepSQL selects steps with no forward edge, including exits whose cohort never made a fan-in.
+//
+// Replacing the spawn lookup with branch_exit=0 was measured: it reads a wide completed flow's tails faster, but these
+// reads also compute a failed flow's final state, where an exit of a cohort that never converged is a tail, so leaving
+// it out would rebuild some failed flows' final states from a different tail.
 func tailStepSQL(steps string) string {
 	return "s.successor_id=0 AND NOT EXISTS (SELECT 1 FROM " + steps +
 		" spawn WHERE s.branch_exit=1 AND spawn.flow_id=s.flow_id AND spawn.step_id=s.lineage_id AND spawn.fan_in_step_id>0)"

@@ -649,7 +649,9 @@ sites, and its conditional writes are the class that breaks the MySQL fence.
   child is ordinary and runs to its end. The window is one `UPDATE` and its commit.
 
 *`cancel_watermark` and `cancelling` are not copied by Fork*: a fork is not under cancellation, so none of its steps
-may pass one on. It does copy the origin's `cancel_reason` (under **Fork**).
+may pass one on. The claim takes a step's own mark as its coverage with or without the bit (`claimCoverage`), so a
+copied mark would make a covered run's replay take its cancellation in the fork (`TestFork_ACoveredRunReplaysUncovered`).
+Fork does copy the origin's `cancel_reason` (under **Fork**).
 
 *Under the root's cancel bit a flow closing `cancelled` takes the reason its close read with the bits* (`failFlowTx`'s
 `lockRootStops` for a root, `rootStops` for a child), into its own `cancel_reason` and into the error `flowLossError`
@@ -803,9 +805,11 @@ step of the cohort with no forward edge (`successor_id=0`), or an inner spawn wh
   commit the orphan repair re-pends it and dispatch replays the transition, which arrives, or inserts the branch's
   next step. **Do not count it as an arrival**: no arrival flagged it, and its successor may not be the fan-in. An
   inner cohort whose every branch arrived but whose fan-in was fenced has its last arrival copied the same way
-  (`branch_exit=0`, one arrival fewer), so its replay resolves the cohort. Pinned by
-  `TestFork_ReconnectsCompletedSiblingWithFencedArrival` (which drives the orphan repair, as a test engine's
-  janitors run only when driven);
+  (`branch_exit=0`, one arrival fewer), so its replay resolves the cohort. The replay re-derives the transition the
+  run recorded - its `Goto`, its error route - from the copied `advance_*` columns. Pinned by
+  `TestFork_ReconnectsCompletedSiblingWithFencedArrival` (an edge into the fan-in), `TestFork_ReplaysAFencedInteriorStep`,
+  `TestFork_ReplaysAFencedGoto` and `TestFork_ReplaysAFencedErrorRoute`, each of which drives the orphan repair, as a
+  test engine's janitors run only when driven;
 - **anything else - a step still open, an `interrupted` one included - refuses the fork with a 409** ("had not
   settled"). A closed source never holds one (an interrupt keeps its whole chain open, and Fork refuses an open
   root), so this is defense in depth: copied into a running fork, such a step would wedge it. Pinned by

@@ -83,6 +83,16 @@ var invariantChecks = []invariantCheck{
 		"SELECT COUNT(*) FROM dwarf_flows f WHERE f.status='" + workflow.StatusRunning + "'" +
 			" AND NOT EXISTS (SELECT 1 FROM dwarf_steps s WHERE s.flow_id=f.flow_id AND s.status IN " + nonTerminalSQL + ")"},
 
+	// A completed flow ends in one tail: every other step leads on, a branch's exit through its cohort's fan-in. A second
+	// tail is a step the flow closed past - an exit whose cohort never converged, a fan-out copy with no edge to its
+	// branches - and the final state, merged from the tails, is then the wrong one. The tail predicate is the engine's
+	// tailStepSQL. A doomed tree is excluded: chunked deletion takes its steps a chunk at a time.
+	{"completed flow not ending in one tail",
+		"SELECT COUNT(*) FROM dwarf_flows f WHERE f.status='" + workflow.StatusCompleted + "'" +
+			" AND (SELECT COUNT(*) FROM dwarf_steps s WHERE s.flow_id=f.flow_id AND s.successor_id=0" +
+			" AND NOT EXISTS (SELECT 1 FROM dwarf_steps sp WHERE s.branch_exit=1 AND sp.flow_id=s.flow_id" +
+			" AND sp.step_id=s.lineage_id AND sp.fan_in_step_id>0))<>1" + notDoomedFlow},
+
 	// Every row holds a status the engine writes: a flow is open or closed, a step not yet terminal or terminal.
 	{"flow with a status the engine does not write",
 		"SELECT COUNT(*) FROM dwarf_flows WHERE status NOT IN ('" + workflow.StatusRunning + "', '" + workflow.StatusInterrupted + "', " +

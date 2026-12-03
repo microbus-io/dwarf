@@ -35,6 +35,7 @@ import (
 	"github.com/microbus-io/dwarf/internal/janitor"
 	"github.com/microbus-io/dwarf/internal/keys"
 	"github.com/microbus-io/dwarf/workflow"
+	"github.com/microbus-io/errors"
 	"github.com/microbus-io/sequel"
 	"github.com/microbus-io/testarossa"
 )
@@ -430,5 +431,229 @@ func TestFork_ReplaysAFencedArrivalInAnInnerCohort(t *testing.T) {
 	assert.Equal(0, enginetest.CountRows(t, e, shard,
 		"SELECT COUNT(*) FROM dwarf_steps WHERE flow_id=? AND task_name='Inner' AND successor_id=0", forkID),
 		"the inner fan-out's copy leads to its branches")
+	enginetest.AssertInvariants(t, e)
+}
+
+// forkAtFencedSibling runs Outer -> {Rerun, A} with Rerun -> J, J the fan-in and A's branch added by branch, with A's
+// task held until Rerun has arrived. A's transition is then held before its transaction and fenced by the tree's
+// termination, beforeFork runs on the source, and the closed flow is forked at Rerun, whose fork replays A's
+// transition through the orphan repair. tasks holds A's task and the branch's others; Outer, Rerun and J do nothing
+// but J's write of joined.
+func forkAtFencedSibling(t *testing.T, prefix string, branch func(g *workflow.Graph),
+	tasks map[string]func(context.Context, *workflow.Flow) error, beforeFork func(r *cohortRaceRig)) (*Engine, string) {
+	t.Helper()
+	assert := testarossa.For(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second*enginetest.TimeoutScale())
+	defer cancel()
+
+	mux := hosts.NewMux()
+	g := workflow.NewGraph("FencedSibling")
+	g.AddTransitionFanOut("Outer", "Rerun", "A")
+	g.AddTransition("Rerun", "J")
+	g.SetFanIn("J")
+	g.AddTransition("J", workflow.End)
+	branch(g)
+	gate := make(chan struct{})
+	open := sync.OnceFunc(func() { close(gate) })
+	handlers := map[string]func(context.Context, *workflow.Flow) error{
+		"Outer": func(context.Context, *workflow.Flow) error { return nil },
+		"Rerun": func(context.Context, *workflow.Flow) error { return nil },
+		"J": func(_ context.Context, f *workflow.Flow) error {
+			f.SetString("joined", "yes")
+			return nil
+		},
+	}
+	for name, h := range tasks {
+		handlers[name] = h
+	}
+	act := handlers["A"]
+	handlers["A"] = func(ctx context.Context, f *workflow.Flow) error {
+		<-gate
+		return act(ctx, f)
+	}
+	for name, h := range handlers {
+		g.SetURL(name, prefix+"/"+name)
+		mux.HandleTask(prefix+"/"+name, h)
+	}
+	assert.Must(assert.NoError(g.Validate()))
+	mux.HandleGraph(prefix+"/g", g)
+
+	e := NewEngineUnderTest(t.Name())
+	e.SetHost(mux)
+	assert.Must(assert.NoError(e.SetWorkers(4)))
+	assert.Must(assert.NoError(e.Startup(t.Context())))
+	// Cleanups run LIFO: the gate opens first, so no worker is left in A when Shutdown drains.
+	t.Cleanup(func() { e.Shutdown(context.Background()) })
+	t.Cleanup(open)
+
+	fk, err := e.Create(ctx, prefix+"/g", nil, nil)
+	assert.Must(assert.NoError(err))
+	shard, _, flowID, _, err := keys.ParseFlowKey(fk)
+	assert.Must(assert.NoError(err))
+	sh, err := e.db.Shard(shard)
+	assert.Must(assert.NoError(err))
+	r := &cohortRaceRig{e: e, fk: fk, db: sh.DB(), shard: shard, flowID: flowID}
+	assert.Must(assert.True(enginetest.WaitUntil(t, 5*time.Second, func() bool {
+		return enginetest.CountRows(t, e, shard,
+			"SELECT COUNT(*) FROM dwarf_steps WHERE flow_id=? AND task_name='Outer' AND cohort_arrivals=1", flowID) == 1
+	})))
+	seams := e.diags.Seams()
+	seams.Break(diagnostics.CheckpointBeforeTransitionTx)
+	defer seams.Resume(diagnostics.CheckpointBeforeTransitionTx)
+	open()
+	assert.Must(assert.True(seams.WaitTimeout(ctx, diagnostics.CheckpointBeforeTransitionTx, 5*time.Second*enginetest.TimeoutScale())))
+	assert.Must(assert.NoError(terminateTree(ctx, e, fk, "test")))
+	r.releaseFenced(t, "A")
+	if beforeFork != nil {
+		beforeFork(r)
+	}
+
+	var rerunKey string
+	steps, err := e.History(ctx, fk)
+	assert.Must(assert.NoError(err))
+	for _, step := range steps {
+		if step.TaskName == "Rerun" {
+			rerunKey = step.StepKey
+		}
+	}
+	assert.Must(assert.NotEqual("", rerunKey))
+	forkKey, err := e.Fork(ctx, rerunKey, nil)
+	assert.Must(assert.NoError(err))
+	e.drainJanitorKinds(ctx, janitor.JobOrphanRepair)
+	return e, forkKey
+}
+
+// successorTask returns the task name of the step History shows after the step running task, "" for none.
+func successorTask(steps []workflow.FlowStep, task string) string {
+	byKey := map[string]string{}
+	for _, s := range steps {
+		byKey[s.StepKey] = s.TaskName
+	}
+	for _, s := range steps {
+		if s.TaskName == task {
+			return byKey[s.SuccessorKey]
+		}
+	}
+	return ""
+}
+
+// TestFork_ReplaysAFencedInteriorStep pins a sibling whose fenced step is inside its branch, not its exit: copied to
+// replay, the step inserts the rest of its branch in the fork, which then arrives at the fan-in. Counted as arrived
+// instead, the fan-in converges without the branch's later steps.
+func TestFork_ReplaysAFencedInteriorStep(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	var bRuns atomic.Int32
+	e, forkKey := forkAtFencedSibling(t, "fencedinterior", func(g *workflow.Graph) {
+		g.AddTransitionChain("A", "B", "J")
+	}, map[string]func(context.Context, *workflow.Flow) error{
+		"A": func(_ context.Context, f *workflow.Flow) error {
+			f.SetString("a", "yes")
+			return nil
+		},
+		"B": func(_ context.Context, f *workflow.Flow) error {
+			bRuns.Add(1)
+			f.SetString("b", f.GetString("a"))
+			return nil
+		},
+	}, nil)
+	out, err := e.Await(t.Context(), forkKey)
+	assert.Must(assert.NoError(err))
+	assert.Equal(workflow.StatusCompleted, out.Status)
+	assert.Equal(int32(1), bRuns.Load(), "B runs once, in the fork")
+	assert.Equal("yes", out.State.GetString("b"))
+	assert.Equal("yes", out.State.GetString("joined"))
+	steps, err := e.History(t.Context(), forkKey)
+	assert.Must(assert.NoError(err))
+	assert.Equal("B", successorTask(steps, "A"))
+	assert.Equal("J", successorTask(steps, "B"))
+	enginetest.AssertInvariants(t, e)
+}
+
+// TestFork_ReplaysAFencedGoto pins a sibling whose fenced step asked for a Goto to another step of its branch, where its
+// graph also has an edge into the fan-in: the replay follows the recorded Goto, so the branch runs on, rather than
+// arriving at the fan-in from the step.
+func TestFork_ReplaysAFencedGoto(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	var detourRuns atomic.Int32
+	e, forkKey := forkAtFencedSibling(t, "fencedgoto", func(g *workflow.Graph) {
+		g.AddTransition("A", "J")
+		g.AddTransitionGoto("A", "Detour")
+		g.AddTransition("Detour", "J")
+	}, map[string]func(context.Context, *workflow.Flow) error{
+		"A": func(_ context.Context, f *workflow.Flow) error {
+			f.Goto("Detour")
+			return nil
+		},
+		"Detour": func(_ context.Context, f *workflow.Flow) error {
+			detourRuns.Add(1)
+			f.SetString("detour", "yes")
+			return nil
+		},
+	}, nil)
+	out, err := e.Await(t.Context(), forkKey)
+	assert.Must(assert.NoError(err))
+	assert.Equal(workflow.StatusCompleted, out.Status)
+	assert.Equal(int32(1), detourRuns.Load(), "the replay follows A's Goto")
+	assert.Equal("yes", out.State.GetString("detour"))
+	steps, err := e.History(t.Context(), forkKey)
+	assert.Must(assert.NoError(err))
+	assert.Equal("Detour", successorTask(steps, "A"))
+	enginetest.AssertInvariants(t, e)
+}
+
+// TestFork_ReplaysAFencedErrorRoute pins a sibling whose fenced step failed into its onError handler: the replay takes
+// the recorded error route, so the handler runs in the fork and arrives at the fan-in for the branch.
+func TestFork_ReplaysAFencedErrorRoute(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	var handled atomic.Int32
+	e, forkKey := forkAtFencedSibling(t, "fencederror", func(g *workflow.Graph) {
+		g.AddTransition("A", "J")
+		g.AddTransitionOnError("A", "Handle")
+		g.AddTransition("Handle", "J")
+	}, map[string]func(context.Context, *workflow.Flow) error{
+		"A": func(context.Context, *workflow.Flow) error {
+			return errors.New("A is broken")
+		},
+		"Handle": func(_ context.Context, f *workflow.Flow) error {
+			handled.Add(1)
+			f.SetString("handled", "yes")
+			return nil
+		},
+	}, nil)
+	out, err := e.Await(t.Context(), forkKey)
+	assert.Must(assert.NoError(err))
+	assert.Equal(workflow.StatusCompleted, out.Status)
+	assert.Equal(int32(1), handled.Load(), "the replay routes A to its handler")
+	assert.Equal("yes", out.State.GetString("handled"))
+	enginetest.AssertInvariants(t, e)
+}
+
+// TestFork_ACoveredRunReplaysUncovered pins that a fork is under no cancellation: a fenced step its source's Cancel
+// covered (cancelling=1, its cancellation not yet routed) is copied without the mark, so its replay transitions as an
+// ordinary completion. Copied with it, the replay would take the cancellation, and the fork would end cancelled.
+func TestFork_ACoveredRunReplaysUncovered(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	e, forkKey := forkAtFencedSibling(t, "fencedcovered", func(g *workflow.Graph) {
+		g.AddTransitionChain("A", "B", "J")
+	}, map[string]func(context.Context, *workflow.Flow) error{
+		"A": func(context.Context, *workflow.Flow) error { return nil },
+		"B": func(_ context.Context, f *workflow.Flow) error {
+			f.SetString("b", "yes")
+			return nil
+		},
+	}, func(r *cohortRaceRig) {
+		// The shape a held caller's completion leaves when the tree closes before its cancellation is routed.
+		_, err := r.db.ExecContext(context.Background(),
+			"UPDATE dwarf_steps SET cancelling=1 WHERE flow_id=? AND task_name='A'", r.flowID)
+		assert.Must(assert.NoError(err))
+	})
+	out, err := e.Await(t.Context(), forkKey)
+	assert.Must(assert.NoError(err))
+	assert.Equal(workflow.StatusCompleted, out.Status)
+	assert.Equal("yes", out.State.GetString("b"))
 	enginetest.AssertInvariants(t, e)
 }
