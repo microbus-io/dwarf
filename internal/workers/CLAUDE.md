@@ -61,7 +61,11 @@ load-bearing.** It covers three states — parked in `WaitForWork`, blocked in `
 yet running*. Each is a worker that will take the next candidate unaided, so none justifies another
 goroutine. The third is why `spawn` increments the counter **before** the goroutine exists: count only the
 park and a freshly-started crew reads as fully committed for the instant before its workers reach it, so
-`Start` itself trips the trigger and over-spawns.
+`Start` itself trips the trigger and over-spawns. **`Start` counts its whole resident set in one `spawn`, before
+any of it runs; do not count it one spawn at a time.** When the cache already holds work, the first worker can
+take a candidate before the loop counts the second, read nobody idle, and grow the crew one past its resident set
+- a race a loaded machine loses now and then, and which a 1 ms pause between the loop's spawns makes
+`TestCrew_GrowthStopsWhenAWorkerIsParked` fail on every run.
 
 **Do NOT tighten the trigger to "every worker is simultaneously inside the handler."** That coincidence's
 probability decays exponentially in the crew size, and integrating `dN/dt = D·e^(−N·db/task)` gives

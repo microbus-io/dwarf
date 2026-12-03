@@ -226,6 +226,10 @@ func TestCrew_GrowsWhenNobodyIsFree(t *testing.T) {
 // TestCrew_GrowthStopsWhenAWorkerIsParked pins the other half of the trigger: idleness, not busyness, is
 // what stops growth. With more workers than work, somebody is always parked waiting, so the crew must sit
 // still even though the gate has permits to spare and Max is far above.
+//
+// The work is in the cache before Start, so it also pins that Start counts its whole resident set idle before
+// any of it runs: counted one spawn at a time, the first worker can take a candidate before the second is
+// counted, read nobody idle, and grow the crew to 9.
 func TestCrew_GrowthStopsWhenAWorkerIsParked(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)

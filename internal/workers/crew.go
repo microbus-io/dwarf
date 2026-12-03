@@ -134,9 +134,9 @@ type Crew struct {
 	// add another goroutine:
 	//   - parked in WaitForWork,
 	//   - blocked in the gate's Acquire (it proceeds the moment the gate lets it),
-	//   - SPAWNED BUT NOT YET RUNNING. spawn increments this BEFORE the goroutine exists, and it must:
-	//     counting only the park makes a freshly-started crew read as fully committed for the instant
-	//     before its workers reach it, so Start itself trips the trigger and over-spawns.
+	//   - SPAWNED BUT NOT YET RUNNING. spawn increments this BEFORE any goroutine exists, Start's whole
+	//     resident set at once, and it must: a worker that takes a candidate while a peer is still uncounted
+	//     reads the crew as fully committed, so Start itself trips the trigger and over-spawns.
 	//
 	// DO NOT move this to a counter the CALLER maintains around its own off-resource call. Correctness then
 	// rests on where the caller puts a brace, and one line too many - wrapping the wait for a database
@@ -277,9 +277,7 @@ func (c *Crew) Start(ctx context.Context, resident int) {
 	c.resident.Store(0)
 	c.idle.Store(0)
 	c.min.Store(int32(max(0, resident)))
-	for range resident {
-		c.spawn()
-	}
+	c.spawn(resident)
 }
 
 // Drain closes the crew to new goroutines and waits for every existing one to finish. The caller must
@@ -325,7 +323,7 @@ func (c *Crew) Drain() {
 // take is self-matching, since each spawn is paid for by a candidate actually taken.
 func (c *Crew) considerGrowth() {
 	if c.idle.Load() == 0 {
-		c.spawn()
+		c.spawn(1)
 	}
 }
 
@@ -373,21 +371,24 @@ func (c *Crew) retire() bool {
 	return true
 }
 
-// spawn adds one goroutine unless the crew is draining or already at Max. The lock makes the resident
-// count and the WaitGroup.Add atomic with respect to Drain, which sets spawnClosed before it waits.
-func (c *Crew) spawn() {
+// spawn adds n goroutines, or as many as Max leaves room for, unless the crew is draining. The lock makes the
+// resident count and the WaitGroup.Add atomic with respect to Drain, which sets spawnClosed before it waits.
+func (c *Crew) spawn(n int) {
 	c.spawnLock.Lock()
 	defer c.spawnLock.Unlock()
-	if c.spawnClosed || c.resident.Load() >= c.max.Load() {
+	n = min(n, int(c.max.Load()-c.resident.Load()))
+	if c.spawnClosed || n <= 0 {
 		return
 	}
-	c.resident.Add(1)
-	// Counted idle BEFORE the goroutine exists, so the trigger can never read a crew that has been spawned
-	// but has not yet reached its park as "fully committed" - which is what made Start over-spawn.
-	c.idle.Add(1)
-	c.group.Go(func() {
-		c.work(c.runCtx)
-	})
+	c.resident.Add(int32(n))
+	// All n counted idle BEFORE the first goroutine exists, so no worker taking a candidate can read the crew
+	// as fully committed while peers spawned with it are still uncounted - Start's resident set included.
+	c.idle.Add(int32(n))
+	for range n {
+		c.group.Go(func() {
+			c.work(c.runCtx)
+		})
+	}
 }
 
 // work is one goroutine's loop: park holding nothing, take a permit, take work, process, repeat.
