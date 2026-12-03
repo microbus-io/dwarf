@@ -113,9 +113,21 @@ func TestWideflow(t *testing.T) {
 		assert.NoError(eng.Cancel(ctx, flowKey, "too wide"))
 
 		// Terminate's stops job wakes every interrupted leaf, each preempted at its claim, and the tree closes from
-		// the leaves up.
+		// the leaves up. The job wakes the leaves one at a time, and on MySQL and MariaDB each wake also reads every
+		// step of the tree's flow, so there the drain takes about twice the propagation at every load measured: ~20s
+		// alone, ~36s beside three more such trees, past 2 minutes on a machine loaded past its cores (MariaDB,
+		// 2026-12-02), and their ceiling is sized to that. Elsewhere the drain takes seconds, and the shorter ceiling
+		// reports a stuck one inside SQLite's 5-minute package timeout.
+		drainCeiling := 2 * time.Minute
+		sh, err := accessors.DB(eng).Shard(1)
+		if !assert.NoError(err) {
+			return
+		}
+		if driver := sh.DB().DriverName(); driver == "mysql" || driver == "mariadb" {
+			drainCeiling = 5 * time.Minute
+		}
 		assert.NoError(eng.Terminate(ctx, flowKey, "too wide"))
-		enginetest.AwaitDrainedKinds(t, eng, flowKey, workflow.StatusTerminated, 2*time.Minute, janitor.JobStops)
+		enginetest.AwaitDrainedKinds(t, eng, flowKey, workflow.StatusTerminated, drainCeiling, janitor.JobStops)
 		terminated, err := enginetest.ListAll(ctx, eng, workflow.Query{WorkflowURL: "wideflow.verify:428/pause", IncludeSubgraphs: true, Status: workflow.StatusTerminated, Limit: 2 * width})
 		if assert.NoError(err) {
 			assert.Len(terminated, width)
