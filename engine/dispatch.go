@@ -2043,7 +2043,8 @@ func (e *Engine) successorsOf(d *dispatch) successorBatch {
 		flowID: d.row.flowID, flowHour: d.row.createdHour, stepDepth: d.row.stepDepth + 1, timeBudgetMs: d.row.flowTimeBudgetMs, lineageID: d.childLineageID,
 		predecessorID: d.stepID, sleepMs: d.sleep.Milliseconds(), priority: d.row.flowPriority, fairnessKey: d.row.flowFairnessKey,
 		fairnessWeight: d.row.flowFairnessWeight, engineID: e.engineID,
-		maxBytes: successorBatchBytes(d.db.DriverName(), e.maxPayloadBytes), arrays: d.db.DriverName() == "pgx",
+		maxBytes: successorBatchBytes(d.db.DriverName(), e.maxPayloadBytes), maxChunk: successorBatchRows(d.db.DriverName()),
+		arrays: d.db.DriverName() == "pgx",
 	}
 }
 

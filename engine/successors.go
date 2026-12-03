@@ -17,6 +17,7 @@ limitations under the License.
 package engine
 
 import (
+	"math/bits"
 	"strings"
 
 	"github.com/microbus-io/dwarf/internal/keys"
@@ -32,10 +33,36 @@ func effectiveSuccessorSQL(steps string) string {
 		" spawn WHERE spawn.step_id=s.lineage_id AND spawn.flow_id=s.flow_id), 0) ELSE s.successor_id END"
 }
 
-// successorBatchMax is the largest number of successor rows one INSERT carries. Chunks are powers of two up to
-// it, so the statement texts a transition can produce are a fixed handful rather than one per fan-out width.
-// At 21 binds per row, 64 rows stay under SQL Server's 2,100-parameter ceiling, the tightest of the dialects.
+// successorBatchMax is the largest number of successor rows one INSERT carries on SQL Server and SQLite. At 21 binds
+// per row, 64 rows stay under SQL Server's 2,100-parameter ceiling, the tightest of the dialects.
 const successorBatchMax = 64
+
+// mysqlBatchMax is successorBatchMax on MySQL and MariaDB, whose ceiling is 65,535 placeholders a statement: 1,000
+// rows bind 21,000. Each statement is a round trip, two without interpolateParams, and a spawn at the fan-out limit
+// sends all of its statements in one call under the medium deadline: 1,000 of them while its branches' states are
+// small enough that mysqlBatchBytes does not flush a chunk sooner, where 64 rows a statement sends 15,625.
+const mysqlBatchMax = 1000
+
+// successorBatchRows is the most rows one multi-row successor INSERT carries on driver.
+func successorBatchRows(driver string) int {
+	if driver == "mysql" || driver == "mariadb" {
+		return mysqlBatchMax
+	}
+	return successorBatchMax
+}
+
+// chunkRows is how many of the rest rows left the next successor INSERT carries, at most maxChunk: maxChunk while that
+// many are left, then the largest power of two that fits, so the rest goes in one statement per set bit of its count
+// and a transition produces a fixed handful of statement texts rather than one per fan-out width. Do not count down
+// from maxChunk by halving instead: from 1,000 that reaches 62, 31, 15, 7, 3 and 1, so a fan-out of two would take two
+// statements and one of 64 three, each a round trip while the transition holds its flow's row. Pinned by
+// TestSuccessorBatch_ChunkRows.
+func chunkRows(rest, maxChunk int) int {
+	if rest >= maxChunk {
+		return maxChunk
+	}
+	return 1 << (bits.Len(uint(rest)) - 1)
+}
 
 // mysqlBatchBytes bounds the payload bytes of one successor INSERT on MySQL and MariaDB, below what full holds
 // every dialect to. Both refuse a statement over max_allowed_packet by dropping the connection, and with
@@ -105,11 +132,13 @@ successorBatch holds the successors of one transition, which share everything bu
 their INSERTs onto the transition's statement batch.
 
 Several rows go in multi-row INSERTs, so a fan-out of N costs about N/64 statements plus one per set bit of the
-remainder, rather than N - on PostgreSQL N/4,096, by arrays (successorArraySQL). A transition reads one id back: its
-first successor's, for its successor link and the doorbell. Where the driver returns inserted rows (RETURNING on
-PostgreSQL and SQLite, OUTPUT on SQL Server) it is matched back by step_token, because neither RETURNING nor OUTPUT
-promises the rows' order. MySQL has no RETURNING, and reports a multi-row INSERT's first row as LastInsertId; the
-other rows' ids are not derived from it, as they need not be contiguous under the default innodb_autoinc_lock_mode=2.
+remainder (chunkRows), rather than N - N/1,000 on MySQL and MariaDB, and N/4,096 on PostgreSQL, by arrays
+(successorArraySQL). A
+transition reads one id back: its first successor's, for its successor link and the doorbell. Where the driver
+returns inserted rows (RETURNING on PostgreSQL and SQLite, OUTPUT on SQL Server) it is matched back by step_token,
+because neither RETURNING nor OUTPUT promises the rows' order. MySQL has no RETURNING, and reports a multi-row INSERT's
+first row as LastInsertId; the other rows' ids are not derived from it, as they need not be contiguous under the
+default innodb_autoinc_lock_mode=2.
 
 Within a chunk, step ids follow VALUES order on every supported dialect in practice, but none promises it. So
 nothing that must be deterministic may order siblings by step_id: the fan-in merge and the failed-cohort merge order
@@ -128,6 +157,7 @@ type successorBatch struct {
 	fairnessWeight int
 	engineID       int64
 	maxBytes       int  // the payload bytes past which the pending rows are flushed (add)
+	maxChunk       int  // the most rows one multi-row INSERT carries (successorBatchRows)
 	arrays         bool // insert several rows by arrays (successorArraySQL), on PostgreSQL
 	rows           []successorRow
 	bytes          int // the payload bytes of rows
@@ -138,7 +168,7 @@ func (s *successorBatch) maxRows() int {
 	if s.arrays {
 		return successorArrayMax
 	}
-	return successorBatchMax
+	return s.maxChunk
 }
 
 // size is the bytes of the row's payload columns.
@@ -199,10 +229,7 @@ func (s *successorBatch) queue(b *txBatch, first *int) {
 			rest = rest[n:]
 			continue
 		}
-		n := successorBatchMax
-		for n > len(rest) {
-			n /= 2
-		}
+		n := chunkRows(len(rest), s.maxChunk)
 		if n == 1 {
 			queueInsertID(b, "step_id", setFirst, successorInsertSQL, s.rowArgs(rest[0], keys.RandomIdentifier(16))...)
 			rest = rest[1:]

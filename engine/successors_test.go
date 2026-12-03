@@ -29,8 +29,9 @@ import (
 )
 
 // TestSuccessorBatch_WideFanOutKeepsBranchOrder pins the multi-row successor insert across chunk boundaries. A
-// width of 150 is inserted as chunks of 64, 64, 16, 4 and 2; on PostgreSQL, which inserts by arrays, the width is
-// successorArrayMax+150, two array statements. Every branch must carry the ordinal of its own element, an
+// width of 150 is inserted as chunks of 64, 64, 16, 4 and 2; on MySQL and MariaDB the width is mysqlBatchMax+150,
+// chunks of 1,000, 128, 16, 4 and 2; on PostgreSQL, which inserts by arrays, it is successorArrayMax+150, two array
+// statements. Every branch must carry the ordinal of its own element, an
 // order-sensitive reducer must fold in input-array order, and the spawn's successor link must be element 0's branch:
 // the one id read back, matched by token where the INSERT returns its rows and MySQL's LastInsertId elsewhere.
 func TestSuccessorBatch_WideFanOutKeepsBranchOrder(t *testing.T) {
@@ -45,8 +46,13 @@ func TestSuccessorBatch_WideFanOutKeepsBranchOrder(t *testing.T) {
 	assert.Must(assert.NoError(e.Startup(t.Context())))
 
 	width := 150
-	if sh, err := e.db.Shard(1); err == nil && sh.DB().DriverName() == "pgx" {
-		width = successorArrayMax + 150
+	if sh, err := e.db.Shard(1); err == nil {
+		switch sh.DB().DriverName() {
+		case "pgx":
+			width = successorArrayMax + 150
+		case "mysql", "mariadb":
+			width = mysqlBatchMax + 150
+		}
 	}
 	g := workflow.NewGraph("Wide")
 	g.SetURL("Seed", "wide/seed")
@@ -198,7 +204,7 @@ func TestSuccessorBatch_LoneSuccessorLinks(t *testing.T) {
 	assert.Zero(strays, "every flow stopped at its own last step")
 }
 
-// TestSuccessorBatch_FullByRowsOrBytes pins when pending successor rows are sent: at successorBatchMax rows
+// TestSuccessorBatch_FullByRowsOrBytes pins when pending successor rows are sent: at the driver's chunk of rows
 // (successorArrayMax for rows sent by arrays), or before a row that would take their payloads past maxBytes - but
 // never before a row that has nothing to join.
 func TestSuccessorBatch_FullByRowsOrBytes(t *testing.T) {
@@ -208,7 +214,7 @@ func TestSuccessorBatch_FullByRowsOrBytes(t *testing.T) {
 	row := func(n int) successorRow {
 		return successorRow{stateJSON: make([]byte, n)}
 	}
-	s := successorBatch{maxBytes: 1000}
+	s := successorBatch{maxBytes: 1000, maxChunk: successorBatchMax}
 	assert.False(s.full(row(5000)), "a row alone is never held back, whatever its size")
 
 	s.rows, s.bytes = []successorRow{row(400), row(400)}, 800
@@ -220,11 +226,63 @@ func TestSuccessorBatch_FullByRowsOrBytes(t *testing.T) {
 	s.rows = s.rows[:successorBatchMax-1]
 	assert.False(s.full(row(1)))
 
-	arrays := successorBatch{maxBytes: 1000, arrays: true}
+	for driver, chunk := range map[string]int{"mysql": mysqlBatchMax, "mariadb": mysqlBatchMax, "mssql": successorBatchMax, "sqlite": successorBatchMax} {
+		assert.Equal(chunk, successorBatchRows(driver), driver)
+	}
+	assert.True(mysqlBatchMax*21 <= 65535, "a MySQL chunk stays under its 65,535-placeholder ceiling")
+	assert.True(successorBatchMax*21 <= 2100, "a chunk stays under SQL Server's 2,100-parameter ceiling")
+	mysql := successorBatch{maxBytes: 1000, maxChunk: mysqlBatchMax}
+	mysql.rows = make([]successorRow, mysqlBatchMax-1)
+	assert.False(mysql.full(row(1)), "MySQL holds more than successorBatchMax rows")
+	mysql.rows = make([]successorRow, mysqlBatchMax)
+	assert.True(mysql.full(row(1)), "mysqlBatchMax rows are sent however small")
+
+	arrays := successorBatch{maxBytes: 1000, maxChunk: successorBatchMax, arrays: true}
 	arrays.rows = make([]successorRow, successorBatchMax)
 	assert.False(arrays.full(row(1)), "rows sent by arrays are not held to the multi-row INSERT's count")
 	arrays.rows = make([]successorRow, successorArrayMax)
 	assert.True(arrays.full(row(1)), "successorArrayMax rows are sent however small")
+}
+
+// TestSuccessorBatch_ChunkRows pins how many INSERTs a transition's successors take: full chunks, then one statement
+// per set bit of what is left, so a narrow fan-out is as few statements on MySQL's 1,000-row chunk as on 64 rows, and
+// the statement texts stay a fixed handful.
+func TestSuccessorBatch_ChunkRows(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+
+	chunks := func(rows, maxChunk int) []int {
+		var sizes []int
+		for rows > 0 {
+			n := chunkRows(rows, maxChunk)
+			sizes = append(sizes, n)
+			rows -= n
+		}
+		return sizes
+	}
+	for _, maxChunk := range []int{successorBatchMax, mysqlBatchMax} {
+		assert.Equal([]int{1}, chunks(1, maxChunk))
+		assert.Equal([]int{2}, chunks(2, maxChunk), "a fan-out of two is one INSERT")
+		assert.Equal([]int{2, 1}, chunks(3, maxChunk))
+		assert.Equal([]int{64}, chunks(64, maxChunk), "a fan-out of 64 is one INSERT")
+	}
+	assert.Equal([]int{64, 64, 16, 4, 2}, chunks(150, successorBatchMax))
+	assert.Equal([]int{128, 16, 4, 2}, chunks(150, mysqlBatchMax))
+	assert.Equal([]int{512, 256, 128, 64, 32, 4, 2, 1}, chunks(999, mysqlBatchMax))
+	assert.Equal([]int{1000}, chunks(1000, mysqlBatchMax))
+	assert.Equal([]int{1000, 128, 16, 4, 2}, chunks(1150, mysqlBatchMax))
+	assert.Len(chunks(1_000_000, mysqlBatchMax), 1000, "a spawn at the fan-out limit is 1,000 INSERTs")
+
+	// The chunk sizes are the maximum and the powers of two below it: 64 down to 1, and 1,000 then 512 down to 1.
+	for maxChunk, sizes := range map[int]int{successorBatchMax: 7, mysqlBatchMax: 11} {
+		seen := map[int]bool{}
+		for rows := 1; rows <= 3*maxChunk; rows++ {
+			for _, n := range chunks(rows, maxChunk) {
+				seen[n] = true
+			}
+		}
+		assert.Len(seen, sizes, "chunk sizes up to %d", maxChunk)
+	}
 }
 
 // TestSuccessorBatch_MySQLBatchesFitTheSmallestPacket pins the bound that keeps a multi-row successor INSERT within

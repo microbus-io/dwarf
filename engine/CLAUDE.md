@@ -164,7 +164,8 @@ their `graph`/`baggage` JSON among them - for its transaction.
 count the engine holds. It is a capacity fact, as the storage limit is a storage fact: every call that grows with one
 cohort is one database call under the Medium deadline - the spawn, the resolving arrival's read and fold, the
 completion merge, a failed cohort's rebuild, the fan-in's ref loads - and a deadline is transient, so a cohort too
-wide for it would be retried forever, never failed. The limit keeps each of them bounded. A wider job nests: a
+wide for it would be retried forever, never failed. The limit keeps each of them bounded; on MySQL and MariaDB the
+spawn's room rests on their 1,000-row INSERTs (`mysqlBatchMax`, under "Round-trip minimization"). A wider job nests: a
 `forEach` over chunks of the array, each fanning out over its chunk, or over subgraphs, which bounds every spawn and
 every fan-in on its own. The error says so.
 - **One count, checked twice.** `takenEdges` selects the edges the step takes and counts the branches they spawn -
@@ -1445,15 +1446,22 @@ not parallelism:
   `permanentError`. `Create` seeds the cache only on a replica that dispatches the shard, and after the commit.
   `graph_hash` is carried verbatim by `Continue` and `Fork`, never recomputed: a copy is its source's graph and
   keeps its key.
-- **A transition's successors go in as multi-row INSERTs** (`successorBatch`), in power-of-two chunks of at
-  most 64 rows (21 binds each, under SQL Server's 2,100-parameter ceiling). **A transition reads back only its first
+- **A transition's successors go in as multi-row INSERTs** (`successorBatch`), in chunks of at most 64 rows (21 binds
+  each, under SQL Server's 2,100-parameter ceiling), 1,000 on MySQL and MariaDB (`mysqlBatchMax`, under their 65,535),
+  and the rest in powers of two, a statement per set bit of its count (`chunkRows`). **A transition reads back only its first
   successor's id**, for its successor link and the doorbell (`d.firstStepID`), and a resolving arrival its fan-in's
   (`d.fanInStepID`). Where `RETURNING`/`OUTPUT` returns the rows, that id is matched by `step_token`, since neither
   promises VALUES order. MySQL has no `RETURNING`; its `LastInsertId` is a multi-row INSERT's first row. **Do not
   derive the other rows' ids from it** (under the default `innodb_autoinc_lock_mode=2` they are not guaranteed
   contiguous), **nor insert MySQL's rows one a statement to learn them**: a spawn measured ~0.4-0.8 ms of database time
-  a branch that way on MySQL 8 and MariaDB, against ~30-70 µs in 64-row chunks (`TestRoundTrips_Spawn`, opt-in), and
-  sends 64 times the statements - each a round trip with `interpolateParams`, two without. **On PostgreSQL several successors go in by arrays** (`successorArraySQL`: the per-row columns as
+  a branch that way on MySQL 8 and MariaDB, against ~30-70 µs in 64-row chunks (`TestRoundTrips_Spawn`, opt-in) and
+  ~25-40 µs in 1,000-row chunks, and sends a statement a branch - each a round trip with `interpolateParams`, two
+  without. **Do not shrink MySQL's chunk toward 64**: a spawn at the fan-out limit is one call under the medium
+  deadline (under "Size and count limits"), so its statements' round trips set the slowest database it fits. Measured
+  with a small integer a branch, so `mysqlBatchBytes` cut no batch short (larger branch states flush sooner, in more
+  statements): at 64 rows a 1,000,000-branch spawn is 15,625 statements and took 109-194 s at a 5 ms round trip, at
+  1,000 rows 1,000 statements and 27-45 s. Extrapolated from those, it reaches 5 minutes at ~8 ms of round trip
+  without `interpolateParams` (~17 ms with) at 64 rows, and at ~130 ms (~270 ms with) at 1,000. **On PostgreSQL several successors go in by arrays** (`successorArraySQL`: the per-row columns as
   arrays, expanded by `unnest`), up to `successorArrayMax` (4,096) a statement: one text and one plan whatever the
   count. A wide spawn sends a
   statement per 4,096 branches instead of per 64. A lone successor keeps the single-row INSERT, which the next
@@ -1462,7 +1470,8 @@ not parallelism:
   statement with the function that reads its result, `flush` sends and reads in order; one round trip per flush on
   PostgreSQL, other drivers run the same statements one by one). A flush happens where something must be read
   before the next statement can be written - an id, or the cohort bump - where nothing else may run while results
-  are open, and every 64 successor rows (4,096 by arrays on PostgreSQL) or `maxPayloadBytes` of their payloads, to
+  are open, and every chunk of successor rows (64, 1,000 on MySQL and MariaDB, 4,096 by arrays on PostgreSQL) or
+  `maxPayloadBytes` of their payloads, to
   bound memory and the statement (`successorBatch.full`) - 4 MiB on MySQL and MariaDB (`mysqlBatchBytes`), whose
   default `max_allowed_packet` refuses a larger interpolated statement that its rows would each fit alone.
   Measured on PostgreSQL (`TestRoundTrips_*`, simulated RTT, about +-0.5): a linear step ~5 round trips, a one-step
@@ -1485,8 +1494,9 @@ not parallelism:
   InitPlan; compared directly, the volatile function cannot be an index key (measured on a 100k-row table: a
   sequential scan against a primary-key index scan). `SET` and `VALUES` take it bare. A flow INSERT that draws
   its own id (`selfFlowInsertSQL`) calls `nextval`, which sets `currval` as a default-filled id does.
-- **The transition** queues the lock grab, the successor INSERTs (flushed every 64 rows, 4,096 on PostgreSQL, or
-  `maxPayloadBytes`, so a wide fan-out holds only one batch's branch states in memory) and the fenced own-row write.
+- **The transition** queues the lock grab, the successor INSERTs (flushed every chunk - 64 rows, 1,000 on MySQL and
+  MariaDB, 4,096 on PostgreSQL - or `maxPayloadBytes`, so a wide fan-out holds only one batch's branch states in
+  memory) and the fenced own-row write.
   It writes nothing to the flow row.
   - A **lone successor** (every linear and goto step, every step inside a forEach branch) is named by
     `insertedID`, so on PostgreSQL the transition is BEGIN, one batch, COMMIT. Pinned by
