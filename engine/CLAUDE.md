@@ -864,8 +864,10 @@ origin's `depth` (see "Size and count limits").
 commits, so a failure is a rollback and nothing is cleaned up. The source root is locked as the transaction's first
 statement (see the comment in `forkFrom`), which holds off the janitor's move and a Delete of the source; the live
 tables are tried first, then the archive day the tree is in. A fork is as large as its widest frame - a cut in one
-branch of a million-branch fan-out copies a million last steps - and one too large for its deadline fails. **Do not
-refuse a fork by size**: the engine does not know how fast the user's database is.
+branch of a million-branch fan-out copies a million last steps - and costs about one round trip per row it copies,
+an `INSERT ... SELECT` each, since each takes a fresh token and its own re-pointed refs (`TestRoundTrips_ForkFrame`,
+opt-in). So the widest frame a fork can copy within its deadline shrinks with the database's round trip, and one too
+large fails. **Do not refuse a fork by size**: the engine does not know how fast the user's database is.
 
 *Scheduling and identity.* Scheduling (priority/fairness/time-budget) is inherited from the **root's frozen
 values**, resolved once and applied **uniformly to every copied flow and step**, because the original tree is
