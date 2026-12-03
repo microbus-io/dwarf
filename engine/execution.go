@@ -122,7 +122,7 @@ func (e *Engine) handleInterrupt(ctx context.Context, d *dispatch, interruptPayl
 		} else {
 			ph, ids := inList(allStepIDs)
 			tx.ExecContext(dbCtx,
-				"UPDATE dwarf_steps SET changes=CASE WHEN step_id=? THEN ? ELSE changes END, changes_bytes=CASE WHEN step_id=? THEN ? ELSE changes_bytes END, interrupt_done=CASE WHEN step_id=? THEN 1 ELSE interrupt_done END, status=?, parked=?, lease_expires=NOW_UTC(), updated_at=NOW_UTC()"+
+				"UPDATE dwarf_steps SET changes=CASE WHEN step_id=? THEN ? ELSE changes END, changes_bytes=CASE WHEN step_id=? THEN ? ELSE changes_bytes END, interrupt_done=CASE WHEN step_id=? THEN 1 ELSE interrupt_done END, status=?, parked=?, lease_expires=NOW_UTC(), updated_at=NOW_UTC(), interrupted_at=NOW_UTC()"+
 					" SEEK_FROM(dwarf_steps, 1(step_id)) WHERE step_id IN ("+ph+") AND status IN ('"+workflow.StatusRunning+"', '"+workflow.StatusInterrupted+"')",
 				append([]any{stepID, changesJSON, stepID, len(changesJSON), stepID, workflow.StatusInterrupted, parkedNone}, ids...)...,
 			)

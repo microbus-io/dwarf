@@ -70,6 +70,7 @@ CREATE TABLE IF NOT EXISTS dwarf_steps_archive (
     created_at        DATETIME(3)  NOT NULL DEFAULT NOW_UTC(),
     started_at        DATETIME(3)  NOT NULL DEFAULT NOW_UTC(),
     updated_at        DATETIME(3)  NOT NULL DEFAULT NOW_UTC(),
+    interrupted_at    DATETIME(3)  NOT NULL DEFAULT '9999-12-31 23:59:59',
     PRIMARY KEY (step_id),
     INDEX idx_dwarf_steps_archive_flow_id (flow_id, step_id)
 );
@@ -135,6 +136,7 @@ CREATE TABLE IF NOT EXISTS dwarf_steps_archive (
     created_at        TIMESTAMP(3)     NOT NULL DEFAULT NOW_UTC(),
     started_at        TIMESTAMP(3)     NOT NULL DEFAULT NOW_UTC(),
     updated_at        TIMESTAMP(3)     NOT NULL DEFAULT NOW_UTC(),
+    interrupted_at    TIMESTAMP(3)     NOT NULL DEFAULT '9999-12-31 23:59:59',
     PRIMARY KEY (step_id)
 );
 
@@ -202,6 +204,7 @@ IF OBJECT_ID(N'dwarf_steps_archive', N'U') IS NULL CREATE TABLE dwarf_steps_arch
     created_at        DATETIME2(3)  NOT NULL DEFAULT NOW_UTC(),
     started_at        DATETIME2(3)  NOT NULL DEFAULT NOW_UTC(),
     updated_at        DATETIME2(3)  NOT NULL DEFAULT NOW_UTC(),
+    interrupted_at    DATETIME2(3)  NOT NULL DEFAULT '9999-12-31 23:59:59',
     PRIMARY KEY (step_id)
 );
 
@@ -265,7 +268,8 @@ CREATE TABLE IF NOT EXISTS dwarf_steps_archive (
     flow_created_hour INTEGER  NOT NULL,
     created_at        DATETIME NOT NULL DEFAULT NOW_UTC(),
     started_at        DATETIME NOT NULL DEFAULT NOW_UTC(),
-    updated_at        DATETIME NOT NULL DEFAULT NOW_UTC()
+    updated_at        DATETIME NOT NULL DEFAULT NOW_UTC(),
+    interrupted_at    DATETIME NOT NULL DEFAULT '9999-12-31 23:59:59.000'
 );
 
 -- DRIVER: sqlite

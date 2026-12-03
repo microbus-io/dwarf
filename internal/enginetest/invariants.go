@@ -101,6 +101,13 @@ var invariantChecks = []invariantCheck{
 		"SELECT COUNT(*) FROM dwarf_steps WHERE status NOT IN ('" + workflow.StatusPending + "', '" + workflow.StatusRunning + "', '" +
 			workflow.StatusInterrupted + "', " + database.TerminalStatusesSQL + ")"},
 
+	// A step holds an interrupt time exactly while it is interrupted: MySQL and MariaDB find a flow's interrupted steps
+	// by it alone. The no-interrupt value is 9999-12-31 23:59:59, so an earlier day tells the two apart on every
+	// dialect, as text on SQLite.
+	{"interrupted_at out of step with the status",
+		"SELECT COUNT(*) FROM dwarf_steps WHERE (status='" + workflow.StatusInterrupted + "' AND interrupted_at>'9999-01-01')" +
+			" OR (status<>'" + workflow.StatusInterrupted + "' AND interrupted_at<'9999-01-01')"},
+
 	// --- Tree links ---
 
 	{"dangling surgraph link",

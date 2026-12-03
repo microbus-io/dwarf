@@ -434,8 +434,9 @@ to `running` only when no interrupted steps remain.
   writes every step of the chain, then the root's row is locked, and each flow's interrupted steps are read under
   both - its earliest through the partial `idx_dwarf_steps_interrupted` (`nextInterruptedSQL`), since the stops job's
   walk wakes every leaf of a wide flow one at a time, and through the flow index each wake would read the whole flow.
-  MySQL and MariaDB, with no partial index, read the flow index. Any other interrupt or wake through the chain shares a caller with it - the root's own caller of the subtree -
-  and waits there.
+  MySQL and MariaDB, with no partial index, read it through `interrupted_at` (`nextInterruptedMySQL`), which the
+  interrupt sets and every write out of `interrupted` clears (`internal/migrations/CLAUDE.md`). Any other interrupt or
+  wake through the chain shares a caller with it - the root's own caller of the subtree - and waits there.
 
 Pinned by `fixtures/sharedcallerinterruptflow_test.go` (two leaves under one caller, one level and two levels down,
 each resumed in turn; it fails with every caller re-parked, and with the prompts not re-pointed).

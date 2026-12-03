@@ -19,7 +19,9 @@ package engine
 import (
 	"context"
 	"database/sql"
+	"time"
 
+	"github.com/microbus-io/dwarf/internal/database"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/errors"
 	"github.com/microbus-io/sequel"
@@ -34,9 +36,32 @@ type interruptChain struct {
 
 // nextInterruptedSQL reads a flow's earliest interrupted step, Snapshot's order, through idx_dwarf_steps_interrupted:
 // the stops job's walk wakes every interrupted leaf of a wide flow, one wake at a time, and read through the flow
-// index each lookup would read every step of the flow. The status is a literal, as a partial index needs. MySQL and
-// MariaDB, which have no partial index, read the flow index.
+// index each lookup would read every step of the flow. The status is a literal, as a partial index needs.
 const nextInterruptedSQL = "SELECT step_id FROM dwarf_steps WHERE flow_id=? AND status='" + workflow.StatusInterrupted + "' ORDER BY updated_at, step_id LIMIT_OFFSET(1, 0)"
+
+// nextInterruptedMySQL is nextInterruptedSQL on MySQL and MariaDB, which have no partial index: their
+// idx_dwarf_steps_interrupted is (flow_id, interrupted_at), where a flow's interrupted steps come first, in the order
+// updated_at gives them, and every other step after them at the no-interrupt value.
+const nextInterruptedMySQL = "SELECT step_id FROM dwarf_steps WHERE flow_id=? AND interrupted_at<'9999-12-31 23:59:59' ORDER BY interrupted_at, step_id LIMIT_OFFSET(1, 0)"
+
+// nextInterruptedFor is the read of a flow's earliest interrupted step on driver.
+func nextInterruptedFor(driver string) string {
+	if driver == "mysql" || driver == "mariadb" {
+		return nextInterruptedMySQL
+	}
+	return nextInterruptedSQL
+}
+
+// noInterrupt is interrupted_at's value on a step that is not interrupted: the column's default. Every write that
+// takes a step out of interrupted writes it (noInterruptSQL), and the interrupt writes NOW_UTC() beside updated_at.
+var noInterrupt = time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC)
+
+// noInterruptSQL returns the assignment of interrupted_at's no-interrupt value on driver, holding one placeholder,
+// and the argument to bind to it.
+func noInterruptSQL(driver string) (set string, arg string) {
+	expr, arg := database.SQLTime(driver, noInterrupt)
+	return "interrupted_at=" + expr, arg
+}
 
 // wakeChain wakes an interrupted leaf and, from it up, the callers its interrupt flipped interrupted, in tx: the leaf
 // to pending with resumeData, fenced on leafLeaseSeq, the generation the query that selected it read. rootWhere is the
@@ -82,9 +107,10 @@ func (e *Engine) wakeChain(ctx context.Context, tx *sequel.Tx, chain interruptCh
 	// interrupted steps in two queries, so a child read running and interrupting before the second leaves its caller
 	// selected as a leaf. Only a leaf owns no park (parked_child_flow_id=0, which the interrupt leaves as the spawn
 	// wrote it on every caller); a caller flipped pending would run while its child still waits.
-	res, err := tx.ExecContext(ctx, "UPDATE dwarf_steps SET status=?, resume_data=?, resume_data_bytes=?, redeliveries=0, not_before=NOW_UTC(), lease_expires=NOW_UTC(), updated_at=NOW_UTC()"+
+	unset, noInterruptArg := noInterruptSQL(tx.DriverName())
+	res, err := tx.ExecContext(ctx, "UPDATE dwarf_steps SET status=?, resume_data=?, resume_data_bytes=?, redeliveries=0, not_before=NOW_UTC(), lease_expires=NOW_UTC(), updated_at=NOW_UTC(), "+unset+
 		" WHERE step_id=? AND status='"+workflow.StatusInterrupted+"' AND lease_seq=? AND parked_child_flow_id=0",
-		workflow.StatusPending, resumeData, len(resumeData), leafStepID, leafLeaseSeq)
+		workflow.StatusPending, resumeData, len(resumeData), noInterruptArg, leafStepID, leafLeaseSeq)
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -101,11 +127,12 @@ func (e *Engine) wakeChain(ctx context.Context, tx *sequel.Tx, chain interruptCh
 		return errResumeLost
 	}
 
+	nextInterrupted := nextInterruptedFor(tx.DriverName())
 	for i, flowID := range chain.flows {
 		// The flow's earliest interrupted step, Snapshot's order: none flips the flow running, one is what the flow now
 		// records it stopped at, and ends the walk.
 		var next int
-		err := tx.QueryRowContext(ctx, nextInterruptedSQL, flowID).Scan(&next)
+		err := tx.QueryRowContext(ctx, nextInterrupted, flowID).Scan(&next)
 		if err != nil && err != sql.ErrNoRows {
 			return errors.Trace(err)
 		}
@@ -131,8 +158,8 @@ func (e *Engine) wakeChain(ctx context.Context, tx *sequel.Tx, chain interruptCh
 			return nil // the root
 		}
 		// Re-parked on the child that owns its park: the interrupt left parked_child_flow_id as the spawn wrote it.
-		if _, err := tx.ExecContext(ctx, "UPDATE dwarf_steps SET status=?, parked=?, updated_at=NOW_UTC() WHERE step_id=? AND status='"+workflow.StatusInterrupted+"'"+parkOwnerGuard,
-			workflow.StatusRunning, parkedSubgraph, chain.callers[i], flowID); err != nil {
+		if _, err := tx.ExecContext(ctx, "UPDATE dwarf_steps SET status=?, parked=?, updated_at=NOW_UTC(), "+unset+" WHERE step_id=? AND status='"+workflow.StatusInterrupted+"'"+parkOwnerGuard,
+			workflow.StatusRunning, parkedSubgraph, noInterruptArg, chain.callers[i], flowID); err != nil {
 			return errors.Trace(err)
 		}
 	}
