@@ -313,11 +313,17 @@ func TestScanBand_PlanningReadsNoIndexEnd(t *testing.T) {
 			" fairness_weight, not_before, lease_expires, created_at, flow_created_hour FROM dwarf_steps")
 		assert.NoError(err)
 	}
-	// An interrupted step, so idx_dwarf_steps_interrupted has a root: PostgreSQL caches a btree's root height only
-	// once it has one, and reads an empty index's metapage at every plan, once for each reference to the table.
+	// An interrupted step and a branch exit, so the partial idx_dwarf_steps_interrupted and idx_dwarf_steps_exits each
+	// have a root: PostgreSQL caches a btree's root height only once it has one, and reads an empty index's metapage at
+	// every plan, once for each reference to the table.
 	_, err = r.db.ExecContext(ctx, "INSERT INTO dwarf_steps (flow_id, step_depth, step_token, task_name, task_url,"+
 		" status, time_budget_ms, priority, fairness_key, fairness_weight, not_before, lease_expires, created_at, flow_created_hour)"+
 		" SELECT flow_id, step_depth, step_token, task_name, task_url, 'interrupted', time_budget_ms, priority, fairness_key,"+
+		" fairness_weight, not_before, lease_expires, created_at, flow_created_hour FROM dwarf_steps LIMIT 1")
+	assert.NoError(err)
+	_, err = r.db.ExecContext(ctx, "INSERT INTO dwarf_steps (flow_id, step_depth, step_token, task_name, task_url,"+
+		" status, branch_exit, time_budget_ms, priority, fairness_key, fairness_weight, not_before, lease_expires, created_at, flow_created_hour)"+
+		" SELECT flow_id, step_depth, step_token, task_name, task_url, 'completed', 1, time_budget_ms, priority, fairness_key,"+
 		" fairness_weight, not_before, lease_expires, created_at, flow_created_hour FROM dwarf_steps LIMIT 1")
 	assert.NoError(err)
 	_, err = r.db.ExecContext(ctx, "ANALYZE dwarf_steps")
