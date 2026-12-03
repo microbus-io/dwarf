@@ -18,6 +18,7 @@ package engine
 
 import (
 	"context"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -194,32 +195,61 @@ func placements(t *testing.T, e *Engine, n int) map[int]int {
 	return counts
 }
 
-// steadyPlacements counts where n picks of pickShard land, in a sample begun and ended with no shard reading blind.
-// A slow registry read on a loaded server leaves a shard blind for a moment, and placement then rightly leaves it
-// out, so a sample a blind spell touched says nothing about any other rule of placement and is taken again.
-func steadyPlacements(t *testing.T, e *Engine, n int) map[int]int {
+// steadily runs sample while the shards blind lists read blind and every other shard reads without a break, and runs
+// it again otherwise. A slow registry read on a loaded server leaves a shard blind for a moment, and placement then
+// rightly leaves it out - or ignores blindness altogether, when every other shard reads blind too - so a sample such a
+// spell touched says nothing about the rule under test.
+func steadily(t *testing.T, e *Engine, blind []int, sample func()) {
 	t.Helper()
-	anyBlind := func() bool {
+	blindAsListed := func() bool {
 		for _, shard := range e.db.Indices() {
-			if e.blindOn(shard) {
-				return true
+			if e.blindOn(shard) != slices.Contains(blind, shard) {
+				return false
 			}
 		}
-		return false
+		return true
+	}
+	// A spell that begins and ends inside the sample leaves the shard readable at both of its ends; only the healthy
+	// run, started over by the reading that ended the spell, shows it. HealthyFor is read before the clock, so a run
+	// at least as long as the sample began before it.
+	readableSince := func(began time.Time) bool {
+		for _, shard := range e.db.Indices() {
+			if slices.Contains(blind, shard) {
+				continue
+			}
+			s := e.sonarFor(shard)
+			if s == nil {
+				continue
+			}
+			healthy := s.HealthyFor()
+			if healthy < time.Since(began) {
+				return false
+			}
+		}
+		return true
 	}
 	deadline := time.Now().Add(30 * time.Second * enginetest.TimeoutScale())
 	for {
-		if !anyBlind() {
-			counts := placements(t, e, n)
-			if !anyBlind() {
-				return counts
+		if blindAsListed() {
+			began := time.Now()
+			sample()
+			if readableSince(began) && blindAsListed() {
+				return
 			}
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("a shard kept reading blind")
+			t.Fatalf("no sample ran with shards %v alone blind throughout", blind)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+// steadyPlacements counts where n picks of pickShard land, in a sample taken while every shard reads without a break.
+func steadyPlacements(t *testing.T, e *Engine, n int) map[int]int {
+	t.Helper()
+	var counts map[int]int
+	steadily(t, e, nil, func() { counts = placements(t, e, n) })
+	return counts
 }
 
 // TestPeerFault_PlacementLeavesOutABlindShard pins that a new flow is not placed on a shard this replica cannot read:
@@ -243,17 +273,24 @@ func TestPeerFault_PlacementLeavesOutABlindShard(t *testing.T) {
 	}
 	awaitBlindness(t, e, 1, false)
 	awaitBlindness(t, e, 2, false)
-	counts := placements(t, e, 400)
+	counts := steadyPlacements(t, e, 400)
 	assert.True(counts[1] > 0 && counts[2] > 0, "both shards take new flows while both are read (got %v)", counts)
 
+	// Shard 1 reading blind for a moment during this sample makes every shard blind, which places as if
+	// none were and counts nothing: the rule the next sample pins, so this one is kept only with shard 2 alone blind.
 	blind2 := diagnostics.Join(diagnostics.FaultPeerReadErr, "2")
 	e.diags.Seams().InjectN(blind2, 1<<20)
 	awaitBlindness(t, e, 2, true)
-	before := skipped("2")
-	counts = placements(t, e, 400)
+	var leftOut int64
+	steadily(t, e, []int{2}, func() {
+		before := skipped("2")
+		counts = placements(t, e, 400)
+		leftOut = skipped("2") - before
+	})
 	assert.Zero(counts[2], "the blind shard takes no new flow (got %v)", counts)
-	assert.Equal(int64(400), skipped("2")-before, "each placement that left the blind shard out is counted")
+	assert.Equal(int64(400), leftOut, "each placement that left the blind shard out is counted")
 
+	// Both shards are faulted, so neither reads clear until the faults are withdrawn: no spell can touch this sample.
 	blind1 := diagnostics.Join(diagnostics.FaultPeerReadErr, "1")
 	e.diags.Seams().InjectN(blind1, 1<<20)
 	awaitBlindness(t, e, 1, true)
@@ -267,7 +304,7 @@ func TestPeerFault_PlacementLeavesOutABlindShard(t *testing.T) {
 	e.diags.Seams().Withdraw(blind2)
 	awaitBlindness(t, e, 1, false)
 	awaitBlindness(t, e, 2, false)
-	counts = placements(t, e, 400)
+	counts = steadyPlacements(t, e, 400)
 	assert.True(counts[1] > 0 && counts[2] > 0, "a good reading puts the shard back (got %v)", counts)
 }
 
