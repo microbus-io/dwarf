@@ -1541,3 +1541,96 @@ func TestMetrics_IngressOperations(t *testing.T) {
 	assert.Must(assert.NoError(reader.Collect(ctx, &rm)))
 	assert.Equal(want, ingressPoints(rm))
 }
+
+// TestMetrics_AWidthRouteIsCountedErrorRouted pins that a step the fan-out width limit routes to its onError handler is
+// counted as error_routed, as any error route is, and not as completed.
+func TestMetrics_AWidthRouteIsCountedErrorRouted(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx := context.Background()
+	reader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+
+	mux := hosts.NewMux()
+	wide := workflow.NewGraph("Wide")
+	for _, task := range []string{"Seed", "Cell", "J", "Handle"} {
+		wide.SetURL(task, "metricsroute.verify:428/"+task)
+	}
+	wide.AddTransitionForEach("Seed", "Cell", "cells", "cell")
+	wide.AddTransitionChain("Cell", "J", workflow.End)
+	wide.SetFanIn("J")
+	wide.AddTransitionOnError("Seed", "Handle")
+	wide.AddTransition("Handle", workflow.End)
+	mux.HandleGraph("metricsroute.verify:428/wide", wide)
+	nothing := func(context.Context, *workflow.Flow) error { return nil }
+	mux.HandleTask("metricsroute.verify:428/Seed", func(_ context.Context, f *workflow.Flow) error {
+		return f.Set("cells", []int{1, 2, 3, 4})
+	})
+	mux.HandleTask("metricsroute.verify:428/Cell", nothing)
+	mux.HandleTask("metricsroute.verify:428/J", nothing)
+	mux.HandleTask("metricsroute.verify:428/Handle", nothing)
+
+	eng := NewEngineUnderTest(t.Name())
+	defer eng.Shutdown(ctx)
+	eng.SetHost(mux)
+	eng.SetMeterProvider(mp)
+	assert.Must(assert.NoError(eng.setMaxFanOutWidth(3)))
+	assert.Must(assert.NoError(eng.Startup(t.Context())))
+
+	_, outcome, err := eng.Run(ctx, "metricsroute.verify:428/wide", nil, nil)
+	assert.Must(assert.NoError(err))
+	assert.Equal(workflow.StatusCompleted, outcome.Status)
+
+	var rm metricdata.ResourceMetrics
+	assert.Must(assert.NoError(reader.Collect(ctx, &rm)))
+	routed, _ := sumCounter(rm, "dwarf_steps_executed", "status", "error_routed")
+	completed, _ := sumCounter(rm, "dwarf_steps_executed", "status", workflow.StatusCompleted)
+	assert.Equal(int64(1), routed, "Seed, routed to its handler by the width limit")
+	assert.Equal(int64(1), completed, "Handle")
+}
+
+// TestMetrics_AStepIsCountedBeforeItsTransition pins where a completed step's execution is counted: before its worker
+// leaves for the transition. A replay skips the count - the task ran once - so a count taken in the transition would
+// be lost with a worker lost before it, and the flow could finish with its step never counted.
+func TestMetrics_AStepIsCountedBeforeItsTransition(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx := context.Background()
+	reader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+
+	mux := hosts.NewMux()
+	g := workflow.NewGraph("Counted")
+	g.SetURL("A", "metricscounted.verify:428/a")
+	g.SetURL("B", "metricscounted.verify:428/b")
+	g.AddTransitionChain("A", "B", workflow.End)
+	mux.HandleGraph("metricscounted.verify:428/g", g)
+	nothing := func(context.Context, *workflow.Flow) error { return nil }
+	mux.HandleTask("metricscounted.verify:428/a", nothing)
+	mux.HandleTask("metricscounted.verify:428/b", nothing)
+
+	eng := NewEngineUnderTest(t.Name())
+	defer eng.Shutdown(ctx)
+	eng.SetHost(mux)
+	eng.SetMeterProvider(mp)
+	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	seams := eng.diags.Seams()
+	seams.Break(diagnostics.CheckpointBeforeTransitionTx)
+	defer seams.Resume(diagnostics.CheckpointBeforeTransitionTx)
+
+	flowKey, err := eng.Create(ctx, "metricscounted.verify:428/g", nil, nil)
+	assert.Must(assert.NoError(err))
+	assert.Must(assert.True(seams.WaitTimeout(ctx, diagnostics.CheckpointBeforeTransitionTx, 10*time.Second*enginetest.TimeoutScale())))
+	var rm metricdata.ResourceMetrics
+	assert.Must(assert.NoError(reader.Collect(ctx, &rm)))
+	held, _ := sumCounter(rm, "dwarf_steps_executed", "status", workflow.StatusCompleted)
+	assert.Equal(int64(1), held, "A is counted while its worker is held before the transition")
+
+	seams.Resume(diagnostics.CheckpointBeforeTransitionTx)
+	outcome, err := eng.Await(ctx, flowKey)
+	assert.Must(assert.NoError(err))
+	assert.Equal(workflow.StatusCompleted, outcome.Status)
+	assert.Must(assert.NoError(reader.Collect(ctx, &rm)))
+	total, _ := sumCounter(rm, "dwarf_steps_executed", "status", workflow.StatusCompleted)
+	assert.Equal(int64(2), total)
+}

@@ -90,18 +90,17 @@ workaround and the shape any future guard must take. On the engine side: no ingr
 `Fork`'s overrides, `Continue`'s `additionalState`) returns a 400 for one, and `workflow.NewState` normalizes each
 input without range-checking it. Text is checked: see "What one column can store" below.
 
-### Size and count limits are the host's job, not the engine's - nesting depth apart
+### Size and count limits are the host's job, not the engine's - nesting depth and fan-out width apart
 
-The engine enforces **no** size or count bound as policy (the storage limit below is a storage fact, and nesting
-depth, below, is structure) - not on initial state, `baggage`, the per-flow-frozen
-graph JSON, interrupt/resume payloads, or `forEach` fan-out width (one step row + full state snapshot per array
-element). This is the **same structural reason** as backpressure and the absent
+The engine enforces **no** size or count bound as policy (the storage limit below is a storage fact, nesting depth
+is structure, and fan-out width a capacity fact, all three below) - not on initial state, `baggage`, the
+per-flow-frozen graph JSON, or interrupt/resume payloads. This is the **same structural reason** as backpressure and the absent
 time-budget ceiling: the sizing that matters is workload-defined and keyed on identity the engine cannot see.
 A cap that fits a small control flow would reject a document-processing workflow that legitimately channels
 tens of megabytes of state per flow, and picking one number for both is impossible - so the engine refuses to
 own the number. The host holds the caller/tenant identity a quota turns on, so it enforces limits where that
-context lives: reject an over-large `initialState`/`Baggage` before `Create`, cap a `forEach` source array in
-an author-space entry task, bound retention (`Purge` takes at most its `Limit` roots per call, so a
+context lives: reject an over-large `initialState`/`Baggage` before `Create`, cap a `forEach` source array below
+the engine's width limit in an author-space entry task, bound retention (`Purge` takes at most its `Limit` roots per call, so a
 retention job loops until it is done). For a **pass-through host** that adds no policy of its own, the obligation flows through to the
 application using that host - it is not silently absorbed anywhere.
 
@@ -137,7 +136,7 @@ rule `Graph.Validate` holds names and task URLs to (`workflow.IsValidURL`, `work
 an `onErr`, a `subgraph_error` - is made storable instead of refused (`deliveredError`): refusing it would lose the
 error itself.
 
-**Subgraph nesting is bounded at 64 levels below the root** (`maxDepth`), the one count the engine holds. It is
+**Subgraph nesting is bounded at 64 levels below the root** (`maxDepth`), one of the two counts the engine holds. It is
 not a workload size the host can judge: depth is structure, like a call stack, and the legitimate deep shape -
 recursion over a tree-shaped input, a nested document or an org chart - rarely passes 20 levels. The shape that
 reaches hundreds is a loop written as recursion, which keeps a parked caller and its state at every level for the
@@ -160,6 +159,44 @@ Pinned by `fixtures/subgraphdepthflow_test.go` (a chain to the limit, the spawn 
 step, which nests 64 levels further with the depth uncopied) and by the invariant checker's `depth not one below
 the parent's`. `Fork` copies only the chain of flows from the root to its step, so it holds at most 65 flows' rows -
 their `graph`/`baggage` JSON among them - for its transaction.
+
+**A fan-out spawns at most 1,000,000 branches** (`maxFanOutWidth`, `transitions.go`; user, 2026-12-02), the other
+count the engine holds. It is a capacity fact, as the storage limit is a storage fact: every call that grows with one
+cohort is one database call under the Medium deadline - the spawn, the resolving arrival's read and fold, the
+completion merge, a failed cohort's rebuild, the fan-in's ref loads - and a deadline is transient, so a cohort too
+wide for it would be retried forever, never failed. The limit keeps each of them bounded. A wider job nests: a
+`forEach` over chunks of the array, each fanning out over its chunk, or over subgraphs, which bounds every spawn and
+every fan-in on its own. The error says so.
+- **One count, checked twice.** `takenEdges` selects the edges the step takes and counts the branches they spawn -
+  every edge, whatever order the graph declares them in, a `forEach`'s elements by a scan of the stored array
+  (`arrayLen`), never a split, since an array within the payload limit can hold tens of millions of them. Split before
+  the check, a refused array allocates per element just to be refused.
+  - **With an `onError` handler the step is routed in its completion write** (`complete`, before the write): the task
+    completed, so its changes stand, `onErr` is added to them (`addOnErr`), and the route is recorded in that one
+    write, as any error route is. A replay takes the route, and the step counts as `error_routed`. The width is counted
+    there only for a fan-out source with a handler, the only steps it can route, so no other step evaluates its edges
+    twice. If `onErr` does not fit beside the task's changes under the payload limit, the step goes on as without a
+    handler - `addOnErr` changes nothing when it fails - so the task's output is still saved.
+  - **Without a handler** the completion write lands as usual and `evaluateTransitions` refuses the width in the
+    transition, which fails the step with its changes kept, as every failure after a completed task does.
+  - **An error the task returned reaches its handler without the task's changes; one the engine raised after the task
+    completed - a cancellation, a fan-out past the limit - with them.**
+  - **Do not route it with a write after the completion's**, as the Cancel reroute does: that write can be fenced, and
+    the replay that then records the route is not counted (a replay never is), so the step's execution is lost to
+    `dwarf_steps_executed`.
+- **The other failures where the branches are built fail the step outright**: a `Goto` with no edge, a `forEach` over
+  a non-array, a `when` that cannot be evaluated. Each is the task or its graph breaking their contract, as
+  `outcome`'s checks are, which a handler cannot repair.
+- **Do not make the limit a setting**, for the depth limit's reason. A test lowers it through `internal/accessors`
+  (`SetMaxFanOutWidth`).
+
+Pinned by `TestEvaluateTransitions_AFanOutPastTheLimitIsRefused` (the production value),
+`TestEvaluateTransitions_TheLimitCountsEveryForEachOfTheStep`, `TestEvaluateTransitions_TheLimitCountsEveryEdge` (both
+declaration orders, and an ordinary fan-out alone), `TestEvaluateTransitions_ARefusedArrayIsNotSplit` (a bound on
+allocations), `TestMetrics_AWidthRouteIsCountedErrorRouted`,
+`TestFanOutWidth_AnOnErrPastThePayloadLimitKeepsTheTasksChanges`, and `fixtures/fanoutwidthflow_test.go`: the step
+failing with its changes, its handler receiving the error with them, a fan-out at the limit, and nested fan-outs
+past it.
 
 ### Configuration (`Set*` methods)
 
@@ -3686,7 +3723,10 @@ API alone, cannot read it, so the engine is designed to the default.
 
 **8 counters, incremented inline** at their logical event sites: `dwarf_flows_started`
 (start path), `dwarf_flows_closed` (completeFlow), `dwarf_steps_executed` (every terminal step
-disposition - completed/failed/interrupted/subgraph/retried/deferred/error_routed), `dwarf_steps_recovered{reason,shard}`
+disposition - completed/failed/interrupted/subgraph/retried/deferred/error_routed). A completed step is counted in
+`complete`, right after its completion write, before its worker leaves for the transition; a replay is not counted,
+the task having run once. **Do not move the count into the transition**: a count past `CheckpointBeforeTransitionTx`
+is lost with a worker lost there (`TestMetrics_AStepIsCountedBeforeItsTransition`). The other counters: `dwarf_steps_recovered{reason,shard}`
 (`lease_recovery` for recoverExpiredLeases, which also logs each step it takes back at warn, and `orphan_repair` for the
 orphan sweep's rewinds - the janitor jobs' names), `dwarf_steps_unwedged{park_type}` (the parked-step wedge sweep; a
 nonzero value flags a latent bug), `dwarf_flows_orphaned` (a stranded flow the orphan sweep could NOT repair

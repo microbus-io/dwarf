@@ -294,6 +294,11 @@ func (g *Graph) AddTransitionGoto(from, to string) {
 // Every branch sees the source array (it is ordinary flow state). A large array, and a large element of
 // it, is stored once and shared by the branches rather than copied into each. A branch that wants the
 // array gone from the flow's state past the fan-in drops it with f.Set(<forEach>, nil).
+//
+// A fan-out spawns at most 1,000,000 branches, counting every branch the source task spawns. A wider array fails the
+// source step with a 413, after the task completed: its onError handler, if any, receives the error, and the task's
+// output with it. A job wider than that nests: fan out over chunks of the array, each fanning out over its chunk or
+// calling a subgraph that does.
 func (g *Graph) AddTransitionForEach(from, to string, forEach string, as string) {
 	g.autoRegister(from)
 	g.autoRegister(to)

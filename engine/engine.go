@@ -367,6 +367,7 @@ type Engine struct {
 	reapBatchBytes      int           // about how many payload bytes one janitor batch moves, at least one tree (16 MiB)
 	reapStageRows       int           // the tree size above which archival is staged (256k); 0, never
 	reapStageBytes      int           // the tree payload above which archival is staged (128 MiB); 0, no byte threshold
+	maxFanOutWidth      int           // the most branches one fan-out spawns (maxFanOutWidth); lower only in a test
 	// purgeChunk is how many roots one Purge statement marks, at most database.MaxListIDs, the most one bound list
 	// holds; a field so a test can drive several chunks.
 	purgeChunk int
@@ -436,6 +437,7 @@ func NewEngine() *Engine {
 	e.reapBatchBytes = 16 << 20
 	e.reapStageRows = 256 << 10
 	e.reapStageBytes = 128 << 20
+	e.maxFanOutWidth = maxFanOutWidth
 	e.purgeChunk = database.MaxListIDs
 	e.expireBudget = 30 * time.Second
 	e.expirePage = 256

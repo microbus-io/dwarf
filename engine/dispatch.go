@@ -1339,6 +1339,21 @@ func (e *Engine) complete(ctx context.Context, d *dispatch) (done bool, err erro
 	// of the transition needs (the Goto target, the Sleep, whether it was error-routed), so a worker that dies before
 	// the transition commits leaves a step replayed without re-running the task (row.replaying in claim). The
 	// transition clears the flag in a statement that already writes this row.
+	// A fan-out past the width limit is the engine's refusal, not the task's bug: the task completed, so its changes
+	// stand, and an onError handler receives the error in this completion write itself, onErr added to the changes, as
+	// any error route is recorded. Only a fan-out source with a handler is counted here (takenEdges, nothing split): no
+	// other step can be routed by it. Without a handler - or with onErr too large beside the task's changes for the
+	// payload limit - the completion write saves the task's changes as they are, and the step fails in its transition,
+	// as every other failure there does.
+	if !d.errorRouted && !d.covered && d.graph.IsFanOutSource(taskName) {
+		if tr, ok := d.graph.ErrorTransition(taskName); ok {
+			if _, width, werr := takenEdges(d.graph, taskName, d.result, d.successorBase); werr == nil && width > e.maxFanOutWidth {
+				if e.addOnErr(d, fanOutTooWide(taskName, width, e.maxFanOutWidth)) == nil {
+					d.errorRouted, d.errorTarget, d.sleep = true, tr.To, 0
+				}
+			}
+		}
+	}
 	const advanceSet = "advancing=1, advance_goto=?, advance_sleep_until=DATE_ADD_MILLIS(NOW_UTC(), ?), advance_on_error=?"
 	advanceGoto, advanceSleepMs, advanceOnError := d.result.GotoRequested(), d.sleep.Milliseconds(), 0
 	if d.errorRouted {
@@ -1439,6 +1454,24 @@ func (e *Engine) complete(ctx context.Context, d *dispatch) (done bool, err erro
 	return false, nil
 }
 
+// addOnErr adds routeErr to a completed step's changes as its onErr, keeping the task's own changes - it ran to its end,
+// so they are a fact - and rebuilds what its successors are handed. It fails, changing nothing, on changes onErr pushes
+// past the payload limit.
+func (e *Engine) addOnErr(d *dispatch, routeErr error) error {
+	changes := d.changes.Clone()
+	_ = changes.Set("onErr", e.deliveredError(routeErr))
+	changesJSON, _ := json.Marshal(changes)
+	if err := e.checkPayload("changes of task '"+stripProto(d.row.taskName)+"'", changesJSON); err != nil {
+		return err
+	}
+	base := d.state.Clone()
+	if err := base.Apply(changes); err != nil {
+		return errors.Trace(err)
+	}
+	d.changes, d.changesJSON, d.successorBase = changes, changesJSON, base
+	return nil
+}
+
 // rerouteCancelled delivers the cancellation, with reason, to a step that completed covered: the task ran to its end,
 // so its changes are a fact and stand, and what it asked for next is replaced by its onError handler, with onErr added
 // to its changes; without a handler failStep flips it completed -> cancelled and escalates exactly as a failure does.
@@ -1458,16 +1491,9 @@ func (e *Engine) rerouteCancelled(ctx context.Context, d *dispatch, reason strin
 	// completion, so they are a fact, not a half-written attempt - and onErr is added to them. The extra write puts
 	// onErr into the step's persisted changes, so the step reads afterwards the way an error-routed step does; it runs
 	// only on this rare path, so the completion write never carries a second copy of the changes.
-	d.changes = d.changes.Clone()
-	_ = d.changes.Set("onErr", e.deliveredError(cancelmarker.New(reason)))
-	d.changesJSON, _ = json.Marshal(d.changes)
 	// onErr carries the caller's cancel reason, so it can push changes that passed the check above over the limit. The
 	// step fails on the size, not as cancelled: a real error wins over a cancellation.
-	if err := e.checkPayload("changes of task '"+stripProto(taskName)+"'", d.changesJSON); err != nil {
-		return true, errors.Trace(e.failAndReturn(ctx, d, err))
-	}
-	d.successorBase = d.state.Clone()
-	if err := d.successorBase.Apply(d.changes); err != nil {
+	if err := e.addOnErr(d, cancelmarker.New(reason)); err != nil {
 		return true, errors.Trace(e.failAndReturn(ctx, d, err))
 	}
 	// The route is part of the step's recorded outcome, so it goes through persist like the completion write.
@@ -1527,7 +1553,7 @@ func (e *Engine) transition(ctx context.Context, d *dispatch) error {
 		nextTasks = []nextStep{{taskName: d.errorTarget}}
 	} else {
 		var err error
-		nextTasks, err = evaluateTransitions(graph, taskName, d.result, d.successorBase)
+		nextTasks, err = evaluateTransitions(graph, taskName, d.result, d.successorBase, e.maxFanOutWidth)
 		if err != nil {
 			return errors.Trace(e.failAndReturn(ctx, d, err))
 		}

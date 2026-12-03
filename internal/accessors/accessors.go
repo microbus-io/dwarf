@@ -77,6 +77,10 @@ var SetArchiveDay func(eng any, d time.Duration) error
 // Startup: for a benchmark that needs every closed flow archived within its window, or held longer.
 var SetArchiveGrace func(eng any, d time.Duration) error
 
+// SetMaxFanOutWidth sets the most branches one fan-out spawns, at least 1, before Startup: for a test of the limit
+// that cannot fan out a million times.
+var SetMaxFanOutWidth func(eng any, n int) error
+
 // SetStageRows sets the tree size in rows above which a closed tree is archived in stages (0, never), at least 0,
 // before Startup.
 var SetStageRows func(eng any, n int) error

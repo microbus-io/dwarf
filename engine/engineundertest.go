@@ -119,6 +119,7 @@ func init() {
 	accessors.SetArchiveDay = func(eng any, d time.Duration) error { return eng.(*Engine).setArchiveDay(d) }
 	accessors.SetArchiveGrace = func(eng any, d time.Duration) error { return eng.(*Engine).setArchiveGrace(d) }
 	accessors.SetStageRows = func(eng any, n int) error { return eng.(*Engine).setStageRows(n) }
+	accessors.SetMaxFanOutWidth = func(eng any, n int) error { return eng.(*Engine).setMaxFanOutWidth(n) }
 	accessors.SetStageBytes = func(eng any, n int) error { return eng.(*Engine).setStageBytes(n) }
 	accessors.ListLive = func(eng any, ctx context.Context, query workflow.Query) (summaries []workflow.FlowSummary, err error) {
 		e := eng.(*Engine)
