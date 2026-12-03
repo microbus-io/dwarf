@@ -482,8 +482,7 @@ would count every flow in it as ended a second time. The race pins that hold it 
 directly (`terminateTree` in `racepins_test.go`).
 
 **Every UPDATE of the steps of a list of flows goes through `updateFlowSteps` (`flowsteps.go`)** - `terminateSubtree`'s
-two step passes and its lease bump, the orphan repair's rewind - **and every DELETE of them through
-`deleteFlowSteps`** (the Retry reap of a caller's children). A list of flows, even one flow, bounds nothing: a
+two step passes and its lease bump, the orphan repair's rewind. A list of flows, even one flow, bounds nothing: a
 `forEach` keeps its branches in one flow, so one flow can hold any number of open steps, or of completed ones still
 advancing (queued at a fan-in, or left by a crashed worker until the orphan repair), and a statement over it can lock
 every flow on the shard out until the transaction commits:
@@ -500,8 +499,8 @@ every flow on the shard out until the transaction commits:
 
 Pinned by `TestTerminate_AWideOpenFanOutLeavesTheTablesUnlocked` (8,192 open steps, and 8,192 advancing ones; the
 termination held after its rescan while a flow runs beside it, with a newer flow after the wide one), and by SQL
-Server's escalation count in `TestOrphanRepair_AWideFlowRewindsWithoutEscalating` and
-`TestRetry_AWideChildIsReapedWithoutEscalating` (each fails with a statement over the flow).
+Server's escalation count in `TestOrphanRepair_AWideFlowRewindsWithoutEscalating` (fails with a statement over the
+flow).
 
 **Cancel** - The graceful counterpart of Terminate: a cancellation is delivered as an error on the `onError`
 transition of each step it covers (detectable with `workflow.IsCancelled`), so an author can catch it and recover. A
@@ -2560,7 +2559,7 @@ has exactly one fenced write to the dispatched step, and everything after it is 
   wrote nothing: it commits the empty tx and returns `fenced=true`, and `failAndReturn` surfaces `nil` so the
   flow the peer is re-running is never failed. This closes the "late error → healthy-flow kill" case.
 - **retry** and **subgraph park** — gated by their `status='running' AND lease_seq=?` UPDATE (both already
-  bailed on zero rows); their in-tx follow-ups (`deleteSubgraphFlowsRootedAt`, child spawn) are protected by
+  bailed on zero rows); their in-tx follow-ups (`retireSubgraphChildren`, child spawn) are protected by
   the gate's row lock.
 - **interrupt** (`handleInterrupt`) — the leaf fence needs care: the combined step UPDATE must run **first**
   and lock the whole surgraph chain in PK order (matching `resume`'s lock order, so an interrupt and a concurrent
@@ -2752,7 +2751,7 @@ the sole, precise link.
 
 **A park records its owner, and every delivery to it is fenced on that owner** (`dwarf_steps.parked_child_flow_id`,
 `parkOwnerGuard` in `subgraph.go`). `running` + `parkedSubgraph` identify a park, not which child owns it: a Retry
-reaps the child and parks the same `step_id` again on a new one, so a stalled worker's late revive, or a sweep
+retires the child and parks the same `step_id` again on a new one, so a stalled worker's late revive, or a sweep
 acting on what it read before the Retry, would settle the new park with the old child's outcome. The spawn's insert
 batch writes the owner (`insertFlowTx`), a delivery that consumes the park and the Retry rewind clear it, and Fork
 points a re-parked ancestor at its copied child. The wedge sweep fences on the owner its scan read, also when
@@ -2767,8 +2766,8 @@ the old child as the latest. A new delivery path must pass the child it delivers
 
 Every flow carries `root_flow_id`, the `flow_id` of the root of its subgraph tree, so a whole tree (a root plus
 all its subgraph descendants, recursively) is reachable in **one query** - `WHERE root_flow_id=?` - instead of a
-recursive `surgraph_flow_id` walk that issues one round-trip per tree level. It is **write-once at creation,
-immutable** thereafter:
+recursive `surgraph_flow_id` walk that issues one round-trip per tree level. It is written at creation, and
+rewritten only when a Retry retires a child (below):
 
 - A top-level flow (`Create`/`Run`/`Continue`) is its **own** root: `root_flow_id = its own flow_id` (written by the
   flow's INSERT on PostgreSQL and by a fix-up UPDATE in the same transaction elsewhere - see "Creating a flow").
@@ -2778,6 +2777,28 @@ immutable** thereafter:
 - A `Fork` is a fresh self-contained tree: the new root is its **own** root, and each copied subgraph flow below
   it takes the **new** root's id (`forkWriteFlow`, which writes the chain root first). The fork does **not** inherit
   the origin's `root_flow_id`.
+
+**A Retry's earlier child leaves its tree** (`retireSubgraphChildren`, in the rewind's transaction). The child becomes a
+root of its own - `surgraph_flow_id` and `surgraph_step_id` cleared, `root_flow_id` its own id, and `unpark_after_ms=1`,
+Delete's stamp, due at once since the child's `updated_at` is its close - and every flow under it takes its id. The
+janitor then deletes it as it deletes any stamped tree. The readers treat it as a deleted root from the commit on: the
+lists, History and Summary leave it out at once and `Step` once the stamp is due, while `Snapshot`, `Await` and
+`Fingerprint` serve its outcome by its key until it is gone, then answer 404. Neither the deletion nor the readers have
+a partial-tree path, and archiving the caller's tree never meets it. The rewind writes no step: a child holding a
+million steps costs one flow row, a nested child a flow row per descendant.
+- **Move the whole subtree in the rewind's transaction.** Moved in part, the descendants left in the caller's tree are
+  read and archived with it, their parent gone from it, and the child's stamp, due at once, lets fast deletion take
+  the child before them.
+- **Do not hang the child under a stamped dummy root instead**: the janitor and the readers find a tree's flows by
+  `root_flow_id`, so the child's descendants would stay in the caller's tree.
+- **The subtree is walked level by level by `surgraph_flow_id`** (`childFlowsSQL`, on the partial index), at most 64
+  levels, not by the tree scan: the caller's tree is live and can be far wider than the child.
+- **The child keeps its `depth`**, so the invariant checker's depth rule exempts a tree stamped for deletion.
+
+Pinned by `TestRetire_ARetriedCallersChildLeavesItsTree` (a nested child, every reader by its key before and after the
+deletion, the invariants, the janitor's deletion), `TestRetry_AWideChildIsRetiredWithoutEscalating` (none of a child's
+8,192 steps written, its 8,192 descendants moved without SQL Server escalating) and
+`fixtures/retrysubgraphretireflow_test.go`.
 
 Single-shard by construction: subgraph flows have parent-shard affinity, so a whole tree lives on one shard and
 `root_flow_id` never crosses shards. (If that affinity ever changed, tree scans would need cross-shard fan-out.)
@@ -2814,7 +2835,7 @@ interrupting a fan-out of W subgraph leaves read O(W^2) rows (`TestWideflow/subg
 W=2,200, is where it shows).
 
 `Fork` walks up with `surgraphChainIn` and copies only that chain, so it needs no tree scan, and
-`deleteSubgraphFlowsRootedAt` stays step-scoped (`surgraph_step_id`).
+`retireSubgraphChildren` starts from its caller step (`surgraph_step_id`).
 
 `History` assembly rides the same principle with its own two inline `root_flow_id` queries rather than a named
 walk (it needs a *caller-step*-keyed child map with each child's `workflow_url`/`workflow_name`, a shape the
@@ -2825,15 +2846,15 @@ walk (it needs a *caller-step*-keyed child map with each child's `workflow_url`/
 surgraph_step_id=?` for each caller) - that is an N+1 over every step in the tree; `History` is a
 fixed two round-trips regardless of nesting depth. (`idx_dwarf_flows_surgraph_step` backs the remaining single-row
 `surgraph_step_id=?` lookups
-elsewhere - the retry-reap, the wedge sweep, and `Step`-navigation.)
+elsewhere - the Retry's retirement, the wedge sweep, and `Step`-navigation.)
 
-**Consistency.** Denormalized + write-once-at-create is low-risk, but a creation path that forgot to set it (or set
-it wrong on a fork descendant) would silently drop rows from tree scans - and, because the down-walks ride
-the same scan, mis-route a Terminate/Resume. `TestRootFlowID_*` (engine package, white-box) pins the three
-population paths: top-level self-root, subgraph inheritance, and Fork self-root + non-inheritance; `Continue`
+**Consistency.** Denormalized and written only at creation and at a retirement, it is low-risk, but a creation path that
+forgot to set it (or set it wrong on a fork descendant) would silently drop rows from tree scans - and, because the
+down-walks ride the same scan, mis-route a Terminate/Resume. `TestRootFlowID_*` (engine package, white-box) pins the
+three population paths: top-level self-root, subgraph inheritance, and Fork self-root + non-inheritance; `Continue`
 starting a fresh root. `fixtures/deepsubgraphflow_test.go` pins the walks themselves at depth 5: a leaf interrupt
-propagating up to the root, Resume descending back to the leaf with state threaded through every level, and a
-root Terminate tearing down the whole interrupted tree.
+propagating up to the root, Resume descending back to the leaf with state threaded through every level, and a root
+Terminate tearing down the whole interrupted tree.
 
 ### Interrupt/Resume Propagation Across Subgraphs
 

@@ -521,18 +521,20 @@ Tasks signal the engine via control methods on the `Flow` carrier (distinct from
   clones a *terminal* flow into a new one). **A retry clears the park
   slot** (`interrupt_done`/`subgraph_done` -> 0, `resume_data`/`subgraph_result`/`subgraph_error` -> `'{}'`),
   so a retry after a resolved `flow.Subgraph` re-runs the child and after a resolved `flow.Interrupt` re-interrupts.
-  **A retry of a step that launched a subgraph reaps the prior attempt's child flow, recursively, in the same
-  transaction as the rewind** (`deleteSubgraphFlowsRootedAt(stepID)`). The child is always *terminal* at retry time
-  (the park resolves only on a terminal child), so this is a delete of inert rows, not a cascade-cancel of live work.
-  Leaving it would make the execution DAG claim two paths (`X -> iter1 -> iter2 -> Y`) when the model is single-path,
-  and let History assembly attach the discarded child's subtree to the caller. The reap is **step-scoped** (only this
-  caller's children). **The rewind is guarded on `status='running'`, and the reap runs only if it fires:** a Terminate
+  **A retry of a step that launched a subgraph retires the prior attempt's child flow in the same transaction as the
+  rewind** (`retireSubgraphChildren(stepID)`): the child and its subtree leave the caller's tree as a tree of their
+  own, stamped for deletion, which the janitor deletes (`engine/CLAUDE.md`, "Denormalized root pointer"). The child is
+  always *terminal* at retry time (the park resolves only on a terminal child), so this moves inert rows, not live
+  work. Leaving it would make the execution DAG claim two paths (`X -> iter1 -> iter2 -> Y`) when the model is
+  single-path, and let History assembly attach the discarded child's subtree to the caller. The retirement is
+  **step-scoped** (only this caller's children). **The rewind is guarded on `status='running'`, and the retirement
+  runs only if it fires:** a Terminate
   landing mid-task has the step taken back from its worker and preempted `terminated` before the task returns and
   arms the retry (or the orphan sweep's termination terminates it outright), so an
   unguarded rewind would revive the immutable terminated step to `pending` (with a far backoff `not_before` - a transient
-  zombie the closed-flow check only clears minutes later) *and* reap the now-closed tree's children (inert, but
+  zombie the closed-flow check only clears minutes later) *and* retire the now-closed tree's children (inert, but
   belonging to a closed flow - an immutability violation). `processStep` therefore rewinds first under the guard and
-  reaps/re-dispatches only when it actually rewound a still-running step; a lost guard leaves the step terminated and
+  retires/re-dispatches only when it actually rewound a still-running step; a lost guard leaves the step terminated and
   returns. (A graceful `Cancel` does not interfere: it never rewinds
   or closes a step, and the rewound step it covers is preempted at its next claim.) This is the enforcement behind "`flow.Retry` rewinds
   a step in place but only while the flow is `running`" (see root "Closed flows are immutable"). Defense in depth:

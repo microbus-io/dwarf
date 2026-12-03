@@ -17,7 +17,7 @@ A check excludes a legitimate shape by naming it, never by loosening the predica
 
 - **A doomed tree** (its root stamped for deletion: `unpark_after_ms > 0` with no stop bit in `parked`): Delete
   cancels an interrupted flow and leaves its interrupted leaf and parked callers for the janitor to remove with the
-  tree.
+  tree, and a child a Retry retired is a root at the depth it ran at.
 - **An interrupted caller**: an interrupt flips the surgraph chain's parked callers to `interrupted` with `parked=0`
   and keeps `parked_child_flow_id`, which Resume re-parks. Measured: the park checks without that arm failed
   `TestConcurrentInterrupt_FirstWriterWins` and `TestFault_InterruptStaleWriteRollback`.
@@ -65,7 +65,7 @@ left behind.
 | A completed flow ends in one tail: every other step leads on, an exit through its cohort's fan-in | `completed flow not ending in one tail` | `engine/cohortracepins_test.go`'s forks of a fenced sibling, `fixtures/forkframe_test.go` |
 | Every row holds a status the engine writes | `flow with a status the engine does not write`, `step with a status the engine does not write` | |
 | Tree links resolve within one tree | `dangling surgraph link`, `root_flow_id not resolving to a self-root`, `cross-flow DAG edge` | |
-| A flow's depth is its parent's plus one, a root's 0 | `depth not one below the parent's` | `fixtures/subgraphdepthflow_test.go` |
+| A flow's depth is its parent's plus one, a root's 0, outside a doomed tree | `depth not one below the parent's` | `fixtures/subgraphdepthflow_test.go` |
 | One durable advancement per obligation | `completed step still advancing on an open flow`, `successor inserted twice by one transition`, `cohort converged more than once` | `lostcommit_test.go` |
 | Cohort accounting | `cohort counter overshoot`, `cohort converged before it resolved, or with a loss` | `cohortbatch_test.go`, `cohortlock_test.go` |
 | A park is settled by the child that owns it | `waiting caller without an open child owning its park`, `open child whose caller does not hold its park`, `step neither waiting nor terminal still naming a park owner` | `subgraphspawn_test.go`, `ownershipfence_test.go` |
@@ -177,7 +177,7 @@ stop signal - so each post-commit action needs a backstop, named here.
 | Delete of a terminating root (`deleteFlow`, one statement) | an open root with its terminate bit set | the root's row | root open, terminate bit set, delete bit clear: asked already, nil - or closed since, a closed root's deletion | the root's closing write stamps it for deletion (`closedUnpark`) | none yet |
 | The orphan sweep's termination (`terminateSubtree`) | an open subtree under a closed parent | the subtree's step rows, then its flow rows, then steps again | flows `status NOT IN (terminal)` all zero: already closed, no-op; new children: roll back and re-run | stop signals (the latch board polls) | none yet (the race pins drive it directly, `terminateTree`) |
 | Fork (`forkFrom`) | a closed source | the source root | the source gone or marked: 404 / 409; a sibling branch not settled: 409 | the leaf's doorbell (the piston); a copied step left to replay its transition, the orphan repair; a retried Fork is a second fork | `FaultForkCommitLost`, `TestLostCommit_Fork` |
-| Retry rewind (`retry`) | step `running`, this `lease_seq` | the step row | `status='running' AND lease_seq=?`: fenced | none | none yet |
+| Retry rewind (`retry`) | step `running`, this `lease_seq` | the step row | `status='running' AND lease_seq=?`: fenced, and nothing retired. Once it fires, the earlier child is retired (`retireSubgraphChildren`): a root stamped for deletion, every flow under it moved into its tree | the janitor's deletion of the retired tree, which the stamp keeps due until it is done | none yet |
 | Redeliver rewind (`redeliverStep`, one statement) | step `running`, this `lease_seq` | the step row | `status='running' AND lease_seq=?`: fenced | none | none yet |
 | Interrupt (`handleInterrupt`) | leaf `running`, this `lease_seq` | the chain's step rows | the leaf must move to `interrupted` under its generation: roll back. Its flows write leaves a cancelling root's work alone | stop signal | none yet |
 | Cancel's mark (`cancel`) | an open root | the root's row, then the cutoff read (a plain read, no lock) | root open, no stop bit and `cancel_watermark=0`: closed, gone, terminating or cancelled already, a nil no-op; it writes the cancel bit, the cutoff, the reason and its work due at once, and no step (`TestCancel_TakesNoStepLock`, `TestCancel_TheCutoffCoversAStepCommittedWhileItWaited`) | the stops job finds the mark within its idle wait (`janitor.Stops`); coverage is dispatch's | none yet |

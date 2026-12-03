@@ -170,9 +170,8 @@ type hRunner struct {
 	done     chan struct{}
 	released []*mStep // executions at the door a Terminate's walk took back, whose dispatches the event awaits
 
-	kept       enginetest.Outcomes // the closed outcomes, recorded when a flow last closed
-	keptFlows  map[*mFlow]bool     // the flows closed when they were recorded
-	keptReaped int                 // the children deleted by a retry when they were recorded
+	kept      enginetest.Outcomes // the closed outcomes, recorded when a flow last closed
+	keptFlows map[*mFlow]bool     // the flows closed when they were recorded
 
 	mu       sync.Mutex
 	problems []string // what a task handler saw that the model did not predict
@@ -1028,12 +1027,13 @@ func (r *hRunner) keep() {
 		}
 	}
 	if newly {
-		r.kept, r.keptReaped = enginetest.CaptureOutcomes(r.t, r.e), r.m.reaped
+		r.kept = enginetest.CaptureOutcomes(r.t, r.e)
 	}
 }
 
-// checkKept fails the test for a recorded closed outcome that moved. The only closed flows that may leave the live
-// tables are children a retry of their caller deleted since the record.
+// checkKept fails the test for a recorded closed outcome that moved. No closed flow leaves the live tables: a child its
+// caller's retry retired is a tree of its own, stamped for deletion, which only the janitor's deletion removes, and a
+// history never drives it. Its outcome is compared as any other.
 func (r *hRunner) checkKept() {
 	r.t.Helper()
 	if len(r.keptFlows) == 0 {
@@ -1041,7 +1041,7 @@ func (r *hRunner) checkKept() {
 	}
 	assert := testarossa.For(r.t)
 	removed := enginetest.AssertOutcomesKept(r.t, r.e, r.kept)
-	assert.Len(removed, r.m.reaped-r.keptReaped, "closed flows that left the live tables: %v", removed)
+	assert.Len(removed, 0, "closed flows that left the live tables: %v", removed)
 }
 
 // checkFlows compares the tree's flows with the model's, in the order they were created: each one's graph and

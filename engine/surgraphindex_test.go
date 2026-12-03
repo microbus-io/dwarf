@@ -25,10 +25,11 @@ import (
 	"github.com/microbus-io/testarossa"
 )
 
-// TestSurgraphLookups_UseThePartialIndex pins that each lookup of a caller's child flows is served by the partial
-// idx_dwarf_flows_surgraph_step on SQLite. A partial index serves only a predicate that implies its own
-// (surgraph_step_id > 0), which a bound or correlated id does not, so each lookup carries the literal; without it
-// every one scans dwarf_flows - the retry's reap on every flow.Retry, and the wedge sweep once per parked step.
+// TestSurgraphLookups_UseThePartialIndex pins that each lookup of a caller's or a flow's child flows is served by its
+// partial index on SQLite, idx_dwarf_flows_surgraph_step or idx_dwarf_flows_surgraph. A partial index serves only a
+// predicate that implies its own (> 0), which a bound or correlated id does not, so each lookup carries the literal;
+// without it every one scans dwarf_flows - the retirement on every flow.Retry, and the wedge sweep once per parked
+// step.
 func TestSurgraphLookups_UseThePartialIndex(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
@@ -45,14 +46,17 @@ func TestSurgraphLookups_UseThePartialIndex(t *testing.T) {
 		t.Skip("the plan shape is SQLite's")
 	}
 
+	ph, ids := inList([]int{7})
 	cases := []struct {
-		name string
-		sql  string
-		args []any
+		name  string
+		sql   string
+		args  []any
+		index string
 	}{
-		{"latest child", latestChildSQL("dwarf_flows"), []any{7}},
-		{"caller's children", callerChildrenSQL, []any{7}},
-		{"wedged parks", wedgedParksSQL, []any{parkedSubgraph, -1000}},
+		{"latest child", latestChildSQL("dwarf_flows"), []any{7}, "idx_dwarf_flows_surgraph_step"},
+		{"caller's children", callerChildrenSQL, []any{7}, "idx_dwarf_flows_surgraph_step"},
+		{"wedged parks", wedgedParksSQL, []any{parkedSubgraph, -1000}, "idx_dwarf_flows_surgraph_step"},
+		{"flows' children", childFlowsSQL(ph), ids, "idx_dwarf_flows_surgraph "},
 	}
 	for _, c := range cases {
 		rows, err := db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+c.sql, c.args...)
@@ -67,7 +71,7 @@ func TestSurgraphLookups_UseThePartialIndex(t *testing.T) {
 		assert.NoError(rows.Err())
 		rows.Close()
 		joined := strings.Join(plan, " | ")
-		assert.Contains(joined, "idx_dwarf_flows_surgraph_step", "%s: not served by the partial index: %s", c.name, joined)
+		assert.Contains(joined+" ", c.index, "%s: not served by the partial index: %s", c.name, joined)
 		for _, step := range plan {
 			assert.False(strings.HasPrefix(step, "SCAN dwarf_flows") || strings.HasPrefix(step, "SCAN f"),
 				"%s scans the flows: %s", c.name, joined)

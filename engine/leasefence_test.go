@@ -442,7 +442,7 @@ func TestLeaseFence_RecoveryResetFenced(t *testing.T) {
 // TestLeaseFence_RetryRewindFenced pins the retry-rewind fence: a zombie whose task armed flow.Retry must not
 // rewind (completed -> pending) a step the current owner already drove to completion. The retry UPDATE is gated
 // on `status='running' AND lease_seq=?`, so the zombie's stale generation matches zero rows and its follow-up
-// (the deleteSubgraphFlowsRootedAt reap + re-dispatch) never runs. A -> END; A's first dispatch is the zombie, a
+// (the retireSubgraphChildren retirement + re-dispatch) never runs. A -> END; A's first dispatch is the zombie, a
 // peer re-runs A (arming a *real* retry, then completing), then the released zombie's fenced rewind is a no-op.
 func TestLeaseFence_RetryRewindFenced(t *testing.T) {
 	t.Parallel()

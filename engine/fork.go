@@ -954,67 +954,54 @@ func (e *Engine) allDescendantSubgraphFlowsIn(ctx context.Context, db sequel.Exe
 // scan dwarf_flows.
 const callerChildrenSQL = "SELECT flow_id FROM dwarf_flows WHERE surgraph_step_id=? AND surgraph_step_id>0"
 
-func (e *Engine) deleteSubgraphFlowsRootedAt(ctx context.Context, tx sequel.Executor, surgraphStepID int) error {
-	var rootChildren []int
-	rows, err := tx.QueryContext(ctx, callerChildrenSQL, surgraphStepID)
+// childFlowsSQL selects the child flows of the flows its placeholders bind. The literal surgraph_flow_id>0 lets SQLite
+// and SQL Server use the partial idx_dwarf_flows_surgraph for the bound ids, as callerChildrenSQL's does.
+func childFlowsSQL(placeholders string) string {
+	return "SELECT flow_id FROM dwarf_flows WHERE surgraph_flow_id IN (" + placeholders + ") AND surgraph_flow_id>0"
+}
+
+// retireSubgraphChildren takes the child flows of the caller step surgraphStepID out of their tree, for a flow.Retry
+// rewind: each child becomes a root stamped for deletion, due at once, and its descendants move into its tree, so the
+// janitor deletes it as it deletes any stamped tree and the readers treat it as a deleted root. It writes no step,
+// so a child costs one flow row however many steps it holds, and a nested child a flow row per descendant.
+//
+// The whole subtree is moved in this one transaction: moved in part, its descendants would still be in the caller's
+// tree, read with it and archived with it, their parent gone from it. A child is closed when its caller retries, since
+// the caller runs again only once the child's close revives it.
+func (e *Engine) retireSubgraphChildren(ctx context.Context, tx sequel.Executor, surgraphStepID int) error {
+	children, err := selectIDs(ctx, tx, callerChildrenSQL, []any{surgraphStepID})
 	if err != nil {
 		return errors.Trace(err)
 	}
-	for rows.Next() {
-		var id int
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
-			return errors.Trace(err)
-		}
-		rootChildren = append(rootChildren, id)
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return errors.Trace(err)
-	}
-	if len(rootChildren) == 0 {
-		return nil
-	}
-	// The id lists are chunked: a caller step's subtree can hold more flows than a statement can bind.
-	allIDs := append([]int{}, rootChildren...)
-	current := rootChildren
-	for len(current) > 0 {
-		var next []int
-		for chunk := range slices.Chunk(current, inListChunk) {
-			ph, ids := inList(chunk)
-			nestedRows, err := tx.QueryContext(ctx, "SELECT flow_id FROM dwarf_flows WHERE surgraph_flow_id IN ("+ph+")", ids...)
-			if err != nil {
-				return errors.Trace(err)
-			}
-			for nestedRows.Next() {
-				var id int
-				if err := nestedRows.Scan(&id); err != nil {
-					nestedRows.Close()
+	for _, child := range children {
+		// Moved in ascending flow_id order, the child first, as every chunked pass over flow rows takes its locks.
+		var descendants []int
+		for level := []int{child}; len(level) > 0; {
+			var next []int
+			for chunk := range slices.Chunk(level, inListChunk) {
+				ph, ids := inList(chunk)
+				found, err := selectIDs(ctx, tx, childFlowsSQL(ph), ids)
+				if err != nil {
 					return errors.Trace(err)
 				}
-				next = append(next, id)
+				next = append(next, found...)
 			}
-			err = nestedRows.Err()
-			nestedRows.Close()
+			descendants = append(descendants, next...)
+			level = next
+		}
+		slices.Sort(descendants)
+		_, err := tx.ExecContext(ctx, "UPDATE dwarf_flows SET surgraph_flow_id=0, surgraph_step_id=0, root_flow_id=flow_id,"+
+			" unpark_after_ms=1 WHERE flow_id=?", child)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		for chunk := range slices.Chunk(descendants, inListChunk) {
+			ph, ids := inList(chunk)
+			_, err := tx.ExecContext(ctx, "UPDATE dwarf_flows SET root_flow_id=? SEEK_FROM(dwarf_flows, 1(flow_id)) WHERE flow_id IN ("+ph+")",
+				append([]any{child}, ids...)...)
 			if err != nil {
 				return errors.Trace(err)
 			}
-		}
-		allIDs = append(allIDs, next...)
-		current = next
-	}
-	// Every step before any flow, the order the lifecycle deletes take. A child can hold any number of steps, so
-	// they go by deleteFlowSteps; a chunk of flows is inListChunk rows, under SQL Server's escalation threshold.
-	for chunk := range slices.Chunk(allIDs, inListChunk) {
-		if err := deleteFlowSteps(ctx, tx, chunk); err != nil {
-			return errors.Trace(err)
-		}
-	}
-	for chunk := range slices.Chunk(allIDs, inListChunk) {
-		ph, ids := inList(chunk)
-		if _, err := tx.ExecContext(ctx, "DELETE FROM dwarf_flows SEEK_FROM(dwarf_flows, 1(flow_id)) WHERE flow_id IN ("+ph+")", ids...); err != nil {
-			return errors.Trace(err)
 		}
 	}
 	return nil

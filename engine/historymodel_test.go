@@ -299,7 +299,6 @@ type hModel struct {
 	steps       []*mStep // every step of the tree, in insertion order
 	inserted    int      // steps inserted, deleted ones included: the next step's index
 	resumes     int
-	reaped      int      // children deleted by their caller's retry
 	ops         int      // Cancel and Terminate events applied
 	terminating bool     // the root carries the terminate bit: the tree drains
 	interrupts  []*mStep // interrupted steps, in the order they are addressed
@@ -734,8 +733,8 @@ func (m *hModel) finish(s *mStep, b hBehavior, tok string, rewindOp hOp) (comple
 		s.status = workflow.StatusPending
 		s.interruptDone = false
 		s.resumeData = ""
-		if s.child != nil { // the rewind deletes the child the earlier run spawned
-			m.removeFlow(s.child)
+		if s.child != nil { // the rewind retires the child the earlier run spawned
+			m.retireFlow(s.child)
 			s.child = nil
 		}
 		s.subgraphDone = false
@@ -773,9 +772,8 @@ func (m *hModel) finish(s *mStep, b hBehavior, tok string, rewindOp hOp) (comple
 	return false, refused
 }
 
-// removeFlow deletes flow f and its steps.
-func (m *hModel) removeFlow(f *mFlow) {
-	m.reaped++
+// retireFlow takes flow f and its steps out of the tree, as the engine moves a retired child into a tree of its own.
+func (m *hModel) retireFlow(f *mFlow) {
 	m.flows = slices.DeleteFunc(m.flows, func(g *mFlow) bool { return g == f })
 	m.steps = slices.DeleteFunc(m.steps, func(s *mStep) bool { return s.flow == f })
 }

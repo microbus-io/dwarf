@@ -322,7 +322,8 @@ A batch of trees leaves the live tables in one transaction: moved into a day's a
 ## Fast deletion (`fastdeletion.go`)
 
 The fast deletion jobs (`JobFastDeletion`, one a share): the trees stamped for deletion - a Delete's, a
-DeleteOnCompletion's once its grace has run, a published tree's live copy - deleted whole as their stamps come due, one
+DeleteOnCompletion's once its grace has run, a published tree's live copy, a subgraph child a Retry retired (made a
+root of its own, `engine/CLAUDE.md`) - deleted whole as their stamps come due, one
 batch a round, by the same transaction as an archive move with no day (`move`, the stamp rechecked under the root lock).
 Each walks the stamped roots of its share by `flow_id` through `idx_dwarf_flows_unpark`, from a position it moves
 past every root a round considered, and starts over when its residue class changes, as fast archiving does.

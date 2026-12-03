@@ -1200,18 +1200,17 @@ func (e *Engine) retry(ctx context.Context, d *dispatch) error {
 	e.diags.Logger().DebugContext(ctx, "Task retried", "task", taskName, "workflow", d.row.workflowURL, "step", d.stepID, "attempt", d.row.attempt)
 	// A retry rewinds this step in place and clears its subgraph park slot, so on
 	// re-dispatch flow.Subgraph re-arms and spawns a *fresh* child. The prior attempt's
-	// child (always terminal by now - the park only resolves on a terminal child) must be
-	// reaped, recursively, in the same transaction as the rewind: leaving it dangling makes
-	// the execution DAG claim two paths (X -> iter1 -> iter2 -> Y) when the model is
-	// single-path, and lets history attach the discarded child's subtree to this caller.
-	// The reap is step-scoped (only this caller's children), so a retrying fan-out sibling's
-	// cohort is untouched.
+	// child is retired in the same transaction as the rewind - taken out of this tree as a
+	// root stamped for deletion: left under this caller, the execution DAG would claim two
+	// paths (X -> iter1 -> iter2 -> Y) when the model is single-path, and History would
+	// attach the discarded child's subtree to this caller. The retirement is step-scoped
+	// (only this caller's children), so a retrying fan-out sibling's cohort is untouched.
 	// The rewind is guarded to status='running' and fenced on the lease: a termination landing mid-task - the
 	// stops job taking the step back, a new generation, and its claim preempting it, or terminateSubtree flipping it
 	// terminated outright - leaves this step terminal, and an unguarded rewind would both revive an immutable
-	// terminal step and, via the reap, delete the now-closed tree's subgraph children. So rewind first under the
-	// guard and reap (and re-dispatch) only when it actually rewound a still-running step; a lost guard (n==0)
-	// leaves the step terminal and returns without reaping or re-dispatching.
+	// terminal step and, via the retirement, take the now-closed tree's subgraph children out of it. So rewind first
+	// under the guard and retire (and re-dispatch) only when it actually rewound a still-running step; a lost guard
+	// (n==0) leaves the step terminal and returns without retiring or re-dispatching.
 	// Test checkpoint: a breakpoint here freezes the worker before the rewind, so a test can terminate the
 	// flow (terminalizing this running step) in exactly the window the status='running' rewind guard protects.
 	e.diags.CheckpointBy(ctx, diagnostics.CheckpointBeforeRetryRewind, d.shard, d.stepID)
@@ -1221,7 +1220,7 @@ func (e *Engine) retry(ctx context.Context, d *dispatch) error {
 		if e.diags.Seams().Enabled() && e.diags.Seams().IsFault(diagnostics.Join(diagnostics.FaultRetryRewindErr, taskName)) {
 			return errors.New("injected fault: " + diagnostics.FaultRetryRewindErr + " " + taskName)
 		}
-		// Medium: the rewind deletes the step's child tree, whatever its size.
+		// Medium: the rewind moves the step's child tree, a flow row for each of its flows.
 		dbCtx, dbCancel := d.sh.DeadlineMedium(ctx)
 		defer dbCancel()
 		err := d.db.Transact(dbCtx, func(tx *sequel.Tx) error {
@@ -1237,7 +1236,7 @@ func (e *Engine) retry(ctx context.Context, d *dispatch) error {
 				return nil
 			}
 			rewound = true
-			return errors.Trace(e.deleteSubgraphFlowsRootedAt(dbCtx, tx, d.stepID))
+			return errors.Trace(e.retireSubgraphChildren(dbCtx, tx, d.stepID))
 		})
 		return database.Deadlined(dbCtx, err)
 	}), heldRunning)

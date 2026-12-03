@@ -52,7 +52,7 @@ func updateFlowSteps(ctx context.Context, ex sequel.Executor, set string, setArg
 // updateFlowStepsByID is updateFlowSteps on SQL Server: it reads the ids of the steps the flow list and guard match,
 // then updates them by primary key, at most database.MaxListIDs a statement.
 func updateFlowStepsByID(ctx context.Context, ex sequel.Executor, set string, setArgs []any, ph string, ids []any, guard string) (updated int64, err error) {
-	stepIDs, err := flowStepIDs(ctx, ex, "SELECT step_id FROM dwarf_steps WHERE flow_id IN ("+ph+") AND "+guard+" ORDER BY step_id", ids)
+	stepIDs, err := selectIDs(ctx, ex, "SELECT step_id FROM dwarf_steps WHERE flow_id IN ("+ph+") AND "+guard+" ORDER BY step_id", ids)
 	if err != nil {
 		return 0, errors.Trace(err)
 	}
@@ -69,30 +69,8 @@ func updateFlowStepsByID(ctx context.Context, ex sequel.Executor, set string, se
 	return updated, nil
 }
 
-// deleteFlowSteps deletes every step of flowIDs, which are at most inListChunk. On SQL Server the ids are read first and
-// deleted by primary key, at most database.MaxListIDs a statement, for the reason updateFlowSteps gives: one flow can
-// hold any number of steps, and a statement over the flow list escalates to a table lock past ~5,000 rows.
-func deleteFlowSteps(ctx context.Context, ex sequel.Executor, flowIDs []int) error {
-	ph, ids := inList(flowIDs)
-	if ex.DriverName() != "mssql" {
-		_, err := ex.ExecContext(ctx, "DELETE FROM dwarf_steps WHERE flow_id IN ("+ph+")", ids...)
-		return errors.Trace(err)
-	}
-	stepIDs, err := flowStepIDs(ctx, ex, "SELECT step_id FROM dwarf_steps WHERE flow_id IN ("+ph+") ORDER BY step_id", ids)
-	if err != nil {
-		return errors.Trace(err)
-	}
-	for chunk := range slices.Chunk(stepIDs, database.MaxListIDs) {
-		sph, sids := database.IDList(chunk)
-		if _, err := ex.ExecContext(ctx, "DELETE FROM dwarf_steps SEEK_FROM(dwarf_steps, 1(step_id)) WHERE step_id IN ("+sph+")", sids...); err != nil {
-			return errors.Trace(err)
-		}
-	}
-	return nil
-}
-
-// flowStepIDs runs query, which selects one column of step ids, and returns them.
-func flowStepIDs(ctx context.Context, ex sequel.Executor, query string, args []any) (stepIDs []int, err error) {
+// selectIDs runs query, which selects one column of ids, and returns them.
+func selectIDs(ctx context.Context, ex sequel.Executor, query string, args []any) (ids []int, err error) {
 	rows, err := ex.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, errors.Trace(err)
@@ -103,7 +81,7 @@ func flowStepIDs(ctx context.Context, ex sequel.Executor, query string, args []a
 		if err := rows.Scan(&id); err != nil {
 			return nil, errors.Trace(err)
 		}
-		stepIDs = append(stepIDs, id)
+		ids = append(ids, id)
 	}
-	return stepIDs, errors.Trace(rows.Err())
+	return ids, errors.Trace(rows.Err())
 }
