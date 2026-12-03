@@ -296,7 +296,7 @@ a continuation is `Create` with the previous flow's final state (from `Snapshot`
 **Create** - Creates a flow **and runs it**. Calls `LoadGraph` to fetch the graph, **validates it**
 (`graph.Validate()` after a nil check), then inserts the flow row (already `running`) and its entry-point
 step (`pending`) in one transaction and rings the doorbell - returning a running flow's key. The graph JSON is
-frozen at creation. There is no separate start call; `created` is never an externally-visible resting state.
+frozen at creation. There is no separate start call.
 
 **The frozen graph is permanent: do not add a way to move an open flow onto a new graph.** A flow's position is a
 set of step rows naming tasks in the graph it was created with, plus cohort counters sized from that graph's
@@ -2857,7 +2857,7 @@ only the lists, which already return keys, find its flow (see "Tracing"); subgra
 
 ### Await
 
-`Await` blocks until a flow stops (no longer `created`/`pending`/`running`); it returns on `completed`/`failed`/
+`Await` blocks until a flow stops (no longer `pending`/`running`); it returns on `completed`/`failed`/
 `terminated`/`cancelled`/`interrupted`. Its shape is **read, then park and read until a read sees a stop**:
 snapshot and return if the flow has already stopped; otherwise park on its shard's **latch board**
 (`internal/latch`, one of the shard's actors, found by `latchBoard`) until it settles, then snapshot to build the outcome. **The park repeats only when that
@@ -4894,7 +4894,7 @@ sized in the claim CAS - see "Time Budgets") lapses, and `recoverExpiredLeases` 
    replica sweeping the same shard. It runs **two mirror-image detectors** - a wedged caller (child gone) and an
    orphaned child (caller/parent gone):
    - **`parkedSubgraph`** (`recoverWedgedSubgraphParks`): a caller step `running`+`parkedSubgraph` with **no
-     non-terminal child** (`surgraph_step_id = step_id`, status created/running/interrupted) is wedged - the child
+     non-terminal child** (`surgraph_step_id = step_id`, status running/interrupted) is wedged - the child
      closed without settling it, or the child was deleted. The sweep re-drives the release on the child the
      caller's `parked_child_flow_id` names: `completeSurgraphFlow` for a completed child, `deliverSubgraphError`
      for a failed/terminated/cancelled/absent one. `deliverSubgraphError` only re-arms the caller with the error,
@@ -4908,7 +4908,7 @@ sized in the claim CAS - see "Time Budgets") lapses, and `recoverExpiredLeases` 
      independently; `flow.Retry` leaves older terminal children whose latest sibling is still active - handled by
      the `NOT EXISTS` + latest-child logic.)
    - **orphaned subgraph child** (`recoverOrphanedSubgraphChildren`) - the **mirror image** of the above: a
-     non-terminal child flow (`created`/`running`/`interrupted`) whose *parent flow* is already terminal
+     non-terminal child flow (`running`/`interrupted`) whose *parent flow* is already terminal
      (`completed`/`failed`/`terminated`/`cancelled`). Where the `parkedSubgraph` case is a live caller whose child
      vanished,
      this is an open child whose caller/parent vanished. **Nothing in the engine leaves one, and the sweep is
@@ -5014,7 +5014,7 @@ engine's own, an operator session, a host query or a replication slot can each s
   a new root's own-id `root_flow_id`, then ring the doorbell. A pre-commit crash rolls back entirely (no partial flow); after a
   post-commit crash before the doorbell, the committed `pending` entry step is due, so its shard's next piston cycle
   selects it.
-  There is no separate `Start`, so no inert `created` window. Self-healing.
+  There is no separate `Start`, so no flow waits between its insert and its start. Self-healing.
 - **Resume** - one transaction (steps -> `pending`, flow -> `running`). A crash after commit but before the
   doorbell leaves a due `pending` leaf for the next piston cycle. Self-healing.
 - **Fork** - one transaction writes the whole fork (the chain's flows, their frames' copied rows, the re-parked

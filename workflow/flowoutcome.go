@@ -64,7 +64,7 @@ func (o *FlowOutcome) Stopped() bool {
 		return false
 	}
 	switch o.Status {
-	case "", StatusCreated, StatusPending, StatusRunning:
+	case "", StatusPending, StatusRunning:
 		return false
 	case StatusInterrupted:
 		return !o.Terminating && !o.Cancelling

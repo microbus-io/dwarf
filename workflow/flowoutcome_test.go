@@ -23,7 +23,6 @@ import (
 
 func TestFlowOutcome_Stopped(t *testing.T) {
 	cases := map[string]bool{
-		StatusCreated:     false,
 		StatusPending:     false,
 		StatusRunning:     false,
 		"":                false,

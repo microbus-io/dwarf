@@ -565,7 +565,7 @@ func (e *Engine) snapshot(ctx context.Context, flowKey string, waiting bool) (_ 
 			out.State = stepState
 			out.InterruptPayload, decodeErr = workflow.NewState(interruptPayloadJSON)
 		}
-	case workflow.StatusRunning, workflow.StatusCreated:
+	case workflow.StatusRunning:
 		out.State = workflow.State{}
 	}
 	if decodeErr != nil {

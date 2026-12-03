@@ -45,7 +45,7 @@ func orphanShapeCount(t *testing.T, e *Engine, shard int) int {
 	return enginetest.CountRows(t, e, shard,
 		"SELECT COUNT(*) FROM dwarf_flows f WHERE f.status='"+workflow.StatusRunning+"'"+
 			" AND NOT EXISTS (SELECT 1 FROM dwarf_steps s WHERE s.flow_id=f.flow_id AND s.status IN ('"+
-			workflow.StatusCreated+"', '"+workflow.StatusPending+"', '"+workflow.StatusRunning+"', '"+workflow.StatusInterrupted+"'))")
+			workflow.StatusPending+"', '"+workflow.StatusRunning+"', '"+workflow.StatusInterrupted+"'))")
 }
 
 // TestFaultSite_RecoveryResetErr pins the one fault outcome the recovery defer cannot heal, and its repair. The

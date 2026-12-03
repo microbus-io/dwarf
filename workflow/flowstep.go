@@ -97,8 +97,7 @@ type FlowStep struct {
 }
 
 // HasStarted reports whether StartedAt is a real dispatch timestamp rather than a placeholder recorded
-// when the step was created. True for running, interrupted and any terminal status; false for
-// created/pending.
+// when the step was created. True for running, interrupted and any terminal status; false for pending.
 func (s FlowStep) HasStarted() bool {
 	switch s.Status {
 	case StatusRunning, StatusCompleted, StatusFailed, StatusTerminated, StatusCancelled, StatusInterrupted:

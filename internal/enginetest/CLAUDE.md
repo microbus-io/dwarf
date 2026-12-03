@@ -62,7 +62,7 @@ left behind.
 | A stop is an open root's alone; a terminate or delete-once-stopped bit keeps its janitor work stamped, a cancel bit's ends with its walk | `stop bits on a child or a closed root`, `terminate or delete bit with no janitor work stamped` | `engine/terminatedrain_test.go`, `engine/cancelwalk_test.go` |
 | A root with a due stamp and no stop bit is closed: the stamp asks for its deletion | `open root stamped for deletion` | |
 | A running flow has a step that will advance it | `running flow with zero non-terminal steps` | |
-| Nothing writes `created` | `flow at rest in created`, `step at rest in created` | |
+| Every row holds a status the engine writes | `flow with a status the engine does not write`, `step with a status the engine does not write` | |
 | Tree links resolve within one tree | `dangling surgraph link`, `root_flow_id not resolving to a self-root`, `cross-flow DAG edge` | |
 | A flow's depth is its parent's plus one, a root's 0 | `depth not one below the parent's` | `fixtures/subgraphdepthflow_test.go` |
 | One durable advancement per obligation | `completed step still advancing on an open flow`, `successor inserted twice by one transition`, `cohort converged more than once` | `lostcommit_test.go` |

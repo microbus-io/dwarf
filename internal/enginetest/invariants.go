@@ -34,8 +34,8 @@ import (
 
 const (
 	terminalSQL    = "(" + database.TerminalStatusesSQL + ")"
-	nonTerminalSQL = "('" + workflow.StatusCreated + "', '" + workflow.StatusPending + "', '" + workflow.StatusRunning + "', '" + workflow.StatusInterrupted + "')"
-	openFlowSQL    = "('" + workflow.StatusCreated + "', '" + workflow.StatusRunning + "', '" + workflow.StatusInterrupted + "')"
+	nonTerminalSQL = "('" + workflow.StatusPending + "', '" + workflow.StatusRunning + "', '" + workflow.StatusInterrupted + "')"
+	openFlowSQL    = "('" + workflow.StatusRunning + "', '" + workflow.StatusInterrupted + "')"
 
 	// notDoomedStep and notDoomedFlow exclude the rows of a tree whose root is scheduled for deletion. Delete of an
 	// interrupted flow cancels it and leaves its interrupted leaf and parked callers for the janitor to remove with
@@ -83,11 +83,13 @@ var invariantChecks = []invariantCheck{
 		"SELECT COUNT(*) FROM dwarf_flows f WHERE f.status='" + workflow.StatusRunning + "'" +
 			" AND NOT EXISTS (SELECT 1 FROM dwarf_steps s WHERE s.flow_id=f.flow_id AND s.status IN " + nonTerminalSQL + ")"},
 
-	// Nothing writes created: every flow is inserted running, and every step pending or later.
-	{"flow at rest in created",
-		"SELECT COUNT(*) FROM dwarf_flows WHERE status='" + workflow.StatusCreated + "'"},
-	{"step at rest in created",
-		"SELECT COUNT(*) FROM dwarf_steps WHERE status='" + workflow.StatusCreated + "'"},
+	// Every row holds a status the engine writes: a flow is open or closed, a step not yet terminal or terminal.
+	{"flow with a status the engine does not write",
+		"SELECT COUNT(*) FROM dwarf_flows WHERE status NOT IN ('" + workflow.StatusRunning + "', '" + workflow.StatusInterrupted + "', " +
+			database.TerminalStatusesSQL + ")"},
+	{"step with a status the engine does not write",
+		"SELECT COUNT(*) FROM dwarf_steps WHERE status NOT IN ('" + workflow.StatusPending + "', '" + workflow.StatusRunning + "', '" +
+			workflow.StatusInterrupted + "', " + database.TerminalStatusesSQL + ")"},
 
 	// --- Tree links ---
 
@@ -175,7 +177,7 @@ var invariantChecks = []invariantCheck{
 	// nor terminal names no child: a stale owner would let a late delivery from that child settle a later park.
 	{"step neither waiting nor terminal still naming a park owner",
 		"SELECT COUNT(*) FROM dwarf_steps WHERE parked=0 AND parked_child_flow_id<>0" +
-			" AND status IN ('" + workflow.StatusCreated + "', '" + workflow.StatusPending + "', '" + workflow.StatusRunning + "')"},
+			" AND status IN ('" + workflow.StatusPending + "', '" + workflow.StatusRunning + "')"},
 }
 
 // AssertInvariants is the reusable end-of-test sweep that proves a workload never left a shape the recovery

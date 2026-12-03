@@ -32,7 +32,7 @@ func TestSQLList_TerminalStatusesAreTheClosedOnes(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
 	for _, s := range []string{
-		workflow.StatusCreated, workflow.StatusPending, workflow.StatusRunning, workflow.StatusInterrupted,
+		workflow.StatusPending, workflow.StatusRunning, workflow.StatusInterrupted,
 		workflow.StatusCompleted, workflow.StatusFailed, workflow.StatusTerminated, workflow.StatusCancelled,
 	} {
 		assert.Equal(workflow.IsTerminalStatus(s), slices.Contains(TerminalStatuses, s), "list: status %q", s)

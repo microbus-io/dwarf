@@ -251,8 +251,8 @@ imposes no casing, only `workflow.IsValidName` (`Graph.Validate`); PascalCase is
 write output back to state fields. Tasks are reusable across workflows.
 
 **Flow** - A single execution of a workflow graph. Each flow has a unique ID, tracks its current position, and
-maintains a state map that evolves as tasks execute. Statuses: `created` -> `running` -> `completed`/`failed`/
-`terminated`/`cancelled`, with `interrupted` as a parked state for human-in-the-loop scenarios.
+maintains a state map that evolves as tasks execute. Statuses: `running` -> `completed`/`failed`/`terminated`/
+`cancelled`, with `interrupted` as a parked state for human-in-the-loop scenarios.
 
 **Step** - A single task execution within a flow. Each step captures an immutable input snapshot (`state`), the output
 delta (`changes`), and metadata (status, error, timing). Steps are numbered by `step_depth`; parallel fan-out
@@ -300,12 +300,12 @@ Recovery/exploration: Fork copies a closed flow up to a chosen step into a NEW f
 
 1. **Create** inserts a flow and its entry step and starts them in one transaction - the flow is returned
    already `running` (its entry step `pending`), and the doorbell is rung. There is no separate `Start`
-   step, and nothing writes `created`: every flow is inserted `running`, and every step `pending` or later.
+   step.
 2. A worker picks up the step, executes the task, and evaluates transitions to create next steps.
 3. Repeats until no transitions match (flow completes), a task errors (flow fails), or the flow is terminated.
 4. Tasks can call `flow.Interrupt()` to pause for external input; `Resume` continues. A flow that should
    *wait* before doing work uses this as **staged start**: an entry task that interrupts, resumed when ready
-   (such a flow rests as `interrupted`, not `created`).
+   (such a flow rests as `interrupted`).
 5. A closed flow is never re-run in place. To re-run from a chosen step (optionally with state overrides),
    `Fork` copies it into a new flow. A task can re-run *itself* in place via `flow.Retry` while still running.
 

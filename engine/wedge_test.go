@@ -534,8 +534,8 @@ func TestWedgeSweep_OrphanedSubgraphChildTerminated(t *testing.T) {
 	assert.Equal("parent flow terminated (orphan recovery)", strings.TrimSpace(childReason))
 	var liveChildSteps int
 	assert.NoError(db.QueryRowContext(ctx,
-		"SELECT COUNT(*) FROM dwarf_steps WHERE flow_id=? AND status IN (?, ?, ?, ?)",
-		childFlowID, workflow.StatusCreated, workflow.StatusPending, workflow.StatusInterrupted, workflow.StatusRunning,
+		"SELECT COUNT(*) FROM dwarf_steps WHERE flow_id=? AND status IN (?, ?, ?)",
+		childFlowID, workflow.StatusPending, workflow.StatusInterrupted, workflow.StatusRunning,
 	).Scan(&liveChildSteps))
 	assert.Equal(0, liveChildSteps, "orphaned child's steps should all be terminated")
 

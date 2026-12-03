@@ -364,7 +364,7 @@ func (e *Engine) takeBack(ctx context.Context, db *sequel.DB, shard int, steps [
 const wedgedParksSQL = "SELECT s.step_id, s.flow_id, s.flow_created_hour, s.parked_child_flow_id FROM dwarf_steps s" +
 	" WHERE s.parked=? AND s.status='" + workflow.StatusRunning + "' AND s.updated_at <= DATE_ADD_MILLIS(NOW_UTC(), ?)" +
 	" AND NOT EXISTS (SELECT 1 FROM dwarf_flows f WHERE f.surgraph_step_id=s.step_id AND f.surgraph_step_id>0" +
-	" AND f.status IN ('" + workflow.StatusCreated + "', '" + workflow.StatusRunning + "', '" + workflow.StatusInterrupted + "'))"
+	" AND f.status IN ('" + workflow.StatusRunning + "', '" + workflow.StatusInterrupted + "'))"
 
 // recoverWedgedSubgraphParks finds parkedSubgraph caller steps whose child flow can no longer revive them -
 // the child closed without settling its caller, or the child was deleted - and re-drives the release. A healthy
@@ -504,7 +504,7 @@ func (e *Engine) recoverOrphanedSubgraphChildren(ctx context.Context, db *sequel
 	rows, err := db.QueryContext(ctx,
 		"SELECT c.flow_id, c.created_hour, c.flow_token FROM dwarf_flows c"+
 			" JOIN dwarf_flows p ON p.flow_id=c.surgraph_flow_id"+
-			" WHERE c.surgraph_flow_id>0 AND c.status IN ('"+workflow.StatusCreated+"', '"+workflow.StatusRunning+"', '"+workflow.StatusInterrupted+"')"+
+			" WHERE c.surgraph_flow_id>0 AND c.status IN ('"+workflow.StatusRunning+"', '"+workflow.StatusInterrupted+"')"+
 			// `<=`, so minAge=0 means "no age guard" - see recoverWedgedSubgraphParks for why a strict `<`
 			// silently skips a row stamped inside the sweep's own millisecond.
 			" AND p.updated_at <= DATE_ADD_MILLIS(NOW_UTC(), ?)"+
@@ -659,7 +659,7 @@ func (e *Engine) alarmStrandedFlows(ctx context.Context, db *sequel.DB, shard in
 // The verdict is pinned by TestOrphanDetection_AFlowHeldOpenAtEitherEnd; the read's direction and cost are a plan,
 // which no test holds.
 const strandedFlowSQL = "(f.status='" + workflow.StatusRunning + "'" +
-	" AND (SELECT s2.step_id FROM dwarf_steps s2 WHERE s2.flow_id=f.flow_id AND (s2.status IN ('" + workflow.StatusCreated + "', '" + workflow.StatusPending + "', '" + workflow.StatusRunning + "', '" + workflow.StatusInterrupted + "')" +
+	" AND (SELECT s2.step_id FROM dwarf_steps s2 WHERE s2.flow_id=f.flow_id AND (s2.status IN ('" + workflow.StatusPending + "', '" + workflow.StatusRunning + "', '" + workflow.StatusInterrupted + "')" +
 	" OR (s2.status='" + workflow.StatusCompleted + "' AND s2.advancing=1)) ORDER BY s2.flow_id DESC, s2.step_id DESC LIMIT_OFFSET(1, 0)) IS NULL)"
 
 // orphanFlow is an open flow the orphan sweep found to check under its lock.
@@ -778,7 +778,7 @@ func (e *Engine) sweepOpenFlows(ctx context.Context, db *sequel.DB, shard int, a
 				// step means the flow is moving again; a step touched within orphanFlowThreshold holds the alarm off
 				// (see alarmStrandedFlows).
 				return errors.Trace(tx.QueryRowContext(ctx,
-					"SELECT COUNT(*) FROM dwarf_steps WHERE flow_id=? AND (status IN ('"+workflow.StatusCreated+"', '"+workflow.StatusPending+"', '"+workflow.StatusRunning+"', '"+workflow.StatusInterrupted+"')"+
+					"SELECT COUNT(*) FROM dwarf_steps WHERE flow_id=? AND (status IN ('"+workflow.StatusPending+"', '"+workflow.StatusRunning+"', '"+workflow.StatusInterrupted+"')"+
 						" OR (status='"+workflow.StatusCompleted+"' AND advancing=1) OR updated_at >= DATE_ADD_MILLIS(NOW_UTC(), ?))",
 					o.flowID, -e.orphanFlowThreshold.Milliseconds(),
 				).Scan(&held))

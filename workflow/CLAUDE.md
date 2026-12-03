@@ -659,7 +659,7 @@ tails, connected to `_end`.
 ### Node and edge label semantics
 
 **Node label** = `UpdatedAt - StartedAt` (task body time) for any non-caller step that ran and reached a terminal
-status. Pending/created/in-flight steps render with just the task name. Subgraph callers render the *net* cost.
+status. Pending/in-flight steps render with just the task name. Subgraph callers render the *net* cost.
 
 **Edge label** = `to.StartedAt - from.UpdatedAt` (transition gap: DB commit + queue + dispatch). Computed from the
 step records.

@@ -17,7 +17,6 @@ limitations under the License.
 package workflow
 
 const (
-	StatusCreated     = "created"     // Step exists but has not been started; a flow's own status is never reported as created - Create returns it already running
 	StatusPending     = "pending"     // Step is awaiting execution
 	StatusRunning     = "running"     // Flow is actively executing a task
 	StatusInterrupted = "interrupted" // Flow is paused, waiting for external input
@@ -30,7 +29,7 @@ const (
 // IsValidStatus reports whether s is one of the defined flow/step statuses.
 func IsValidStatus(s string) bool {
 	switch s {
-	case StatusCreated, StatusPending, StatusRunning, StatusInterrupted,
+	case StatusPending, StatusRunning, StatusInterrupted,
 		StatusCompleted, StatusFailed, StatusTerminated, StatusCancelled:
 		return true
 	}

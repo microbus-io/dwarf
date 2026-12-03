@@ -272,7 +272,6 @@ func awaitStopped(status string, rootStops, rootUnpark int) bool {
 // on a flow that will not move until someone resumes it.
 func isStoppedStatus(status string) bool {
 	return status != "" &&
-		status != workflow.StatusCreated &&
 		status != workflow.StatusPending &&
 		status != workflow.StatusRunning
 }
