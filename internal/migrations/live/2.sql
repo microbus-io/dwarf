@@ -72,6 +72,7 @@ CREATE TABLE IF NOT EXISTS dwarf_steps (
     updated_at        DATETIME(3)  NOT NULL DEFAULT NOW_UTC(),
     PRIMARY KEY (step_id),
     INDEX idx_dwarf_steps_flow_id (flow_id, step_id),
+    INDEX idx_dwarf_steps_exits (flow_id, lineage_id, branch_exit, fan_out_ordinal, step_id),
     INDEX idx_dwarf_steps_selection (status, parked, priority, fairness_key, created_at, step_id, not_before, lease_expires, fairness_weight, lineage_id),
     INDEX idx_dwarf_steps_due (status, parked, priority, not_before, fairness_key, created_at, step_id, lease_expires, fairness_weight, lineage_id)
 );
@@ -153,6 +154,9 @@ CREATE INDEX idx_dwarf_steps_due ON dwarf_steps (parked, priority, not_before) I
 CREATE INDEX idx_dwarf_steps_interrupted ON dwarf_steps (flow_id, updated_at, step_id) WHERE status = 'interrupted';
 
 -- DRIVER: pgx
+CREATE INDEX idx_dwarf_steps_exits ON dwarf_steps (flow_id, lineage_id, branch_exit, fan_out_ordinal, step_id) WHERE branch_exit = 1;
+
+-- DRIVER: pgx
 ALTER TABLE dwarf_steps SET (autovacuum_vacuum_scale_factor = 0.01, autovacuum_vacuum_insert_scale_factor = 0.01, autovacuum_analyze_scale_factor = 0.01, autovacuum_vacuum_cost_delay = 0, vacuum_truncate = false, toast.autovacuum_vacuum_scale_factor = 0.01, toast.autovacuum_vacuum_insert_scale_factor = 0.01, toast.autovacuum_vacuum_cost_delay = 0, toast.vacuum_truncate = false);
 
 -- DRIVER: mssql
@@ -228,6 +232,9 @@ CREATE INDEX idx_dwarf_steps_due ON dwarf_steps (status, parked, priority, not_b
 -- DRIVER: mssql
 CREATE INDEX idx_dwarf_steps_interrupted ON dwarf_steps (flow_id, updated_at) WHERE status = 'interrupted';
 
+-- DRIVER: mssql
+CREATE INDEX idx_dwarf_steps_exits ON dwarf_steps (flow_id, lineage_id, branch_exit, fan_out_ordinal, step_id) WHERE branch_exit = 1;
+
 -- DRIVER: sqlite
 CREATE TABLE IF NOT EXISTS dwarf_steps (
     step_id           INTEGER  NOT NULL PRIMARY KEY AUTOINCREMENT,
@@ -299,3 +306,6 @@ CREATE INDEX idx_dwarf_steps_due ON dwarf_steps (parked, priority, not_before, f
 
 -- DRIVER: sqlite
 CREATE INDEX idx_dwarf_steps_interrupted ON dwarf_steps (flow_id, updated_at, step_id) WHERE status = 'interrupted';
+
+-- DRIVER: sqlite
+CREATE INDEX idx_dwarf_steps_exits ON dwarf_steps (flow_id, lineage_id, branch_exit, fan_out_ordinal, step_id) WHERE branch_exit = 1;

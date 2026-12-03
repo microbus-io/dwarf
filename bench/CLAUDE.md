@@ -722,8 +722,8 @@ reported as `archivedReads`.
 | `state` | 5 steps, each rewriting a `-payload` field | 5 | irreducible write volume (MB/s) |
 | `carry` | the payload written once, as initial state, then carried | 10 | what state refs save on a carried field |
 | `carryfanout` | that payload carried across a fan-out's branches | 2 x width + 2 | the carry across width branches |
-| `loop` | each step appends one message to `messages`, an append reducer | 10 | an agent loop whose history grows |
-| `loopreplace` | the same loop with no reducer: each task writes the whole history | 10 | the loop written without reducers |
+| `loop` | each step reads `messages`, appends one message and writes it back; `messages` under append, counting the message added | 10 | an agent loop whose history grows |
+| `loopreplace` | the same loop with no reducer, counting the whole history each task writes | 10 | the loop as task bytes count it without a reducer |
 | `llm` | one step | 1 | a flow's time is its `-task-delay`: minutes-long tasks, the worker ceiling |
 | `mixed` | `linear`, `fanout` or `state` per flow, 70 / 20 / 10% | - | a fixed blend; `-mix` gives each class its own payload and shape |
 

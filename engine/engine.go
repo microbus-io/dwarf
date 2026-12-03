@@ -1707,9 +1707,10 @@ func (e *Engine) Run(ctx context.Context, workflowURL string, initialState any, 
 }
 
 // Continue creates and runs a new flow from the completed root flow flowKey names: the new flow starts from that
-// flow's final state with additionalState folded in through the graph's reducers, runs the same graph, and
-// inherits its policy (scheduling, baggage) - it does not take FlowOptions. For a next flow with different
-// policy, use Create with the final state from Snapshot.
+// flow's final state with additionalState folded in as a fan-in folds one branch's value - a field it gives a value
+// through the field's reducer, the final state's value first, while a field it leaves out, or sets to nil under a
+// reducer, keeps its value - runs the same graph, and inherits its policy (scheduling, baggage); it does not take
+// FlowOptions. For a next flow with different policy, use Create with the final state from Snapshot.
 //
 // Continue builds on the flow it is given, so continuing one flow twice makes two successors; a caller that
 // chains flows continues the key each Continue returns. Like Create, it is not idempotent: a Continue retried

@@ -1629,13 +1629,13 @@ the fan-in 5 plus theirs) and `TestHandOff_ReducerErrorFailsTheStep`.
   folded at a fan-in is copied into the fan-in's state.
 
 **Fan-in.** `queueCohortRead` reads the spawn and each branch's last step - the rows its arrival flagged
-(`branch_exit=1`) - `ORDER BY fan_out_ordinal, step_id`. `fan_out_ordinal` is stamped at fan-out from the branch's
-position in the spawn loop (the `forEach` array index or static declaration order), so order-sensitive reducers
-(`append`/`union`/`concat`/`merge`) fold in input-array order rather than completion order. The firing gate is
-`cohort_arrivals >= cohort_size`, a counter on the spawn step independent of the read. At a convergence every branch
-completed. `fanInRow` then:
+(`branch_exit=1`) - `ORDER BY fan_out_ordinal, step_id`, through `idx_dwarf_steps_exits`, which holds only exits.
+`fan_out_ordinal` is stamped at fan-out from the branch's position in the spawn loop (the `forEach` array index or
+static declaration order), so order-sensitive reducers (`append`/`union`/`concat`/`merge`) fold in input-array order
+rather than completion order. The firing gate is `cohort_arrivals >= cohort_size`, a counter on the spawn step
+independent of the read. At a convergence every branch completed. `fanInRow` then:
 
-- **Takes each branch's value from its last step** (`branchValueOf`): the fields its lineage wrote before that step
+- **Takes each branch's value from its last step** (`branchValueFrom`): the fields its lineage wrote before that step
   (`lineage_changes`) and the fields the step's `changes` write, minus the cohort's forEach names, each as the
   step's `changes` applied to its `state` leave it, a deleted one a null. Every other step of the branch is unread:
   O(branches), not O(steps). **Do not read a branch's value off its fields alone** (the step's whole state): a field

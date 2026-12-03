@@ -245,6 +245,7 @@ bench binary's test seams are inert. A new knob takes the prefix and a row here.
 | `DWARF_TESTING_MEASURE_K` | `engine/roundtrips_test.go` | run the round-trips-per-step measurement (opt-in, slow) |
 | `DWARF_TESTING_COHORT_WIDTH` | `engine/cohortwidth_test.go` | run the wide-cohort measurement at that width |
 | `DWARF_TESTING_COHORT_HOLD` | `engine/cohortwidth_test.go` | `0` runs that measurement with the fan-in hold off, as its control |
+| `DWARF_TESTING_COHORT_EXITS`, `DWARF_TESTING_COHORT_LOOP` | `engine/cohortexits_test.go` | run the fan-in read-and-fold measurement on a cohort of `<branches>x<steps>`, with the exit index and without it; `1` makes each branch one task looping that many times, so its value is a list of anchors |
 | `DWARF_TESTING_OPEN_SCAN_DSN` | `engine/openscan_test.go` | the database the open-flow scan measurements seed and read, kept across runs (skipped without it) |
 | `DWARF_TESTING_OPEN_SCAN_WIDTHS`, `DWARF_TESTING_OPEN_SCAN_SMALL`, `DWARF_TESTING_OPEN_SCAN_PAYLOAD` | `engine/openscan_test.go` | what `TestOpenScan_Seed` leaves open: a wide `forEach` per width, that many small flows, the bytes each step writes |
 | `DWARF_TESTING_OPEN_SCAN_PLANT`, `DWARF_TESTING_OPEN_SCAN_LOOP` | `engine/openscan_test.go` | `1` makes `TestOpenScan_Measure` plant a lost transition and time its rewind; a duration runs `TestOpenScan_Loop` that long |

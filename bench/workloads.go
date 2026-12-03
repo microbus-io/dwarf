@@ -149,10 +149,9 @@ func (f *freshBytes) nextN(n int) []string {
 //   - state:  a 5-step chain where every task rewrites a payload of -payload bytes - MB/s throughput.
 //   - carry:  the same payload written ONCE and then only carried - the state-ref shape (see below).
 //   - carryfanout: that payload carried across a fan-out's branches - the N x D case.
-//   - loop: an agent loop - a -linear-steps chain where every step adds one message of -payload bytes to
-//     `messages`, wired to ReducerAppend: each task writes only its message.
-//   - loopreplace: the same loop with no reducer on `messages`: each task writes the whole history plus its
-//     message, as a loop written before reducers does.
+//   - loop: an agent loop - a -linear-steps chain where every step reads `messages`, appends one message of
+//     -payload bytes and writes it back, `messages` wired to ReducerAppend.
+//   - loopreplace: the same loop with no reducer on `messages`.
 //   - mixed:  chosen per flow by the load generator (70% linear / 20% fanout / 10% state).
 //
 // fanOutWidth is the forEach branch count, and it is the ONLY knob that decouples the pending-step
@@ -360,9 +359,8 @@ func registerWorkloads(h *benchHost, ns string, payloadBytes int, payloadJSON bo
 	// ENGINE writes are large while the bytes the TASK writes are ~zero; reading the engine's counter
 	// against a task-declared total that included the document would hide exactly that gap.
 	//
-	// `steps` is written as a DELTA (always 1), never as an accumulated total, because the fan-out variant
-	// below folds it with ReducerAdd - the delta convention every reducer-managed field obeys. Writing
-	// state+1 here would double-count on every fan-in.
+	// `steps` is the one small write each task makes: always 1, which the fan-out variant below folds with
+	// ReducerAdd at its fan-in, the Split's value and one per branch. Nothing reads it.
 	carryTask := func(ctx context.Context, f *workflow.Flow) error {
 		if !f.Has("doc") {
 			return fmt.Errorf("carry: the carried document is missing at %s - a dropped carry, not a saving", f.StepKey())
@@ -410,9 +408,11 @@ func registerWorkloads(h *benchHost, ns string, payloadBytes int, payloadJSON bo
 	h.graphs[pre+"carryfanout"] = carryFanOut
 
 	// loop / loopreplace: an agent loop, one message added per step - the shape where a carried history grows
-	// with the flow. The two differ only in how the task writes: `loop` contributes its message to an append
-	// field, `loopreplace` rewrites the whole history. Read dwarf_state_write_bytes{column} per flow against
-	// -linear-steps: a history stored again at every step grows with the square of the chain length.
+	// with the flow. Each task reads the history, appends its message and writes the history back. `loop` wires
+	// messages to an append reducer and counts the message it adds; `loopreplace` wires none and counts the whole
+	// history it writes. A reducer folds only at a fan-in, so on a chain the two store alike: the engine records
+	// the message a write added. Read dwarf_state_write_bytes{column} per flow against -linear-steps: a history
+	// stored again at every step grows with the square of the chain length.
 	//
 	// Step i checks it was handed exactly i messages, each carrying its index, and the outcome check (closed loop,
 	// and the open loop's sampled awaits) that the flow ended with -linear-steps of them. A message dropped,
@@ -451,10 +451,10 @@ func registerWorkloads(h *benchHost, ns string, payloadBytes int, payloadJSON bo
 			msg := loopMsg{N: len(history), Role: "assistant", Content: loopFresh().next()}
 			if appendMode {
 				h.bytesWritten.Add(int64(loopMessage))
-				return f.Set("messages", []loopMsg{msg})
+			} else {
+				// loopreplace counts the whole history it writes.
+				h.bytesWritten.Add(int64((len(history) + 1) * loopMessage))
 			}
-			// loopreplace writes the whole history, so that is what it counts.
-			h.bytesWritten.Add(int64((len(history) + 1) * loopMessage))
 			return f.Set("messages", append(history, msg))
 		}
 	}

@@ -415,10 +415,11 @@ func isFanOutSource(name string, transitions []Transition) bool {
 // SetReducer sets how the values parallel branches give a state field combine at their fan-in, and how Continue's
 // additional state combines with the field. Everywhere else a write replaces the field.
 //
-// At a fan-in, only a field a branch wrote, with a value it still holds at the branch's end, is folded: what the
-// branch was handed first, if the branch's own path wrote the field, then each branch's value, in fan-out order.
-// A field no branch gave a value keeps what it held. The field must be a valid state field name
-// (IsValidFieldName) and the reducer one of the Reducer constants, or Validate rejects the graph.
+// At a fan-in, each branch gives a field the last value it wrote to it, and a field is folded only when some branch
+// gives it a value: the value the branches were handed first, then each branch's value, in fan-out order. A fan-in
+// inside another fan-out's branch takes the value its branches were handed only if that enclosing branch wrote it. A
+// field no branch gives a value keeps what it held. The field must be a valid state field name (IsValidFieldName)
+// and the reducer one of the Reducer constants, or Validate rejects the graph.
 func (g *Graph) SetReducer(field string, reducer Reducer) {
 	if g.reducers == nil {
 		g.reducers = make(map[string]Reducer)

@@ -278,8 +278,9 @@ func (f *Flow) ready() {
 // A write replaces the field whatever reducer the graph declares for it: a reducer combines only the values
 // parallel branches hand their fan-in, and Continue's additional state. So inside a fan-out branch, write the
 // branch's own value - under ReducerAppend, Set("results", r) - and the fan-in adds it to the field; writing back
-// the value read there would add what the branch was handed once per branch. A task that accumulates a list
-// along one path reads it, appends and writes it back, on a field with no reducer.
+// the value read there would add what the branch was handed once per branch. A task that accumulates a list reads
+// it, appends and writes it back, and the engine stores what the write added; inside a branch, it starts from the
+// branch's own first write.
 //
 // A nil written to a field a reducer combines records nothing, so a task that collected nothing into a nil slice
 // changes nothing; use Del to delete such a field.
@@ -337,8 +338,9 @@ func (f *Flow) SetBool(name string, value bool) { f.mustSet(name, value) }
 func (f *Flow) SetDuration(name string, value time.Duration) { f.mustSet(name, millisRounded(value)) }
 
 // Del deletes the listed state fields, whatever reducer they have. Later reads in the task see each field as
-// absent. Inside a fan-out branch, deleting a field a reducer combines withdraws the branch's value from the fan-in:
-// the field there keeps what the branch was handed. It panics, like Set, if a name is not a valid state field name.
+// absent. Inside a fan-out branch, deleting a field a reducer combines withdraws the branch's value from the fan-in,
+// which folds the other branches' values, or keeps what the branches were handed when none gives one. It panics,
+// like Set, if a name is not a valid state field name.
 func (f *Flow) Del(names ...string) {
 	for _, n := range names {
 		mustBeFieldName(n)
