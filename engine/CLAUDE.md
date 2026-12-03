@@ -1654,8 +1654,10 @@ independent of the read. At a convergence every branch completed. `fanInRow` the
   a branch, so the outer fan-in takes them from the branch's last step.
 
 Pinned by `TestFoldBranches_EntryCondition`, `TestLineage_RecordsWhatTheBranchWrote`,
-`TestChanges_LineageRecordsWhatTheBranchWrote` and `fixtures/nestedreducerflow_test.go` (three levels deep, a step after
-each inner fan-in, converged, failed at either level, and a Fork at an inner fan-in).
+`TestChanges_LineageRecordsWhatTheBranchWrote`, `fixtures/nestedreducerflow_test.go` (three levels deep, a step after
+each inner fan-in, converged, failed at either level, and a Fork at an inner fan-in) and
+`fixtures/sequentialfanoutflow_test.go` (two fan-outs in sequence in one branch, the second folding onto the first's
+result through the recorded write set alone; fails with the write set left out of `fanInLineage`).
 
 **A fan-out that never converged is rebuilt as its fan-in would have folded it** (`foldLostCohort`, for a failed or
 cancelled flow's final state; a terminated flow has none), from each branch's last step: a step of the cohort with no
