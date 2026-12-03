@@ -590,6 +590,23 @@ func (e *Engine) allSubgraphFlows(ctx context.Context, db sequel.Executor, shard
 	return flowIDs, compositeFlowIDs, priorityByFlowID, nil
 }
 
+// interruptedLeavesSQL reads, on driver, the interrupted steps of every flow of a flow's tree, each flow's in Snapshot's
+// order: the step the flow row records it stopped at, then the earliest. One statement reads every flow's record with
+// its steps' leases, which Resume fences on: read apart, a record a peer's Resume moved in between picks a prompt
+// raised since, whose lease passes the fence. MySQL and MariaDB read the tree's flows first (STRAIGHT_JOIN) and each
+// flow's interrupted steps by interrupted_flow_id through its index, named (nextInterruptedMySQL).
+func interruptedLeavesSQL(driver string) string {
+	const tree = "f.root_flow_id=(SELECT root_flow_id FROM dwarf_flows WHERE flow_id=?)"
+	const order = " ORDER BY s.flow_id, CASE WHEN s.step_id=f.stopped_step_id THEN 0 ELSE 1 END, s.updated_at, s.step_id"
+	if driver == "mysql" || driver == "mariadb" {
+		return "SELECT STRAIGHT_JOIN s.flow_id, s.step_id, s.lease_seq FROM dwarf_flows f" +
+			" JOIN dwarf_steps s FORCE INDEX (idx_dwarf_steps_interrupted) ON s.interrupted_flow_id=f.flow_id" +
+			" WHERE " + tree + order
+	}
+	return "SELECT s.flow_id, s.step_id, s.lease_seq FROM dwarf_steps s JOIN dwarf_flows f ON f.flow_id=s.flow_id" +
+		" WHERE s.status='" + workflow.StatusInterrupted + "' AND " + tree + order
+}
+
 // interruptedSubgraphChain walks down from a flow through interrupted subgraph steps to find the leaf. It
 // loads the tree once via root_flow_id (structure + per-flow tokens/status) and each flow's interrupted-leaf
 // step in one batched query (SQL does the earliest-updated_at ordering, so there is no Go-side timestamp
@@ -638,12 +655,8 @@ func (e *Engine) interruptedSubgraphChain(ctx context.Context, shardNum int, flo
 	// resolves the interrupt Snapshot and StoppedTaskName report.
 	interruptedLeafByFlow := map[int]int{}
 	leaseSeqByStep := map[int]int{}
-	srows, err := db.QueryContext(ctx,
-		"SELECT s.flow_id, s.step_id, s.lease_seq FROM dwarf_steps s JOIN dwarf_flows f ON f.flow_id=s.flow_id"+
-			" WHERE s.status='"+workflow.StatusInterrupted+"' AND f.root_flow_id=(SELECT root_flow_id FROM dwarf_flows WHERE flow_id=?)"+
-			" ORDER BY s.flow_id, CASE WHEN s.step_id=f.stopped_step_id THEN 0 ELSE 1 END, s.updated_at, s.step_id",
-		flowID,
-	)
+	e.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointResumeTreeRead)
+	srows, err := db.QueryContext(ctx, interruptedLeavesSQL(db.DriverName()), flowID)
 	if err != nil {
 		return nil, nil, nil, 0, errors.Trace(err)
 	}

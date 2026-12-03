@@ -71,9 +71,10 @@ CREATE TABLE IF NOT EXISTS dwarf_steps (
     started_at        DATETIME(3)  NOT NULL DEFAULT NOW_UTC(),
     updated_at        DATETIME(3)  NOT NULL DEFAULT NOW_UTC(),
     interrupted_at    DATETIME(3)  NOT NULL DEFAULT '9999-12-31 23:59:59',
+    interrupted_flow_id BIGINT     NOT NULL DEFAULT 0,
     PRIMARY KEY (step_id),
     INDEX idx_dwarf_steps_flow_id (flow_id, step_id),
-    INDEX idx_dwarf_steps_interrupted (flow_id, interrupted_at),
+    INDEX idx_dwarf_steps_interrupted (interrupted_flow_id, interrupted_at),
     INDEX idx_dwarf_steps_exits (flow_id, lineage_id, branch_exit, fan_out_ordinal, step_id),
     INDEX idx_dwarf_steps_selection (status, parked, priority, fairness_key, created_at, step_id, not_before, lease_expires, fairness_weight, lineage_id),
     INDEX idx_dwarf_steps_due (status, parked, priority, not_before, fairness_key, created_at, step_id, lease_expires, fairness_weight, lineage_id)
@@ -141,6 +142,7 @@ CREATE TABLE IF NOT EXISTS dwarf_steps (
     started_at        TIMESTAMP(3)     NOT NULL DEFAULT NOW_UTC(),
     updated_at        TIMESTAMP(3)     NOT NULL DEFAULT NOW_UTC(),
     interrupted_at    TIMESTAMP(3)     NOT NULL DEFAULT '9999-12-31 23:59:59',
+    interrupted_flow_id BIGINT         NOT NULL DEFAULT 0,
     PRIMARY KEY (step_id)
 );
 
@@ -221,6 +223,7 @@ CREATE TABLE dwarf_steps (
     started_at        DATETIME2(3)  NOT NULL DEFAULT NOW_UTC(),
     updated_at        DATETIME2(3)  NOT NULL DEFAULT NOW_UTC(),
     interrupted_at    DATETIME2(3)  NOT NULL DEFAULT '9999-12-31 23:59:59',
+    interrupted_flow_id BIGINT      NOT NULL DEFAULT 0,
     PRIMARY KEY (step_id)
 );
 
@@ -297,7 +300,8 @@ CREATE TABLE IF NOT EXISTS dwarf_steps (
     created_at        DATETIME NOT NULL DEFAULT NOW_UTC(),
     started_at        DATETIME NOT NULL DEFAULT NOW_UTC(),
     updated_at        DATETIME NOT NULL DEFAULT NOW_UTC(),
-    interrupted_at    DATETIME NOT NULL DEFAULT '9999-12-31 23:59:59.000'
+    interrupted_at    DATETIME NOT NULL DEFAULT '9999-12-31 23:59:59.000',
+    interrupted_flow_id INTEGER NOT NULL DEFAULT 0
 );
 
 -- DRIVER: sqlite

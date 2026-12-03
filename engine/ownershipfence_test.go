@@ -486,8 +486,17 @@ func TestSubgraphRevive_StaleDeliveryWaitingOnTheRowLock(t *testing.T) {
 // either right after its selection or just before its transaction, since the generation must be the one the
 // selection saw: read again later, it is the re-interrupt's. With an interrupted sibling, B's Resume records the
 // sibling as the next prompt, so a stale A answering Gate's second interrupt also skips the recorded one.
+//
+// Frozen before its selection - between its read of the tree's flows and its read of their interrupted steps - A
+// selects afresh, and must take the sibling, the step the flow now records, with the generation it holds: the
+// record is read with the leases, in one statement. Read with the flows, it is Gate's, and A answers Gate's second
+// interrupt ahead of the waiting sibling.
 func TestResume_StaleResumeOfAReinterruptedLeaf(t *testing.T) {
 	t.Parallel()
+	t.Run(diagnostics.CheckpointResumeTreeRead+"/with_sibling", func(t *testing.T) {
+		t.Parallel()
+		staleResumeOfAReinterruptedLeaf(t, diagnostics.CheckpointResumeTreeRead, true)
+	})
 	for _, freeze := range []string{diagnostics.CheckpointResumeLeafSelected, diagnostics.CheckpointResumeBeforeFlowWrite} {
 		for _, sibling := range []bool{false, true} {
 			name := freeze + "/lone_gate"
@@ -596,9 +605,14 @@ func staleResumeOfAReinterruptedLeaf(t *testing.T, freeze string, sibling bool) 
 	assert.Must(assert.True(enginetest.WaitUntil(t, 10*time.Second, func() bool { return interrupted("Gate", 1) }), "Gate never interrupted again"))
 
 	e.diags.Seams().Resume(freeze)
+	selectsAfresh := freeze == diagnostics.CheckpointResumeTreeRead
 	select {
 	case err := <-stale:
-		assert.Equal(409, errors.StatusCode(err), "the stale Resume answered a later prompt: %v", err)
+		if selectsAfresh {
+			assert.NoError(err, "the Resume that had selected nothing yet")
+		} else {
+			assert.Equal(409, errors.StatusCode(err), "the stale Resume answered a later prompt: %v", err)
+		}
 	case <-time.After(10 * time.Second * enginetest.TimeoutScale()):
 		t.Fatal("the stale Resume never returned")
 	}
@@ -607,7 +621,7 @@ func staleResumeOfAReinterruptedLeaf(t *testing.T, freeze string, sibling bool) 
 		assert.Equal(workflow.StatusInterrupted, snap.Status, "a prompt was answered without a Resume of its own")
 	}
 
-	if sibling {
+	if sibling && !selectsAfresh {
 		assert.NoError(p.Resume(ctx, fk, map[string]any{"answer": "sibling"})) // the recorded next prompt
 	}
 	assert.NoError(p.Resume(ctx, fk, map[string]any{"answer": "second"}))
@@ -617,8 +631,142 @@ func staleResumeOfAReinterruptedLeaf(t *testing.T, freeze string, sibling bool) 
 	if assert.NoError(err) {
 		assert.Equal(workflow.StatusCompleted, out.Status)
 		assert.Equal("second", out.State.GetString("accepted"))
-		if sibling {
+		if selectsAfresh {
+			assert.Equal("stale", out.State.GetString("sibling"), "the Resume that selected afresh answered the recorded prompt")
+		} else if sibling {
 			assert.Equal("sibling", out.State.GetString("sibling"))
 		}
+	}
+}
+
+// TestResume_AChainIsSelectedFromOneRead pins that Resume picks every flow of the chain it resolves from one read of
+// the tree's interrupted steps. The root fans out to two callers, one calling a child that holds Gate, the other a
+// child that holds Sibling; Gate interrupts first, so the root records Gate's caller. Resume A reads the tree's flows
+// and freezes before it reads their interrupted steps. Resume B, on a peer, answers Gate; Gate retries and interrupts
+// again, and B's wake moves the root's record to Sibling's caller. A must answer Sibling, the prompt the root now
+// records: had it picked the root's step from a read made before B and Gate's child from one made after, the root's
+// choice would pair with Gate's new prompt, whose lease is the one A reads, and A would answer it ahead of the
+// waiting sibling.
+func TestResume_AChainIsSelectedFromOneRead(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx := context.Background()
+
+	mux := hosts.NewMux()
+	root := workflow.NewGraph("ChainRoot")
+	root.SetURL("S", "chainsel/s") // the entry point: the first task given a URL
+	root.SetURL("CallGate", "chainsel/callgate")
+	root.SetURL("CallSibling", "chainsel/callsibling")
+	root.SetURL("J", "chainsel/j")
+	root.AddTransitionFanOut("S", "CallGate", "CallSibling")
+	root.AddTransition("CallGate", "J")
+	root.AddTransition("CallSibling", "J")
+	root.SetFanIn("J")
+	root.AddTransition("J", workflow.End)
+	mux.HandleGraph("chainsel/root", root)
+	gate := workflow.NewGraph("GateChild")
+	gate.SetURL("Gate", "chainsel/gate")
+	gate.AddTransition("Gate", workflow.End)
+	mux.HandleGraph("chainsel/gatechild", gate)
+	sibling := workflow.NewGraph("SiblingChild")
+	sibling.SetURL("Sibling", "chainsel/sibling")
+	sibling.AddTransition("Sibling", workflow.End)
+	mux.HandleGraph("chainsel/siblingchild", sibling)
+
+	noop := func(context.Context, *workflow.Flow) error { return nil }
+	mux.HandleTask("chainsel/s", noop)
+	mux.HandleTask("chainsel/j", noop)
+	call := func(child string) func(context.Context, *workflow.Flow) error {
+		return func(ctx context.Context, f *workflow.Flow) error {
+			yield, err := f.Subgraph(child, nil, nil)
+			if yield || err != nil {
+				return err
+			}
+			return nil
+		}
+	}
+	mux.HandleTask("chainsel/callgate", call("chainsel/gatechild"))
+	mux.HandleTask("chainsel/callsibling", call("chainsel/siblingchild"))
+	type reply struct {
+		Answer string `json:"answer"`
+	}
+	mux.HandleTask("chainsel/gate", func(ctx context.Context, f *workflow.Flow) error {
+		var r reply
+		yield, err := f.Interrupt(map[string]any{"round": f.Attempt()}, &r)
+		if yield || err != nil {
+			return err
+		}
+		if f.Attempt() == 0 {
+			f.Retry(0, 1, 0, 0) // ask again, on the same step row
+		}
+		return nil
+	})
+	releaseSibling := make(chan struct{})
+	var siblingRuns atomic.Int32
+	mux.HandleTask("chainsel/sibling", func(ctx context.Context, f *workflow.Flow) error {
+		var r reply
+		if siblingRuns.Add(1) == 1 {
+			<-releaseSibling // interrupt after Gate, so the root records Gate's caller
+		}
+		yield, err := f.Interrupt(nil, &r)
+		if yield || err != nil {
+			return err
+		}
+		return nil
+	})
+
+	// The frozen Resume runs on e; the one that answers runs on a peer, whose checkpoints are not armed.
+	e := NewEngineUnderTest(t.Name())
+	defer e.Shutdown(ctx)
+	p := NewEngineUnderTest(t.Name())
+	defer p.Shutdown(ctx)
+	defer close(releaseSibling) // ahead of the Shutdowns, so a held Sibling never blocks a drain
+	for _, eng := range []*Engine{e, p} {
+		eng.SetHost(mux)
+		assert.Must(assert.NoError(eng.Startup(t.Context())))
+	}
+
+	fk, err := e.Create(ctx, "chainsel/root", nil, nil)
+	assert.Must(assert.NoError(err))
+	shard, _, _, _, err := keys.ParseFlowKey(fk)
+	assert.Must(assert.NoError(err))
+	waiting := func(task string, attempt int) bool {
+		q := "SELECT COUNT(*) FROM dwarf_steps WHERE task_name=? AND attempt=? AND status='" + workflow.StatusInterrupted + "'"
+		return enginetest.CountRows(t, e, shard, q, task, attempt) == 1
+	}
+	assert.Must(assert.True(enginetest.WaitUntil(t, 10*time.Second, func() bool { return waiting("Gate", 0) }), "Gate never interrupted"))
+	releaseSibling <- struct{}{}
+	assert.Must(assert.True(enginetest.WaitUntil(t, 10*time.Second, func() bool { return waiting("Sibling", 0) }), "Sibling never interrupted"))
+
+	freeze := diagnostics.CheckpointResumeTreeRead
+	e.diags.Seams().Break(freeze)
+	defer e.diags.Seams().Resume(freeze)
+	reached := e.diags.Seams().Waiter(freeze)
+	stale := make(chan error, 1)
+	go func() { stale <- e.Resume(ctx, fk, map[string]any{"answer": "stale"}) }()
+	select {
+	case <-reached:
+	case <-time.After(10 * time.Second * enginetest.TimeoutScale()):
+		t.Fatal("the Resume never read the tree's flows")
+	}
+	assert.Must(assert.NoError(p.Resume(ctx, fk, map[string]any{"answer": "first"}))) // answers Gate's first interrupt
+	assert.Must(assert.True(enginetest.WaitUntil(t, 10*time.Second, func() bool { return waiting("Gate", 1) }), "Gate never interrupted again"))
+
+	e.diags.Seams().Resume(freeze)
+	select {
+	case err := <-stale:
+		assert.NoError(err)
+	case <-time.After(10 * time.Second * enginetest.TimeoutScale()):
+		t.Fatal("the frozen Resume never returned")
+	}
+	assert.False(waiting("Sibling", 0), "the frozen Resume left the prompt the root records waiting")
+	assert.True(waiting("Gate", 1), "the frozen Resume answered Gate's second prompt, raised after its first read")
+
+	assert.NoError(p.Resume(ctx, fk, map[string]any{"answer": "second"}))
+	awaitCtx, cancel := context.WithTimeout(ctx, 10*time.Second*enginetest.TimeoutScale())
+	defer cancel()
+	out, err := e.Await(awaitCtx, fk)
+	if assert.NoError(err) {
+		assert.Equal(workflow.StatusCompleted, out.Status)
 	}
 }

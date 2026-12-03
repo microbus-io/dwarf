@@ -432,6 +432,20 @@ func splitTerminateCancelReason(status, reason string) (terminateReason, cancelR
 // snapshot returns the current outcome of a flow. A wait reads it for its stop alone, so for a wait (waiting) an
 // interrupted flow of a terminating tree, or of one Cancel's work is under way on, is not read past its row: it is no
 // stop, and a wait releases on every stop of the tree's flows, reading again each time.
+// snapshotPromptSQL reads, on driver, the payload of an interrupted flow's step that the next Resume resolves: the
+// step the flow row records it stopped at, then the earliest interrupted. MySQL and MariaDB find the flow's
+// interrupted steps by interrupted_flow_id (nextInterruptedMySQL).
+func snapshotPromptSQL(driver string) string {
+	steps, interrupted := "dwarf_steps s", "s.flow_id=? AND s.status='"+workflow.StatusInterrupted+"'"
+	if driver == "mysql" || driver == "mariadb" {
+		steps, interrupted = "dwarf_steps s FORCE INDEX (idx_dwarf_steps_interrupted)", "s.interrupted_flow_id=?"
+	}
+	return "SELECT s.state, s.changes, s.state_refs, s.interrupt_payload FROM " + steps +
+		" JOIN dwarf_flows f ON f.flow_id=s.flow_id" +
+		" WHERE " + interrupted +
+		" ORDER BY CASE WHEN s.step_id=f.stopped_step_id THEN 0 ELSE 1 END, s.updated_at, s.step_id LIMIT_OFFSET(1, 0)"
+}
+
 func (e *Engine) snapshot(ctx context.Context, flowKey string, waiting bool) (_ *workflow.FlowOutcome, err error) {
 	shardNum, flowHour, flowID, flowToken, err := keys.ParseFlowKey(flowKey)
 	if err != nil {
@@ -523,13 +537,7 @@ func (e *Engine) snapshot(ctx context.Context, flowKey string, waiting bool) (_ 
 		// it stopped at (the interrupt whose flow-row write committed first, which StoppedTaskName also reports),
 		// then the earliest-updated - not by step_depth, which is only an informational ordering and varies with
 		// branch length (loops/gotos) without indicating which interrupt resolves next.
-		err = db.QueryRowContext(ctx,
-			"SELECT s.state, s.changes, s.state_refs, s.interrupt_payload FROM dwarf_steps s"+
-				" JOIN dwarf_flows f ON f.flow_id=s.flow_id"+
-				" WHERE s.flow_id=? AND s.status='"+workflow.StatusInterrupted+"'"+
-				" ORDER BY CASE WHEN s.step_id=f.stopped_step_id THEN 0 ELSE 1 END, s.updated_at, s.step_id LIMIT_OFFSET(1, 0)",
-			flowID,
-		).Scan(&stepStateJSON, &stepChangesJSON, &stepRefsJSON, &interruptPayloadJSON)
+		err = db.QueryRowContext(ctx, snapshotPromptSQL(db.DriverName()), flowID).Scan(&stepStateJSON, &stepChangesJSON, &stepRefsJSON, &interruptPayloadJSON)
 		// A missing interrupted step (ErrNoRows) is a tolerated race - report empty state; a real DB
 		// error must not masquerade as that empty state.
 		if err != nil && err != sql.ErrNoRows {

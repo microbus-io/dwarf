@@ -64,7 +64,7 @@ left behind.
 | A running flow has a step that will advance it | `running flow with zero non-terminal steps` | |
 | A completed flow ends in one tail: every other step leads on, an exit through its cohort's fan-in | `completed flow not ending in one tail` | `engine/cohortracepins_test.go`'s forks of a fenced sibling, `fixtures/forkframe_test.go` |
 | Every row holds a status the engine writes | `flow with a status the engine does not write`, `step with a status the engine does not write` | |
-| A step holds an interrupt time exactly while it is interrupted, which MySQL's and MariaDB's chain wake reads alone | `interrupted_at out of step with the status` | `engine/chainwake_test.go` |
+| A step holds its flow's id and an interrupt time exactly while it is interrupted, which MySQL's and MariaDB's reads of interrupted steps go by alone | `interrupted columns out of step with the status` | `engine/interruptedreads_test.go` |
 | Tree links resolve within one tree | `dangling surgraph link`, `root_flow_id not resolving to a self-root`, `cross-flow DAG edge` | |
 | A flow's depth is its parent's plus one, a root's 0, outside a doomed tree | `depth not one below the parent's` | `fixtures/subgraphdepthflow_test.go` |
 | One durable advancement per obligation | `completed step still advancing on an open flow`, `successor inserted twice by one transition`, `cohort converged more than once` | `lostcommit_test.go` |

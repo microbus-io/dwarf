@@ -434,9 +434,10 @@ to `running` only when no interrupted steps remain.
   writes every step of the chain, then the root's row is locked, and each flow's interrupted steps are read under
   both - its earliest through the partial `idx_dwarf_steps_interrupted` (`nextInterruptedSQL`), since the stops job's
   walk wakes every leaf of a wide flow one at a time, and through the flow index each wake would read the whole flow.
-  MySQL and MariaDB, with no partial index, read it through `interrupted_at` (`nextInterruptedMySQL`), which the
-  interrupt sets and every write out of `interrupted` clears (`internal/migrations/CLAUDE.md`). Any other interrupt or
-  wake through the chain shares a caller with it - the root's own caller of the subtree - and waits there.
+  MySQL and MariaDB, with no partial index, read it through `interrupted_flow_id` and `interrupted_at`
+  (`nextInterruptedMySQL`), which the interrupt sets and every write out of `interrupted` clears, as they read
+  Snapshot's prompt and Resume's selection (`internal/migrations/CLAUDE.md`). Any other interrupt or wake through the
+  chain shares a caller with it - the root's own caller of the subtree - and waits there.
 
 Pinned by `fixtures/sharedcallerinterruptflow_test.go` (two leaves under one caller, one level and two levels down,
 each resumed in turn; it fails with every caller re-parked, and with the prompts not re-pointed).
@@ -446,9 +447,13 @@ each resumed in turn; it fails with every caller re-parked, and with the prompts
 stale Resume's payload to that later prompt. Every re-interrupt follows a claim, which raises `lease_seq`. **Do not
 re-read the generation after the selection**: a re-interrupt in between is then taken for the one selected, and
 with an interrupted sibling the stale payload also skips the prompt the flow recorded as next. A zero-row flip
-rolls back with a 409. Pinned by `TestResume_ConcurrentResumesOfOneLeaf` and
-`TestResume_StaleResumeOfAReinterruptedLeaf` (frozen right after the selection and just before the transaction,
-with and without a sibling).
+rolls back with a 409. **The selection reads every flow's record with its steps' leases, in one statement**
+(`interruptedLeavesSQL`): read apart, or the chain picked from reads made at different moments, a record a peer's
+Resume moved in between - Gate answered, re-run by its Retry and interrupted again, the record now the waiting
+sibling - picks Gate's new prompt, whose lease is the one read, so the fence passes and the payload goes to the wrong
+prompt. Pinned by `TestResume_ConcurrentResumesOfOneLeaf`, `TestResume_StaleResumeOfAReinterruptedLeaf` (frozen right
+after the selection and just before the transaction, with and without a sibling, and between the flows read and the
+steps read, with a sibling) and `TestResume_AChainIsSelectedFromOneRead` (the same between a root and its child).
 
 **Terminate** - Stops a running or interrupted tree, forcefully and unconditionally: every step of it that comes up for
 dispatch is failed `terminated` without running, routed to no `onError`, and the tree closes `terminated` from the

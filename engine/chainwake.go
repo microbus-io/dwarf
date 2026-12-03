@@ -40,9 +40,10 @@ type interruptChain struct {
 const nextInterruptedSQL = "SELECT step_id FROM dwarf_steps WHERE flow_id=? AND status='" + workflow.StatusInterrupted + "' ORDER BY updated_at, step_id LIMIT_OFFSET(1, 0)"
 
 // nextInterruptedMySQL is nextInterruptedSQL on MySQL and MariaDB, which have no partial index: their
-// idx_dwarf_steps_interrupted is (flow_id, interrupted_at), where a flow's interrupted steps come first, in the order
-// updated_at gives them, and every other step after them at the no-interrupt value.
-const nextInterruptedMySQL = "SELECT step_id FROM dwarf_steps WHERE flow_id=? AND interrupted_at<'9999-12-31 23:59:59' ORDER BY interrupted_at, step_id LIMIT_OFFSET(1, 0)"
+// idx_dwarf_steps_interrupted is (interrupted_flow_id, interrupted_at), a flow's interrupted steps under its id, in the
+// order updated_at gives them. Every read of interrupted steps there names the index: nearly every step is under
+// interrupted_flow_id's 0, so the statistics can price a read by it at the table, and the server then reads the table.
+const nextInterruptedMySQL = "SELECT step_id FROM dwarf_steps FORCE INDEX (idx_dwarf_steps_interrupted) WHERE interrupted_flow_id=? ORDER BY interrupted_at, step_id LIMIT_OFFSET(1, 0)"
 
 // nextInterruptedFor is the read of a flow's earliest interrupted step on driver.
 func nextInterruptedFor(driver string) string {
@@ -53,14 +54,15 @@ func nextInterruptedFor(driver string) string {
 }
 
 // noInterrupt is interrupted_at's value on a step that is not interrupted: the column's default. Every write that
-// takes a step out of interrupted writes it (noInterruptSQL), and the interrupt writes NOW_UTC() beside updated_at.
+// takes a step out of interrupted writes it and interrupted_flow_id's 0 (noInterruptSQL), and the interrupt writes
+// the step's flow_id and NOW_UTC() beside updated_at.
 var noInterrupt = time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC)
 
-// noInterruptSQL returns the assignment of interrupted_at's no-interrupt value on driver, holding one placeholder,
-// and the argument to bind to it.
+// noInterruptSQL returns the assignments of a step that is not interrupted on driver, holding one placeholder, and
+// the argument to bind to it.
 func noInterruptSQL(driver string) (set string, arg string) {
 	expr, arg := database.SQLTime(driver, noInterrupt)
-	return "interrupted_at=" + expr, arg
+	return "interrupted_flow_id=0, interrupted_at=" + expr, arg
 }
 
 // wakeChain wakes an interrupted leaf and, from it up, the callers its interrupt flipped interrupted, in tx: the leaf

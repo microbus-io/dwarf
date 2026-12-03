@@ -18,8 +18,6 @@ package engine
 
 import (
 	"context"
-	"strconv"
-	"strings"
 	"testing"
 	"time"
 
@@ -88,66 +86,4 @@ func TestWakeChain_TheNextInterruptIsReadThroughItsIndex(t *testing.T) {
 	}
 	plan := explainPlan(t, db, explain, priceOut, nextInterruptedSQL, 7)
 	assert.Contains(plan, "idx_dwarf_steps_interrupted", plan)
-}
-
-// TestWakeChain_TheNextInterruptReadsNoStepBeforeIt pins the rows MySQL and MariaDB read for a flow's next interrupted
-// step (nextInterruptedMySQL), counted by the server's handler calls on one connection: as many at 8,000 steps as at
-// 1,000. The flow is a terminating tree's wide flow halfway through the stops job's walk: the callers the walk
-// re-parked first, then those still interrupted. A read that passes the re-parked ones - through the flow index, or
-// through every interrupted step of the shard - reads more on every wake, and the walk the square of the flow's width.
-func TestWakeChain_TheNextInterruptReadsNoStepBeforeIt(t *testing.T) {
-	t.Parallel()
-	assert := testarossa.For(t)
-	ctx := t.Context()
-	e := NewEngineUnderTest(t.Name())
-	defer e.Shutdown(context.Background())
-	e.SetHost(hosts.NewMux())
-	assert.Must(assert.NoError(e.Startup(ctx)))
-	db := firstShard(e).DB()
-	if d := db.DriverName(); d != "mysql" && d != "mariadb" {
-		t.Skip("handler calls are MySQL's and MariaDB's; TestWakeChain_TheNextInterruptIsReadThroughItsIndex pins the others' plan")
-	}
-	digits := "(SELECT 0 AS n UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4" +
-		" UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9)"
-	conn, err := db.Conn(ctx)
-	assert.Must(assert.NoError(err))
-	defer conn.Close()
-	handlerReads := func() int {
-		rows, err := conn.QueryContext(ctx, "SHOW SESSION STATUS LIKE 'Handler_read%'")
-		assert.Must(assert.NoError(err))
-		defer rows.Close()
-		total := 0
-		for rows.Next() {
-			var name, value string
-			assert.Must(assert.NoError(rows.Scan(&name, &value)))
-			n, _ := strconv.Atoi(value)
-			total += n
-		}
-		assert.Must(assert.NoError(rows.Err()))
-		return total
-	}
-	reads := map[int]int{}
-	for _, width := range []int{1000, 8000} {
-		// A flow of width steps, no flow row needed: the first half running, the second interrupted.
-		flowID := 900_000_000 + width
-		_, err := db.ExecContext(ctx, "INSERT INTO dwarf_steps (flow_id, step_depth, step_token, task_name, task_url, status, time_budget_ms, flow_created_hour, interrupted_at)"+
-			" SELECT ?, 1, 'seed', 'A', 'a', CASE WHEN n>=? THEN '"+workflow.StatusInterrupted+"' ELSE '"+workflow.StatusRunning+"' END, 1000, 0,"+
-			" CASE WHEN n>=? THEN NOW_UTC() ELSE '9999-12-31 23:59:59' END"+
-			" FROM (SELECT a.n + 10*b.n + 100*c.n + 1000*d.n AS n FROM "+strings.Join([]string{digits + " a", digits + " b", digits + " c", digits + " d"}, " CROSS JOIN ")+") nums"+
-			" WHERE n<? ORDER BY n", flowID, width/2, width/2, width)
-		assert.Must(assert.NoError(err))
-		var want int
-		assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT MIN(step_id) FROM dwarf_steps WHERE flow_id=? AND status='"+workflow.StatusInterrupted+"'", flowID).Scan(&want)))
-		_, err = db.ExecContext(ctx, "ANALYZE TABLE dwarf_steps")
-		assert.Must(assert.NoError(err))
-
-		before := handlerReads()
-		var next int
-		assert.Must(assert.NoError(conn.QueryRowContext(ctx, nextInterruptedFor(db.DriverName()), flowID).Scan(&next)))
-		reads[width] = handlerReads() - before
-		assert.Equal(want, next, "the flow's interrupted step, at %d steps", width)
-	}
-	t.Logf("handler reads by width: %v", reads)
-	assert.True(reads[8000] <= reads[1000]+2, "handler reads grew with the flow: %v", reads)
-	assert.True(reads[1000] < 50, "handler reads past the interrupted step: %v", reads)
 }
