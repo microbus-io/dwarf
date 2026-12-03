@@ -291,7 +291,7 @@ type Engine struct {
 	// queries nothing before it.
 	backlogMu      sync.Mutex
 	backlogByShard map[int]shardBacklog
-	backlogBands   map[int]map[int]bool
+	backlogBands   map[int]map[string]bool
 	backlogWanted  atomic.Bool
 	backlogCancel  context.CancelFunc
 	backlogWorker  sync.WaitGroup
@@ -1004,7 +1004,7 @@ func (e *Engine) initRuntime() error {
 	e.drainStop = make(chan struct{})
 	e.backlogMu.Lock()
 	e.backlogByShard = map[int]shardBacklog{}
-	e.backlogBands = map[int]map[int]bool{}
+	e.backlogBands = map[int]map[string]bool{}
 	e.backlogMu.Unlock()
 	e.backlogWanted.Store(false)
 	// The background loops' contexts exist before the engine reports itself started, as their stop signals must:

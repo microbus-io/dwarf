@@ -43,11 +43,11 @@ const backlogQueryTimeout = 10 * time.Second
 // series goes absent rather than holding a count that froze while the backlog grew.
 const backlogStaleIntervals = 3
 
-// shardBacklog is one shard's last per-band backlog reading, keyed by priority band.
+// shardBacklog is one shard's last per-band backlog reading, keyed by the band's priorityLabel.
 type shardBacklog struct {
-	pending map[int]int64 // due pending steps
-	oldestS map[int]int64 // seconds since the band's longest-due step became due
-	at      time.Time     // when the reading was taken
+	pending map[string]int64 // due pending steps
+	oldestS map[string]int64 // seconds since the band's longest-due step became due
+	at      time.Time        // when the reading was taken
 }
 
 // backlogLoop refreshes the per-band backlog gauges on its own cadence, for the shards this replica leads.
@@ -96,7 +96,7 @@ func (e *Engine) refreshBacklog(ctx context.Context) {
 		defer e.backlogMu.Unlock()
 		bands := e.backlogBands[shard]
 		if bands == nil {
-			bands = map[int]bool{}
+			bands = map[string]bool{}
 			e.backlogBands[shard] = bands
 		}
 		for priority := range reading.pending {
@@ -126,7 +126,8 @@ const backlogSQL = "SELECT priority, COUNT(*), DATE_DIFF_MILLIS(NOW_UTC(), MIN(n
 	" AND step_id<>0 GROUP BY priority"
 
 // queryBacklog counts one shard's due pending steps per priority band and how long each band's longest-due
-// step has been due.
+// step has been due. The bands priorityLabel records as other are folded here, their counts summed and their age
+// the oldest's: a gauge observed twice under one attribute set keeps only the last observation.
 //
 // It is O(due backlog): a COUNT over every due row, which no index prefix can shorten. That is affordable
 // only because it runs on one replica per shard on a slow cadence, against a band scan that reads the same
@@ -145,7 +146,7 @@ func (e *Engine) queryBacklog(ctx context.Context, db *sequel.DB, shard int) (sh
 		return shardBacklog{}, errors.Trace(err)
 	}
 	defer rows.Close()
-	reading := shardBacklog{pending: map[int]int64{}, oldestS: map[int]int64{}}
+	reading := shardBacklog{pending: map[string]int64{}, oldestS: map[string]int64{}}
 	for rows.Next() {
 		var priority int
 		var count int64
@@ -154,9 +155,10 @@ func (e *Engine) queryBacklog(ctx context.Context, db *sequel.DB, shard int) (sh
 		if err != nil {
 			return shardBacklog{}, errors.Trace(err)
 		}
-		reading.pending[priority] = count
+		label := priorityLabel(priority)
+		reading.pending[label] += count
 		if dueMs.Valid {
-			reading.oldestS[priority] = int64(dueMs.Float64 / 1000)
+			reading.oldestS[label] = max(reading.oldestS[label], int64(dueMs.Float64/1000))
 		}
 	}
 	err = rows.Err()

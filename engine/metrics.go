@@ -155,8 +155,8 @@ type ingressKey struct {
 }
 
 type flowKeyAttrs struct {
-	workflow, status string
-	shard, priority  int
+	workflow, status, priority string
+	shard                      int
 }
 
 // shardAttrOpts returns the options carrying only the shard attribute.
@@ -185,8 +185,8 @@ func (e *Engine) initMetrics() error {
 	}
 	// Counter instrument names carry no _total suffix; the Prometheus exporter appends it at scrape time.
 	// Unit-denominated counters end with the unit (…_bytes), per the Prometheus naming convention.
-	m.flowsStarted = ctr("dwarf_flows_started", "Counts flows that have been started, by workflow, by the shard they were placed on, and by priority. The shard attribute measures PLACEMENT: a replica places a new flow on a shard it dispatches, or by each shard's declared Weight once any weight other than 1 is set, so a skew here means the fleet's work is not spread the way the Create calls or the weights intended, and one shard's steps carry more than their share. The increase of this minus that of dwarf_flows_closed over a window is how many open flows were gained or lost in it, per shard and per priority; read it as a rate, since each replica's counters restart from zero with the replica. Note a closed-loop caller makes starts and terminations equal by construction - only an open-loop arrival rate lets a shortfall here indict the CALLER rather than the engine.")
-	m.flowsClosed = ctr("dwarf_flows_closed", "Counts flows that have closed - reached a terminal status - by workflow, by the shard holding them, by priority, and BY WHICH terminal status - completed, failed, terminated, or cancelled. All four are counted, so dwarf_flows_started minus this does not drift upward by every flow that did not finish cleanly. Subgraph children are counted here and as starts, so a tree nets to zero. Split by status for the failure/termination/cancellation rates; dwarf_steps_executed{status} is the step-level view of the same thing.")
+	m.flowsStarted = ctr("dwarf_flows_started", "Counts flows that have been started, by workflow, by the shard they were placed on, and by priority (1 to 5, any other as other). The shard attribute measures PLACEMENT: a replica places a new flow on a shard it dispatches, or by each shard's declared Weight once any weight other than 1 is set, so a skew here means the fleet's work is not spread the way the Create calls or the weights intended, and one shard's steps carry more than their share. The increase of this minus that of dwarf_flows_closed over a window is how many open flows were gained or lost in it, per shard and per priority; read it as a rate, since each replica's counters restart from zero with the replica. Note a closed-loop caller makes starts and terminations equal by construction - only an open-loop arrival rate lets a shortfall here indict the CALLER rather than the engine.")
+	m.flowsClosed = ctr("dwarf_flows_closed", "Counts flows that have closed - reached a terminal status - by workflow, by the shard holding them, by priority (1 to 5, any other as other), and BY WHICH terminal status - completed, failed, terminated, or cancelled. All four are counted, so dwarf_flows_started minus this does not drift upward by every flow that did not finish cleanly. Subgraph children are counted here and as starts, so a tree nets to zero. Split by status for the failure/termination/cancellation rates; dwarf_steps_executed{status} is the step-level view of the same thing.")
 	m.stepsExecuted = ctr("dwarf_steps_executed", "Counts steps that have been executed, by disposition (status) and by the shard holding them. The shard attribute is what turns this into per-shard dispatch throughput - the quantity a per-shard piston, pool and partition all separately govern, and the one a fleet-wide total hides.")
 	m.stepsRecovered = ctr("dwarf_steps_recovered", "Counts steps reset to pending because their worker is gone - the crash-recovery path - by the shard holding them and by reason: lease_recovery for a running step whose lease expired (its task runs again), peer_lost for a step whose replica stopped refreshing its registry row before the lease ran out (a running step's task runs again; a completed one is replayed), previous_run for a step a replica restarted under the same pinned engine id found its previous run still holding (a running step's task runs again; a completed one is replayed), orphan_repair for a completed step whose transition never committed (it is replayed from its recorded completion; its task does not run again). A nonzero lease_recovery or peer_lost rate means workers are dying or overrunning their lease; each step they take back is logged at warn with its task name and its flow's correlation id.")
 	m.stepsUnwedged = ctr("dwarf_steps_unwedged", "Counts parked steps recovered by the wedge sweep, labelled by park type. A nonzero value signals a latent bug whose effect the sweep papered over.")
@@ -299,8 +299,8 @@ func (e *Engine) initMetrics() error {
 	// label in the set (task_url), and per-downstream concurrency belongs to the host, which owns the account
 	// and tenant identity the engine cannot see - the same rule that keeps backpressure out of the engine.
 	queueDepth := gauge("dwarf_steps_queue_depth", "Per-replica: steps waiting in this replica's local worker cache. Sum across replicas.", "")
-	stepsPending := gauge("dwarf_steps_pending", "Per-shard: due pending steps in each priority band of that shard, refreshed every 30s by the one replica leading the shard. Take the max per shard and priority (two replicas can briefly both report one shard while the lead passes), then sum across shards.", "")
-	oldestAge := gauge("dwarf_steps_oldest_pending_age_seconds", "Per-shard: how long the longest-due pending step in each priority band of that shard has been due, refreshed every 30s by the one replica leading the shard. It covers every band, including those strict priority is holding back; dwarf_steps_dispatch_lag_seconds is the live reading for the band being served. Aggregate with max.", "s")
+	stepsPending := gauge("dwarf_steps_pending", "Per-shard: due pending steps in each priority band of that shard (1 to 5, every other band summed as other), refreshed every 30s by the one replica leading the shard. Take the max per shard and priority (two replicas can briefly both report one shard while the lead passes), then sum across shards.", "")
+	oldestAge := gauge("dwarf_steps_oldest_pending_age_seconds", "Per-shard: how long the longest-due pending step in each priority band of that shard (1 to 5, every other band as other) has been due, refreshed every 30s by the one replica leading the shard. It covers every band, including those strict priority is holding back; dwarf_steps_dispatch_lag_seconds is the live reading for the band being served. Aggregate with max.", "s")
 	dispatchLag := gaugeF("dwarf_steps_dispatch_lag_seconds", "Per-shard: how long the most overdue step in the priority bands being served has been due on that shard, as seen by each replica dispatching the shard. It is read from the selection scan the replica runs several times a second, so it is current to within a cycle and costs no query. Under a second in a fleet that keeps up; rising means dispatch is falling behind. A band that better-priority work leaves no capacity for is left out, since strict priority, not dispatch, is holding that work. Aggregate with max - the max across a shard's dispatchers covers the whole shard. It sees the bands being served only; dwarf_steps_oldest_pending_age_seconds covers the others.", "s")
 	// The two peer gauges are PER-REPLICA readings of a per-shard fact, and both are pulled from the Sonars
 	// rather than emitted by them - internal/peers deliberately owns no meter, so this is the one scope that
@@ -507,7 +507,7 @@ func (e *Engine) observeGauges(ctx context.Context, o metric.Observer, g observa
 			continue
 		}
 		for priority, n := range b.pending {
-			attrs := metric.WithAttributes(shardAttr(shard), attribute.String("priority", strconv.Itoa(priority)))
+			attrs := metric.WithAttributes(shardAttr(shard), attribute.String("priority", priority))
 			o.ObserveInt64(g.stepsPending, n, attrs)
 			o.ObserveInt64(g.oldestAge, b.oldestS[priority], attrs)
 		}
@@ -521,16 +521,15 @@ func (e *Engine) observeGauges(ctx context.Context, o metric.Observer, g observa
 // (Create, Continue and Fork), or the standard in-flight panel - started minus ended - drifts by one
 // per uncounted flow.
 //
-// priority is an attribute on the assumption that a deployment uses a small, fixed set of priorities: each
-// value is its own series, multiplied by every workflow and shard.
+// priority is recorded through priorityLabel, so it takes at most six values whatever SetMaxPriority allows.
 func (e *Engine) metricFlowStarted(ctx context.Context, workflowURL string, priority, shardNum int) {
 	e.flowsStartedCount.Add(1)
 	if e.metrics == nil {
 		return
 	}
-	opts := e.metrics.flowStartOpts.get(flowKeyAttrs{workflow: workflowURL, shard: shardNum, priority: priority}, func(k flowKeyAttrs) *attrOpts {
+	opts := e.metrics.flowStartOpts.get(flowKeyAttrs{workflow: workflowURL, shard: shardNum, priority: priorityLabel(priority)}, func(k flowKeyAttrs) *attrOpts {
 		return newAttrOpts(attribute.String("workflow", k.workflow), shardAttr(k.shard),
-			attribute.String("priority", strconv.Itoa(k.priority)))
+			attribute.String("priority", k.priority))
 	})
 	e.metrics.flowsStarted.Add(ctx, 1, opts.add...)
 }
@@ -542,9 +541,9 @@ func (e *Engine) metricFlowClosed(ctx context.Context, workflowURL, status strin
 	if e.metrics == nil {
 		return
 	}
-	opts := e.metrics.flowEndOpts.get(flowKeyAttrs{workflow: workflowURL, status: status, shard: shardNum, priority: priority}, func(k flowKeyAttrs) *attrOpts {
+	opts := e.metrics.flowEndOpts.get(flowKeyAttrs{workflow: workflowURL, status: status, shard: shardNum, priority: priorityLabel(priority)}, func(k flowKeyAttrs) *attrOpts {
 		return newAttrOpts(attribute.String("workflow", k.workflow), attribute.String("status", k.status),
-			shardAttr(k.shard), attribute.String("priority", strconv.Itoa(k.priority)))
+			shardAttr(k.shard), attribute.String("priority", k.priority))
 	})
 	e.metrics.flowsClosed.Add(ctx, 1, opts.add...)
 }
@@ -670,6 +669,20 @@ func ingressStatusLabel(code int) string {
 		return "other"
 	}
 	return ingressClassLabels[code/100]
+}
+
+// priorityLabels are the priorities recorded as they are, each at its own index.
+var priorityLabels = [...]string{1: "1", 2: "2", 3: "3", 4: "4", 5: "5"}
+
+// priorityLabel is the priority attribute's value for a flow or band at priority p: 1 to 5 as they are, and any
+// other as other. SetMaxPriority allows up to maxPriorityCeiling levels, and the attribute multiplies shard (and
+// status, and workflow) on its instruments, so recorded as it is it would take each instrument past the SDK's limit
+// on attribute sets at a few shards. Every label is a constant, so the memo's key costs no allocation.
+func priorityLabel(p int) string {
+	if p >= 1 && p < len(priorityLabels) {
+		return priorityLabels[p]
+	}
+	return "other"
 }
 
 // metricPeerCountChanged records that one shard's observed replica count moved. Deliberately driven from

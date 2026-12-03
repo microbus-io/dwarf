@@ -3734,8 +3734,9 @@ the metric-specific labels: `workflow`, `status`, `priority` (on the
 flow lifecycle counters and the per-band backlog gauges), `park_type`, `role` (on the db-phase pair), `op` (on
 `dwarf_shard_operation_seconds`, `dwarf_ingress_operations` and `dwarf_flows_removed`), `status_code` (on
 `dwarf_ingress_operations`), `shard`, `column` (on the byte counters), `reason` (on `dwarf_flows_reaped` and
-`dwarf_steps_recovered`) and `side` (on `dwarf_flows_removed`). `priority` and `workflow` assume the host uses a
-bounded set of each; the host drops either with a metric View if it does not. **Never `fairness_key` or
+`dwarf_steps_recovered`) and `side` (on `dwarf_flows_removed`). `workflow` assumes the host uses a bounded set; the
+host drops it with a metric View if it does not. `priority` is a fixed set (`priorityLabel`): 1 to 5 as they are, any
+other as `other`. **Never `fairness_key` or
 `task_name`** (unbounded cardinality: a tenant per key, and a host may build a graph per flow): per-priority backlog
 and age are aggregate-only gauges, and a step a counter needs to name - one lease recovery takes back, one whose
 outcome could not be stored - is named in the line logged beside the count, by task name and the flow's correlation
@@ -3747,16 +3748,21 @@ it is folded into `otel.metric.overflow=true`: totals stay right, its labels are
 can raise the limit (`OTEL_GO_X_CARDINALITY_LIMIT`, `sdkmetric.WithCardinalityLimit`), and the engine, on the metric
 API alone, cannot read it, so the engine is designed to the default.
 - **The bound is the product of an instrument's attributes**, so a new attribute, or a new value of one, is checked
-  against the product, not alone: `dwarf_flows_closed` is 4 statuses x shards x priority levels (x workflows), and
+  against the product, not alone: `dwarf_flows_closed` is 4 statuses x shards x 6 priority labels (x workflows), and
   `dwarf_janitor_batch_seconds` up to 18 job names x 2 parts x shards. A replica that dispatches every shard reaches
-  the limit on the second at 56 shards, and on the first once shards x priority levels reach 500 (100 shards at the
-  default 5 levels).
+  the limit on the second at 56 shards, and on the first at 84.
 - **A counter or histogram never releases a set** under cumulative export (the Prometheus reader's): its count is
   every set the replica has recorded since it started, so a shard it dispatched once stays. An observable gauge reports
   only what its last callback observed.
-- **A new label's values are the engine's own enumeration, or bounded by its configuration.** A value a caller or host
-  chooses is folded to a fixed set, as `status_code` is (`ingressStatusLabel`), or not recorded. `workflow` is the
-  exception above, bounded only by the host.
+- **A new label's values are the engine's own enumeration, or a fixed set.** A value a caller or host chooses is folded
+  to a fixed set, as `status_code` is (`ingressStatusLabel`), or not recorded, and so is a configured range that can
+  outgrow the limit: `priority` (`priorityLabel`), since `SetMaxPriority` allows 100 levels, where 4 statuses x 100
+  levels reach the limit at 5 shards. `workflow` is the exception above, bounded only by the host.
+- **A gauge folds its readings before it observes them**, summing the counts and taking the oldest age
+  (`queryBacklog`'s bands past 5). A gauge observed twice under one attribute set in a callback keeps the last
+  observation, so folding at the observe silently reports one band of the several it folds. Pinned by
+  `TestMetrics_PriorityLabel` and `TestMetrics_APriorityPastFiveIsOther` (fails with the bands' readings kept per
+  band).
 
 **8 counters, incremented inline** at their logical event sites: `dwarf_flows_started`
 (start path), `dwarf_flows_closed` (completeFlow), `dwarf_steps_executed` (every terminal step
@@ -3948,7 +3954,7 @@ aggregate at the bench's 50 ms collection is 20 aggregates a second per replica 
 being measured. The gauges that need the database get it another way (`backlog.go`):
 
 - **`dwarf_steps_pending` / `dwarf_steps_oldest_pending_age_seconds` {shard, priority}** come from one
-  `GROUP BY priority` per shard, run every `backlogInterval` (30s, fixed) by the shard's LEADER - the first
+  `GROUP BY priority` per shard, its bands folded by `priorityLabel` as the rows are read, run every `backlogInterval` (30s, fixed) by the shard's LEADER - the first
   replica in its dispatcher window (`leadsBacklog`) - and cached. One aggregate per shard every 30s is small
   against a band scan reading the same rows several times a second. The loop runs nothing until a collection
   has set `backlogWanted`, so an engine with no meter provider pays nothing. A band reported once and now empty

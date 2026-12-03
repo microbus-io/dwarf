@@ -447,6 +447,105 @@ func TestMetrics_BacklogGauges(t *testing.T) {
 	assert.Equal(float64(0), pending)
 }
 
+// TestMetrics_APriorityPastFiveIsOther pins priorityLabel on the four instruments that carry priority: a flow at
+// priority 7 or 9 counts as other on the lifecycle counters, and the backlog gauges report the bands past 5 as one
+// band, their counts summed and their age the oldest's. Observed once per band, the gauge would keep whichever band
+// came last.
+func TestMetrics_APriorityPastFiveIsOther(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx := context.Background()
+
+	reader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+
+	entered := make(chan struct{}, 8)
+	release := make(chan struct{})
+	mux := hosts.NewMux()
+	g := workflow.NewGraph("P")
+	g.SetURL("A", "prioritylabel/a")
+	g.AddTransition("A", workflow.End)
+	assert.NoError(g.Validate())
+	mux.HandleGraph("prioritylabel/g", g)
+	mux.HandleTask("prioritylabel/a", func(ctx context.Context, f *workflow.Flow) error {
+		entered <- struct{}{}
+		<-release
+		return nil
+	})
+
+	e := NewEngineUnderTest(t.Name())
+	defer e.Shutdown(ctx)
+	assert.NoError(e.SetHost(mux))
+	assert.NoError(e.SetMeterProvider(mp))
+	assert.NoError(e.SetMaxPriority(10))
+	assert.NoError(e.SetWorkers(1)) // one worker, held inside the first task: the rest stay pending
+	assert.Must(assert.NoError(e.Startup(t.Context())))
+	create := func(priority int) string {
+		flowKey, err := e.Create(ctx, "prioritylabel/g", nil, &workflow.FlowOptions{Priority: priority})
+		assert.NoError(err)
+		return flowKey
+	}
+	flowKeys := []string{create(1)}
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second * enginetest.TimeoutScale()):
+		t.Fatal("the first task never started")
+	}
+	for _, priority := range []int{3, 7, 7, 9} {
+		flowKeys = append(flowKeys, create(priority))
+	}
+	sh, err := e.db.Shard(1)
+	if !assert.NoError(err) {
+		return
+	}
+	db := sh.DB()
+	// Band 7 due for 30s and band 9 for 60s: the folded band's age is band 9's.
+	_, err = db.ExecContext(ctx,
+		"UPDATE dwarf_steps SET not_before=DATE_ADD_MILLIS(NOW_UTC(), -30000) WHERE status='"+workflow.StatusPending+"' AND priority=7")
+	assert.NoError(err)
+	_, err = db.ExecContext(ctx,
+		"UPDATE dwarf_steps SET not_before=DATE_ADD_MILLIS(NOW_UTC(), -60000) WHERE status='"+workflow.StatusPending+"' AND priority=9")
+	assert.NoError(err)
+
+	e.refreshBacklog(ctx)
+	var rm metricdata.ResourceMetrics
+	assert.NoError(reader.Collect(ctx, &rm))
+	other := map[string]string{"shard": "1", "priority": "other"}
+	pending, ok := gaugeAt(rm, "dwarf_steps_pending", other)
+	assert.True(ok, "the bands past 5 report as other")
+	assert.Equal(float64(3), pending, "the bands' counts summed")
+	oldest, ok := gaugeAt(rm, "dwarf_steps_oldest_pending_age_seconds", other)
+	assert.True(ok)
+	assert.True(oldest >= 55, "the oldest band's age, got %v", oldest)
+	pending, ok = gaugeAt(rm, "dwarf_steps_pending", map[string]string{"shard": "1", "priority": "3"})
+	assert.True(ok, "a band from 1 to 5 reports as itself")
+	assert.Equal(float64(1), pending)
+	started, ok := sumCounter(rm, "dwarf_flows_started", "priority", "other")
+	assert.True(ok)
+	assert.Equal(int64(3), started)
+	for _, band := range []string{"7", "9"} {
+		_, ok = gaugeAt(rm, "dwarf_steps_pending", map[string]string{"priority": band})
+		assert.False(ok, "no backlog series for band %s", band)
+		_, ok = sumCounter(rm, "dwarf_flows_started", "priority", band)
+		assert.False(ok, "no started series for priority %s", band)
+	}
+
+	close(release)
+	for _, flowKey := range flowKeys {
+		outcome, err := e.Await(ctx, flowKey)
+		if assert.NoError(err) {
+			assert.Equal(workflow.StatusCompleted, outcome.Status)
+		}
+	}
+	assert.NoError(reader.Collect(ctx, &rm))
+	closed, ok := sumCounter(rm, "dwarf_flows_closed", "priority", "other")
+	assert.True(ok)
+	assert.Equal(int64(3), closed)
+	closed, ok = sumCounter(rm, "dwarf_flows_closed", "priority", "1")
+	assert.True(ok)
+	assert.Equal(int64(1), closed)
+}
+
 // TestMetrics_BacklogLeaderOnly pins that the backlog aggregate runs on one replica per shard: a dispatcher
 // that is not first in the shard's dispatcher window neither queries nor reports it.
 func TestMetrics_BacklogLeaderOnly(t *testing.T) {
@@ -1362,6 +1461,18 @@ func TestMetrics_IngressStatusLabel(t *testing.T) {
 		-1: "other", 1000: "other", 100000: "other",
 	} {
 		assert.Equal(want, ingressStatusLabel(code), "status %d", code)
+	}
+}
+
+// TestMetrics_PriorityLabel pins the priority attribute's values: 1 to 5 as they are, any other as other.
+func TestMetrics_PriorityLabel(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	for priority, want := range map[int]string{
+		1: "1", 2: "2", 3: "3", 4: "4", 5: "5",
+		6: "other", 10: "other", 100: "other", 0: "other", -1: "other",
+	} {
+		assert.Equal(want, priorityLabel(priority), "priority %d", priority)
 	}
 }
 
