@@ -129,10 +129,9 @@ func TestFieldNameFlow(t *testing.T) {
 
 	t.Run("a_task_writing_a_bad_name_fails_its_step", func(t *testing.T) {
 		writers := map[string]func(f *workflow.Flow, name string){
-			"Set":       func(f *workflow.Flow, name string) { _ = f.Set(name, 1) },
-			"Overwrite": func(f *workflow.Flow, name string) { _ = f.Overwrite(name, 1) },
-			"Del":       func(f *workflow.Flow, name string) { f.Del(name) },
-			"SetInt":    func(f *workflow.Flow, name string) { f.SetInt(name, 1) },
+			"Set":    func(f *workflow.Flow, name string) { _ = f.Set(name, 1) },
+			"Del":    func(f *workflow.Flow, name string) { f.Del(name) },
+			"SetInt": func(f *workflow.Flow, name string) { f.SetInt(name, 1) },
 		}
 		for writer, write := range writers {
 			t.Run(writer, func(t *testing.T) {

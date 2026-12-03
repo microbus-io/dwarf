@@ -181,10 +181,10 @@ matching one before working there:**
   dedupes decoded values, numbers by value; `Fingerprint` hashes status, lifecycle flags, and step aggregates). What JSON storage buys is Go
   TYPE normalization, so never hand a reducer a caller's Go value that has not been marshalled.
   (`workflow/CLAUDE.md`)
-- **A step's `changes` is `workflow.Changes`; an overwrite is its field name with a `!` suffix, and an addition
-  (the elements a list with no reducer gained, recorded by the engine) with a `+` suffix.** Decode a
-  `changes` column with `changesOf` / `Changes.UnmarshalJSON`, never as a plain `State`. A null contribution
-  means "nothing", so `isCleared` must recognize both null spellings. (`workflow/CLAUDE.md`)
+- **A step's `changes` is `workflow.Changes`: each write under its field's name, a delete as a null, and an addition
+  (the elements a list gained, recorded by the engine) under the name with a `+` suffix.** Decode a `changes`
+  column with `changesOf` / `Changes.UnmarshalJSON`, never as a plain `State`. A stored null is a delete; folded at a
+  fan-in or `Continue`, a null is no value, so `isCleared` must recognize both null spellings. (`workflow/CLAUDE.md`)
 - **Integers beyond ±2^53 are unguarded, by decision.** An untyped read rounds one. Do not add a write-side guard
   or a read-side `UseNumber` without revisiting the punt. A fold's decode is internal - its Go values never leave
   the reducer and go back out as JSON - so it decodes numbers as `json.Number` and stays exact; a new fold site
@@ -258,10 +258,11 @@ maintains a state map that evolves as tasks execute. Statuses: `created` -> `run
 delta (`changes`), and metadata (status, error, timing). Steps are numbered by `step_depth`; parallel fan-out
 siblings share a `step_depth`. Once terminal (`completed`/`failed`/`terminated`/`cancelled`), a step is immutable.
 
-**Reducer** - How writes to a state field combine: `replace` (the default), `append`, `union`, `add`, `min`, `max`,
-`and`, `or`, `concat`, `merge` (`workflow/reducers.go`). On a reduced field every write is a contribution, folded at
-every hand-off; `Overwrite`/`Del` replace instead (`workflow/CLAUDE.md`). Each non-default field is wired with
-`graph.SetReducer`; nothing is inferred from a field's name, so an unwired `sum*` field silently takes `replace`.
+**Reducer** - How the values parallel branches give a state field combine at their fan-in, and how `Continue`'s
+additional state combines with it: `replace` (the default), `append`, `union`, `add`, `min`, `max`, `and`, `or`,
+`concat`, `merge` (`workflow/reducers.go`). Everywhere else a write replaces the field, whatever its reducer
+(`workflow/CLAUDE.md`). Each non-default field is wired with `graph.SetReducer`; nothing is inferred from a field's
+name, so an unwired `sum*` field silently takes `replace`.
 
 ### Closed flows are immutable
 

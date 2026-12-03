@@ -554,16 +554,12 @@ func (e *Engine) snapshot(ctx context.Context, flowKey string, waiting bool) (_ 
 			if rerr != nil {
 				return nil, errors.Trace(rerr)
 			}
-			// The interrupted step's view: its changes so far folded onto its state, through the graph's reducers.
-			graph, _, gerr := e.flowGraph(ctx, db, shardNum, flowID, flowToken)
-			if gerr != nil {
-				return nil, errors.Trace(gerr)
-			}
+			// The interrupted step's view: its changes so far applied to its state, as the task sees it on Resume.
 			stepChanges, cerr := changesOf(stepChangesJSON)
 			if cerr != nil {
 				return nil, errors.Trace(cerr)
 			}
-			if err := stepState.Apply(stepChanges, graph.Reducers()); err != nil {
+			if err := stepState.Apply(stepChanges); err != nil {
 				return nil, errors.Trace(err)
 			}
 			out.State = stepState
@@ -1448,10 +1444,11 @@ func (e *Engine) continueFlow(ctx context.Context, flowKey string, additionalSta
 	if entryPoint == "" {
 		return "", errors.New("workflow has no entry point", http.StatusBadRequest)
 	}
-	// Fold the caller's additionalState onto the source's final_state through the graph's reducers. A nil
-	// deletes a plain field and contributes nothing to a reduced one, so a new flow cannot reset a reduced
-	// field; its first task can, with Overwrite.
-	if err := finalState.Apply(workflow.ChangesOf(additional), graph.Reducers()); err != nil {
+	// Fold the caller's additionalState onto the source's final_state through the graph's reducers, as a fan-in
+	// folds one branch: a field a reducer combines is folded only where additionalState gives it a value - the
+	// final state's value first, then that one - and keeps its value otherwise, a null included, so a new flow
+	// cannot reset it (its first task can, with Del). A field with no reducer takes the value, and a null deletes it.
+	if _, _, err := foldBranches(finalState, func(string) bool { return true }, []branchValue{{values: additional}}, graph.Reducers()); err != nil {
 		// A value that will not fold onto the source's state is the caller's mistake, not a server fault.
 		return "", errors.Trace(err, http.StatusBadRequest)
 	}

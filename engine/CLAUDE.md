@@ -819,7 +819,8 @@ never dispatches (the clone is also one transaction, so a crash rolls back). Eac
 surgraph chain is **re-parked** (`running`/`parkedSubgraph`, `subgraph_done=0`, `changes='{}'`); the re-run
 child's completion revives the caller and execution bubbles back to the root. **Clear the
 caller's `changes`**: the revived run re-executes the task from the top with `changes` as its prior changes, so
-keeping the origin's would fold every post-`Subgraph` contribution twice. The fork's caller is therefore one run,
+keeping the origin's would hand the re-run the origin's post-`Subgraph` writes, and a read-append-write would extend
+them again. The fork's caller is therefore one run,
 not the origin's runs plus one (pinned by `TestForkflow_InsideSubgraphCallerFoldsOnce`). Chain flows are set `running`
 and start with an empty outcome; off-path prefix subgraphs keep their closed status **and the outcome frozen with
 it** (`final_state`, `error`), since nothing recomputes a closed flow's outcome and `Snapshot` of the cloned child's
@@ -1460,11 +1461,11 @@ not parallelism:
   with the grab is a read (arrivals then equals size, never exceeds it); those reads still run before the bail, on
   every driver. `terminateSubtree` never reaches the bail: it bumps the arriving step's lease generation, so the
   arrival is fenced at the bump itself (see "Lease fencing"). Under a terminate mark the arrival goes through and the
-  cohort's resolution closes the flow (the drain, under "Cancel"). The members' changes are decoded as each row is
-  read, and only a completed member's. On PostgreSQL the pipelined batch reads every member's raw row when it is
-  sent, and releases each one as the reader moves past it (sequel v1.12.1+), so a wide cohort is held raw and
-  decoded only one row at a time - the peak is about the larger of the two, not their sum. A reduced field that arrived as a ref is
-  resolved between the two batches, by its own query, only when there is one. The ref resolution and the
+  cohort's resolution closes the flow (the drain, under "Cancel"). The read is each branch's last step, state and
+  changes; on PostgreSQL the pipelined batch reads every such raw row when it is sent, and releases each one as the
+  reader moves past it (sequel v1.12.1+), and the rows are held raw until the fold. A field the fold needs that arrived
+  as a ref - in the spawn's state, or carried in a branch's last step - is resolved between the two batches, by its
+  own query, only when there is one. The ref resolution and the
   cohort-failure statements run between flushes, with no batch open.
 - **Do not return the spawn's payload from the cohort bump** to spare the resolving arrival its spawn read. The
   bump runs on EVERY arrival and holds the spawn row's write lock until COMMIT - the queue every sibling of the
@@ -1529,9 +1530,9 @@ task. It is a defensive fallback, not the documented behavior of an empty array.
 
 **A task name read back from a step row matches the graph exactly - never normalize it.** `Validate` refuses a
 name with leading or trailing whitespace, since a SQL comparison on MySQL or SQL Server ignores trailing spaces and
-a Go map does not; past it, `IsFanIn`, Fork's fan-in edge lookup and `stripForEachBookkeeping` look the stored
-name up as it is. A `TrimSpace` at one of those lookups is a no-op for every valid graph, and if the rule is ever
-relaxed it misses the task at that site alone: a padded inner fan-in's cohort dropped out of the outer fold.
+a Go map does not; past it, `IsFanIn`, Fork's fan-in edge lookup and `forEachNames` look the stored name up as it
+is. A `TrimSpace` at one of those lookups is a no-op for every valid graph, and if the rule is ever relaxed it misses
+the task at that site alone: a padded spawn's forEach names would enter its fold.
 
 **An explicit route to END beats the empty-cohort convergence, and the two are told apart by `routedToEnd`, not
 by the cohort size.** A fan-out source is free to also carry a `Goto`/`onError` edge to `END` - "fan out over
@@ -1574,154 +1575,110 @@ lying to the branch.
 
 **Downstream suppression via explicit clear** is the author-space way to drop a large source array past the
 fan-in. A branch that wants to suppress the source array past the fan-in calls
-`flow.Set(<forEach>, nil)` in its body. That writes the new value into the branch's `changes`, the replace reducer
-at fan-in folds it over the spawn-step base, and the field is absent (or whatever the branch wrote) past the fan-in -
+`flow.Set(<forEach>, nil)` in its body. That writes a delete into the branch's `changes`, the fan-in takes the last
+branch's write to a field with no reducer, and the field is absent (or whatever the branch wrote) past the fan-in -
 useful for a forEach over a very large array where downstream tasks only care about the per-element transformation.
 
-**Fan-in strip on dynamic fan-out.** The injected per-branch bookkeeping (`<as>`, `<as>Index`, `<as>Count`) has no
-meaning once the cohort is behind the flow: with the Replace reducer, one branch's element value and index would
-otherwise win arbitrarily and ride forward - the flow's state would say which element it saw by *completion order*.
-So `stripForEachBookkeeping` (`finalstate.go`) deletes those three names. A workflow wanting the element value past
-the fan-in must forward it under a different key. **Two paths call it and both must**, or they disagree on what a
-fan-out's state means:
+**A cohort's forEach names never enter its fan-in's fold.** The injected per-branch fields (`<as>`, `<as>Index`,
+`<as>Count`) are the branches' own: with no reducer, one branch's element would otherwise win arbitrarily and ride
+forward, the flow's state saying which element it saw by *completion order*. So they are left out of every branch's
+value before any reducer runs (`forEachNames`), and the fan-in holds what its spawn held for each - its changes applied
+to its state - or nothing, and records each in its `lineage_changes` exactly when the spawn's did. A workflow wanting
+the element value past the fan-in forwards it under a different key. Convergence (`fanInRow`) and the failed-cohort
+rebuild (`foldLostCohort`) both apply it.
 
-- `fanInRow` - the cohort **converged**; the merged fan-in snapshot is stripped, scoped to the **spawn's own
-  task** (`tr.From == spawnTaskName`).
-- `computeFinalState` - the cohort **failed** and so never reached its fan-in, so the engine folds it as the fan-in
-  would have (`mergeCohortState`) and strips **that cohort's** names, the outermost on the tail's lineage chain
-  (`outermostSpawn`). Every inner cohort that never converged is folded and stripped of its own names the same way,
-  one level down (`simulatedFanInPart`, below). **Do not strip the inner cohorts' names from the final state:** the
-  rebuild's base is trunk state, which never held them, so the strip hits a trunk field that shares an inner `as`
-  name (`pageCount` under `forEach ... as "page"`) - a field a convergence keeps.
+- **Excluded before the fold, never restored after it.** A write that stays local to the cohort must not reach a
+  reducer: an enclosing numeric `page` under `add` with an inner `forEach ... as "page"` whose task writes a string to
+  its `page` would fail the flow at the fold, before any restore could run.
+- **Scoped to the spawn's own task** (`tr.From == spawnTaskName`), so an outer cohort's names pass an inner fan-in
+  untouched: a step converging out of the inner cohort - still inside the outer branch - sees which outer element it
+  is working on. When both levels share an `as` (the default `item`), the inner fan-in holds the spawn's item ref to
+  the OUTER element (`TestItemRefs_InnerFanInRestoresASharedAs`).
+- **A same-named field the enclosing scope wrote survives.** An outer branch's `pageCount`, or a trunk's, keeps its
+  value through an inner `forEach ... as "page"`, whose branches' writes to `pageCount` stay in the cohort.
 
-**The strip is scoped to the cohort being closed, and BOTH halves of that scoping are load-bearing.** Stripping
-"every `forEach` in the graph" breaks two things at once:
+Pinned by `fixtures/foreachstrip_test.go` (the scoping, nesting, and a failed fan-out at either level against its
+convergence).
 
-- **Name collision (silent data loss).** It makes the three injected names of *every* `as` globally reserved. A graph
-  with `forEach … as "page"` reserves `pageCount` for the whole workflow, so a task writing its own `pageCount` -
-  even one downstream of the fan-in, outside the cohort entirely - has it deleted from `final_state` while `History`
-  still shows the step wrote it, and the author is never told the name was reserved. Scoping by the merge base's
-  *lineage* prevents it: a tail outside any cohort (the ordinary completed flow, whose terminal step is downstream of
-  every fan-in) is inside no cohort and strips **nothing**.
-- **Nesting.** At an *inner* fan-in it also deletes the *outer* cohort's bookkeeping, so a step converging out of the
-  inner cohort - still inside the outer branch - loses which outer element it is working on. Scoping by
-  `tr.From == spawnTaskName` prevents it: each cohort's names die at its **own** fan-in and no earlier.
+**Fan-in** is implicit. When the last branch of a cohort arrives, the engine folds the branches' values through the
+reducers and creates the next step(s) in a transaction that prevents duplicate next steps when several workers finish
+branches at once.
 
-The names are reserved only *within* their own cohort. Pinned by `fixtures/foreachstrip_test.go` (collision, nesting,
-and the failed-fan-out case the strip exists for), each verified to fail against the unscoped version.
+**A step's changes apply onto its state as plain values everywhere but a fold (`State.Apply`).** That covers the
+dispatch view (input with the earlier runs' changes applied), the successor base (`successorBase`, which routing also
+reads), a fan-in's base (the spawn's changes applied to its state - the value every branch was handed),
+`fireFanInDirect`, the final state's tails (`mergeTerminalSteps`), and the interrupted `Snapshot`. Only the fan-in and
+`Continue` fold through the reducers. An apply that fails - an addition onto a field that holds no list - is a pure
+function of the data: a successor-base failure fails the step before anything is written. Pinned by
+`fixtures/terminalreducerflow_test.go`, `fixtures/emptyforeachreducerflow_test.go` (branches handed the spawn's 5,
+the fan-in 5 plus theirs) and `TestHandOff_ReducerErrorFailsTheStep`.
 
-**Fan-in** is implicit. When the last sibling at a cohort completes, the engine merges all siblings' changes using
-reducers and creates the next step(s) in a transaction that prevents duplicate next steps when multiple workers
-finish siblings simultaneously.
+- **The step's whole changes are what the carrier returns** (it was seeded with the earlier runs' changes); persist
+  them as they are, never composed onto them again (`workflow/CLAUDE.md`, "A step's runs compose").
+- **A value in no row is never anchored at the step that made it**: a fan-in's fold, and a list a step extended by
+  an addition. A ref there would resolve to a branch's value or the addition alone. A list value is stored as a list
+  naming the rows that hold its elements (`appendFolds` for an addition at the linear, branch and `fireFanInDirect`
+  mints; `cohortListFolds` at a fan-in); any other is stored inline (passed to `Mint` as `inlineOnly`). Pinned by
+  `TestArrayRefs_AppendLoopStoresEachElementOnce`, `TestArrayRefs_ListAtTrunkFanInAfterInnerCohort`,
+  `TestStateRefs_EmptyForEachFoldsAReffedBase` and `fixtures/arrayrefsflow_test.go`.
+- **A base the fold reads may be carried by a ref**, so it is resolved first: `fanInRow` resolves the spawn's fields
+  its fold takes as a first contribution and the fields its addition extends, `fireFanInDirect` the fields it extends
+  (`TestStateRefs_EmptyForEachFoldsAReffedBase` fails without the resolve). A merely carried ref is left alone, and
+  `Mint` carries it forward from the spawn's refs.
+- **Known cost: a fold under any reducer but `append` is stored inline.** A large `concat` transcript or `merge` map
+  folded at a fan-in is copied into the fan-in's state.
 
-**Every place a step's changes meet its state folds them through the reducers (`State.Apply`).** That covers
-the dispatch view (input ⊕ earlier runs' changes), the successor base (`successorBase`, which routing also
-reads), the fan-in's base (the spawn's changes folded onto its state - the value every branch was handed),
-`fireFanInDirect`, the final state (`mergeTerminalSteps`, each tail's changes onto its state), a failed
-cohort's rebuild, and the interrupted `Snapshot` (through the reducers of the flow's graph). A
-fold that fails is a pure function of the data: a successor-base failure fails the step before anything is
-written, and the final-state and cohort folds are `permanentError`s. Pinned by
-`fixtures/terminalreducerflow_test.go`, `fixtures/emptyforeachreducerflow_test.go` (branches handed 15, the
-fan-in 15 plus their contributions) and `TestHandOff_ReducerErrorFailsTheStep`.
+**Fan-in.** `queueCohortRead` reads the spawn and each branch's last step - the rows its arrival flagged
+(`branch_exit=1`) - `ORDER BY fan_out_ordinal, step_id`. `fan_out_ordinal` is stamped at fan-out from the branch's
+position in the spawn loop (the `forEach` array index or static declaration order), so order-sensitive reducers
+(`append`/`union`/`concat`/`merge`) fold in input-array order rather than completion order. The firing gate is
+`cohort_arrivals >= cohort_size`, a counter on the spawn step independent of the read. At a convergence every branch
+completed. `fanInRow` then:
 
-- **The step's whole delta is what the carrier returns** (it was seeded with the earlier runs' changes); persist
-  it as is, never composed onto them again (`workflow/CLAUDE.md`, "A step's runs compose").
-- **A fold's result is in no row, so it is never anchored at the folding step** - a ref there would resolve to
-  the delta alone. Under `append`, and for an addition, the mint stores it as a list naming the rows that hold
-  its elements: the base where it already is, then each contribution in the `changes` of the step that made it
-  (`appendFolds` at the linear, branch and `fireFanInDirect` mints; `cohortAppendFolds` at a trunk fan-in, from
-  the spawn's base and part and each member's). Any other reducer, and a base that is not an array, are stored
-  inline (the rest of `foldedFields`, passed as `inlineOnly`). A fan-in INSIDE an outer cohort keeps everything its cohort wrote inline (below), and so does a
-  field an inner fan-in's part touches: that part is a projection of the inner fan-in's state, not a
-  contribution in a `changes` column. Pinned by `TestArrayRefs_AppendLoopStoresEachElementOnce`,
-  `TestArrayRefs_ListAtTrunkFanInAfterInnerCohort`, `TestStateRefs_ReducedFieldIsResolvedAndReanchored`,
-  `TestStateRefs_SpawnWrittenReducedFieldIsItsOwnValue`, `TestStateRefs_EmptyForEachFoldsAReffedBase` and
-  `fixtures/arrayrefsflow_test.go`.
-- **A folded field's BASE may be carried by a ref**, so the fan-in paths resolve it before folding:
-  `fanInRow` resolves every reduced field the spawn did not overwrite, `fireFanInDirect` the fields it folds
-  (`TestStateRefs_EmptyForEachFoldsAReffedBase` fails without the resolve).
-- **A null on a reduced field is dropped from a delta as it enters** (`dropIdentityNulls`: the task's result,
-  `fireFanInDirect`'s and the spawn's stored changes). It contributes nothing, but the state-refs mint reads any
-  key a delta writes as a rewrite: it would drop the carried ref and re-anchor the field at a row holding the
-  null. The carrier never writes one; a remote host or a row stored before overwrites existed can.
-- **Known cost: a folded field under any reducer but `append` cannot be shared across a fan-out's branches.** A fan-out source that folds into a large one stores it inline in every branch's state,
-  N copies. Under `append` each branch holds the list instead.
+- **Takes each branch's value from its last step** (`branchValueOf`): the fields its lineage wrote before that step
+  (`lineage_changes`) and the fields the step's `changes` write, minus the cohort's forEach names, each as the
+  step's `changes` applied to its `state` leave it, a deleted one a null. Every other step of the branch is unread:
+  O(branches), not O(steps). **Do not read a branch's value off its fields alone** (the step's whole state): a field
+  the branch never wrote holds the value it inherited, and folding that counts the spawn's value once per branch.
+- **Folds a field a reducer combines only if some branch gives it a value, not a null** (`foldBranches`); a field
+  no branch gave one keeps what the spawn held, untouched - an untouched scalar under `append` is never wrapped, a
+  `union` holding duplicates never deduplicated. An entering field is folded from nothing: **the spawn's value first,
+  as a contribution, not as a base**, so a scalar a write left in an `append` field folds as one element (a base must
+  be a list), then each branch's value. A field with no reducer takes the last branch's write, a delete included.
+- **Folds the spawn's value in only where its branch owns it** (`spawnOwns`): always on the trunk; inside a branch only
+  if the branch wrote it - in the spawn's `lineage_changes` or its `changes`. **Do not fold an inherited value at a
+  fan-in inside a branch**: it becomes that branch's value, and the outer fan-in counts it again. The fan-in's own
+  task reads only what its branch wrote for such a field.
+- **Records its write set** - the fields that entered the fold and those without a reducer a branch wrote - in the
+  fan-in's `lineage_changes` with the spawn's list and the spawn's writes (`fanInLineage`), when the fan-in is inside
+  a branch, so the outer fan-in takes them from the branch's last step.
 
-**Fan-in merge order and contribution (lineage `SetFanIn` path).** `queueCohortRead` reads cohort members
-(`lineage_id = cohortSpawnID`) `ORDER BY fan_out_ordinal, step_depth, step_id` and `fanInRow` folds them in that
-order. `fan_out_ordinal` is stamped at fan-out from the branch's position in the spawn loop (the `forEach` array
-index or static declaration order), so order-sensitive reducers (`append`/`union`/`concat`/`merge`) fold in input-array order rather than
-completion order; `step_id` breaks ties. The firing gate is
-`cohort_arrivals >= cohort_size`, a counter on the spawn step independent of the merge query, so the merge's status
-filter cannot deadlock fan-in. At a convergence every member completed.
+Pinned by `TestFoldBranches_EntryCondition`, `TestLineage_RecordsWhatTheBranchWrote`,
+`TestChanges_LineageRecordsWhatTheBranchWrote` and `fixtures/nestedreducerflow_test.go` (three levels deep, a step after
+each inner fan-in, converged, failed at either level, and a Fork at an inner fan-in).
 
-**A fan-out that never converged folds every member's stored changes, whatever its status** (`cohortContributions`,
-for a failed or cancelled cohort's final state; a terminated flow has none), as a lost step on the trunk keeps its own
-in the tail's. An error voids a run's writes where the run ends - a failing run stores none - so a lost member holds
-only what its runs left as facts: a retry's earlier attempts, the run that interrupted, a run a Cancel covered.
-**Do not filter by status at the fold**: it voids those writes a second time, and the same work then counts on the
-trunk and vanishes in a branch. Pinned by `fixtures/lostbranchflow_test.go` (each case fails with the filter) and
-the cohort shape of `TestHistories_Cohort`.
+**A fan-out that never converged is rebuilt as its fan-in would have folded it** (`foldLostCohort`, for a failed or
+cancelled flow's final state; a terminated flow has none), from each branch's last step: a step of the cohort with no
+forward edge (`successor_id=0` - an arrival, or the step that failed, was cancelled or was terminated), or a fan-out
+source in the cohort whose own cohort never converged (`cohort_size>0 AND fan_in_step_id=0`), which hands on its inner
+cohort's rebuild with that rebuild's write set. A lost branch's last step is NOT flagged `branch_exit`: the rebuild
+finds it by the edge it lacks, so no failure path writes anything for it, and a flagged inner spawn - whose
+`successor_id` names its first child - would lose that link in History. An error voids a run's writes where the run
+ends - a failing run stores none - so a lost step's `changes` hold only what its runs left as facts: a retry's earlier
+attempts, the run that interrupted, a run a Cancel covered. **Do not filter by status at the rebuild**: it voids those
+writes a second time, and the same work then counts on the trunk and vanishes in a branch. Pinned by
+`fixtures/lostbranchflow_test.go`, `fixtures/nestedreducerflow_test.go` and the cohort shapes of `TestHistories_*`.
 
-**A member's contribution is its `changes`, EXCEPT an inner fan-in's (`cohortfold.go`).** In a nested fan-out
-an inner fan-in carries its spawn's lineage, so it is a member of the next cohort out, and its `changes` hold only
-its own task's writes. Everything its cohort added sits in its `state`. So:
-
-- **A fan-in inside an outer cohort records which part of each field its cohort added** (`foldCohort`,
-  stored per field in the fan-in step's `state_reduced` column), as a description of the folded value, never a
-  second copy of it. A
-  fan-in on the trunk (its spawn's `lineage_id` is 0) is never read as a member, so it skips the work:
-  - `from` for `append`/`union`/`concat` - they only add to the end, so the cohort's part is a suffix;
-  - `keys` for `merge` - new wins, so the folded value under those keys IS the cohort's;
-  - `value` for `add`/`min`/`max`/`and`/`or` - a sum or a minimum cannot be split back apart, so the
-    combined contribution is kept (one scalar);
-  - `keys: []` for a field with no reducer, meaning "the cohort wrote it"; it projects as its value, or as
-    a delete if absent.
-- **The outer fold takes an inner fan-in's part ⊕ its own `changes`** (`memberContribution`). The part counts
-  WHATEVER the inner fan-in's own status: its row exists only because its cohort converged, and every step of
-  that cohort completed. Its own stored writes count whatever its status, as any member's do. Gating the part on
-  completion lost a converged cohort whole when the fan-in task itself failed.
-- **The cost is one extra query per resolving fan-in that HAS inner fan-in members** (`cohortParts`, by primary
-  key, padded to one of a few lengths so the statement text takes few forms), and it never reads a row below an
-  inner fan-in, at any depth: each fan-in's state already holds its whole subtree. Each row is projected as it
-  is read and then dropped, so memory holds the parts. The bytes READ are the inner fan-ins' whole rows, which
-  hold the accumulated value from their base for an `append`/`union`/`concat` field, not just the cohort's part:
-  N inner fan-ins over a long carried history read it N times.
-  Rejected: re-folding the subtree (N x M reads, N x M x O three deep); storing the cohort's delta beside the
-  folded value (every contribution stored twice per level); a `replace` of the folded value (the second
-  branch's replace wipes the first's).
-- **`state_reduced` belongs to its fan-in step alone.** `fanInRow` writes it (`successorRow.reducedJSON`)
-  and every other row holds `{}`, so a step after the inner fan-in never carries a boundary that does not
-  describe its own input. `cohortParts` reads it, and Fork reads a leaf's record and writes it back frozen
-  (`forkLeafReduced`, next bullet); Fork's clone otherwise copies it with the row it describes.
-  Pinned by `TestChanges_ReducedStaysWithTheInnerFanIn`.
-- **A Fork leaf's record is FROZEN to `value`s** (`forkLeafReduced` -> `frozenReduced`): each field's part is
-  projected from the ORIGINAL state and stored as a literal, before the overrides replace the state (a part the
-  cohort deleted is a null `value`). An override edits a step's input and never what its cohort wrote, exactly
-  as overriding an ordinary branch step leaves its `changes` alone. Left unfrozen, the outer fold projects from
-  the overridden state: a `from` offset into the new array, the override's values under the old `keys`, and a
-  plain field's override in place of what the cohort wrote. Pinned by the frozen half of
-  `TestCohortFold_ProjectionEqualsContributions` and `fixtures/nestedreducerflow_test.go`'s
-  `fork_at_inner_fan_in_with_overrides`.
-- **Every field a cohort wrote must be stored INLINE in an inner fan-in's `state`, never as a ref or a list.**
-  The projection reads the raw `state` and `state_reduced` columns: a ref'd field reads as absent, which projects
-  a plain field as a DELETE. `fanInRow` guarantees it by passing the contributed fields to `Mint` as
-  `inlineOnly` (`memberWrites`) and listing folds only at a trunk fan-in (`c.spawnLineageID == 0`). Keep it so.
-- **The reducer comes from the graph,** never from the stored record.
-
-Pinned by `TestCohortFold_ProjectionEqualsContributions` (every reducer: the projected part folds exactly as
-the contributions one by one; it fails with the offset dropped) and `fixtures/nestedreducerflow_test.go`
-(three levels deep, a step after each inner fan-in, converged, failed at either level, and a Fork repairing
-the inner failure). **A reducer error fails the flow** - a value a reducer cannot fold (a
+**A reducer error fails the flow** - a value a reducer cannot fold (a
 string under `add`) errors `fanInRow` and the resolving step fails naming the field; never
-discard it, or the fan-in runs with that field's accumulated contributions silently dropped. It is wrapped as a
+discard it, or the fan-in runs with that field's branch values silently dropped. It is wrapped as a
 `permanentError` - a deterministic failure of the engine's own computation inside a persisted write - which
 persist does NOT retry and `settlePersist` fails without `dwarf_steps_write_failed`: routing it through the
 storage classifier would page an operator for a type mistake after a minute of pointless backoff. Wrap only a failure
 that is a pure function of stored data; a database error from the same computation is transient. The failed flow's `final_state` is `{}` - `computeFinalState` folds the
 same values and hits the same error, and `failFlowTx` falls back. (An unknown reducer name never gets this far:
 `Graph.Validate` rejects it at `Create`.) Pinned by `TestFanIn_ReducerErrorFailsTheFlow`, which also asserts neither
-write metric moves. `mergeCohortState`'s member fold - a failed fan-out's final state - is wrapped the same way. A
+write metric moves. `foldLostCohort`'s fold - a failed fan-out's final state - is wrapped the same way. A
 terminated flow computes no final state - closed under the terminate mark (`terminateLostFlowTx`) or by
 `terminateSubtree` - so a flow whose state cannot be folded still stops: propagating the fold's error would leave it
 impossible to stop (`TestTerminate_ReducerErrorDoesNotBlockTerminate`).
@@ -2024,26 +1981,24 @@ its steps; `internal/piston`'s STEAL is the answer** (measured: a crippled peer 
 
 ### Reducers come from the graph; `changes` holds every kind of write
 
-**Every place that combines writes reads the reducers from the flow's frozen graph** (`graph.Reducers()`), and
-no row stores them. Dispatch hands them to the carrier (`flow.SetReducers`, the error-route carrier too, so its
-`onErr` composes onto the earlier runs' writes); every fold takes them as an argument; the interrupted
-`Snapshot` loads the graph (`flowGraph`) to fold the step's changes. A reducer stored on a row could go stale
-or be forged by a remote host; one read from the graph cannot. Pinned by `TestChanges_ReducersComeFromTheGraph`
-(including a remote host returning other reducers), `TestChanges_InterruptedSnapshotFoldsThroughTheReducers`
-and `TestChanges_ErrorRouteComposesThroughTheReducers`, each failing with its site's reducers removed.
+**Every fold reads the reducers from the flow's frozen graph** (`graph.Reducers()`), and no row stores them: the
+fan-in, the failed-cohort rebuild and `Continue` take them as an argument. Dispatch hands them to the carrier
+(`flow.SetReducers`, the error-route carrier too) for the one rule a write reads them for, dropping a nil `Set` on a
+field a reducer combines. A reducer stored on a row could go stale or be forged by a remote host; one read from the
+graph cannot. Every other apply - the successor base, a re-run's view, the interrupted `Snapshot`, the error route's
+`onErr` - is plain and reads none. Pinned by `TestChanges_ReducersComeFromTheGraph` (including a remote host returning
+other reducers), `TestChanges_InterruptedSnapshotShowsTheTasksView` and `TestChanges_ErrorRouteReplacesEarlierWrites`.
 
 - **The `changes` column is `workflow.Changes` JSON** (`workflow/CLAUDE.md`): read it with `changesOf`, never
   `workflow.NewState`, and write it with `json.Marshal`; `Step` shows it as a `State` (`changesView`). An unreadable
   column is a `permanentError`, never no changes: read as none, every fold, final state and re-dispatch built from it
   drops the step's writes silently (`TestChanges_UnreadableColumnIsAnErrorNotNoChanges`).
 - **A task's result is checked, not trusted** (`checkChanges`): every name valid (`workflow.IsValidFieldName`,
-  which excludes both suffixes), no overwrite or delete of a reduced field inside a fan-out branch, and no
-  addition but one the engine could have recorded (no reducer, outside a cohort). Each fails the step, naming the
-  field. Pinned by
-  `TestChanges_RemoteResultIsChecked`.
-- **An addition is recorded at persist time, outside a cohort** (`recordAdditions` in `processStep`, before
-  `changesJSON`): an addition is relative to the step's own input, and the fan-in folds a member onto the spawn's.
-  The persist turn is already held there, so only a byte compare runs under it (the input array, minus its closing
+  which excludes the addition suffix), and an addition only as a list of elements. Each fails the step, naming the
+  field. Pinned by `TestChanges_RemoteResultIsChecked`.
+- **An addition is recorded at persist time, on every field, in the trunk and in a branch** (`recordAdditions` in
+  `processStep`, before `changesJSON`): an addition is relative to the step's own input, and every apply of a step's
+  changes is onto its own input - a branch's last step's included, at its fan-in. The persist turn is already held there, so only a byte compare runs under it (the input array, minus its closing
   bracket, as a prefix of the new one). When it misses, the slow pass runs with the turn handed back (`yieldTurn`):
   it counts both arrays' elements (`arrayLen`), since a rewrite with no more elements than its input - a truncation,
   a replacement - extends nothing, and decodes both only when the count does not decide - measured ~2.8 ms per step
@@ -2053,15 +2008,15 @@ and `TestChanges_ErrorRouteComposesThroughTheReducers`, each failing with its si
   added by a host whose encoder escapes what Go writes plain - makes a rewrite one element longer shorter in bytes
   than its input, and a length gate in front of the decoding pass stores the whole history at every such step
   (`TestArrayRefs_ReplaceLoopFromARespelledInput`). **Keep `arrayLen` a scan:** every append fold counts its base,
-  the whole history, at every step. Its field is a fold like an `append` contribution (`foldedFields`, `appendFolds`,
-  `cohortAppendFolds`), so it is a list or inline and never anchored at the step. `fanInBase` resolves its base
-  (`TestArrayRefs_FanOutSourceAddition` loses the history without it), and a branch that writes the field replaces
-  the spawn's addition at the fan-in (`TestArrayRefs_BranchRewriteOfASpawnAddition`, a same-length rewrite the
-  list's count check cannot see). `Step` shows the whole value written (`changesView` applies it onto the step's
+  the whole history, at every step. Its field's value is in no row (`addedFields`, `appendFolds`, and
+  `cohortListFolds` at a fan-in), so it is a list or inline and never anchored at the step. `fanInRow` resolves its
+  base (`TestArrayRefs_FanOutSourceAddition` loses the history without it), and a branch that writes the field
+  replaces the spawn's addition at the fan-in (`TestArrayRefs_BranchRewriteOfASpawnAddition`, a same-length rewrite
+  the list's count check cannot see). `Step` shows the whole value written (`changesView` applies it onto the step's
   state). Pinned by `TestRecordAdditions`, `TestArrayRefs_ReplaceLoopStoresOnlyWhatEachStepAdds` and
   `fixtures/arrayrefsflow_test.go`'s replace loop.
-- **`state_reduced` holds a fan-in's `reduced` record and nothing else** (see "A member's contribution is its
-  `changes`, EXCEPT an inner fan-in's" above).
+- **`lineage_changes` holds the names of the fields a step's branch wrote before it, and nothing else** (see
+  "Fan-in" above): no values, so a field written many times costs one entry, and Fork copies it unchanged.
 
 ### State refs — a large carried field is stored once (`internal/staterefs`)
 
@@ -2106,15 +2061,13 @@ absence carries the ref forward.
 - **Refs are minted only from settled predecessors** — a future "re-run a completed step in place" feature would
   invalidate every ref into it.
 
-**Fan-in resolves only what it reduces** (`ResolveReduced`). A combining reducer needs its accumulated base, so a
-ref'd field it folds must be materialized or the fold would apply the delta to an *absent* base and silently lose
-everything accumulated. A field is materialized iff the graph registers a reducer for it — a safe superset — and
-the spawn did not overwrite it: an overwrite replaces the base, so reading it would be a wasted anchor read inside
-the transaction. A
-merely *carried* ref is passed through untouched, still pointing at its original anchor: materializing it at every
-fan-in would re-anchor the payload and hand back the win in exactly the fan-out graphs the design exists for. The
-fan-in mints against the **spawn** step, while member-contributed fields and the spawn's own folded fields are
-inlined into the fan-in's own `state`.
+**Fan-in resolves only what its fold reads** (`fanInRow`'s `need`, and each branch's `branchValueOf`). A field
+the fold takes from the spawn as a first contribution, one the spawn's addition extends, and a branch's value carried
+by a ref in its last step's state must be materialized, or the fold would see an *absent* value and silently lose
+it. A merely *carried* ref is passed through untouched, still pointing at its original anchor: materializing it at
+every fan-in would re-anchor the payload and hand back the win in exactly the fan-out graphs the design exists for.
+The fan-in mints against the **spawn** step; a field the fold wrote, and one the spawn extended, is a list of the rows
+holding its elements or inline in the fan-in's own `state`.
 
 **A carried ref's anchor is NOT necessarily the spawn**: an anchoring step can precede the fan-out source, so a
 merely carried ref is absent from the fan-in's `merged` state, and `Mint`'s re-emit and `inlineExcessAnchors`' pin
@@ -2139,12 +2092,12 @@ spread across the branches. Each branch step carries it forward, so no step of t
 Pinned by `internal/staterefs` (the tiers, both-column resolve, one-hop assert, the batched load, the
 bytes-not-values cache), `engine/staterefs_test.go` and `engine/itemref_test.go` (the fan-out, fan-in and item-ref
 storage assertions against a real database) and `fixtures/staterefsflow_test.go` (end-to-end: a carried document across fan-out/fan-in, `Continue`,
-`Fork`, overwrite and tombstone).
+`Fork`, a rewrite and a tombstone).
 
 ### Payload format versions (`payload_ver`, `payloadver.go`)
 
 `dwarf_flows.payload_ver` is the format of every payload column of every step row of the flow (`state`, `changes`,
-`state_refs`, `state_reduced`), and `payloadVer` is the newest format this build reads - and the one it creates
+`state_refs`, `lineage_changes`), and `payloadVer` is the newest format this build reads - and the one it creates
 flows in. It is what tells **"newer than me"** (a newer replica will read it: wait) from **"corrupt"** (none will:
 `Parse` and friends fail as they always did).
 
@@ -2278,32 +2231,27 @@ fan-in's output. Pinned by `TestFork_ReconnectsCompletedSiblingWithFencedArrival
 
 **A failed fan-out's terminal state is rebuilt the way the convergence would have built it, not from the tails.**
 When the merge base tail is a cohort member (`lineage_id != 0`), the cohort resolved with failures and never reached
-its fan-in, and `computeFinalState` switches to `mergeCohortState` - the *same* merge `fanInRow` runs: the
-**spawn** step's `state + changes` as the base, then every **completed member's** `changes` folded through the
-reducers in `fan_out_ordinal, step_depth, step_id` order. Merging the tails instead loses data, because **a branch's
-intermediate output lives in the NEXT step's `state`, not in any tail's `changes`**: in
-`forEach -> Cell -> Enrich -> Join`, only the *first* tail's `state` is consulted, so branch 0's `Cell` output rides
-in via the base and branches 1..N-1's is silently dropped (measured: 1 of 3 branches surviving, and *which* one is
-arbitrary). The spawn's row is the only base common to the whole cohort, and every member's `changes` is exactly the
-set of per-branch outputs - every step of a per-element sub-pipeline inherits the spawn's lineage, so one indexed
-scan covers `Cell` *and* `Enrich`, for every branch. Reducer order matters (`append`/`union`/`concat` are not
-commutative), which is why the scan is ordered by the branch's position in the spawn loop rather than by completion
-order. Pinned by `TestFailedFanOut_KeepsEveryBranchesIntermediateOutput`.
+its fan-in, and `computeFinalState` switches to `mergeCohortState` - `foldLostCohort`, the *same* fold `fanInRow`
+runs: the **spawn** step's changes applied to its state as the base, then each branch's value, taken from its last
+step, through the reducers in `fan_out_ordinal` order (under "Fan-in"). Merging the tails instead loses data: only the
+*first* tail's `state` is consulted, so in `forEach -> Cell -> Enrich -> Join` branch 0's `Cell` output rides in via
+the base and branches 1..N-1's is silently dropped (measured: 1 of 3 branches surviving, and *which* one is
+arbitrary). Each branch's last step holds everything the branch wrote - its `lineage_changes` names the fields, its
+state and changes hold the values. Reducer order matters (`append`/`union`/`concat` are not commutative), which is why
+the branches are read in their position in the spawn loop rather than by completion order. Pinned by
+`TestFailedFanOut_KeepsEveryBranchesIntermediateOutput`.
 
 **Nested, the rebuild starts at the OUTERMOST cohort on the tail's lineage chain** (`outermostSpawn`), whose
 spawn is on the trunk. Do not rebuild from the tail's own cohort: the first completed tail can sit deep inside
 an inner cohort that failed, and that cohort alone is not the flow's state - its base and every other branch at
-every level are outside it. Members contribute as at a convergence (`cohortContributions`): an inner fan-in
-brings its projected part whatever its status, and a completed member that spawned an inner cohort which never
-converged (`cohort_arrivals < cohort_size` or `cohort_failures > 0`) is followed by **the part its fan-in would have
-carried** (`simulatedFanInPart`): the same base as `fanInRow` (`fanInBase`), the same fold (`foldCohort`), the strip
-of that cohort's own names, and the same projection a real fan-in's row gives (`projectReduced`). Only the fan-in
-task is missing. **Do not hand the inner members' raw contributions to the outer fold instead:** a member's write to
-its own cohort's `as` name then survives where a convergence projects it as a delete. That costs, per such cohort, a read of
-the inner spawn's row, one read of its members, and any anchor reads its reduced fields' refs need - on this
-terminal path only. Pinned by
-`TestForEachStrip_FailedNestedFanOutMatchesConvergence` (three levels, failed at the innermost and the middle
-level, with and without a write to an inner `as` name; it fails against either shortcut above).
+every level are outside it. A branch whose last step is a fan-out source with a lost cohort of its own hands on that
+cohort's rebuild, recursively, and the rebuild's write set joins the branch's fields: the inner spawn's row has no
+record of what its inner branches wrote. It costs, per such cohort, a read of its last steps and any anchor reads their
+refs need - on this terminal path only. **Only the outermost rebuild resolves every ref** (the flow-boundary value);
+an inner one resolves the fields its fold reads and the fields its outer branch takes from it. Measured: a 512 KiB
+history shared by 16 failed inner cohorts allocated ~9.3 MB with every level resolving everything, ~0.6 MB flat. Pinned by `TestForEachStrip_FailedNestedFanOutMatchesConvergence` (three
+levels, failed at the innermost and the middle level, with and without a write to an inner `as` name) and
+`fixtures/nestedreducerflow_test.go`'s failed cases.
 
 `computeFinalState` also reads the DAG, not `step_depth`. For a flow that is not a failed fan-out the terminal state is
 the merge of the tails (`mergeTerminalSteps`): the completed steps with no forward edge, an exit counting as one only

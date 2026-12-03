@@ -40,24 +40,14 @@ func changesOf(data []byte) (workflow.Changes, error) {
 
 // checkChanges checks what a task wrote, which is untrusted. Every field written must have a valid name
 // (workflow.IsValidFieldName), which a remote host can break although the carrier panics on it - a name ending
-// with the overwrite or addition suffix among them. A reduced field may not be overwritten or deleted inside a
-// fan-out branch: the branches are parallel, so a reset in one of them has no defined meaning for the others. And
-// an addition - which only the engine records, and which a re-run hands back to the task with its earlier runs'
-// changes - must be one the engine could have recorded: on a field with no reducer, outside a fan-out cohort.
-func checkChanges(changes workflow.Changes, reducers map[string]workflow.Reducer, inBranch bool) error {
+// with the addition suffix among them. And an addition - which only the engine records, and which a re-run hands
+// back to the task with its earlier runs' changes - must be a list of elements.
+func checkChanges(changes workflow.Changes) error {
 	for k := range changes.Names() {
 		if !workflow.IsValidFieldName(k) {
 			return errors.New("invalid state field name %q", k)
 		}
-		r := reducers[k]
-		reduced := r != "" && r != workflow.ReducerReplace
-		if inBranch && reduced && changes.IsOverwritten(k) {
-			return errors.New("cannot overwrite or delete reduced field %q inside a fan-out branch", k)
-		}
 		if changes.Additions().Has(k) {
-			if reduced || inBranch {
-				return errors.New("state field %q holds an addition the engine never records there", k)
-			}
 			if v := bytes.TrimSpace(changes.Additions().GetJSON(k)); len(v) == 0 || v[0] != '[' {
 				return errors.New("state field %q holds an addition that is not a list of elements", k)
 			}
@@ -66,68 +56,38 @@ func checkChanges(changes workflow.Changes, reducers map[string]workflow.Reducer
 	return nil
 }
 
-// foldedFields returns the fields whose value the Changes fold: contributed to with a value on a field the graph
-// reduces, or extended by an addition. The folded value exists in no row until a successor's state holds it, so
-// these are never anchored at the step: stored as a list (appendFolds) or inline there (Mint's inlineOnly).
-func foldedFields(c workflow.Changes, reducers map[string]workflow.Reducer) map[string]bool {
-	var folded map[string]bool
-	for k := range c.Contributions().Names() {
-		if r := reducers[k]; r == "" || r == workflow.ReducerReplace || !c.Contributions().Has(k) {
-			continue
-		}
-		if folded == nil {
-			folded = map[string]bool{}
-		}
-		folded[k] = true
-	}
+// addedFields returns the fields the Changes extend by an addition. Such a value is in no row until a successor's
+// state holds it - not in the step's state, which predates it, nor its changes, which hold only what it gained - so
+// it is never anchored at the step: stored as a list (appendFolds) or inline there (Mint's inlineOnly).
+func addedFields(c workflow.Changes) map[string]bool {
+	var added map[string]bool
 	for k := range c.Additions().Names() {
-		if folded == nil {
-			folded = map[string]bool{}
+		if added == nil {
+			added = map[string]bool{}
 		}
-		folded[k] = true
+		added[k] = true
 	}
-	return folded
+	return added
 }
 
-// appendFolds describes, for each field the changes append to - a contribution under the append reducer, or an
-// addition - how its value folds onto input - the step's own state, the base those changes fold onto - so the mint
-// can store the folded value as a list pointing at the rows that hold its elements (staterefs.Fold). step is the
-// step whose changes these are. A field whose base is not an array (an append onto a bare value) is left out, and
-// stays inline.
-func appendFolds(input workflow.State, changes workflow.Changes, reducers map[string]workflow.Reducer, step int) map[string]staterefs.Fold {
+// appendFolds describes, for each field the changes extend by an addition, how its value came to be from input -
+// the step's own state, the base the changes apply onto - so the mint can store it as a list pointing at the rows
+// that hold its elements (staterefs.Fold). step is the step whose changes these are. A field whose base is not an
+// array is left out, and stays inline.
+func appendFolds(input workflow.State, changes workflow.Changes, step int) map[string]staterefs.Fold {
 	var folds map[string]staterefs.Fold
-	for k := range foldedFields(changes, reducers) {
-		var part staterefs.Part
-		switch {
-		case changes.Additions().Has(k):
-			n, _ := arrayLen(changes.Additions().GetJSON(k))
-			part = staterefs.Part{Step: step, Added: n}
-		case reducers[k] == workflow.ReducerAppend:
-			part = appendPart(step, changes.Contributions().GetJSON(k))
-		default:
-			continue
-		}
+	for k := range changes.Additions().Names() {
 		base, ok := arrayLen(input.GetJSON(k))
 		if !ok {
 			continue
 		}
+		n, _ := arrayLen(changes.Additions().GetJSON(k))
 		if folds == nil {
 			folds = map[string]staterefs.Fold{}
 		}
-		folds[k] = staterefs.Fold{Base: base, Parts: []staterefs.Part{part}}
+		folds[k] = staterefs.Fold{Base: base, Parts: []staterefs.Part{{Step: step, Added: n}}}
 	}
 	return folds
-}
-
-// appendPart is how a contribution folds under append: a JSON array is spread, anything else is one element -
-// the rule State.Apply's splice follows.
-func appendPart(step int, contribution json.RawMessage) staterefs.Part {
-	if v := bytes.TrimSpace(contribution); len(v) > 0 && v[0] == '[' {
-		if n, ok := arrayLen(v); ok {
-			return staterefs.Part{Step: step, Added: n}
-		}
-	}
-	return staterefs.Part{Step: step, Single: true}
 }
 
 // arrayLen is the element count of a JSON array, with absent and null counting as empty. It is false for any
@@ -186,86 +146,10 @@ func arrayLen(value json.RawMessage) (int, bool) {
 	return n + 1, true
 }
 
-// cohortAppendFolds describes, for each field under the append reducer a cohort folded, how its value came to
-// be: the spawn's base (spawnState, its reduced refs resolved), the spawn's own contribution or overwrite, then
-// each completed member's contribution in fold order. A field an inner fan-in's part touches is left out, and
-// stays inline: that part is a projection of the inner fan-in's state, not a contribution in its changes. So is
-// a field only the spawn overwrote: its value is the spawn's overwrite, which the mint anchors as a plain ref.
-//
-// A spawn's addition (never a member's: the engine records none in a cohort) is the spawn's base and its part,
-// unless a member writes the field, whose value then replaces it.
-func cohortAppendFolds(spawnState workflow.State, spawnChanges workflow.Changes, spawnID int, members []cohortMember, parts map[int]workflow.Changes, reducers map[string]workflow.Reducer) map[string]staterefs.Fold {
-	var folds map[string]staterefs.Fold
-	for k, r := range reducers {
-		if r != workflow.ReducerAppend {
-			continue
-		}
-		var f staterefs.Fold
-		base, ok := arrayLen(spawnState.GetJSON(k))
-		f.Base = base
-		contributed := false
-		switch {
-		case spawnChanges.IsOverwritten(k):
-			value := bytes.TrimSpace(spawnChanges.Overwrites().GetJSON(k))
-			n, isArray := arrayLen(value)
-			if !isArray || len(value) == 0 || value[0] != '[' {
-				continue
-			}
-			f.Parts = append(f.Parts, staterefs.Part{Step: spawnID, Overwrite: true, Added: n})
-			ok = true
-		case spawnChanges.Contributions().Has(k):
-			f.Parts = append(f.Parts, appendPart(spawnID, spawnChanges.Contributions().GetJSON(k)))
-			contributed = true
-		}
-		if !ok {
-			continue
-		}
-		usable := true
-		for _, m := range members {
-			if parts[m.stepID].Mentions(k) || m.changes.IsOverwritten(k) {
-				usable = false
-				break
-			}
-			if m.changes.Contributions().Has(k) {
-				f.Parts = append(f.Parts, appendPart(m.stepID, m.changes.Contributions().GetJSON(k)))
-				contributed = true
-			}
-		}
-		if !usable || !contributed {
-			continue
-		}
-		if folds == nil {
-			folds = map[string]staterefs.Fold{}
-		}
-		folds[k] = f
-	}
-	for k := range spawnChanges.Additions().Names() {
-		base, ok := arrayLen(spawnState.GetJSON(k))
-		if !ok {
-			continue
-		}
-		written := false
-		for _, m := range members {
-			if m.changes.Mentions(k) || parts[m.stepID].Mentions(k) {
-				written = true
-				break
-			}
-		}
-		if written {
-			continue
-		}
-		n, _ := arrayLen(spawnChanges.Additions().GetJSON(k))
-		if folds == nil {
-			folds = map[string]staterefs.Fold{}
-		}
-		folds[k] = staterefs.Fold{Base: base, Parts: []staterefs.Part{{Step: spawnID, Added: n}}}
-	}
-	return folds
-}
-
-// recordAdditions turns each write to a field with no reducer whose new value is an array that begins with the
-// whole array the field held in input - the state the changes apply onto - into an addition of the elements after
-// it. Applying the changes onto input gives the same state; they store only what the field gained.
+// recordAdditions turns each write whose new value is an array that begins with the whole array the field held in
+// input - the state the changes apply onto - into an addition of the elements after it, whatever the field's
+// reducer: a write replaces the field. Applying the changes onto input gives the same state; they store only what
+// the field gained.
 //
 // The common case is a byte prefix - the input array without its closing bracket, then a comma - which costs a
 // memory compare: a task that decodes and re-encodes its history spells it as the engine handed it over. Any other
@@ -275,13 +159,10 @@ func cohortAppendFolds(spawnState workflow.State, spawnChanges workflow.Changes,
 // decoded and re-encoded with numbers kept as written. That misses only a number spelled two ways, and a miss costs
 // the addition, never the value. The slow pass runs inside slow, which the caller uses to hand back its database
 // turn while it runs.
-func recordAdditions(c workflow.Changes, input workflow.State, reducers map[string]workflow.Reducer, slow func(func())) {
-	contributed := c.Contributions()
+func recordAdditions(c workflow.Changes, input workflow.State, slow func(func())) {
+	contributed := c.Writes()
 	var undecided []string
 	for _, k := range slices.Collect(contributed.Names()) {
-		if r := reducers[k]; r != "" && r != workflow.ReducerReplace {
-			continue
-		}
 		base := bytes.TrimSpace(input.GetJSON(k))
 		value := bytes.TrimSpace(contributed.GetJSON(k))
 		if len(base) < 3 || base[0] != '[' || base[len(base)-1] != ']' || len(value) < 3 || value[0] != '[' {
@@ -373,42 +254,16 @@ func withoutKeys[V any](set map[string]bool, drop map[string]V) map[string]bool 
 	return out
 }
 
-// dropIdentityNulls removes every null contribution to a field the graph reduces. Such a null contributes
-// nothing - it is the reducer's identity - but read as a field the Changes write, it would tell the state-refs
-// mint that the step rewrote the field: the carried ref would be dropped and the field re-anchored at a step
-// whose changes hold the null. The carrier never writes one; a remote host, or a row written before deletes
-// were overwrites, can.
-func dropIdentityNulls(c workflow.Changes, reducers map[string]workflow.Reducer) {
-	contributed := c.Contributions()
-	for _, k := range slices.Collect(contributed.Names()) {
-		if r := reducers[k]; r != "" && r != workflow.ReducerReplace && !contributed.Has(k) {
-			contributed.Del(k)
-		}
-	}
-}
-
-// onlyFields returns the reducers of the given fields.
-func onlyFields(reducers map[string]workflow.Reducer, fields map[string]bool) map[string]workflow.Reducer {
-	out := make(map[string]workflow.Reducer, len(fields))
-	for k := range fields {
-		out[k] = reducers[k]
-	}
-	return out
-}
-
-// changesView is how Step shows a step's changes: every field written, an overwrite as its new value, a delete
-// as a null, and an addition as the whole value the task wrote - the field's value in state, the step's input,
-// followed by what it gained.
+// changesView is how Step shows a step's changes: every field written as its new value, a delete as a null, and
+// an addition as the whole value the task wrote - the field's value in state, the step's input, followed by what it
+// gained.
 func changesView(c workflow.Changes, state workflow.State) workflow.State {
-	view := c.Contributions().Clone()
-	for k := range c.Overwrites().Names() {
-		view.SetJSON(k, c.Overwrites().GetJSON(k))
-	}
+	view := c.Writes().Clone()
 	for k := range c.Additions().Names() {
 		one := workflow.NewChanges()
 		one.Additions().SetJSON(k, c.Additions().GetJSON(k))
 		whole := state.Clone()
-		if whole.Apply(one, nil) == nil {
+		if whole.Apply(one) == nil {
 			view.SetJSON(k, whole.GetJSON(k))
 		}
 	}

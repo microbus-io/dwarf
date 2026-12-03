@@ -30,7 +30,7 @@ import (
 
 // payloadVer is the newest payload format this build reads and the one it creates flows in. A flow's format
 // (dwarf_flows.payload_ver) is fixed when the flow is created and governs every payload column of every step row
-// of the flow (state, changes, state_refs, state_reduced): whoever writes into the flow writes in its format.
+// of the flow (state, changes, state_refs, lineage_changes): whoever writes into the flow writes in its format.
 const payloadVer = 1
 
 // The deferral schedule for a step of a flow in a format newer than this build reads: a backoff doubling from

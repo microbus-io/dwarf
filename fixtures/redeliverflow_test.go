@@ -71,11 +71,10 @@ func TestRedeliverflow(t *testing.T) {
 		g := workflow.NewGraph("Approve")
 		g.SetURL("Ask", "redeliverflow.verify:428/ask")
 		g.AddTransition("Ask", workflow.End)
-		g.SetReducer("runs", workflow.ReducerAdd)
 		mux.HandleGraph("redeliverflow.verify:428/approve", g)
 		var asked atomic.Int32
 		mux.HandleTask("redeliverflow.verify:428/ask", func(ctx context.Context, f *workflow.Flow) error {
-			f.SetInt("runs", 1)
+			f.SetInt("runs", f.GetInt("runs")+1) // a re-run reads what the step's earlier runs wrote
 			var answer struct {
 				Approved bool `json:"approved"`
 			}

@@ -234,7 +234,7 @@ func archiveStatements(ctx context.Context, tx *sequel.Tx, d *filingDay, ids str
 // dwarf_steps must be added here too, or the archive drops it: TestMove_NamesEveryColumn compares the list with the
 // table.
 const archivedStepColumns = "step_id, flow_id, step_depth, step_token, task_name, task_url, state, state_bytes, changes," +
-	" changes_bytes, interrupt_payload, interrupt_payload_bytes, state_refs, state_reduced, payload_deferrals," +
+	" changes_bytes, interrupt_payload, interrupt_payload_bytes, state_refs, lineage_changes, payload_deferrals," +
 	" status, error, time_budget_ms, attempt, redeliveries, lineage_id, cohort_size, cohort_arrivals, cohort_failures," +
 	" cohort_cancellations, fan_out_ordinal, predecessor_id, successor_id, fan_in_step_id, branch_exit, priority, fairness_key," +
 	" fairness_weight, interrupt_done, resume_data, resume_data_bytes, subgraph_done, subgraph_result," +

@@ -40,8 +40,8 @@ type loopMsg struct {
 	Text string `json:"text"`
 }
 
-// registerLoop registers an agent loop under prefix: steps L0..L(n-1), each adding one ~600-byte message to
-// "messages" on the append reducer, after an optional Gate that interrupts once (so a test can change the flow's
+// registerLoop registers an agent loop under prefix: steps L0..L(n-1), each writing back "messages", on the append
+// reducer, with one ~600-byte message appended, after an optional Gate that interrupts once (so a test can change the flow's
 // format before any loop step runs). Each step fails if the history it sees is not 0..k-1 in order.
 func registerLoop(mux *hosts.Mux, prefix string, steps int, gate bool) {
 	g := workflow.NewGraph("Loop")
@@ -70,7 +70,7 @@ func registerLoop(mux *hosts.Mux, prefix string, steps int, gate bool) {
 		if err := checkLoopHistory(history); err != nil {
 			return fmt.Errorf("%s: %w", f.StepKey(), err)
 		}
-		return f.Set("messages", []loopMsg{{N: len(history), Text: blob(600)}})
+		return f.Set("messages", append(history, loopMsg{N: len(history), Text: blob(600)}))
 	})
 }
 
@@ -300,9 +300,9 @@ func TestArrayRefs_ForkAndContinueMidLoop(t *testing.T) {
 
 // TestArrayRefs_ReplaceLoopStoresOnlyWhatEachStepAdds pins additions: a loop whose field has no reducer, and whose
 // task writes the whole history plus one message each step, stores in each step's changes only the message it
-// added, and in each successor's state a list - as an append loop does. A branch step never records an addition (it
-// is relative to the step's own input, and the fan-in folds a member onto the spawn's), and Step still shows the
-// whole value the task wrote.
+// added, and in each successor's state a list - as an append loop does. A branch step records one too (it is relative
+// to the step's own input, which is what the fan-in applies a branch's last step's changes onto), the fan-in stores the
+// winning branch's list by reference, and Step still shows the whole value the task wrote.
 func TestArrayRefs_ReplaceLoopStoresOnlyWhatEachStepAdds(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -364,15 +364,18 @@ func TestArrayRefs_ReplaceLoopStoresOnlyWhatEachStepAdds(t *testing.T) {
 		c := changesOfStep(r.stepID)
 		switch {
 		case r.task == "L0":
-			assert.True(c.Contributions().Has("messages"), "the first write extends nothing")
+			assert.True(c.Writes().Has("messages"), "the first write extends nothing")
 		case strings.HasPrefix(r.task, "L"):
 			if assert.True(c.Additions().Has("messages"), "%s stores what it added", r.task) {
 				n, _ := arrayLen(c.Additions().GetJSON("messages"))
 				assert.Equal(1, n, r.task)
 			}
 		case r.task == "Work":
-			assert.False(c.Additions().Has("messages"), "a branch step records no addition")
-			assert.True(c.Contributions().Has("messages"))
+			assert.True(c.Additions().Has("messages"), "a branch step stores what it added")
+			assert.False(c.Writes().Has("messages"))
+		case r.task == "Join":
+			assert.False(r.state.Has("messages"), "the fan-in names the winning branch's rows")
+			assert.NotNil(r.refs["messages"].List)
 		}
 		if r.task == fmt.Sprintf("L%d", steps-1) {
 			assert.False(r.state.Has("messages"), "the history is not copied into the step's state")
@@ -394,8 +397,8 @@ func TestArrayRefs_ReplaceLoopStoresOnlyWhatEachStepAdds(t *testing.T) {
 	}
 }
 
-// TestRecordAdditions pins when a write to a field with no reducer is stored as what it gained: its new value is an
-// array that begins with the whole array the field held. A byte prefix is decided at once; anything else goes to the
+// TestRecordAdditions pins when a write is stored as what it gained: its new value is an array that begins with the
+// whole array the field held, whatever the field's reducer. A byte prefix is decided at once; anything else goes to the
 // slow pass, which the engine runs with its database turn handed back. Elements there compare by bytes, else decoded
 // and re-encoded, so an input reordered and respaced still matches; a number spelled two ways does not, and that costs
 // only the addition.
@@ -404,29 +407,29 @@ func TestRecordAdditions(t *testing.T) {
 	assert := testarossa.For(t)
 
 	slowPasses := 0
-	record := func(input, value string, reducers map[string]workflow.Reducer) workflow.Changes {
+	record := func(input, value string) workflow.Changes {
 		in, err := workflow.NewState(json.RawMessage(`{"f":` + input + `}`))
 		assert.NoError(err)
 		c := workflow.NewChanges()
-		c.Contributions().SetJSON("f", json.RawMessage(value))
-		recordAdditions(c, in, reducers, func(decode func()) {
+		c.Writes().SetJSON("f", json.RawMessage(value))
+		recordAdditions(c, in, func(decode func()) {
 			slowPasses++
 			decode()
 		})
 		return c
 	}
 
-	c := record(`[{"a":1,"b":"x"},2]`, `[{"a":1,"b":"x"},2,3,{"c":4}]`, nil)
+	c := record(`[{"a":1,"b":"x"},2]`, `[{"a":1,"b":"x"},2,3,{"c":4}]`)
 	assert.Equal(`[3,{"c":4}]`, string(c.Additions().GetJSON("f")))
 	assert.Equal(0, slowPasses, "a byte prefix is decided without decoding")
 
-	c = record(`[{"a":1, "b":"x"},2]`, `[{"b":"x","a":1},2,3,{"c":4}]`, nil)
+	c = record(`[{"a":1, "b":"x"},2]`, `[{"b":"x","a":1},2,3,{"c":4}]`)
 	assert.True(c.Additions().Has("f"), "a reordered, respaced prefix is still the same prefix")
-	assert.False(c.Contributions().Has("f"))
+	assert.False(c.Writes().Has("f"))
 	assert.Equal(`[3,{"c":4}]`, string(c.Additions().GetJSON("f")))
 	assert.Equal(1, slowPasses, "a respelled prefix takes the decoding pass")
 
-	c = record(`[{"a": 1, "b": "x"}, {"a": 2, "b": "y"}]`, `[{"a":1,"b":"x"},{"a":2,"b":"y"},3]`, nil)
+	c = record(`[{"a": 1, "b": "x"}, {"a": 2, "b": "y"}]`, `[{"a":1,"b":"x"},{"a":2,"b":"y"},3]`)
 	assert.Equal(`[3]`, string(c.Additions().GetJSON("f")), "an input spelled longer than the value extending it - a database's spacing - still yields the addition")
 	assert.Equal(2, slowPasses)
 
@@ -442,13 +445,13 @@ func TestRecordAdditions(t *testing.T) {
 		{"input not an array", `"x"`, `["x",1]`},
 		{"value not an array", `[1]`, `1`},
 	} {
-		c := record(tc.input, tc.value, nil)
+		c := record(tc.input, tc.value)
 		assert.False(c.Additions().Has("f"), tc.name)
-		assert.True(c.Contributions().Has("f"), tc.name)
+		assert.True(c.Writes().Has("f"), tc.name)
 	}
 
-	c = record(`[1]`, `[1,2]`, map[string]workflow.Reducer{"f": workflow.ReducerAppend})
-	assert.False(c.Additions().Has("f"), "a reduced field's write is already a contribution")
+	c = record(`[1]`, `[1,2]`)
+	assert.Equal(`[2]`, string(c.Additions().GetJSON("f")), "a reduced field's write replaces it too")
 }
 
 // TestRecordAdditions_ACountDecidesARewriteThatDoesNotExtend pins that the slow pass counts before it decodes: a
@@ -471,10 +474,10 @@ func TestRecordAdditions_ACountDecidesARewriteThatDoesNotExtend(t *testing.T) {
 		"one element": `[{"n":0}]`,
 	} {
 		c := workflow.NewChanges()
-		c.Contributions().SetJSON("f", json.RawMessage(value))
+		c.Writes().SetJSON("f", json.RawMessage(value))
 		passes := 0
 		allocs := testing.AllocsPerRun(10, func() {
-			recordAdditions(c, input, nil, func(pass func()) {
+			recordAdditions(c, input, func(pass func()) {
 				passes++
 				pass()
 			})
@@ -691,9 +694,10 @@ func TestArrayRefs_BranchRewriteOfASpawnAddition(t *testing.T) {
 	}
 }
 
-// TestArrayRefs_ListAtTrunkFanInAfterInnerCohort pins the list a trunk fan-in builds from members that are steps
-// after an inner fan-in: each branch's contribution to the outer field comes from a step after its inner cohort,
-// while the inner field, which the inner fan-ins' parts carry, stays inline at the trunk fan-in.
+// TestArrayRefs_ListAtTrunkFanInAfterInnerCohort pins the lists fan-ins build from branches whose last step comes
+// after an inner fan-in: each branch's value for the outer field ends at that step, and its value for the inner
+// field is the inner fan-in's list, carried on. An inner fan-in folds its branches onto what its own branch wrote,
+// never onto the trunk's value it inherited, so the trunk fan-in counts the seed once.
 func TestArrayRefs_ListAtTrunkFanInAfterInnerCohort(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -728,14 +732,14 @@ func TestArrayRefs_ListAtTrunkFanInAfterInnerCohort(t *testing.T) {
 	})
 	mux.HandleTask("trunklist/joinitems", func(ctx context.Context, f *workflow.Flow) error { return nil })
 	mux.HandleTask("trunklist/after", func(ctx context.Context, f *workflow.Flow) error {
-		if n := len(f.GetStrings("inner")); n != 4 {
-			return fmt.Errorf("after sees %d inner entries, want 4", n)
+		if n := len(f.GetStrings("inner")); n != 3 {
+			return fmt.Errorf("after sees %d inner entries, want its own branch's 3", n)
 		}
-		return f.Set("log", entry("after"+f.GetString("group")))
+		return f.Set("log", append(f.GetStrings("log"), entry("after"+f.GetString("group"))...))
 	})
 	mux.HandleTask("trunklist/joingroups", func(ctx context.Context, f *workflow.Flow) error { return nil })
 	mux.HandleTask("trunklist/tail", func(ctx context.Context, f *workflow.Flow) error {
-		return f.Set("log", entry("tail"))
+		return f.Set("log", append(f.GetStrings("log"), entry("tail")...))
 	})
 	e := unseeded(NewEngineUnderTest(t.Name()))
 	defer e.Shutdown(ctx)
@@ -759,6 +763,6 @@ func TestArrayRefs_ListAtTrunkFanInAfterInnerCohort(t *testing.T) {
 			continue
 		}
 		assert.NotNil(r.refs["log"].List, "the trunk fan-in stores the outer field as a list")
-		assert.True(r.state.Has("inner"), "the field the inner fan-ins' parts carry stays inline")
+		assert.NotNil(r.refs["inner"].List, "and the inner field, from the inner fan-ins' lists")
 	}
 }

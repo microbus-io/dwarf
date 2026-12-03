@@ -26,9 +26,9 @@ import (
 	"github.com/microbus-io/testarossa"
 )
 
-// TestReducehandoffflow pins what a write to a reduced field means outside a fan-in: a delta, folded
-// through the field's reducer wherever a step hands its state on, so a field reads as its accumulated value
-// everywhere. Each subtest uses `messages` on the append reducer.
+// TestReducehandoffflow pins what a write to a reduced field means outside a fan-in: it replaces the field, as on
+// any other field, and a task that accumulates reads the field, appends and writes it back. The reducer acts only
+// at a fan-in and at Continue. Each subtest uses `messages` on the append reducer.
 func TestReducehandoffflow(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
@@ -55,7 +55,7 @@ func TestReducehandoffflow(t *testing.T) {
 		g.AddTransitionChain(append(chain, workflow.End)...)
 		mux.HandleGraph(url+name, g)
 	}
-	appendMessage := func(f *workflow.Flow, m string) { f.Set("messages", []string{m}) }
+	appendMessage := func(f *workflow.Flow, m string) { f.Set("messages", append(f.GetStrings("messages"), m)) }
 	run := func(name string, initial map[string]any) (string, *workflow.FlowOutcome) {
 		key, outcome, err := eng.Run(ctx, url+name, initial, nil)
 		if !assert.NoError(err) {
@@ -66,8 +66,8 @@ func TestReducehandoffflow(t *testing.T) {
 
 	t.Run("linear_steps_accumulate", func(t *testing.T) {
 		assert := testarossa.For(t)
-		// An agent loop: each step adds one message and the next step reads the whole conversation. Noop
-		// writes nothing and changes nothing.
+		// An agent loop: each step reads the conversation, appends one message and writes it back, and the next
+		// step reads the whole conversation. Noop writes nothing and changes nothing.
 		handle("Linear", map[string]func(f *workflow.Flow) error{
 			"Ask": func(f *workflow.Flow) error { appendMessage(f, "ask"); return nil },
 			"Think": func(f *workflow.Flow) error {
@@ -88,14 +88,29 @@ func TestReducehandoffflow(t *testing.T) {
 		assert.Equal([]any{"user", "ask", "think", "answer"}, stateVal(outcome.State, "messages"))
 	})
 
-	t.Run("when_routes_on_the_folded_value", func(t *testing.T) {
+	t.Run("a_write_replaces_whatever_the_reducer", func(t *testing.T) {
+		assert := testarossa.For(t)
+		handle("Replace", map[string]func(f *workflow.Flow) error{
+			"First":  func(f *workflow.Flow) error { return f.Set("messages", []string{"one"}) },
+			"Second": func(f *workflow.Flow) error { return f.Set("messages", []string{"two"}) },
+		}, "First", "Second")
+
+		_, outcome := run("Replace", map[string]any{"messages": []string{"user"}})
+		if outcome == nil {
+			return
+		}
+		assert.Equal(workflow.StatusCompleted, outcome.Status)
+		assert.Equal([]any{"two"}, stateVal(outcome.State, "messages"))
+	})
+
+	t.Run("when_routes_on_the_written_value", func(t *testing.T) {
 		assert := testarossa.For(t)
 		g := workflow.NewGraph("When")
 		for _, task := range []string{"Add", "Hit", "Miss"} {
 			g.SetURL(task, url+"When/"+task)
 		}
 		g.SetReducer("total", workflow.ReducerAdd)
-		g.AddTransitionSwitch("Add", "Hit", "total == 15")
+		g.AddTransitionSwitch("Add", "Hit", "total == 5")
 		g.AddTransitionSwitch("Add", "Miss", "true")
 		g.AddTransition("Hit", workflow.End)
 		g.AddTransition("Miss", workflow.End)
@@ -119,12 +134,12 @@ func TestReducehandoffflow(t *testing.T) {
 		}
 		assert.Equal(workflow.StatusCompleted, outcome.Status)
 		assert.Equal("hit", stateVal(outcome.State, "routed"))
-		assert.Equal(15.0, stateVal(outcome.State, "total"))
+		assert.Equal(5.0, stateVal(outcome.State, "total"))
 	})
 
 	t.Run("retry_runs_compose", func(t *testing.T) {
 		assert := testarossa.For(t)
-		// A step is one unit of work however many times its task runs, so each run's write adds to the last.
+		// A step is one unit of work however many times its task runs: each run reads what the earlier runs wrote.
 		handle("Retry", map[string]func(f *workflow.Flow) error{
 			"Attempt": func(f *workflow.Flow) error {
 				appendMessage(f, "attempt")
@@ -203,7 +218,7 @@ func TestReducehandoffflow(t *testing.T) {
 
 	t.Run("del_then_sets_compose", func(t *testing.T) {
 		assert := testarossa.For(t)
-		// A Del starts the field fresh; every later Set in the step folds onto the fresh value.
+		// A Del clears the field; a later read sees it absent, so the appends start from nothing.
 		handle("DelSets", map[string]func(f *workflow.Flow) error{
 			"Reset": func(f *workflow.Flow) error {
 				f.Del("messages")
@@ -223,7 +238,7 @@ func TestReducehandoffflow(t *testing.T) {
 
 	t.Run("bare_nil_is_identity", func(t *testing.T) {
 		assert := testarossa.For(t)
-		// A task that collected nothing into a nil slice adds nothing; only Del clears a reduced field.
+		// A task that collected nothing into a nil slice changes nothing; only Del clears a reduced field.
 		handle("Nil", map[string]func(f *workflow.Flow) error{
 			"Collect": func(f *workflow.Flow) error {
 				var none []string
@@ -240,13 +255,13 @@ func TestReducehandoffflow(t *testing.T) {
 		assert.Equal([]any{"a"}, stateVal(outcome.State, "messages"))
 	})
 
-	t.Run("overwrite_trims_then_set_appends", func(t *testing.T) {
+	t.Run("trim_then_append", func(t *testing.T) {
 		assert := testarossa.For(t)
 		// The LLM history pattern: keep the last two messages, then add the new one.
 		handle("Trim", map[string]func(f *workflow.Flow) error{
 			"Trim": func(f *workflow.Flow) error {
 				history := f.GetStrings("messages")
-				if err := f.Overwrite("messages", history[len(history)-2:]); err != nil {
+				if err := f.Set("messages", history[len(history)-2:]); err != nil {
 					return err
 				}
 				appendMessage(f, "new")
@@ -271,7 +286,7 @@ func TestReducehandoffflow(t *testing.T) {
 		g.AddTransition("Turn", workflow.End)
 		mux.HandleGraph(url+"Turns", g)
 		mux.HandleTask(url+"Turns/Turn", func(ctx context.Context, f *workflow.Flow) error {
-			return f.Set("tags", []string{"turn"})
+			return f.Set("tags", append(f.GetStrings("tags"), "turn"))
 		})
 
 		key, outcome := run("Turns", map[string]any{"tags": []string{"a"}})
@@ -286,7 +301,17 @@ func TestReducehandoffflow(t *testing.T) {
 		outcome, err = eng.Await(ctx, next)
 		if assert.NoError(err) {
 			assert.Equal(workflow.StatusCompleted, outcome.Status, outcome.Error)
-			assert.Equal([]any{"a", "turn", "b"}, stateVal(outcome.State, "tags"))
+			assert.Equal([]any{"a", "turn", "b", "turn"}, stateVal(outcome.State, "tags"))
+		}
+
+		// A null in additionalState is no value: the reduced field keeps what the source closed with.
+		next, err = eng.Continue(ctx, key, map[string]any{"tags": nil})
+		if !assert.NoError(err) {
+			return
+		}
+		outcome, err = eng.Await(ctx, next)
+		if assert.NoError(err) {
+			assert.Equal([]any{"a", "turn", "turn"}, stateVal(outcome.State, "tags"))
 		}
 	})
 

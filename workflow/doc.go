@@ -34,15 +34,16 @@ limitations under the License.
 // fan-out across named tasks (AddTransitionFanOut), dynamic fan-out over an array (AddTransitionForEach),
 // an error handler (AddTransitionOnError), or an explicit jump target (AddTransitionGoto). The linear
 // AddTransitionChain wires a run of tasks. Parallel branches converge at a task marked with SetFanIn. A
-// per-field reducer (SetReducer, see the Reducer constants) makes every write to its field a contribution,
-// folded into the field's value at every step, so the branches' writes combine at the fan-in.
+// per-field reducer (SetReducer, see the Reducer constants) says how the values the branches give a field
+// combine at the fan-in.
 //
 // # Running a task
 //
 // A task receives a *Flow: the engine pre-populates it with the step's input state, the task reads
 // inputs and writes outputs with the typed accessors (Get/Set and friends), and may emit control signals
-// - Retry, Sleep, Goto, Interrupt (human-in-the-loop), or Subgraph (call another workflow). A write to a
-// field with a reducer is a contribution, combined with what the field holds; Overwrite and Del replace it.
+// - Retry, Sleep, Goto, Interrupt (human-in-the-loop), or Subgraph (call another workflow). A write replaces
+// the field; inside a fan-out branch, it is the branch's value, which the fan-in combines through the field's
+// reducer.
 //
 //	func charge(ctx context.Context, f *workflow.Flow) error {
 //		amount := f.GetFloat("amount")

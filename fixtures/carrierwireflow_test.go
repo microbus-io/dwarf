@@ -93,7 +93,6 @@ func (h *wireHost) ExecuteTask(ctx context.Context, taskURL string, f *workflow.
 		wire["redeliveries"] = json.RawMessage(`99`)
 		wire["flowKey"] = json.RawMessage(`"forged"`)
 		wire["stepKey"] = json.RawMessage(`"forged"`)
-		wire["inBranch"] = json.RawMessage(`true`)
 		if reply, err = json.Marshal(wire); err != nil {
 			return errors.Trace(err)
 		}
@@ -132,6 +131,13 @@ func registerCarrierWire(mux *hosts.Mux) {
 	child.AddTransition("Double", workflow.End)
 	mux.HandleGraph(p+"/child", child)
 
+	// extendLog writes back the log the task read with an entry appended: a write replaces the field, and only the
+	// fan-in folds the branches' logs through the append reducer.
+	extendLog := func(f *workflow.Flow, entry any) {
+		var log []any
+		_, _ = f.Get("log", &log)
+		f.Set("log", append(log, entry))
+	}
 	mux.HandleTask(p+"/Start", func(ctx context.Context, f *workflow.Flow) error {
 		f.Set("log", []any{"start"})
 		f.Set("count", 1)
@@ -140,17 +146,18 @@ func registerCarrierWire(mux *hosts.Mux) {
 	})
 	mux.HandleTask(p+"/B", func(ctx context.Context, f *workflow.Flow) error {
 		if f.Attempt() < 2 {
-			f.Set("log", []any{"retry"})
+			extendLog(f, "retry")
 			f.Retry(time.Millisecond, 1, time.Millisecond, 0)
 			return nil
 		}
-		f.Set("log", []any{"b"})
+		extendLog(f, "b")
 		f.Sleep(5 * time.Millisecond)
 		f.Goto("G")
 		return nil
 	})
 	mux.HandleTask(p+"/C", func(ctx context.Context, f *workflow.Flow) error {
-		return f.Set("log", []any{"c"})
+		extendLog(f, "c")
+		return nil
 	})
 	mux.HandleTask(p+"/G", func(ctx context.Context, f *workflow.Flow) error {
 		var out struct {
@@ -170,7 +177,8 @@ func registerCarrierWire(mux *hosts.Mux) {
 		return f.Set("log", []any{f.GetInt("item")})
 	})
 	mux.HandleTask(p+"/Join", func(ctx context.Context, f *workflow.Flow) error {
-		return f.Set("log", []any{"join"})
+		extendLog(f, "join")
+		return nil
 	})
 	mux.HandleTask(p+"/Ask", func(ctx context.Context, f *workflow.Flow) error {
 		var out struct {

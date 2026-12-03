@@ -30,9 +30,9 @@ import (
 	"github.com/microbus-io/errors"
 )
 
-// Reducer names how writes to a state field combine: on a field bound to one with graph.SetReducer, a write is a
-// contribution, folded with what the field holds (see State.Apply). A name other than the constants below is
-// rejected by Graph.Validate.
+// Reducer names how the values parallel branches give a state field combine at their fan-in, and how Continue's
+// additional state combines with the state it continues. Bound to a field with graph.SetReducer; everywhere else a
+// write replaces the field. A name other than the constants below is rejected by Graph.Validate.
 type Reducer string
 
 const (
@@ -47,6 +47,11 @@ const (
 	ReducerOr      Reducer = "or"      // Logical OR of booleans
 	ReducerConcat  Reducer = "concat"  // Concatenate strings
 )
+
+// Combines reports whether r combines values, rather than replacing like ReducerReplace and the empty Reducer.
+func (r Reducer) Combines() bool {
+	return r != "" && r != ReducerReplace
+}
 
 // isKnown reports whether r names one of the reducers above. The empty Reducer means replace.
 func (r Reducer) isKnown() bool {

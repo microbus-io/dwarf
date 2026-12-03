@@ -14,11 +14,10 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// TestReducerDeleteflow pins what a fan-out branch may delete. A reduced field cannot be deleted or overwritten
-// inside a branch: the branches are parallel, and a reset in one of them has no defined meaning for the
-// others, so the step fails, naming the field. A field with no reducer can, and the deletes and writes fold in
-// branch order, as any write to such a field does. A field is reset on the trunk: before the fan-out or after
-// the fan-in.
+// TestReducerDeleteflow pins what a delete inside a fan-out branch means. On a reduced field it withdraws the
+// branch's value: the fan-in folds the other branches onto what the field held, and no branch can remove that. A
+// field with no reducer takes the deletes and writes in branch order, as any write to such a field does. A field
+// is reset on the trunk: before the fan-out or after the fan-in.
 package fixtures
 
 import (
@@ -44,7 +43,7 @@ func TestReducerDeleteflow(t *testing.T) {
 		return nil
 	})
 	mux.HandleTask("reducerdelete.verify:428/writer", func(ctx context.Context, f *workflow.Flow) error {
-		f.SetStrings("log", []string{"b2"}) // append reducer: write only the delta
+		f.SetStrings("log", []string{"b2"}) // the branch's own value, which the fan-in appends
 		f.SetString("note", "written")
 		return nil
 	})
@@ -81,15 +80,15 @@ func TestReducerDeleteflow(t *testing.T) {
 	eng.SetHost(mux)
 	assert.Must(assert.NoError(eng.Startup(t.Context())))
 
-	t.Run("a_branch_cannot_delete_a_reduced_field", func(t *testing.T) {
+	t.Run("a_branch_delete_of_a_reduced_field_withdraws_its_value", func(t *testing.T) {
 		assert := testarossa.For(t)
 		for _, url := range []string{"reducerdelete.verify:428/delete-first", "reducerdelete.verify:428/write-first"} {
 			_, outcome, err := eng.Run(ctx, url, map[string]any{"log": []string{"seed"}, "field": "log"}, nil)
 			if !assert.NoError(err) {
 				return
 			}
-			assert.Equal(workflow.StatusFailed, outcome.Status, url)
-			assert.Contains(outcome.Error, `"log"`, url)
+			assert.Equal(workflow.StatusCompleted, outcome.Status, url)
+			assert.Equal([]string{"seed", "b2"}, outcome.State.GetStrings("log"), url)
 		}
 	})
 

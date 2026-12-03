@@ -20,6 +20,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"maps"
 	"strconv"
 
 	"github.com/microbus-io/dwarf/internal/database"
@@ -176,7 +177,7 @@ func terminalTailsOf(ctx context.Context, db sequel.Executor, flowID int, comple
 // mergeTerminalSteps computes a flow's terminal state from the execution-DAG tail: the tails' changes fold onto
 // the first tail's state through the reducers, as a linear transition's do. A flow with no tails has an empty
 // state.
-func (e *Engine) mergeTerminalSteps(ctx context.Context, db sequel.Executor, shardNum int, flowToken string, t *terminalTails, workflowURL string, reducers map[string]workflow.Reducer) (workflow.State, error) {
+func (e *Engine) mergeTerminalSteps(ctx context.Context, db sequel.Executor, shardNum int, flowToken string, t *terminalTails, workflowURL string) (workflow.State, error) {
 	if !t.found {
 		return workflow.State{}, nil
 	}
@@ -204,9 +205,9 @@ func (e *Engine) mergeTerminalSteps(ctx context.Context, db sequel.Executor, sha
 	if _, err := e.resolveStateRefs(ctx, db, shardNum, flowToken, base, baseRefs, nil, workflowURL); err != nil {
 		return workflow.State{}, errors.Trace(err)
 	}
-	// A tail's changes are its delta onto its input, folded through the reducers like any hand-off. A value a
-	// reducer cannot combine is a pure function of stored data, so it is permanent.
-	if err := base.ApplyAll(changes, reducers); err != nil {
+	// A tail's changes apply onto its input like any hand-off's. An addition onto a field that holds no list is a
+	// pure function of stored data, so it is permanent.
+	if err := base.ApplyAll(changes, nil); err != nil {
 		return workflow.State{}, errors.Trace(&permanentError{err})
 	}
 	return base, nil
@@ -308,7 +309,7 @@ func (e *Engine) computeFinalStateFrom(ctx context.Context, db sequel.Executor, 
 			}
 			tails = lazy
 		}
-		merged, err = e.mergeTerminalSteps(ctx, db, shardNum, flowToken, tails, workflowURL, graph.Reducers())
+		merged, err = e.mergeTerminalSteps(ctx, db, shardNum, flowToken, tails, workflowURL)
 	}
 	if err != nil {
 		return nil, "", errors.Trace(err)
@@ -333,32 +334,15 @@ func (e *Engine) computeFinalStateFrom(ctx context.Context, db sequel.Executor, 
 // every attempt to close or stop the flow.
 const missingSpawnLog = "Computing final_state found a fan-out's spawn step missing"
 
-// mergeCohortState rebuilds the state of a cohort that resolved with failures, and so never reached its fan-in.
-// It runs the SAME merge fanInRow runs at a successful convergence - the spawn step's `state + changes` as
-// the base, then every COMPLETED member's `changes` folded through the graph's reducers in `fan_out_ordinal,
-// step_depth, step_id` order - so a fan-out's terminal state means one thing whether it converged or failed.
-//
-// Why the base is the SPAWN and not a tail: a branch's intermediate output lives in the NEXT step's `state`, not in
-// any tail's `changes`, so merging tails alone silently drops everything but the last step of each branch (and, for
-// the state half, everything but the first tail's branch). The spawn's own row is the only base that is common to
-// the whole cohort, and every member's `changes` is exactly the set of per-branch outputs.
-//
-// Reducer ORDER matters (append/union/concat are not commutative), which is why the scan is ordered the same way
-// the convergence orders it: by the branch's position in the spawn loop, not by completion order.
-//
-// A member contributes as it would at a convergence (cohortContributions), so an inner fan-in brings its whole
-// cohort, and an inner cohort that never converged brings what its fan-in would have (simulatedFanInPart).
-//
-// The cohort's own per-branch bookkeeping is stripped last, exactly as fanInRow strips it, and no other cohort's:
-// every inner cohort's names were already stripped from that cohort's own fold. Stripping an inner cohort's
-// names HERE would hit the trunk instead, which never held them - a trunk field that shares an inner `as` name
-// (`pageCount` under `forEach ... as "page"`) survives a convergence and would vanish from a failure.
+// mergeCohortState rebuilds the state of a cohort that resolved with failures, and so never reached its fan-in, as
+// its fan-in would have folded it (foldLostCohort), flattened: final_state is a flow-boundary value.
 func (e *Engine) mergeCohortState(ctx context.Context, db sequel.Executor, shardNum, flowID int, flowToken string, cohortSpawnID int, graph *workflow.Graph, workflowURL string) (workflow.State, error) {
-	var spawnStateJSON, spawnChangesJSON, spawnRefsJSON []byte
+	var spawn exitRow
 	var spawnTask string
+	var spawnLineageID int
 	err := db.QueryRowContext(ctx,
-		"SELECT state, changes, state_refs, task_name FROM dwarf_steps WHERE step_id=?", cohortSpawnID,
-	).Scan(&spawnStateJSON, &spawnChangesJSON, &spawnRefsJSON, &spawnTask)
+		"SELECT "+exitCols+", task_name, lineage_id FROM dwarf_steps WHERE step_id=?", cohortSpawnID,
+	).Scan(&spawn.stepID, &spawn.status, &spawn.stateJSON, &spawn.changesJSON, &spawn.refsJSON, &spawn.lineageJSON, &spawn.depth, new(int), &spawn.cohortSize, &spawn.fanInStepID, &spawnTask, &spawnLineageID)
 	if err == sql.ErrNoRows {
 		e.diags.Logger().ErrorContext(ctx, missingSpawnLog+"; the final state is empty", "shard", shardNum, "step", cohortSpawnID)
 		return workflow.State{}, nil
@@ -366,180 +350,147 @@ func (e *Engine) mergeCohortState(ctx context.Context, db sequel.Executor, shard
 	if err != nil {
 		return workflow.State{}, errors.Trace(err)
 	}
-	spawnState, err := workflow.NewState(spawnStateJSON)
-	if err != nil {
-		return workflow.State{}, errors.Trace(&permanentError{err})
-	}
-	spawnChanges, err := changesOf(spawnChangesJSON)
-	if err != nil {
-		return workflow.State{}, errors.Trace(err)
-	}
-	// FLATTEN: final_state is a flow-boundary value, so everything the spawn carried by reference is materialized
-	// here - unlike the fan-in, which may pass a carried ref through. resolveStateRefs mutates the map in place.
-	spawnRefs, err := staterefs.Parse(spawnRefsJSON)
-	if err != nil {
-		return workflow.State{}, errors.Trace(&permanentError{err})
-	}
-	if _, err := e.resolveStateRefs(ctx, db, shardNum, flowToken, spawnState, spawnRefs, nil, workflowURL); err != nil {
-		return workflow.State{}, errors.Trace(err)
-	}
-	// The failed cohort's terminal state is built the SAME way convergence would (fanInRow): the spawn's
-	// changes folded onto its state, as the base the members fold onto below.
-	merged := spawnState.Clone()
-	if err := merged.Apply(spawnChanges, graph.Reducers()); err != nil {
-		return workflow.State{}, errors.Trace(&permanentError{err})
-	}
-
-	contributions, err := e.cohortContributions(ctx, db, shardNum, flowID, flowToken, cohortSpawnID, graph, workflowURL)
-	if err != nil {
-		return workflow.State{}, errors.Trace(err)
-	}
-	// Folded in ONE pass: a combining reducer re-encodes its accumulator, so folding per member re-encodes a
-	// growing value once per member - quadratic across a wide cohort.
-	if err := merged.ApplyAll(contributions, graph.Reducers()); err != nil {
-		return workflow.State{}, errors.Trace(&permanentError{err})
-	}
-	stripForEachBookkeeping(merged, graph, spawnTask)
-	return merged, nil
+	merged, _, err := e.foldLostCohort(ctx, db, shardNum, flowID, flowToken, &spawn, spawnTask, spawnLineageID, nil, graph, workflowURL)
+	return merged, errors.Trace(err)
 }
 
-// simulatedFanInPart is what a cohort that never converged would have handed the next cohort out, had its fan-in
-// fired: the same base (fanInBase), the same fold (foldCohort), the same strip of this cohort's own names, and
-// the same projection the outer fold reads from a real fan-in's row (projectReduced). Only the fan-in TASK is
-// missing, so nothing it would have written is.
+// foldLostCohort rebuilds what a cohort that never converged would have handed on, had its fan-in fired: the
+// spawn's changes applied to its state, with every branch's value folded on as fanInRow folds it, and the fold's
+// write set. With want nil, every ref of the spawn is resolved, since the result is the flow-boundary value. An
+// inner cohort's rebuild is given the fields its outer branch takes from it as want, and resolves only those and the
+// fields its own fold reads: resolving everything at every level re-reads a large carried value once per inner cohort.
 //
-// Running the fan-in's fold, strip and projection, rather than handing the members' raw contributions to the outer fold, is what
-// keeps a failed nested fan-out's final_state equal to a converged one's. A member's write to its own cohort's
-// `as` name projects as a delete, as it does through a real fan-in, and the strip touches this cohort's fold
-// and not the trunk.
-func (e *Engine) simulatedFanInPart(ctx context.Context, db sequel.Executor, shardNum, flowID int, flowToken string, spawnID int, spawnTask string, graph *workflow.Graph, workflowURL string) (workflow.Changes, error) {
-	var stateJSON, changesJSON, refsJSON []byte
-	err := db.QueryRowContext(ctx,
-		"SELECT state, changes, state_refs FROM dwarf_steps WHERE step_id=?", spawnID,
-	).Scan(&stateJSON, &changesJSON, &refsJSON)
-	if err == sql.ErrNoRows {
-		e.diags.Logger().ErrorContext(ctx, missingSpawnLog+"; its cohort's work is left out", "shard", shardNum, "step", spawnID)
-		return workflow.Changes{}, nil
-	}
+// A branch's last step is a step of the cohort with no forward edge - the arrived ones flagged branch_exit, a lost
+// one the step that failed, was cancelled or was terminated - or a fan-out source in the cohort whose own cohort
+// never converged, which hands on that inner cohort's rebuild in turn. A lost step's changes count: they are the
+// facts its runs left.
+func (e *Engine) foldLostCohort(ctx context.Context, db sequel.Executor, shardNum, flowID int, flowToken string, spawn *exitRow, spawnTask string, spawnLineageID int, want map[string]bool, graph *workflow.Graph, workflowURL string) (workflow.State, map[string]bool, error) {
+	spawnState, err := workflow.NewState(spawn.stateJSON)
 	if err != nil {
-		return workflow.Changes{}, errors.Trace(err)
+		return workflow.State{}, nil, errors.Trace(&permanentError{err})
 	}
-	refs, err := staterefs.Parse(refsJSON)
+	spawnChanges, err := changesOf(spawn.changesJSON)
 	if err != nil {
-		return workflow.Changes{}, errors.Trace(&permanentError{err})
+		return workflow.State{}, nil, errors.Trace(err)
 	}
-	state, err := workflow.NewState(stateJSON)
+	spawnRefs, err := staterefs.Parse(spawn.refsJSON)
 	if err != nil {
-		return workflow.Changes{}, errors.Trace(&permanentError{err})
+		return workflow.State{}, nil, errors.Trace(&permanentError{err})
 	}
-	reducers := graph.Reducers()
-	changes, err := changesOf(changesJSON)
+	spawnLineage, err := lineageNames(spawn.lineageJSON)
 	if err != nil {
-		return workflow.Changes{}, errors.Trace(err)
+		return workflow.State{}, nil, errors.Trace(err)
 	}
-	merged, err := e.fanInBase(ctx, db, shardNum, flowToken, state, changes, refs, reducers, workflowURL)
-	if err != nil {
-		return workflow.Changes{}, errors.Trace(err)
-	}
-	contributions, err := e.cohortContributions(ctx, db, shardNum, flowID, flowToken, spawnID, graph, workflowURL)
-	if err != nil {
-		return workflow.Changes{}, errors.Trace(err)
-	}
-	rec, err := foldCohort(merged, contributions, reducers, true)
-	if err != nil {
-		return workflow.Changes{}, errors.Trace(&permanentError{err})
-	}
-	stripForEachBookkeeping(merged, graph, spawnTask)
-	part, err := projectReduced(merged, rec, reducers)
-	if err != nil {
-		return workflow.Changes{}, errors.Trace(&permanentError{err})
-	}
-	return part, nil
-}
 
-// cohortContributions returns what each member of a cohort adds to its fold, in fold order. A member
-// that is an inner fan-in brings what its own cohort added (memberContribution). A member that spawned an inner
-// cohort which never converged - it failed, or the flow stopped first - has no fan-in to carry that cohort's
-// work, so what that fan-in would have carried follows the member's own contribution, in the place the fan-in
-// step would have taken in fold order (simulatedFanInPart, at any depth).
-//
-// It runs only on the path that terminalizes a flow whose fan-out never converged, so reading a cohort per
-// level is affordable.
-func (e *Engine) cohortContributions(ctx context.Context, db sequel.Executor, shardNum, flowID int, flowToken string, cohortSpawnID int, graph *workflow.Graph, workflowURL string) ([]workflow.Changes, error) {
-	type member struct {
-		cohortMember
-		cohortSize, arrivals, failures int
-	}
 	rows, err := db.QueryContext(ctx,
-		"SELECT step_id, task_name, status, changes, cohort_size, cohort_arrivals, cohort_failures FROM dwarf_steps"+
-			" WHERE flow_id=? AND lineage_id=? ORDER BY fan_out_ordinal, step_depth, step_id",
-		flowID, cohortSpawnID,
-	)
+		"SELECT "+exitCols+", task_name FROM dwarf_steps WHERE flow_id=? AND lineage_id=? AND (successor_id=0 OR (cohort_size>0 AND fan_in_step_id=0)) ORDER BY fan_out_ordinal, step_id",
+		flowID, spawn.stepID)
 	if err != nil {
-		return nil, errors.Trace(err)
+		return workflow.State{}, nil, errors.Trace(err)
 	}
-	var members []member
+	type lastStep struct {
+		row  exitRow
+		task string
+	}
+	var lasts []lastStep
 	for rows.Next() {
-		var m member
-		var status string
-		var changesJSON []byte
-		if err := rows.Scan(&m.stepID, &m.taskName, &status, &changesJSON, &m.cohortSize, &m.arrivals, &m.failures); err != nil {
+		var l lastStep
+		var cancelling int
+		if err := rows.Scan(&l.row.stepID, &l.row.status, &l.row.stateJSON, &l.row.changesJSON, &l.row.refsJSON, &l.row.lineageJSON, &l.row.depth, &cancelling, &l.row.cohortSize, &l.row.fanInStepID, &l.task); err != nil {
 			rows.Close()
-			return nil, errors.Trace(err)
+			return workflow.State{}, nil, errors.Trace(err)
 		}
-		// Every member contributes the changes it stored, whatever its status, as a trunk step's final state keeps
-		// a lost tail's. An error voids a run's writes where the run ends - a failing run stores none - so what a
-		// failed, cancelled, terminated or interrupted member holds is what its runs left as facts: a retry's
-		// earlier attempts, the run that interrupted, a run a Cancel covered, which genuinely ran. Do not filter
-		// by status here: that voids those writes a second time, and the same work then counts on the trunk and
-		// vanishes in a branch.
-		m.completed = status == workflow.StatusCompleted
-		var cerr error
-		if m.changes, cerr = changesOf(changesJSON); cerr != nil {
-			rows.Close()
-			return nil, errors.Trace(cerr)
-		}
-		members = append(members, m)
+		lasts = append(lasts, l)
 	}
-	err = rows.Err()
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return workflow.State{}, nil, errors.Trace(err)
+	}
 	rows.Close()
-	if err != nil {
-		return nil, errors.Trace(err)
-	}
 
-	asMembers := make([]cohortMember, len(members))
-	for i, m := range members {
-		asMembers[i] = m.cohortMember
-	}
-	reducers := graph.Reducers()
-	var parts map[int]workflow.Changes
-	if ids := innerFanInIDs(graph, asMembers); len(ids) > 0 {
-		parts, _, err = cohortParts(ctx, db, ids, reducers)
+	excluded := forEachNames(graph, spawnTask)
+	views := make([]*exitView, len(lasts))
+	inners := make([]workflow.State, len(lasts))
+	var plain []*exitView
+	for i := range lasts {
+		l := &lasts[i]
+		v, err := viewOf(&l.row, excluded)
 		if err != nil {
-			return nil, errors.Trace(err)
+			return workflow.State{}, nil, errors.Trace(err)
 		}
-	}
-	var contributions []workflow.Changes
-	for _, m := range members {
-		contribution, ok, err := memberContribution(parts[m.stepID], m.changes, reducers)
-		if err != nil {
-			return nil, errors.Trace(&permanentError{err})
-		}
-		if ok {
-			contributions = append(contributions, contribution)
-		}
-		// A spawn's cohort exists only once the spawn completed.
-		if m.completed && m.cohortSize > 0 && (m.arrivals < m.cohortSize || m.failures > 0) {
-			part, err := e.simulatedFanInPart(ctx, db, shardNum, flowID, flowToken, m.stepID, m.taskName, graph, workflowURL)
+		views[i] = v
+		if l.row.cohortSize > 0 && l.row.fanInStepID == 0 {
+			// The branch ends at an inner fan-out whose cohort was lost: it hands on what that cohort's fan-in would
+			// have, and its write set takes the inner fold's.
+			inner, innerWritten, err := e.foldLostCohort(ctx, db, shardNum, flowID, flowToken, &l.row, l.task, spawn.stepID, maps.Clone(v.written), graph, workflowURL)
 			if err != nil {
-				return nil, errors.Trace(err)
+				return workflow.State{}, nil, errors.Trace(err)
 			}
-			if part.Len() > 0 {
-				contributions = append(contributions, part)
+			for k := range innerWritten {
+				if !excluded[k] {
+					v.written[k] = true
+				}
+			}
+			inners[i] = inner
+			continue
+		}
+		plain = append(plain, v)
+	}
+	if err := e.resolveExitRefs(ctx, db, shardNum, flowToken, plain, graph.Reducers(), workflowURL); err != nil {
+		return workflow.State{}, nil, errors.Trace(err)
+	}
+	branches := make([]branchValue, 0, len(views))
+	for i, v := range views {
+		if !inners[i].IsZero() {
+			bv := branchValue{entries: map[string][]staterefs.Ref{}}
+			bv.values, _ = workflow.NewState()
+			for k := range v.written {
+				if value := inners[i].GetJSON(k); value != nil {
+					bv.values.SetJSON(k, value)
+				} else {
+					bv.values.SetJSON(k, json.RawMessage("null"))
+				}
+			}
+			branches = append(branches, bv)
+			continue
+		}
+		bv, err := branchValueFrom(v)
+		if err != nil {
+			return workflow.State{}, nil, errors.Trace(err)
+		}
+		branches = append(branches, bv)
+	}
+	// The spawn's refs: every one for the flow-boundary value; else the fields the outer branch takes, a field the
+	// fold takes from the spawn as its first contribution, and a field the spawn's addition extends.
+	reducers := graph.Reducers()
+	own := spawnOwns(spawnLineageID, spawnLineage, spawnChanges)
+	need := want
+	if need != nil {
+		for k := range addedFields(spawnChanges) {
+			need[k] = true
+		}
+		for _, b := range branches {
+			for k := range b.values.Names() {
+				if reducers[k].Combines() && b.values.Has(k) && own(k) {
+					need[k] = true
+				}
 			}
 		}
 	}
-	return contributions, nil
+	if len(spawnRefs) > 0 && (need == nil || len(need) > 0) {
+		if _, err := e.resolveStateRefs(ctx, db, shardNum, flowToken, spawnState, spawnRefs, need, workflowURL); err != nil {
+			return workflow.State{}, nil, errors.Trace(err)
+		}
+	}
+	merged := spawnState.Clone()
+	if err := merged.Apply(spawnChanges); err != nil {
+		return workflow.State{}, nil, errors.Trace(&permanentError{err})
+	}
+	written, _, err := foldBranches(merged, own, branches, reducers)
+	if err != nil {
+		return workflow.State{}, nil, errors.Trace(&permanentError{err})
+	}
+	return merged, written, nil
 }
 
 // outermostSpawn walks a step's lineage chain upward and returns the step_id of the outermost fan-out spawn whose
@@ -567,38 +518,6 @@ func (e *Engine) outermostSpawn(ctx context.Context, db sequel.Executor, shardNu
 		lineageID = next
 	}
 	return outermost, nil
-}
-
-// stripForEachBookkeeping deletes the per-branch fields the engine injects into a forEach branch's state - the
-// element (`<as>`) and its ordinal context (`<as>Index`, `<as>Count`) - from a materialized state map, for the
-// ONE cohort spawned by spawnTask. They are a branch's private context and have no meaning once that cohort is
-// behind the flow: with the Replace reducer one arbitrary branch's element would otherwise ride forward.
-//
-// Scoping to the spawning task is load-bearing in both directions. Do not strip every forEach in the graph: that
-// (a) makes the three names of every `as` globally reserved, silently deleting a same-named field a task wrote,
-// and (b) breaks nesting - at an INNER fan-in it would also delete the OUTER cohort's bookkeeping, so a step
-// still inside the outer branch could no longer see which element it was working on. The names are reserved
-// only WITHIN their own cohort; a workflow wanting the element past that cohort's fan-in forwards it under a different key.
-//
-// Applied wherever a cohort's state leaves the cohort: fanInRow (the convergence), and for a fan-out that never
-// converged, mergeCohortState (its outermost cohort) and simulatedFanInPart (each inner one), so the two paths
-// cannot drift on what a fan-out's state means.
-//
-// It returns the names it deleted, so a caller minting the stripped state can keep them from being re-emitted
-// through a carried ref.
-func stripForEachBookkeeping(state workflow.State, graph *workflow.Graph, spawnTask string) []string {
-	if state.Len() == 0 || spawnTask == "" {
-		return nil
-	}
-	var names []string
-	for _, tr := range graph.Transitions() {
-		if tr.From != spawnTask || tr.ForEach == "" || tr.As == "" {
-			continue
-		}
-		names = append(names, tr.As, tr.As+"Index", tr.As+"Count")
-	}
-	state.Del(names...)
-	return names
 }
 
 // completeFlow transitions a flow to completed and, for a subgraph child, revives its parked caller in the same

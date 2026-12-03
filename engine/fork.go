@@ -228,12 +228,13 @@ func (e *Engine) forkSource(ctx context.Context, tx *sequel.Tx, src flowTables, 
 
 	// Resolve the fork step, its owning flow, and that flow's token (needed to walk the surgraph chain).
 	var leafFlowID, leafFlowPayloadVer int
-	var forkStepState, forkStepRefs, forkStepReduced []byte
+	var forkStepState, forkStepRefs, forkStepLineage []byte
+	var forkStepLineageID int
 	var leafFlowToken string
 	err = tx.QueryRowContext(ctx,
-		"SELECT s.flow_id, s.state, s.state_refs, s.state_reduced, f.payload_ver, f.flow_token FROM "+src.steps+" s JOIN "+src.flows+" f ON f.flow_id=s.flow_id WHERE s.step_id=? AND s.flow_id=? AND s.step_token=? AND s.flow_created_hour=?",
+		"SELECT s.flow_id, s.state, s.state_refs, s.lineage_changes, s.lineage_id, f.payload_ver, f.flow_token FROM "+src.steps+" s JOIN "+src.flows+" f ON f.flow_id=s.flow_id WHERE s.step_id=? AND s.flow_id=? AND s.step_token=? AND s.flow_created_hour=?",
 		forkStepID, forkFlowID, forkStepToken, forkStepHour,
-	).Scan(&leafFlowID, &forkStepState, &forkStepRefs, &forkStepReduced, &leafFlowPayloadVer, &leafFlowToken)
+	).Scan(&leafFlowID, &forkStepState, &forkStepRefs, &forkStepLineage, &forkStepLineageID, &leafFlowPayloadVer, &leafFlowToken)
 	if err == sql.ErrNoRows {
 		return nil, 0, errors.New("step not found", http.StatusNotFound)
 	}
@@ -277,9 +278,13 @@ func (e *Engine) forkSource(ctx context.Context, tx *sequel.Tx, src flowTables, 
 	if err != nil {
 		return nil, 0, errors.Trace(err)
 	}
-	leafReduced, err := e.forkLeafReduced(ctx, tx, src, shardNum, leafFlowID, leafFlowToken, resolvedLeafState, forkStepReduced)
+	// An override inside a branch counts as written by the branch, so it reaches the fan-in.
+	leafLineage, err := continuedLineage(forkStepLineageID, forkStepLineage, workflow.ChangesOf(overrides))
 	if err != nil {
 		return nil, 0, errors.Trace(err)
+	}
+	if err := e.checkPayload("lineage of the fork step", leafLineage); err != nil {
+		return nil, 0, err
 	}
 	mergedLeafState, err := mergeWithOverrides(resolvedLeafState, overrides)
 	if err != nil {
@@ -299,7 +304,7 @@ func (e *Engine) forkSource(ctx context.Context, tx *sequel.Tx, src flowTables, 
 		leafFlowID:      leafFlowID,
 		leafStepID:      forkStepID,
 		mergedLeafState: mergedLeafState,
-		leafReduced:     leafReduced,
+		leafLineage:     leafLineage,
 		rewindByFlow:    rewindByFlow,
 		rootFlowToken:   keys.RandomIdentifier(16),
 		rootTraceParent: *traceParent,
@@ -316,7 +321,7 @@ type forkClone struct {
 	leafFlowID      int
 	leafStepID      int
 	mergedLeafState []byte
-	leafReduced     []byte // the leaf's state_reduced, frozen against mergedLeafState replacing its state
+	leafLineage     []byte // the leaf's lineage_changes, the overrides included
 	rewindByFlow    map[int]int
 	rootFlowToken   string
 	rootTraceParent string
@@ -792,14 +797,14 @@ func (e *Engine) cloneOneFlow(ctx context.Context, tx *sequel.Tx, cc *forkClone,
 		if isLeafFlow && rewind == cc.leafStepID {
 			// Leaf fork step: merged input, cleared output/park/cohort, gated `created`.
 			_, err = tx.ExecContext(ctx,
-				"UPDATE dwarf_steps SET status=?, parked=?, state=?, state_bytes=?, state_refs=?, state_reduced=?, changes=?, changes_bytes=?, error='', attempt=0, redeliveries=0, interrupt_done=0, resume_data=?, resume_data_bytes=?, subgraph_done=0, subgraph_result=?, subgraph_result_bytes=?, subgraph_error=?, successor_id=0, fan_in_step_id=0, branch_exit=0, cohort_size=0, cohort_arrivals=0, cohort_failures=0, cohort_cancellations=0, not_before=NOW_UTC(), lease_expires=NOW_UTC(), created_at=NOW_UTC(), updated_at=NOW_UTC() WHERE step_id=?",
-				workflow.StatusCreated, parkedNone, cc.mergedLeafState, len(cc.mergedLeafState), emptyJSON, cc.leafReduced, emptyJSON, len(emptyJSON), emptyJSON, len(emptyJSON), emptyJSON, len(emptyJSON), emptyJSON, newRewindID,
+				"UPDATE dwarf_steps SET status=?, parked=?, state=?, state_bytes=?, state_refs=?, lineage_changes=?, changes=?, changes_bytes=?, error='', attempt=0, redeliveries=0, interrupt_done=0, resume_data=?, resume_data_bytes=?, subgraph_done=0, subgraph_result=?, subgraph_result_bytes=?, subgraph_error=?, successor_id=0, fan_in_step_id=0, branch_exit=0, cohort_size=0, cohort_arrivals=0, cohort_failures=0, cohort_cancellations=0, not_before=NOW_UTC(), lease_expires=NOW_UTC(), created_at=NOW_UTC(), updated_at=NOW_UTC() WHERE step_id=?",
+				workflow.StatusCreated, parkedNone, cc.mergedLeafState, len(cc.mergedLeafState), emptyJSON, cc.leafLineage, emptyJSON, len(emptyJSON), emptyJSON, len(emptyJSON), emptyJSON, len(emptyJSON), emptyJSON, newRewindID,
 			)
 			cc.newLeafStepID = newRewindID
 		} else {
 			// Ancestor caller: re-park so the re-run child's completion revives it.
 			// Its changes are cleared: the revived run re-executes the task from the top, so keeping the
-			// origin's changes as prior changes would fold every post-Subgraph contribution twice.
+			// origin's changes as prior changes would hand it the origin's post-Subgraph writes to extend again.
 			_, err = tx.ExecContext(ctx,
 				"UPDATE dwarf_steps SET status=?, parked=?, changes=?, changes_bytes=?, subgraph_done=0, subgraph_result=?, subgraph_result_bytes=?, subgraph_error=?, successor_id=0, fan_in_step_id=0, branch_exit=0, error='', not_before=NOW_UTC(), lease_expires=NOW_UTC(), updated_at=NOW_UTC() WHERE step_id=?",
 				workflow.StatusRunning, parkedSubgraph, emptyJSON, len(emptyJSON), emptyJSON, len(emptyJSON), emptyJSON, newRewindID,
@@ -837,32 +842,6 @@ func (e *Engine) cloneOneFlow(ctx context.Context, tx *sequel.Tx, cc *forkClone,
 	return newFlowID, children, nil
 }
 
-// forkLeafReduced is the state_reduced column for a Fork's leaf: the original record, if any, frozen against the
-// overrides about to replace the state it describes (frozenReduced). stateJSON is the leaf's original state,
-// resolved.
-func (e *Engine) forkLeafReduced(ctx context.Context, db sequel.Executor, src flowTables, shardNum, flowID int, flowToken string, stateJSON, reducedJSON []byte) ([]byte, error) {
-	var rec map[string]*reduced
-	if err := json.Unmarshal(reducedJSON, &rec); err != nil {
-		return nil, errors.Trace(err)
-	}
-	if len(rec) == 0 {
-		return emptyJSON, nil
-	}
-	graph, _, err := e.flowGraphIn(ctx, db, src, shardNum, flowID, flowToken)
-	if err != nil {
-		return nil, errors.Trace(err)
-	}
-	state, err := workflow.NewState(stateJSON)
-	if err != nil {
-		return nil, errors.Trace(err)
-	}
-	frozen, err := frozenReduced(state, rec, graph.Reducers())
-	if err != nil {
-		return nil, errors.Trace(err)
-	}
-	return reducedColumn(frozen), nil
-}
-
 func mergeWithOverrides(originalJSON []byte, overrides workflow.State) ([]byte, error) {
 	state, err := workflow.NewState(originalJSON)
 	if err != nil {
@@ -870,7 +849,7 @@ func mergeWithOverrides(originalJSON []byte, overrides workflow.State) ([]byte, 
 	}
 	// The overrides REPLACE, reduced fields included - they edit the forked step's input, they are not a step's
 	// write, and folding them would make a corrupted history unrepairable. A nil override deletes.
-	if err := state.Apply(workflow.ChangesOf(overrides), nil); err != nil {
+	if err := state.Apply(workflow.ChangesOf(overrides)); err != nil {
 		return nil, errors.Trace(err)
 	}
 	return json.Marshal(state)
@@ -1049,6 +1028,6 @@ func (e *Engine) deleteSubgraphFlowsRootedAt(ctx context.Context, tx sequel.Exec
 // then the source step id. The status bind, when present, is between the token and the exit flag. status is the status
 // column's expression: the source's own ("status"), or a bind for the leaf, which is held created.
 func cloneStepSQL(steps, status string) string {
-	return "INSERT INTO dwarf_steps (flow_id, step_depth, step_token, task_name, task_url, state, state_bytes, state_refs, state_reduced, changes, changes_bytes, interrupt_payload, interrupt_payload_bytes, status, error, time_budget_ms, attempt, redeliveries, lineage_id, cohort_size, cohort_arrivals, cohort_failures, fan_out_ordinal, predecessor_id, successor_id, fan_in_step_id, branch_exit, priority, fairness_key, fairness_weight, interrupt_done, resume_data, resume_data_bytes, subgraph_done, subgraph_result, subgraph_result_bytes, subgraph_error, parked, not_before, lease_expires, created_at, started_at, updated_at, engine_id, flow_created_hour)" +
-		" SELECT ?, step_depth, ?, task_name, task_url, state, state_bytes, state_refs, state_reduced, changes, changes_bytes, interrupt_payload, interrupt_payload_bytes, " + status + ", error, time_budget_ms, attempt, redeliveries, lineage_id, cohort_size, cohort_arrivals, cohort_failures, fan_out_ordinal, predecessor_id, successor_id, fan_in_step_id, ?, ?, ?, ?, interrupt_done, resume_data, resume_data_bytes, subgraph_done, subgraph_result, subgraph_result_bytes, subgraph_error, parked, not_before, lease_expires, created_at, started_at, updated_at, ?, ? FROM " + steps + " WHERE step_id=?"
+	return "INSERT INTO dwarf_steps (flow_id, step_depth, step_token, task_name, task_url, state, state_bytes, state_refs, lineage_changes, changes, changes_bytes, interrupt_payload, interrupt_payload_bytes, status, error, time_budget_ms, attempt, redeliveries, lineage_id, cohort_size, cohort_arrivals, cohort_failures, fan_out_ordinal, predecessor_id, successor_id, fan_in_step_id, branch_exit, priority, fairness_key, fairness_weight, interrupt_done, resume_data, resume_data_bytes, subgraph_done, subgraph_result, subgraph_result_bytes, subgraph_error, parked, not_before, lease_expires, created_at, started_at, updated_at, engine_id, flow_created_hour)" +
+		" SELECT ?, step_depth, ?, task_name, task_url, state, state_bytes, state_refs, lineage_changes, changes, changes_bytes, interrupt_payload, interrupt_payload_bytes, " + status + ", error, time_budget_ms, attempt, redeliveries, lineage_id, cohort_size, cohort_arrivals, cohort_failures, fan_out_ordinal, predecessor_id, successor_id, fan_in_step_id, ?, ?, ?, ?, interrupt_done, resume_data, resume_data_bytes, subgraph_done, subgraph_result, subgraph_result_bytes, subgraph_error, parked, not_before, lease_expires, created_at, started_at, updated_at, ?, ? FROM " + steps + " WHERE step_id=?"
 }

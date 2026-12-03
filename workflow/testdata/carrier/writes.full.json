@@ -5,12 +5,10 @@
   "state": {
     "greeting": "hello",
     "log": [
-      "a",
-      "b",
       "c"
     ],
     "name": "Ada",
-    "total": 3
+    "total": 2
   },
   "reducers": {
     "log": "append",
@@ -19,7 +17,6 @@
   "changes": {
     "greeting": "hello",
     "log": [
-      "b",
       "c"
     ],
     "total": 2

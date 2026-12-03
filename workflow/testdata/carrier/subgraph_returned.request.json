@@ -5,7 +5,6 @@
   "state": {
     "childError": 503,
     "log": [
-      "a",
       "b"
     ],
     "name": "Ada",

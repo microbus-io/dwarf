@@ -17,152 +17,261 @@ limitations under the License.
 package engine
 
 import (
-	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 
+	"github.com/microbus-io/dwarf/hosts"
+	"github.com/microbus-io/dwarf/internal/staterefs"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/testarossa"
 )
 
-// exactValue decodes a field's JSON with every number kept as its literal, so two values that differ past 2^53
-// compare unequal.
-func exactValue(t *testing.T, raw json.RawMessage) any {
+// branchOf is a branchValue holding the given fields, each a JSON literal ("null" for a delete).
+func branchOf(t *testing.T, fields map[string]string) branchValue {
 	t.Helper()
-	if len(raw) == 0 {
-		return nil
+	values, _ := workflow.NewState()
+	for k, v := range fields {
+		values.SetJSON(k, json.RawMessage(v))
 	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	var v any
-	if err := dec.Decode(&v); err != nil {
-		t.Fatal(err)
-	}
-	return v
+	return branchValue{values: values, entries: map[string][]staterefs.Ref{}}
 }
 
-// TestCohortFold_ProjectionEqualsContributions pins, for every reducer, that an inner fan-in's projected part
-// folds into the outer cohort exactly as the inner cohort's contributions would have one by one. The outer
-// cohort has a member before the inner fan-in - the inner cohort's spawn - whose write folds into the base its
-// branches are handed. Each case runs again with a sibling outer branch folded first: the sibling is not part of
-// the inner fan-in's base, so the outer accumulator the part folds onto differs from the base it was cut from.
-func TestCohortFold_ProjectionEqualsContributions(t *testing.T) {
+// stateOf builds a state from a JSON object.
+func stateOf(t *testing.T, doc string) workflow.State {
+	t.Helper()
+	s, err := workflow.NewState(json.RawMessage(doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func ownAll(string) bool { return true }
+
+// TestFoldBranches_EntryCondition pins which fields a fan-in folds: a combined field only once a branch hands it a
+// value, then from nothing with the spawn's value first, so a scalar under append is one element and a union base
+// is deduplicated; a field no branch gave a value - untouched, or withdrawn by a delete - keeps its value as it is.
+func TestFoldBranches_EntryCondition(t *testing.T) {
 	t.Parallel()
+	reducers := map[string]workflow.Reducer{"log": workflow.ReducerAppend, "set": workflow.ReducerUnion, "total": workflow.ReducerAdd, "kept": workflow.ReducerAppend}
 
-	cases := []struct {
-		reducer workflow.Reducer
-		outer   any   // the outer fold's base value
-		spawn   any   // the inner spawn's own write, an outer member
-		inner   []any // the inner cohort's contributions
-		own     any   // the inner fan-in task's own write, or nil
-	}{
-		{workflow.ReducerAppend, []any{"s"}, []any{"c"}, []any{[]any{"a"}, []any{"b", "c"}}, []any{"j"}},
-		{workflow.ReducerUnion, []any{"s", "x"}, []any{"x", "c"}, []any{[]any{"x", "a"}, []any{"s", "b", "a"}}, []any{"b", "j"}},
-		{workflow.ReducerConcat, "s", "c", []any{"a", "bé"}, "j"},
-		{workflow.ReducerMerge, map[string]any{"s": 1}, map[string]any{"c": 2}, []any{map[string]any{"a": 3, "c": 4}, map[string]any{"a": 5}}, map[string]any{"j": 6}},
-		{workflow.ReducerAdd, 10, 1, []any{2, 3}, 100},
-		{workflow.ReducerMin, 10, 7, []any{9, 4}, 5},
-		{workflow.ReducerMax, 1, 3, []any{2, 8}, 6},
-		{workflow.ReducerAnd, true, true, []any{true, false}, true},
-		{workflow.ReducerOr, false, false, []any{false, true}, false},
-		{workflow.ReducerReplace, "s", "c", []any{"a", "b"}, "j"},
-		{workflow.ReducerReplace, "s", "c", []any{"a", nil}, nil},
-		// An inner cohort that only cleared a reduced field added nothing to it.
-		{workflow.ReducerAppend, nil, nil, []any{nil}, nil},
-		{workflow.ReducerConcat, nil, nil, []any{nil, nil}, nil},
-		{workflow.ReducerMerge, nil, nil, []any{nil}, nil},
-		{workflow.ReducerAdd, nil, nil, []any{nil}, nil},
-		// Integers past 2^53 fold exactly, and union tells them apart.
-		{workflow.ReducerAdd, int64(9007199254740993), int64(2), []any{int64(2), int64(4)}, int64(100)},
-		{workflow.ReducerMax, 1, int64(1234567890123456789), []any{int64(1234567890123456788), 2}, 3},
-		{workflow.ReducerMin, int64(1234567890123456791), int64(1234567890123456790), []any{int64(1234567890123456789)}, int64(1234567890123456792)},
-		{workflow.ReducerUnion, []any{int64(9007199254740993)}, []any{int64(9007199254740992)}, []any{[]any{int64(9007199254740995)}, []any{int64(9007199254740993)}}, []any{int64(9007199254740997)}},
-		{workflow.ReducerMerge, map[string]any{"s": int64(1234567890123456789)}, map[string]any{"c": int64(1234567890123456791)}, []any{map[string]any{"a": int64(1234567890123456793)}}, map[string]any{"j": 1}},
+	t.Run("the_worked_example", func(t *testing.T) {
+		assert := testarossa.For(t)
+		base := stateOf(t, `{"log":[0]}`)
+		written, entering, err := foldBranches(base, ownAll, []branchValue{
+			branchOf(t, map[string]string{"log": `2`}),
+			branchOf(t, map[string]string{"log": `3`}),
+			branchOf(t, map[string]string{"log": `4`}),
+		}, reducers)
+		assert.NoError(err)
+		assert.Equal(`[0,2,3,4]`, string(base.GetJSON("log")))
+		assert.True(written["log"])
+		assert.True(entering["log"])
+	})
+
+	t.Run("a_scalar_base_folds_as_one_element", func(t *testing.T) {
+		assert := testarossa.For(t)
+		base := stateOf(t, `{"log":1,"kept":7}`)
+		_, _, err := foldBranches(base, ownAll, []branchValue{branchOf(t, map[string]string{"log": `[5,6]`})}, reducers)
+		assert.NoError(err)
+		assert.Equal(`[1,5,6]`, string(base.GetJSON("log")))
+		assert.Equal(`7`, string(base.GetJSON("kept")), "an untouched scalar is never normalized")
+	})
+
+	t.Run("a_withdrawn_field_keeps_its_value", func(t *testing.T) {
+		assert := testarossa.For(t)
+		base := stateOf(t, `{"set":[1,1],"total":5}`)
+		written, entering, err := foldBranches(base, ownAll, []branchValue{
+			branchOf(t, map[string]string{"set": `null`, "total": `null`}),
+		}, reducers)
+		assert.NoError(err)
+		assert.Equal(`[1,1]`, string(base.GetJSON("set")), "no branch gave a value, so the duplicates stay")
+		assert.Equal(`5`, string(base.GetJSON("total")))
+		assert.False(written["set"])
+		assert.False(entering["total"])
+	})
+
+	t.Run("an_entering_union_dedupes_its_base", func(t *testing.T) {
+		assert := testarossa.For(t)
+		base := stateOf(t, `{"set":[1,1]}`)
+		_, _, err := foldBranches(base, ownAll, []branchValue{branchOf(t, map[string]string{"set": `[2]`})}, reducers)
+		assert.NoError(err)
+		assert.Equal(`[1,2]`, string(base.GetJSON("set")))
+	})
+
+	t.Run("a_replace_delete_wins_in_branch_order", func(t *testing.T) {
+		assert := testarossa.For(t)
+		base := stateOf(t, `{"note":"spawn"}`)
+		written, _, err := foldBranches(base, ownAll, []branchValue{
+			branchOf(t, map[string]string{"note": `"first"`}),
+			branchOf(t, map[string]string{"note": `null`}),
+		}, reducers)
+		assert.NoError(err)
+		assert.False(base.Has("note"))
+		assert.True(written["note"])
+
+		base = stateOf(t, `{"note":"spawn"}`)
+		_, _, err = foldBranches(base, ownAll, []branchValue{
+			branchOf(t, map[string]string{"note": `null`}),
+			branchOf(t, map[string]string{"note": `"last"`}),
+		}, reducers)
+		assert.NoError(err)
+		assert.Equal(`"last"`, string(base.GetJSON("note")))
+	})
+
+	t.Run("an_inherited_value_is_not_folded_inside_a_branch", func(t *testing.T) {
+		assert := testarossa.For(t)
+		// BASE holds [0]; A1 wrote nothing and fanned out to X and Y.
+		base := stateOf(t, `{"log":[0]}`)
+		own := spawnOwns(7, nil, workflow.NewChanges())
+		_, _, err := foldBranches(base, own, []branchValue{
+			branchOf(t, map[string]string{"log": `5`}),
+			branchOf(t, map[string]string{"log": `6`}),
+		}, reducers)
+		assert.NoError(err)
+		assert.Equal(`[5,6]`, string(base.GetJSON("log")))
+
+		// A1 wrote 1 before the fan-out: the branch's own value is folded first.
+		base = stateOf(t, `{"log":1}`)
+		own = spawnOwns(7, map[string]bool{"log": true}, workflow.NewChanges())
+		_, _, err = foldBranches(base, own, []branchValue{
+			branchOf(t, map[string]string{"log": `5`}),
+			branchOf(t, map[string]string{"log": `6`}),
+		}, reducers)
+		assert.NoError(err)
+		assert.Equal(`[1,5,6]`, string(base.GetJSON("log")))
+	})
+}
+
+// TestLineage_RecordsWhatTheBranchWrote pins the lineage_changes column: a trunk step tracks nothing, a step
+// continuing a branch adds its predecessor's writes, and a fan-in inside a branch adds the spawn's writes and the
+// fold's write set.
+func TestLineage_RecordsWhatTheBranchWrote(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+
+	changes := workflow.NewChanges()
+	assert.NoError(changes.Set("b", 1, nil))
+	assert.NoError(changes.Del("c"))
+
+	trunk, err := continuedLineage(0, []byte(`["a"]`), changes)
+	assert.NoError(err)
+	assert.Equal(`[]`, string(trunk))
+
+	branch, err := continuedLineage(9, []byte(`["a"]`), changes)
+	assert.NoError(err)
+	assert.Equal(`["a","b","c"]`, string(branch))
+
+	names, err := lineageNames(branch)
+	assert.NoError(err)
+	assert.Equal(map[string]bool{"a": true, "b": true, "c": true}, names)
+	_, err = lineageNames([]byte(`{`))
+	assert.Error(err)
+
+	assert.Equal(`[]`, string(fanInLineage(0, names, changes, map[string]bool{"d": true})))
+	assert.Equal(`["a","b","c","d"]`, string(fanInLineage(9, map[string]bool{"a": true}, changes, map[string]bool{"d": true})))
+}
+
+// TestCohortListFolds_LocatesEveryElement pins where a fan-in's list says an append fold's elements are: the spawn's
+// value first where it counts, then each branch's entries in fan-out order; and that a field whose elements cannot
+// all be located is left inline.
+func TestCohortListFolds_LocatesEveryElement(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	reducers := map[string]workflow.Reducer{"log": workflow.ReducerAppend}
+
+	spawnState := stateOf(t, `{"log":["a","b"]}`)
+	b1 := branchOf(t, map[string]string{"log": `["c"]`})
+	b1.entries["log"] = []staterefs.Ref{{Anchor: 11, Col: staterefs.ColChanges, Span: &staterefs.Span{From: 0, To: 1}}}
+	b2 := branchOf(t, map[string]string{"log": `["d","e"]`})
+	b2.entries["log"] = []staterefs.Ref{{Anchor: 20, Col: staterefs.ColChanges, Span: &staterefs.Span{From: 0, To: 1}}, {Anchor: 21, Col: staterefs.ColChanges}}
+	written := map[string]bool{"log": true}
+
+	folds := cohortListFolds(5, spawnState, nil, workflow.NewChanges(), ownAll, []branchValue{b1, b2}, written, written, reducers)
+	if assert.Len(folds["log"].Parts, 3) {
+		assert.Equal([]staterefs.Ref{{Anchor: 5, Col: staterefs.ColState, Span: &staterefs.Span{From: 0, To: 2}}}, folds["log"].Parts[0].Entries)
+		assert.Equal(b1.entries["log"], folds["log"].Parts[1].Entries)
+		assert.Equal(b2.entries["log"], folds["log"].Parts[2].Entries)
 	}
-	// A sibling branch's write per reducer. Under union it repeats an element the inner cohort adds.
-	siblings := map[workflow.Reducer]any{
-		workflow.ReducerAppend:  []any{"q"},
-		workflow.ReducerUnion:   []any{"a", "q"},
-		workflow.ReducerConcat:  "q",
-		workflow.ReducerMerge:   map[string]any{"a": 9, "q": 1},
-		workflow.ReducerAdd:     5,
-		workflow.ReducerMin:     6,
-		workflow.ReducerMax:     7,
-		workflow.ReducerAnd:     true,
-		workflow.ReducerOr:      false,
-		workflow.ReducerReplace: "q",
+
+	// Inside a branch, an inherited value is not part of the list.
+	notOwn := func(string) bool { return false }
+	folds = cohortListFolds(5, spawnState, nil, workflow.NewChanges(), notOwn, []branchValue{b1, b2}, written, written, reducers)
+	assert.Len(folds["log"].Parts, 2)
+
+	// A branch whose elements cannot be located leaves the field inline.
+	b3 := branchOf(t, map[string]string{"log": `["f"]`})
+	folds = cohortListFolds(5, spawnState, nil, workflow.NewChanges(), ownAll, []branchValue{b1, b3}, written, written, reducers)
+	_, listed := folds["log"]
+	assert.False(listed)
+}
+
+// TestFanIn_BranchValuesCarriedByRefs pins the fan-in's read of branch values its last steps carry by a ref, on an
+// unseeded engine so every anchor read misses the cache: each branch writes a large field with no reducer and a large
+// append field, then a step that writes nothing carries both by a ref to the writer. The fold takes every branch's
+// appended value and the last branch's plain one - the refs resolved together, a field with no reducer only for the
+// branch whose write stands - and the failed-cohort rebuild gives the same.
+func TestFanIn_BranchValuesCarriedByRefs(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	assert := testarossa.For(t)
+
+	e := unseeded(NewEngineUnderTest(t.Name()))
+	defer e.Shutdown(ctx)
+	mux := hosts.NewMux()
+	e.SetHost(mux)
+	assert.Must(assert.NoError(e.Startup(t.Context())))
+
+	g := workflow.NewGraph("CarriedValues")
+	for _, n := range []string{"Seed", "Write", "Carry", "Join"} {
+		g.SetURL(n, "carriedvalues/"+n)
 	}
-	for _, withSibling := range []bool{false, true} {
-		for _, tc := range cases {
-			name := string(tc.reducer)
-			if withSibling {
-				name += "_after_a_sibling"
-			}
-			t.Run(name, func(t *testing.T) {
-				assert := testarossa.For(t)
-				reducers := map[string]workflow.Reducer{"f": tc.reducer}
-				state := func(v any, present bool) workflow.State {
-					s, _ := workflow.NewState()
-					if present {
-						assert.NoError(s.Set("f", v))
-					}
-					return s
-				}
-				outerBase := state(tc.outer, tc.outer != nil)
-				sibling := workflow.ChangesOf(state(siblings[tc.reducer], withSibling))
-				spawn := workflow.ChangesOf(state(tc.spawn, tc.spawn != nil))
-				var inner []workflow.Changes
-				for _, v := range tc.inner {
-					inner = append(inner, workflow.ChangesOf(state(v, true))) // a nil is written, as Set(k, nil) writes it
-				}
-				own := workflow.ChangesOf(state(tc.own, tc.own != nil))
-
-				// One by one: the outer cohort folds the sibling, the spawn, every inner contribution, then the fan-in's
-				// own write.
-				flat := outerBase.Clone()
-				assert.NoError(flat.ApplyAll(append(append([]workflow.Changes{sibling, spawn}, inner...), own), reducers))
-
-				// Nested: the inner fan-in folds its cohort onto the spawn's folded state and records what it added.
-				innerState := outerBase.Clone()
-				assert.NoError(innerState.Apply(spawn, reducers))
-				rec, err := foldCohort(innerState, inner, reducers, true)
-				assert.NoError(err)
-				// Its row - the state and its state_reduced column - is stored and read back before the outer fold
-				// reads it.
-				data, err := json.Marshal(innerState)
-				assert.NoError(err)
-				stored, err := workflow.NewState(data)
-				assert.NoError(err)
-				var storedRec map[string]*reduced
-				assert.NoError(json.Unmarshal(reducedColumn(rec), &storedRec))
-				part, err := projectReduced(stored, storedRec, reducers)
-				assert.NoError(err)
-				contribution, ok, err := memberContribution(part, own, reducers)
-				assert.NoError(err)
-				assert.True(ok)
-				nested := outerBase.Clone()
-				assert.NoError(nested.ApplyAll([]workflow.Changes{sibling, spawn, contribution}, reducers))
-
-				assert.Equal(exactValue(t, flat.GetJSON("f")), exactValue(t, nested.GetJSON("f")))
-				assert.Equal(flat.Has("f"), nested.Has("f"))
-
-				// A Fork's leaf freezes the record against the original state and then replaces that state with an
-				// override. The frozen record, stored and read back, projects the same part from the new state.
-				frozen, err := frozenReduced(stored, storedRec, reducers)
-				assert.NoError(err)
-				var storedFrozen map[string]*reduced
-				assert.NoError(json.Unmarshal(reducedColumn(frozen), &storedFrozen))
-				overridden := state("override", true)
-				part, err = projectReduced(overridden, storedFrozen, reducers)
-				assert.NoError(err)
-				contribution, ok, err = memberContribution(part, own, reducers)
-				assert.NoError(err)
-				assert.True(ok)
-				forked := outerBase.Clone()
-				assert.NoError(forked.ApplyAll([]workflow.Changes{sibling, spawn, contribution}, reducers))
-				assert.Equal(exactValue(t, flat.GetJSON("f")), exactValue(t, forked.GetJSON("f")))
-				assert.Equal(flat.Has("f"), forked.Has("f"))
-			})
+	g.SetFanIn("Join")
+	g.SetReducer("log", workflow.ReducerAppend)
+	g.AddTransitionForEach("Seed", "Write", "pages", "page")
+	g.AddTransitionChain("Write", "Carry", "Join", workflow.End)
+	mux.HandleGraph("carriedvalues/wf", g)
+	mux.HandleTask("carriedvalues/Seed", func(ctx context.Context, f *workflow.Flow) error { return nil })
+	mux.HandleTask("carriedvalues/Write", func(ctx context.Context, f *workflow.Flow) error {
+		page := f.GetString("page")
+		f.SetString("text", page+blob(4_000))
+		return f.Set("log", []string{page + blob(4_000)})
+	})
+	mux.HandleTask("carriedvalues/Carry", func(ctx context.Context, f *workflow.Flow) error {
+		if f.GetString("page") == "fail" {
+			return errors.New("lost branch")
 		}
+		return nil
+	})
+	mux.HandleTask("carriedvalues/Join", func(ctx context.Context, f *workflow.Flow) error { return nil })
+
+	for _, tc := range []struct {
+		pages  []string
+		status string
+	}{
+		{[]string{"a", "b", "c"}, workflow.StatusCompleted},
+		{[]string{"a", "b", "fail"}, workflow.StatusFailed},
+	} {
+		_, out, err := e.Run(ctx, "carriedvalues/wf", map[string]any{"pages": tc.pages}, nil)
+		if !assert.NoError(err) {
+			continue
+		}
+		assert.Equal(tc.status, out.Status, out.Error)
+		var log []string
+		_, err = out.State.Get("log", &log)
+		assert.NoError(err)
+		if assert.Len(log, 3, tc.pages) {
+			for i, page := range tc.pages {
+				assert.Equal(page+blob(4_000), log[i], "branch %d's appended value", i)
+			}
+		}
+		last := tc.pages[len(tc.pages)-1]
+		assert.Equal(last+blob(4_000), out.State.GetString("text"), "the last branch's write stands")
+	}
+	for _, id := range stepIDsByTask(t, e, "Carry") {
+		_, refs, _ := stepRefsOf(t, e, id)
+		assert.Contains(refs, "text", "the test covers nothing unless the last step carries the value by a ref")
 	}
 }

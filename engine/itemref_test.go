@@ -247,10 +247,11 @@ func TestItemRefs_FailedFanOut(t *testing.T) {
 	assert.False(outcome.State.Has("page"), "the branch's element is bookkeeping, stripped from final_state")
 }
 
-// TestItemRefs_InnerFanInStripsASharedAs pins the inner fan-in's strip when both levels of a nested fan-out
-// use the same `as` (the default "item" makes it easy). The inner spawn holds the OUTER element as an item
-// ref; the inner convergence strips "item", and that ref must not carry it back past the inner fan-in.
-func TestItemRefs_InnerFanInStripsASharedAs(t *testing.T) {
+// TestItemRefs_InnerFanInRestoresASharedAs pins the inner fan-in when both levels of a nested fan-out use the same
+// `as` (the default "item" makes it easy). A cohort's `as` names never enter its fold, so the inner fan-in holds what
+// its spawn held: the OUTER element, still an item ref into the outer array, and the step after the inner fan-in -
+// still inside the outer branch - sees which element that branch is working on.
+func TestItemRefs_InnerFanInRestoresASharedAs(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	assert := testarossa.For(t)
@@ -283,10 +284,10 @@ func TestItemRefs_InnerFanInStripsASharedAs(t *testing.T) {
 		return checkItem(f, "item", lineSize)
 	})
 	mux.HandleTask("sharedas/Inner", func(ctx context.Context, f *workflow.Flow) error {
-		if f.Has("item") || f.Has("itemIndex") || f.Has("itemCount") {
-			return errors.New("the inner cohort's bookkeeping survived its fan-in")
+		if f.GetInt("itemCount") != pages {
+			return errors.New("the inner fan-in lost the outer element's bookkeeping")
 		}
-		return nil
+		return checkItem(f, "item", pageSize)
 	})
 	mux.HandleTask("sharedas/Outer", func(ctx context.Context, f *workflow.Flow) error { return nil })
 
@@ -295,7 +296,7 @@ func TestItemRefs_InnerFanInStripsASharedAs(t *testing.T) {
 	assert.Equal(workflow.StatusCompleted, outcome.Status, outcome.Error)
 	for _, id := range stepIDsByTask(t, e, "Inner") {
 		_, refs, _ := stepRefsOf(t, e, id)
-		assert.NotContains(refs, "item")
+		assert.Equal("pages", refs["item"].Field, "the outer element, as an item ref into the outer array")
 	}
 }
 

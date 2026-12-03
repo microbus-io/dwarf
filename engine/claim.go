@@ -34,6 +34,7 @@ type claimRow struct {
 	stepDepth                                  int
 	taskName, stepToken                        string
 	stateJSON, priorChangesJSON, stateRefsJSON []byte
+	lineageChangesJSON                         []byte
 	attempt, redeliveries                      int
 	lineageID, flowID, timeBudgetMs            int
 	interruptDone                              bool
@@ -68,7 +69,7 @@ type claimRow struct {
 }
 
 const (
-	claimStepCols = 27
+	claimStepCols = 28
 	claimFlowCols = 18
 )
 
@@ -76,7 +77,7 @@ const (
 // share one backing array so a claim reading both scans dest whole.
 func (r *claimRow) destinations() (step, flow []any) {
 	r.dest = [claimStepCols + claimFlowCols]any{
-		&r.stepDepth, &r.taskName, &r.stepToken, &r.stateJSON, &r.priorChangesJSON, &r.stateRefsJSON, &r.attempt,
+		&r.stepDepth, &r.taskName, &r.stepToken, &r.stateJSON, &r.priorChangesJSON, &r.stateRefsJSON, &r.lineageChangesJSON, &r.attempt,
 		&r.redeliveries, &r.lineageID, &r.flowID, &r.timeBudgetMs, &r.interruptDone, &r.resumeDataJSON, &r.subgraphDone,
 		&r.subgraphResultJSON, &r.subgraphErrorJSON, &r.stepCreatedAt, &r.leaseSeq, &r.fanOutOrdinal,
 		&r.stepCancelling, &r.replaying, &r.replayGoto, &r.replaySleepLeftMs, &r.replayOnError, &r.payloadDeferrals, &r.createdHour,
@@ -203,7 +204,7 @@ func claimSet(alias, nextSeq string) string {
 }
 
 // claimReadCols is the step columns the claim reads back, in the order processStep scans them.
-var claimReadCols = []string{"step_depth", "task_name", "step_token", "state", "changes", "state_refs", "attempt",
+var claimReadCols = []string{"step_depth", "task_name", "step_token", "state", "changes", "state_refs", "lineage_changes", "attempt",
 	"redeliveries", "lineage_id", "flow_id", "time_budget_ms", "interrupt_done", "resume_data", "subgraph_done", "subgraph_result",
 	"subgraph_error", "created_at", "lease_seq", "fan_out_ordinal", "cancelling", "advancing", "advance_goto",
 	"advance_sleep_until", "advance_on_error", "payload_deferrals", "flow_created_hour", "predecessor_id"}

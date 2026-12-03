@@ -373,11 +373,8 @@ func TestForEachStrip_FailedNestedFanOutMatchesConvergence(t *testing.T) {
 				assert.Equal(tc.status, out.Status, out.Error)
 				assert.Equal(tc.collection, out.State.GetStrings("collection"), "every completed branch's append lands, in input order")
 				assert.Equal(635, out.State.GetInt("pageCount"), "a trunk field sharing an inner `as` name survives")
-				if writesOwn {
-					assert.False(out.State.Has("lineCount"), "a Line's own write to lineCount projects as a delete, as at its fan-in")
-				} else {
-					assert.Equal(9000, out.State.GetInt("lineCount"), "a trunk field sharing an inner `as` name survives")
-				}
+				// A Line's own write to lineCount stays in its branch: a cohort's `as` names never enter its fold.
+				assert.Equal(9000, out.State.GetInt("lineCount"), "a trunk field sharing an inner `as` name survives")
 				for _, k := range []string{"chapter", "chapterIndex", "chapterCount", "page", "pageIndex", "line", "lineIndex"} {
 					assert.False(out.State.Has(k), "no cohort's bookkeeping reaches final_state: %s", k)
 				}

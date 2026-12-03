@@ -39,7 +39,7 @@ func TestChanges_AdditionsApplyAndCompose(t *testing.T) {
 
 	c := added(`[3]`)
 	in, _ := NewState(json.RawMessage(`{"f":[1,2]}`))
-	assert.NoError(in.Apply(c, nil))
+	assert.NoError(in.Apply(c))
 	assert.Equal(`[1,2,3]`, string(in.GetJSON("f")))
 
 	data, err := json.Marshal(c)
@@ -53,24 +53,24 @@ func TestChanges_AdditionsApplyAndCompose(t *testing.T) {
 
 	// Addition then addition: one addition of both.
 	c = added(`[3]`)
-	assert.NoError(c.Compose(added(`[4]`), nil))
+	assert.NoError(c.Compose(added(`[4]`)))
 	assert.Equal(`[3,4]`, string(c.Additions().GetJSON("f")))
 	// Addition then replace: the replace.
 	c = added(`[3]`)
 	later := NewChanges()
 	assert.NoError(later.Set("f", []int{9}, nil))
-	assert.NoError(c.Compose(later, nil))
+	assert.NoError(c.Compose(later))
 	assert.False(c.Additions().Has("f"))
-	assert.Equal(`[9]`, string(c.Contributions().GetJSON("f")))
+	assert.Equal(`[9]`, string(c.Writes().GetJSON("f")))
 	// Replace then addition: the replace, extended.
 	c = NewChanges()
 	assert.NoError(c.Set("f", []int{7}, nil))
-	assert.NoError(c.Compose(added(`[8]`), nil))
-	assert.Equal(`[7,8]`, string(c.Contributions().GetJSON("f")))
+	assert.NoError(c.Compose(added(`[8]`)))
+	assert.Equal(`[7,8]`, string(c.Writes().GetJSON("f")))
 	assert.False(c.Additions().Has("f"))
 	// Addition then overwrite: the overwrite.
 	c = added(`[3]`)
-	assert.NoError(c.Overwrite("f", nil))
+	assert.NoError(c.Del("f"))
 	assert.False(c.Additions().Has("f"))
 	assert.True(c.IsDeleted("f"))
 }
@@ -82,7 +82,7 @@ func TestChanges_AdditionSuffixIsReserved(t *testing.T) {
 	assert := testarossa.For(t)
 	c := NewChanges()
 	assert.Error(c.Set("x+", 1, nil))
-	assert.Error(c.Overwrite("x+", 1))
+	assert.Error(c.Del("x+"))
 	assert.Equal(0, c.Len())
 }
 
@@ -93,14 +93,14 @@ func TestChanges_AdditionNeedsAList(t *testing.T) {
 	assert := testarossa.For(t)
 
 	in, _ := NewState(json.RawMessage(`{"f":"text"}`))
-	err := in.Apply(added(`[1]`), nil)
+	err := in.Apply(added(`[1]`))
 	if assert.Error(err) {
 		assert.Contains(err.Error(), "does not hold a list")
 		assert.NotContains(err.Error(), "append")
 	}
 	in, _ = NewState(json.RawMessage(`{"f":[1]}`))
-	assert.Error(in.Apply(added(`2`), nil))
+	assert.Error(in.Apply(added(`2`)))
 	in, _ = NewState(json.RawMessage(`{}`))
-	assert.NoError(in.Apply(added(`[1]`), nil), "an absent field takes the elements as its list")
+	assert.NoError(in.Apply(added(`[1]`)), "an absent field takes the elements as its list")
 	assert.Equal(`[1]`, string(in.GetJSON("f")))
 }

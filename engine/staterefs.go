@@ -88,7 +88,7 @@ func decodeAnchorColumn(data []byte, fields *map[string]json.RawMessage) error {
 // what the policy's "an anchor's other fields are free" tier is priced on - split into chunks of inListChunk
 // only past that many (a list ref names an anchor per contributing step, and a state an anchor per large-field
 // writer, so the count is the workload's), and into two queries when some anchors need their state and others only their changes. A list
-// reads its contributions from changes alone, and those steps' state holds their own lists, so reading it too
+// reads most entries from changes alone, and those steps' state holds their own lists, so reading it too
 // would make a cold read of a long list cost the square of its length.
 //
 // db may be a transaction - anchors never cross a flow, and a flow never crosses a shard, so resolution is
@@ -229,17 +229,6 @@ func (e *Engine) resolveDispatchRefs(ctx context.Context, db sequel.Executor, sh
 		e.metricStateReadBytes(ctx, workflowURL, "state_ref", readBytes)
 	}
 	return materialized, errors.Trace(err)
-}
-
-// resolveReducedRefs materializes only the ref'd fields a fan-in's reducers actually need, into state in
-// place. A merely-carried ref is deliberately left un-materialized and re-emitted by the caller's mint.
-func (e *Engine) resolveReducedRefs(ctx context.Context, tx sequel.Executor, shardNum int, flowToken string, state workflow.State, refs staterefs.Refs, reducers map[string]workflow.Reducer, workflowURL string) error {
-	var readBytes int
-	err := e.linkerFor(shardNum).ResolveReduced(ctx, flowToken, state, refs, reducers, anchorLoader(tx, &readBytes))
-	if readBytes > 0 {
-		e.metricStateReadBytes(ctx, workflowURL, "state_ref", readBytes)
-	}
-	return errors.Trace(err)
 }
 
 // resolvedStepState materializes a step's state column into JSON with every ref'd field spliced back in -

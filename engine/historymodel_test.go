@@ -35,19 +35,21 @@ import (
 // mStep), never a database.
 //
 // What a step carries is two lists of tokens, its state and its changes, each execution adding one token to the
-// trail field (an append reducer). The rules the model holds the engine to:
+// trail field (an append reducer). A write replaces the trail, so an execution writes back the trail it was handed
+// with its token appended - except where its branch has not written the trail yet, where it writes its token alone:
+// writing back the spawn's trail there would count it once per branch at the fan-in. The rules the model holds the
+// engine to:
 //
-//   - An execution starts from the step's changes and adds its token. A completion, an interrupt, a subgraph
-//     spawn, a held run and a retry write the result; a failure writes nothing; a write Terminate fenced writes
-//     nothing.
-//   - A successor starts from its source's state followed by its changes. A fan-out's branches each start from the
-//     source's; the fan-in starts from the source's followed by every branch's changes, in declaration order, each
-//     branch's steps in its order - a branch step's handler goes on in its branch, after the step that routed to it,
-//     and arrives at the fan-in for it. A subgraph child starts empty.
-//   - A closed flow's final state is frozen at the close: its tail's state followed by its changes, or, while a
-//     cohort is open, the fan-out source's followed by every branch's changes - a branch that failed, was
-//     cancelled, terminated or is interrupted contributes what its runs stored, as a lost tail does. A flow closed
-//     terminated has none.
+//   - An execution starts from the step's trail so far (merged) and adds its token. A completion, an interrupt, a
+//     subgraph spawn, a held run and a retry write the result; a failure writes nothing; a write Terminate fenced
+//     writes nothing.
+//   - A successor starts from its source's trail. A fan-out's branches each start from the source's; the fan-in
+//     starts from the source's followed by the trail each branch that wrote it ends with, in declaration order - a
+//     branch step's handler goes on in its branch, and its last step is the branch's end. A subgraph child starts
+//     empty.
+//   - A closed flow's final state is frozen at the close: its tail's trail, or, while a cohort is open, the fan-out
+//     source's followed by each branch's, as the fan-in folds them - a branch that failed, was cancelled, terminated
+//     or is interrupted hands on what its runs stored, as a lost tail does. A flow closed terminated has none.
 //   - A trunk step's loss closes its flow. A branch's loss is an arrival that counts against the cohort, which
 //     resolves once every branch arrived: into the fan-in with no loss, else the flow closes cancelled when every
 //     loss was a cancellation and failed otherwise. A flow with an interrupted step and no close rests interrupted.
@@ -264,12 +266,29 @@ type mStep struct {
 	ask           string // the interrupt's payload, once it interrupted
 	state         []string
 	changes       []string
-	execs         int
+	// owned is whether the trail the step is handed is its own lineage's: every trunk step's, and a branch step's once
+	// an earlier step of its branch wrote it. A branch's head is handed its spawn's trail, which it must not write
+	// back: the fan-in would count it once per branch.
+	owned bool
+	execs int
 }
 
-// merged is a step's state followed by its changes.
+// merged is the trail after the step's runs so far, as a write replaces it: a step of an owned lineage extends what
+// it was handed, and a branch's first writer starts the branch's own trail.
 func (s *mStep) merged() []string {
-	return append(slices.Clone(s.state), s.changes...)
+	switch {
+	case s.owned:
+		return append(slices.Clone(s.state), s.changes...)
+	case len(s.changes) > 0:
+		return slices.Clone(s.changes)
+	default:
+		return slices.Clone(s.state)
+	}
+}
+
+// wrote reports whether the step's lineage has written the trail by the end of its runs so far.
+func (s *mStep) wrote() bool {
+	return s.owned || len(s.changes) > 0
 }
 
 // hModel is the model of one tree of flows.
@@ -312,7 +331,7 @@ func (m *hModel) closed() bool { return m.root.closed() }
 
 // insert adds a pending step of task with state to flow f.
 func (m *hModel) insert(f *mFlow, task string, state []string) *mStep {
-	s := &mStep{idx: m.inserted, flow: f, task: task, status: workflow.StatusPending, state: state}
+	s := &mStep{idx: m.inserted, flow: f, task: task, status: workflow.StatusPending, state: state, owned: true}
 	m.inserted++
 	m.steps = append(m.steps, s)
 	f.steps = append(f.steps, s)
@@ -413,14 +432,18 @@ func (m *hModel) close(f *mFlow, status, by string) {
 	m.claim(c)
 }
 
-// cohortFold is the fan-out source's state and changes followed by every branch's changes, in declaration order: each
-// branch's steps in its order, a handler after the step that routed to it, as the engine folds a cohort's rows by
-// their branch's ordinal, then by depth.
+// cohortFold is the fan-out source's trail followed by the trail each branch ends with, in declaration order, for a
+// branch that wrote it: the branch's last step is its head, or the last handler routed to, as the engine reads a
+// cohort's last steps by their branch's ordinal.
 func cohortFold(f *mFlow) []string {
 	out := f.spawn.merged()
 	for _, b := range f.members {
-		for s := b; s != nil; s = s.handler {
-			out = append(out, s.changes...)
+		last := b
+		for last.handler != nil {
+			last = last.handler
+		}
+		if last.wrote() {
+			out = append(out, last.merged()...)
 		}
 	}
 	return out
@@ -762,7 +785,7 @@ func (m *hModel) transition(s *mStep) {
 	f := s.flow
 	if s.routeTo != "" {
 		h := m.insert(f, s.routeTo, s.merged())
-		h.pred, h.onErr = s, s.routedBy
+		h.pred, h.onErr, h.owned = s, s.routedBy, s.wrote()
 		// A branch step's handler goes on in its branch, and arrives at the fan-in for it.
 		h.branch = s.branch
 		if s.branch {
@@ -778,7 +801,7 @@ func (m *hModel) transition(s *mStep) {
 		f.spawn = s
 		for _, task := range branches {
 			b := m.insert(f, task, s.merged())
-			b.pred, b.branch, b.sleeping = s, true, s.slept
+			b.pred, b.branch, b.sleeping, b.owned = s, true, s.slept, false
 			f.members = append(f.members, b)
 		}
 		for _, b := range f.members {
@@ -798,7 +821,7 @@ func (m *hModel) transition(s *mStep) {
 		return
 	}
 	n := m.insert(f, next, s.merged())
-	n.pred, n.sleeping = s, s.slept
+	n.pred, n.sleeping, n.owned = s, s.slept, s.wrote()
 	m.claim(n)
 }
 

@@ -53,15 +53,9 @@ func (f *RawFlow) SetRawState(state State) {
 	f.state = state.Clone()
 }
 
-// SetReducers sets the field reducers the task's writes combine through - the graph's.
+// SetReducers sets the graph's field reducers, which Set reads to drop a nil written to a field one combines.
 func (f *RawFlow) SetReducers(reducers map[string]Reducer) {
 	f.reducers = reducers
-}
-
-// SetInBranch records whether the step runs inside a fan-out branch, where overwriting a reduced field is not
-// allowed.
-func (f *RawFlow) SetInBranch(inBranch bool) {
-	f.inBranch = inBranch
 }
 
 // SetRawChanges replaces what the task has written with a copy of the given changes.

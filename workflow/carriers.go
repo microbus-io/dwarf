@@ -104,7 +104,6 @@ type flowJSON struct {
 	CreatedAt                 time.Time           `json:"createdAt,omitzero"`
 	UpdatedAt                 time.Time           `json:"updatedAt,omitzero"`
 	StepCreatedAt             time.Time           `json:"stepCreatedAt,omitzero"`
-	InBranch                  bool                `json:"inBranch,omitzero"`
 }
 
 // MarshalJSON encodes every field of the Flow, both directions, in the version it was decoded with (or
@@ -195,7 +194,6 @@ func (f *Flow) putRequest(w *flowJSON) {
 	w.CreatedAt = f.createdAt
 	w.UpdatedAt = f.updatedAt
 	w.StepCreatedAt = f.stepCreatedAt
-	w.InBranch = f.inBranch
 }
 
 // putResult copies the result direction's fields into w: the changes and the control signals.
@@ -233,7 +231,6 @@ func (f *Flow) takeRequest(w *flowJSON) {
 	f.createdAt = w.CreatedAt
 	f.updatedAt = w.UpdatedAt
 	f.stepCreatedAt = w.StepCreatedAt
-	f.inBranch = w.InBranch
 }
 
 // takeResult sets the changes and the control signals from w.

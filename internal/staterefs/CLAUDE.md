@@ -64,12 +64,10 @@ input for large elements, `D/(1+D)` for mid-size ones. Task outputs (`changes`) 
   cannot overwrite the next element in the shared bytes.
 - **`inlineExcessAnchors` groups an item ref under its array's anchor**, so dropping that anchor over the cap
   inlines the array and the element together - both literals are in `merged`.
-- **A name the caller deletes from `merged` must also leave `inherited`, or the carry-forward re-emits it.**
-  `fanInRow` strips a cohort's `<as>`/`<as>Index`/`<as>Count` at its convergence. In a nested fan-out whose
-  levels share an `as` (the default `item` makes it easy), the inner spawn holds the OUTER element as an item
-  ref; stripping `item` from `merged` alone let `Mint`'s trailing loop (invariant 4) bring it back past the inner
-  fan-in. `fanInRow` deletes the stripped names from the spawn's refs too. Pinned by
-  `TestItemRefs_InnerFanInStripsASharedAs`.
+- **A cohort's `<as>` names keep the spawn's value at its fan-in, ref included.** They never enter the fold
+  (`engine/CLAUDE.md`, "Fan-in"), so in a nested fan-out whose levels share an `as` (the default `item` makes it
+  easy) the inner spawn's item ref to the OUTER element is carried past the inner fan-in by `Mint`'s trailing loop
+  (invariant 4), still pointing into the outer array. Pinned by `TestItemRefs_InnerFanInRestoresASharedAs`.
 - **Nested fan-outs.** An inner forEach over a separately computed array (the doc -> pages -> chunks shape) is an
   ordinary one-level item ref into the step that computed it, and the outer element rides into the inner
   branches as the outer branch's item ref. An inner forEach over the outer element itself extends the path (above).
@@ -85,16 +83,18 @@ input for large elements, `D/(1+D)` for mid-size ones. Task outputs (`changes`) 
   `TestLinker_ResolveNestedItem`, `TestSplitArray`, and against a real database `engine/itemref_test.go`
   (storage shape at every branch step, nested and 2D fan-outs, a failed fan-out, `Fork`, the shared-`as` strip).
 
-## Lists: a folded field stored by its elements
+## Lists: a list field stored by its elements
 
-A field under the append reducer - or one with no reducer that a step extended, recorded as an addition (`name+`,
-`workflow/CLAUDE.md`) - holds a value that exists in no row: not in the folding step's
-`state`, which predates the fold, nor its `changes`, which hold the contribution. Stored inline in every
-successor, a loop adding one element per step stores n²/2 elements. Past the bar `Mint` stores it as a **list**
-instead - entries naming the rows that already hold its elements - given a `Fold` per field: the base's length,
-then each `Part` in fold order (the step whose `changes` hold it, spread or single, or an overwrite that drops what
-came before). A fan-in's fold has parts from the spawn and every member. `union` is not listed: which of a
-contribution's elements it keeps is decided on decoded values inside the fold, which would have to report them.
+Two values exist in no row: a field a step extended, recorded as an addition (`name+`, `workflow/CLAUDE.md`) - not
+in the step's `state`, which predates it, nor its `changes`, which hold only what it gained - and a fan-in's fold
+under the append reducer. Stored inline in every successor, a loop adding one element per step stores n²/2
+elements. Past the bar `Mint` stores such a value as a **list** instead - entries naming the rows that already hold
+its elements - given a `Fold` per field: the base's length, then each `Part` in order (the step whose `changes`
+hold it, spread or single, an overwrite that drops what came before, or `Entries` used as given). A fan-in's parts
+are `Entries`: the spawn's value where the fold counts it, then each branch's value where its last step holds it -
+written in its `changes`, held in its `state` inline or by a ref, or a list of its own, whose entries go in as they
+are, since each already names literal bytes. `union` is not listed: which of a contribution's elements it keeps is
+decided on decoded values inside the fold, which would have to report them.
 
 | ref | meaning |
 |---|---|
@@ -193,8 +193,8 @@ the completion pushes the row past 2KB and TOAST moves a third copy.
 - **`Seed` needs the anchor's own payload committed** - the completion write, which precedes `Mint`. The
   engine seeds only after the transition commits, because that is where the successors exist, ahead of the
   doorbell; a transition that rolled back left no successor and seeds nothing.
-- **It seeds plain refs at the dispatched step, and a list's entries reading that step's `changes`** (the
-  contribution, from the changes `Mint` was given). An inherited ref points at an earlier anchor, and an item ref
+- **It seeds plain refs at the dispatched step, and a list's entries reading that step's `changes`** (the write or
+  the addition, from the changes `Mint` was given). An inherited ref points at an earlier anchor, and an item ref
   is served from its array's entry (`pick` splits the cached bytes). The engine seeds from the
   linear mint; where a forEach branch's mint anchors what the linear one inlined (a nested forEach sharing
   `as` can push the linear mint past `maxAnchors`), the branch's resolve misses.
@@ -215,8 +215,8 @@ break that: PostgreSQL's `jsonb` stores a 183-byte text array of 64 small ints i
 ## Invariants that cost bugs to find
 
 1. **Refs live only in `state`, never in `changes`.** `changes` always holds a task's writes as literal
-   values - an overwrite's new value, or a contribution to a reduced field (whose folded result is never
-   anchored at the step that wrote it). That is what makes one refs column sufficient and the changes-shadows-state rule
+   values - a field's new value, or the elements an addition gained (whose whole list is never anchored at the step
+   that recorded it). That is what makes one refs column sufficient and the changes-shadows-state rule
    safe — there is no case where both sides are indirections.
 2. **Refs are ONE HOP** - item refs included: an item ref points at literal array bytes at its anchor, never at
    another ref. This mostly holds by construction (a ref is a few bytes, so it never trips the size
@@ -227,16 +227,13 @@ break that: PostgreSQL's `jsonb` stores a 183-byte text array of 64 small ints i
 3. **An anchor's bytes can be in EITHER payload column**, `changes` shadowing `state`. Three places they sit,
    and only the first is the obvious one: a task produced the value → the anchor's `changes`; the flow's
    **initial input** → the **entry step's `state`** (no task produced it, so it is in no `changes` anywhere —
-   and it is the headline case); a **reducer's output** → the `state` of the step that RECEIVED it (a fold's
-   value exists nowhere else: not in the folding step's `state`, which predates it, nor its `changes`, which
-   hold the delta). That is why the caller passes a step's folded fields as `inlineOnly` - or, under append,
-   as `folds`, which become a list and never a plain ref at the folding step. A changes-only resolver silently misses the last two. Pinned by
-   `TestLinker_ResolveReadsBothColumns`. In `changes` a field the task OVERWROTE is stored as `field!`
-   (`workflow.OverwriteSuffix`), so the lookup tries that spelling first; a resolver that tries only `field`
-   misses every overwritten anchor (`TestStateRefs_SpawnWrittenReducedFieldIsItsOwnValue` fails). A list entry
-   reading `changes` also tries `field+` (`workflow.AdditionSuffix`): the elements a list with no reducer gained,
-   which is all such a step's `changes` holds of it. A whole-field lookup never does - those elements are not the
-   field's value (`TestLinker_ResolveReadsAnAddition`).
+   and it is the headline case); a **fan-in's fold, or an extended list** → the `state` of the step that RECEIVED
+   it (such a value exists nowhere else: not in the step's `state`, which predates it, nor in any `changes`, which
+   hold a branch's value or what a step gained). That is why the caller passes those fields as `inlineOnly` - or as
+   `folds`, which become a list and never a plain ref at the minting step. A changes-only resolver silently misses
+   the last two. Pinned by `TestLinker_ResolveReadsBothColumns`. A list entry reading `changes` tries `field+`
+   (`workflow.AdditionSuffix`) first: the elements a list gained, which is all such a step's `changes` holds of it.
+   A whole-field lookup never does - those elements are not the field's value (`TestLinker_ResolveReadsAnAddition`).
 4. **A carried ref absent from `merged` must still be re-emitted.** The fan-in resolves only what its reducers
    fold, so a merely-carried ref's key is absent from `merged` and `Mint`'s main candidate loop never sees it.
    Omitting the trailing carry-forward silently dropped the field from the fan-in step onward and from
@@ -282,8 +279,8 @@ The mint reads two independent signals about a field and needs both:
 - `inlineOnly[k]` ⇒ **the bytes are in no step row**, so never ref it — carried or new.
 
 A nil tombstone only delivers the first. The second is candidacy suppression, and it is the correctness half:
-a forEach branch's synthesized ordinal context (`<as>Index`/`<as>Count`) or a member-contributed fan-in field
-would otherwise be ref'd against an anchor whose row does not hold it, and dangle. (The element `<as>` is not
+a forEach branch's synthesized ordinal context (`<as>Index`/`<as>Count`) or a field a fan-in's fold wrote would
+otherwise be ref'd against an anchor whose row does not hold it, and dangle. (The element `<as>` is not
 `inlineOnly`: it is `Mint`'s `item`, which `Mint` treats as inline-only unless it can point it into the array's
 anchor.) The two sets genuinely differ in both directions — the ordinal context is `inlineOnly` and *not* in
 `changes`; an ordinary task write is in `changes` and *not* `inlineOnly`. There is a second reason at the forEach site: the engine's

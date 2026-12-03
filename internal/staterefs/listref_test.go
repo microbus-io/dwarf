@@ -100,7 +100,7 @@ func TestLinker_ResolveList(t *testing.T) {
 		10: {State: cols(map[string]any{"log": []string{"a", "b"}})},
 		11: {Changes: cols(map[string]any{"log": []string{"c"}})},
 		12: {Changes: cols(map[string]any{"log": "d"})},
-		13: {Changes: cols(map[string]any{"log!": []string{"x", "y", "z"}})},
+		13: {Changes: cols(map[string]any{"log": []string{"x", "y", "z"}})},
 		14: {State: cols(map[string]any{"log": []string{"s1"}}), Changes: cols(map[string]any{"log": []string{"c1"}})},
 	}}
 	var list Ref
@@ -159,7 +159,7 @@ func TestLinker_MintFoldList(t *testing.T) {
 	}
 	contributed := func() workflow.Changes {
 		c := workflow.NewChanges()
-		c.Contributions().SetJSON("log", json.RawMessage(`[]`))
+		c.Writes().SetJSON("log", json.RawMessage(`[]`))
 		return c
 	}
 	spelled := func(t *testing.T, r Ref) string {
@@ -276,7 +276,7 @@ func TestLinker_SeedList(t *testing.T) {
 
 	linker := New(1, NewCache(testCacheBytes))
 	changes := workflow.NewChanges()
-	changes.Contributions().SetJSON("log", json.RawMessage(`["c","d"]`))
+	changes.Writes().SetJSON("log", json.RawMessage(`["c","d"]`))
 	merged := mustState(map[string]any{"log": []string{"a", "b", "c", "d"}})
 	linker.Seed(testFlow, 42, merged, changes, []byte(`{"log":"7[:2];42c[:2]"}`))
 

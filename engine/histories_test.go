@@ -141,6 +141,7 @@ type hArrival struct {
 type hDirective struct {
 	behavior hBehavior
 	input    []string      // the trail the task must be handed: the model's view of the step's input
+	fresh    bool          // the step's branch has not written the trail: the task writes its token alone
 	token    string        // the token it contributes, before the resume data it receives
 	resumed  bool          // it reads the resume data first
 	child    string        // the workflow URL of the child it runs: spawned, or read back once it closed
@@ -290,7 +291,13 @@ func (r *hRunner) handler(task string) func(ctx context.Context, f *workflow.Flo
 				tok += ":" + strings.Join(out.Trail, ".")
 			}
 		}
-		if err := f.Set("trail", []string{tok}); err != nil {
+		// A write replaces the trail: a task extends what it was handed, except where its branch has not written the
+		// trail yet - writing back the spawn's trail there would count it once per branch at the fan-in.
+		trail := []string{tok}
+		if !d.fresh {
+			trail = append(f.GetStrings("trail"), tok)
+		}
+		if err := f.Set("trail", trail); err != nil {
 			return err
 		}
 		if d.inside != nil {
@@ -632,7 +639,7 @@ func (r *hRunner) awaitPreemption(s *mStep) {
 
 // directive is what the next execution of s does with behavior.
 func (r *hRunner) directive(s *mStep, behavior hBehavior) hDirective {
-	d := hDirective{behavior: behavior, input: s.merged(), token: fmt.Sprintf("%s%d", s.task, s.execs+1), resumed: s.resumeData != "", reentry: s.subgraphDone, onErr: s.onErr != ""}
+	d := hDirective{behavior: behavior, input: s.merged(), fresh: !s.wrote(), token: fmt.Sprintf("%s%d", s.task, s.execs+1), resumed: s.resumeData != "", reentry: s.subgraphDone, onErr: s.onErr != ""}
 	if child := s.flow.g.calls[s.task]; child != "" {
 		d.child = "history/" + string(child)
 	}

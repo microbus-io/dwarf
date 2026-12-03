@@ -46,7 +46,6 @@ import (
 	"slices"
 	"sort"
 	"strconv"
-	"strings"
 	"sync"
 
 	"github.com/microbus-io/dwarf/internal/lru"
@@ -68,7 +67,7 @@ const Linear = 1
 
 // Anchor is one anchor step's payload, as a Loader returns it. Changes shadows State for a whole-field ref;
 // Refs is what lets Resolve assert that a ref is one hop rather than silently walking a chain. Each map is its
-// column's JSON object as stored, so Changes names a field the step overwrote with workflow.OverwriteSuffix.
+// column's JSON object as stored, so Changes names a field the step extended with workflow.AdditionSuffix.
 type Anchor struct {
 	State   map[string]json.RawMessage
 	Changes map[string]json.RawMessage
@@ -99,9 +98,10 @@ type Read struct {
 // for a column that failed to decode - wrong for a metric whose job is to track a byte-throughput ceiling.
 type Loader func(ctx context.Context, reads []Read) (map[int]Anchor, error)
 
-// Fold describes how a field under the append reducer came to its folded value, so Mint can store that value as
-// a list pointing at the rows that already hold its elements instead of inline: the base the fold started from,
-// then each contribution folded onto it, in fold order. The caller derives it from the fold; Mint reads no row.
+// Fold describes how a list field came to its value, so Mint can store that value as a list pointing at the rows
+// that already hold its elements instead of inline: the base the value started from, then each part added to it,
+// in order - a step's addition, or a fan-in's fold under the append reducer. The caller derives it; Mint reads no
+// row.
 type Fold struct {
 	// Base is how many elements the field held before the first part. They are where the inherited ref points,
 	// or, for a field held as a literal, in the minting step's own state.
@@ -110,9 +110,13 @@ type Fold struct {
 	Parts []Part
 }
 
-// Part is one contribution to a folded field, held in a step's changes.
+// Part is one part of a folded field: elements held in a step's changes, or, when Entries is set, wherever those
+// entries say.
 type Part struct {
-	// Step is the step whose changes hold the contribution.
+	// Entries, when set, are where the part's elements already are, used as given: a value that is itself a list,
+	// or one a step holds in its state. Every entry names the row holding literal bytes, so the list stays one hop.
+	Entries []Ref
+	// Step is the step whose changes hold the part.
 	Step int
 	// Overwrite reports that the part replaced the field: the base and every part before it are gone.
 	Overwrite bool
@@ -404,6 +408,8 @@ func foldList(f Fold, base Ref, hasBase bool, anchorID int, folded json.RawMessa
 	}
 	for _, p := range f.Parts[start:] {
 		switch {
+		case p.Entries != nil:
+			entries = append(entries, p.Entries...)
 		case p.Single:
 			entries = append(entries, Ref{Anchor: p.Step, Col: ColChanges})
 		case p.Added > 0:
@@ -546,8 +552,8 @@ func inlineExcessAnchors(raw map[string]json.RawMessage, refs Refs, merged workf
 // is materialized either way. Meter throughput with the former and what a carrier holds with the latter.
 //
 // want, when non-nil, selects which refs to resolve; the rest are left for the caller to carry forward.
-// That is what lets a fan-in reduce the fields it must while a large CARRIED field crosses the cohort as a
-// ref (see ResolveReduced).
+// That is what lets a fan-in resolve the fields it folds while a large CARRIED field crosses the cohort as a
+// ref.
 //
 // flowToken is the token of the flow the refs belong to, here and in every other Linker method that takes it.
 func (l *Linker) Resolve(ctx context.Context, flowToken string, state workflow.State, refs Refs, want map[string]bool, load Loader) (int, error) {
@@ -565,7 +571,7 @@ func (l *Linker) ResolveShared(ctx context.Context, flowToken string, state work
 // Seed caches the bytes of every field a Mint anchored at anchorID, so a successor resolving them is served
 // without a read. merged and changes are the state and the step's changes Mint was given, and refsJSON the
 // refs it returned. It takes the plain refs pointing at anchorID, whose bytes are in merged, and a list's
-// entries reading anchorID's changes, whose bytes are the contribution in changes. An inherited ref points at
+// entries reading anchorID's changes, whose bytes are the write or the addition in changes. An inherited ref points at
 // an earlier anchor and an item ref is served from its array's entry.
 //
 // Call it only once the anchor step's own payload has committed, and before its successors are offered for
@@ -585,11 +591,8 @@ func (l *Linker) Seed(flowToken string, anchorID int, merged workflow.State, cha
 					continue
 				}
 				name := e.field(field)
-				value := changes.Contributions().GetJSON(name)
-				switch {
-				case changes.IsOverwritten(name):
-					value = changes.Overwrites().GetJSON(name)
-				case changes.Additions().Has(name):
+				value := changes.Writes().GetJSON(name)
+				if changes.Additions().Has(name) {
 					value = changes.Additions().GetJSON(name)
 				}
 				if len(value) > 0 {
@@ -835,26 +838,20 @@ func (l *Linker) loadInto(ctx context.Context, fields []cacheKey, wanted map[cac
 // lookup finds a field's bytes in an anchor row. changes shadows state: the anchor's changes hold the value
 // its task PRODUCED, while its state holds a value it merely received (the flow's initial input at the entry
 // step, or a fan-in's reduced output). Both are legitimate anchor locations; changes is the newer of the two.
-// In changes, a field the task overwrote is named with the overwrite suffix, and one the engine stored as an
-// addition with the addition suffix. An addition holds only the elements the field gained, so only a list
+// In changes, a field the engine stored as an addition is named with the addition suffix. An addition holds
+// only the elements the field gained, so only a list
 // entry, which ranges over exactly those, reads it (ColChanges). A whole-field lookup on such a row is an error:
 // falling through to the row's state would return that step's input, a value the step went on to extend. The
 // mint never makes one; the error is what a bug that did would see, as with the one-hop assertion.
 func lookup(row Anchor, k cacheKey) (json.RawMessage, error) {
 	if k.col != ColState {
-		if value, found := row.Changes[k.field+workflow.OverwriteSuffix]; found {
-			return value, nil
-		}
 		if k.col == ColChanges {
 			if value, found := row.Changes[k.field+workflow.AdditionSuffix]; found {
 				return value, nil
 			}
 		}
-		// A key ending with the suffix is always an overwrite of another field, never this one.
-		if !strings.HasSuffix(k.field, workflow.OverwriteSuffix) {
-			if value, found := row.Changes[k.field]; found {
-				return value, nil
-			}
+		if value, found := row.Changes[k.field]; found {
+			return value, nil
 		}
 	}
 	if k.col == ColAny {
@@ -1081,42 +1078,6 @@ func skipSpace(data []byte, i int) int {
 		i++
 	}
 	return i
-}
-
-// ResolveReduced materializes only the ref'd fields a fan-in's reducers actually need, into state in place.
-//
-// A reducer that COMBINES (append/add/union/merge/min/max/and/or/concat) needs its accumulated base value,
-// so a ref'd field it touches must be materialized or the fold would apply the delta to an absent base and
-// lose everything accumulated so far. The default REPLACE reducer needs nothing: if a branch wrote the
-// field, its literal wins outright (and the stale ref is dropped by the caller's mint); if no branch wrote
-// it, the field is carried and the ref rides forward untouched.
-//
-// So a field is materialized iff the graph registers a reducer for it. That is a safe superset - a
-// registered replace reducer merely costs a wasted fetch - and it is what keeps a large CARRIED field (the
-// motivating case: a document fanned out over its pages) from being materialized and re-anchored at every
-// fan-in, which would hand back the win in precisely the fan-out graphs the design exists for.
-//
-// A merely-carried (non-reduced) ref is left un-materialized here and re-emitted onto the fan-in step by
-// Mint's inherited-carry-forward (which handles a ref whose key is absent from the merged state, exactly
-// the case a non-materialized carry produces). That is why this returns no carried set: it is not the
-// caller's to thread - Mint recovers it from the same inherited refs it is already passed.
-func (l *Linker) ResolveReduced(ctx context.Context, flowToken string, state workflow.State, refs Refs, reducers map[string]workflow.Reducer, load Loader) error {
-	if len(refs) == 0 {
-		return nil
-	}
-	want := map[string]bool{}
-	for field := range refs {
-		if _, reduced := reducers[field]; reduced {
-			want[field] = true
-		}
-	}
-	if len(want) == 0 {
-		return nil
-	}
-	// The materialized-bytes count is dropped: a fan-in's resolved state is folded and written inside the
-	// caller's transaction, never held across a host call, so nothing downstream meters its residency.
-	_, err := l.Resolve(ctx, flowToken, state, refs, want, load)
-	return err
 }
 
 // Flatten returns a step's state column with every ref'd field spliced back in - the form used where a

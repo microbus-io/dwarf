@@ -63,7 +63,7 @@ func checkGolden(t *testing.T, name string, got []byte) {
 	assert.Equal(string(want), pretty.String(), "%s differs from what this build produces", path)
 }
 
-// dispatchedFlow builds the carrier the engine hands a task: the state with an earlier run's changes folded in,
+// dispatchedFlow builds the carrier the engine hands a task: the state with an earlier run's changes applied,
 // those changes, the reducers, the keys, the timestamps and the attempt.
 func dispatchedFlow(t *testing.T) *RawFlow {
 	t.Helper()
@@ -77,7 +77,7 @@ func dispatchedFlow(t *testing.T) *RawFlow {
 	if err := prior.Set("log", []any{"b"}, reducers); err != nil {
 		t.Fatal(err)
 	}
-	if err := state.Apply(prior, reducers); err != nil {
+	if err := state.Apply(prior); err != nil {
 		t.Fatal(err)
 	}
 	f.SetRawState(state)
@@ -108,9 +108,9 @@ func TestCarrierGolden(t *testing.T) {
 			}
 			return f.Set("total", 2)
 		}},
-		{"overwrite_and_delete", func(f *RawFlow) error {
+		{"delete", func(f *RawFlow) error {
 			f.Del("name")
-			return f.Overwrite("log", []any{})
+			return f.Set("log", []any{})
 		}},
 		{"goto", func(f *RawFlow) error { f.Goto("Review"); return nil }},
 		{"retry", func(f *RawFlow) error {
@@ -325,7 +325,7 @@ func TestReducerGolden(t *testing.T) {
 			if !assert.NoError(ch.Set("x", json.RawMessage(c), reducers), "%s %s", in.reducer, c) {
 				return
 			}
-			if !assert.NoError(state.Apply(ch, reducers), "%s %s", in.reducer, c) {
+			if !assert.NoError(state.ApplyAll([]Changes{ch}, reducers), "%s %s", in.reducer, c) {
 				return
 			}
 			rc.Contributions = append(rc.Contributions, json.RawMessage(c))

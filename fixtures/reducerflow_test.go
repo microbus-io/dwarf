@@ -111,3 +111,42 @@ func TestReducerflow(t *testing.T) {
 		assert.Equal([]string{"x", "y", "z"}, set)
 	})
 }
+
+func TestReducerflow_AnExplicitWriteOfTheInheritedValueCounts(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx := context.Background()
+
+	const url = "reducerinherit.verify:428"
+	mux := hosts.NewMux()
+	graph := workflow.NewGraph("InheritedValue")
+	graph.SetURL("Spawn", url+"/noop")
+	graph.SetURL("Write", url+"/write")
+	graph.SetURL("Carry", url+"/noop")
+	graph.SetURL("Untouched", url+"/noop")
+	graph.SetURL("Join", url+"/join")
+	graph.SetFanIn("Join")
+	graph.SetReducer("total", workflow.ReducerAdd)
+	graph.AddTransitionChain("Spawn", "Write", "Carry", "Join", workflow.End)
+	graph.AddTransitionChain("Spawn", "Untouched", "Join")
+	mux.HandleGraph(url+"/workflow", graph)
+	mux.HandleTask(url+"/noop", func(context.Context, *workflow.Flow) error { return nil })
+	mux.HandleTask(url+"/write", func(_ context.Context, f *workflow.Flow) error {
+		f.SetInt("total", f.GetInt("total"))
+		return nil
+	})
+	mux.HandleTask(url+"/join", func(_ context.Context, f *workflow.Flow) error {
+		f.SetInt("joinedTotal", f.GetInt("total"))
+		return nil
+	})
+
+	eng := engine.NewEngineUnderTest(t.Name())
+	defer eng.Shutdown(ctx)
+	eng.SetHost(mux)
+	assert.Must(assert.NoError(eng.Startup(t.Context())))
+
+	_, outcome, err := eng.Run(ctx, url+"/workflow", map[string]any{"total": 5}, nil)
+	assert.Must(assert.NoError(err))
+	assert.Equal(workflow.StatusCompleted, outcome.Status, outcome.Error)
+	assert.Equal(10, outcome.State.GetInt("joinedTotal"))
+}

@@ -630,9 +630,9 @@ func TestForkflow_NestedSubgraphBudgetInherited(t *testing.T) {
 }
 
 // TestForkflow_InsideSubgraphCallerFoldsOnce forks at the deepest step of a two-level subgraph tree whose
-// callers contribute to reduced fields after Subgraph returns. Each re-parked caller re-runs once in the
-// fork, so its post-Subgraph contributions must count once: the fork's folded values match a fresh run
-// with the override, not the origin's writes plus the re-run's.
+// callers extend reduced fields after Subgraph returns. Each re-parked caller re-runs once in the fork, so its
+// post-Subgraph writes count once: the fork's values match a fresh run with the override, not the origin's writes
+// plus the re-run's.
 func TestForkflow_InsideSubgraphCallerFoldsOnce(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
@@ -679,10 +679,10 @@ func TestForkflow_InsideSubgraphCallerFoldsOnce(t *testing.T) {
 		if yield || err != nil {
 			return err
 		}
-		f.Set("log", out["log"])
-		f.Set("log", []any{"outer"})
-		f.Set("total", out["total"])
-		f.Set("total", 1)
+		log, _ := out["log"].([]any)
+		f.Set("log", append(log, "outer"))
+		total, _ := out["total"].(float64)
+		f.Set("total", total+1)
 		return nil
 	})
 

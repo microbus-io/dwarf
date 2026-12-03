@@ -72,11 +72,10 @@ type FlowStep struct {
 	SubHistory    []FlowStep `json:"subHistory,omitzero"`
 	// State is the step's input: the state the task received.
 	State State `json:"state,omitzero"`
-	// Changes is what the task wrote. A field it overwrote holds its new value, and a field it deleted
-	// holds null. On a field with a reducer, a contribution is the task's own addition, not the field's new
-	// value. The new value is in what follows the step: the next step's State in a linear chain (a forEach
-	// branch's also holds its element), the fan-in's State after a branch's last step, which combines every
-	// branch's writes, and the flow's final state after a terminal step.
+	// Changes is what the task wrote: each field it wrote holds its new value, and a field it deleted holds
+	// null. The field's value after the step is in what follows it: the next step's State in a linear chain (a
+	// forEach branch's also holds its element), the fan-in's State after a branch's last step, which combines the
+	// branches' values through the field's reducer, and the flow's final state after a terminal step.
 	Changes State `json:"changes,omitzero"`
 	// InterruptPayload is the payload the task passed to Flow.Interrupt, if it interrupted.
 	InterruptPayload State `json:"interruptPayload,omitzero"`

@@ -402,9 +402,7 @@ func TestStateRefs_LargeFieldsStayByRefUntilCleanup(t *testing.T) {
 			if f.GetString(field) != value {
 				return fmt.Errorf("cleanup received an incorrect value for %s", field)
 			}
-			if err := f.Overwrite(field, nil); err != nil {
-				return err
-			}
+			f.Del(field)
 		}
 		f.SetInt("cleaned", writers)
 		return nil
@@ -585,10 +583,8 @@ func TestStateRefs_ReducedFieldIsResolvedAndReanchored(t *testing.T) {
 }
 
 // TestStateRefs_SpawnWrittenReducedFieldIsItsOwnValue pins where a fan-out source's own write to a large reduced
-// field is stored at the fan-in. A Set folds into the input, and the folded value exists in no row - not the
-// spawn's state (before the fold) nor its changes (the delta alone) - so the fan-in stores it as a list of the
-// input's elements and the spawn's contribution; a plain ref to the spawn would resolve to the delta. An
-// Overwrite is the value the spawn wrote, which is in its changes, so the fan-in anchors it there.
+// field is stored at the fan-in no branch wrote it to. A write replaces the field, so the value is the one in the
+// spawn's changes, and the fan-in anchors it there with a plain ref, folding nothing.
 func TestStateRefs_SpawnWrittenReducedFieldIsItsOwnValue(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -617,9 +613,6 @@ func TestStateRefs_SpawnWrittenReducedFieldIsItsOwnValue(t *testing.T) {
 		written[i] = blob(64)
 	}
 	mux.HandleTask("sc/seed", func(ctx context.Context, f *workflow.Flow) error {
-		if f.GetBool("overwrite") {
-			return f.Overwrite("log", written)
-		}
 		return f.Set("log", written)
 	})
 	var workLens []int
@@ -641,15 +634,13 @@ func TestStateRefs_SpawnWrittenReducedFieldIsItsOwnValue(t *testing.T) {
 	})
 
 	for _, tc := range []struct {
-		overwrite bool
-		want      int
-		list      bool
+		want int
+		list bool
 	}{
-		{overwrite: false, want: 401, list: true},
-		{overwrite: true, want: 400, list: false},
+		{want: 400, list: false},
 	} {
 		workLens = nil
-		flowKey, outcome, err := e.Run(ctx, "sc/wf", map[string]any{"log": []string{"initial"}, "pages": []string{"a", "b", "c"}, "overwrite": tc.overwrite}, nil)
+		flowKey, outcome, err := e.Run(ctx, "sc/wf", map[string]any{"log": []string{"initial"}, "pages": []string{"a", "b", "c"}}, nil)
 		assert.NoError(err)
 		assert.Equal(workflow.StatusCompleted, outcome.Status, outcome.Error)
 		assert.Equal([]int{tc.want, tc.want, tc.want}, workLens, "each branch is handed the spawn's result")
@@ -665,8 +656,8 @@ func TestStateRefs_SpawnWrittenReducedFieldIsItsOwnValue(t *testing.T) {
 			assert.NoError(err)
 			_, joinRefs, _ := stepRefsOf(t, e, joinID)
 			ref, isRef := joinRefs["log"]
-			assert.True(isRef, "overwrite=%v", tc.overwrite)
-			assert.Equal(tc.list, ref.List != nil, "overwrite=%v", tc.overwrite)
+			assert.True(isRef)
+			assert.Equal(tc.list, ref.List != nil)
 		}
 	}
 }
@@ -777,11 +768,11 @@ func TestStateRefs_UnreadableRefsFailTheStep(t *testing.T) {
 	assert.Contains(out.Error, "unreadable state refs")
 }
 
-// TestStateRefs_FoldedFieldIsStoredInline pins the linear case of the same trap: each step of a chain adds a
-// large message to an append field, so the folded history outgrows the ref threshold at every hand-off. It
-// exists in no row until the successor's state holds it, so it must be stored inline there; a ref to the step
-// would resolve to the step's own message alone.
-func TestStateRefs_FoldedFieldIsStoredInline(t *testing.T) {
+// TestStateRefs_ExtendedFieldIsNeverRefdAtTheStep pins the linear case of the same trap: each step of a chain
+// extends an append field with a large message, so the history outgrows the ref threshold at every hand-off. The
+// step stores only what it added, so the history is in no row until the successor's state holds it: it is a list of
+// the rows holding its elements, never a plain ref to the step, which would resolve to the step's message alone.
+func TestStateRefs_ExtendedFieldIsNeverRefdAtTheStep(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	assert := testarossa.For(t)
@@ -797,7 +788,7 @@ func TestStateRefs_FoldedFieldIsStoredInline(t *testing.T) {
 		g.SetURL(n, "folded/"+n)
 		mux.HandleTask("folded/"+n, func(ctx context.Context, f *workflow.Flow) error {
 			f.SetInt("saw"+n, len(f.GetStrings("log")))
-			return f.Set("log", []string{n + blob(30_000)})
+			return f.Set("log", append(f.GetStrings("log"), n+blob(30_000)))
 		})
 	}
 	g.SetReducer("log", workflow.ReducerAppend)
@@ -813,11 +804,11 @@ func TestStateRefs_FoldedFieldIsStoredInline(t *testing.T) {
 	assert.Len(outcome.State.GetStrings("log"), 3)
 }
 
-// TestStateRefs_EmptyForEachFoldsAReffedBase pins the empty-forEach fan-in path's two halves of a fold over a field
-// carried by ref: the base is resolved before the source's contribution folds onto it, and the folded value is
-// stored inline in the fan-in step's state. Without the first the contribution folds onto nothing; without the
-// second the fan-in's ref points at the source, whose changes hold the contribution alone. Either way the field
-// comes out holding the one contribution.
+// TestStateRefs_EmptyForEachFoldsAReffedBase pins the empty-forEach fan-in path's two halves of an addition to a
+// field carried by ref: the base is resolved before the source's addition extends it, and the value is a list of the
+// rows holding its elements, never a plain ref to the source. Without the first the addition extends nothing;
+// without the second the fan-in's ref points at the source, whose changes hold the addition alone. Either way the
+// field comes out holding the one element.
 func TestStateRefs_EmptyForEachFoldsAReffedBase(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -841,7 +832,7 @@ func TestStateRefs_EmptyForEachFoldsAReffedBase(t *testing.T) {
 	mux.HandleGraph("emptyref/wf", g)
 	mux.HandleTask("emptyref/Seed", func(ctx context.Context, f *workflow.Flow) error { return nil })
 	mux.HandleTask("emptyref/Src", func(ctx context.Context, f *workflow.Flow) error {
-		return f.Set("log", []string{"src"})
+		return f.Set("log", append(f.GetStrings("log"), "src"))
 	})
 	mux.HandleTask("emptyref/Work", func(ctx context.Context, f *workflow.Flow) error { return nil })
 	mux.HandleTask("emptyref/Join", func(ctx context.Context, f *workflow.Flow) error {
@@ -866,11 +857,10 @@ func TestStateRefs_EmptyForEachFoldsAReffedBase(t *testing.T) {
 	}
 }
 
-// TestStateRefs_DeletesAndNullsOfCarriedFields pins how a write that removes or adds nothing meets a field carried
-// by ref. A branch's Del of a plain field the spawn carried must reach the fan-in as a delete - the delete is a
-// mark with no value, and the fan-in must count it as a member write or the spawn's ref is carried forward and
-// the field comes back. And a null on a reduced field contributes nothing, so a field carried by ref must survive
-// it - read as a rewrite, it would be re-anchored at a step whose changes hold the null.
+// TestStateRefs_DeletesAndNullsOfCarriedFields pins how a delete meets a field carried by ref. A branch's Del of a
+// plain field the spawn carried must reach the fan-in as a delete - the delete is a mark with no value, and the
+// fan-in must count it as a branch write or the spawn's ref is carried forward and the field comes back. And a null a
+// remote host returns for a reduced field is a delete, as Del's is, so the carried ref is not carried past it.
 func TestStateRefs_DeletesAndNullsOfCarriedFields(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -915,7 +905,7 @@ func TestStateRefs_DeletesAndNullsOfCarriedFields(t *testing.T) {
 		}
 	})
 
-	t.Run("null_on_a_carried_reduced_field", func(t *testing.T) {
+	t.Run("null_from_a_remote_host_deletes_a_carried_reduced_field", func(t *testing.T) {
 		assert := testarossa.For(t)
 		g := workflow.NewGraph("NullCarried")
 		g.SetURL("First", "nullcarried/first")
@@ -924,7 +914,8 @@ func TestStateRefs_DeletesAndNullsOfCarriedFields(t *testing.T) {
 		g.AddTransitionChain("First", "Last", workflow.End)
 		mux.HandleGraph("nullcarried/wf", g)
 		mux.HandleTask("nullcarried/first", func(ctx context.Context, f *workflow.Flow) error {
-			// What a remote host's decoded result can carry; the carrier itself records nothing for a nil.
+			// What a remote host's decoded result can carry; the carrier itself records nothing for a nil, and Del
+			// records the same null.
 			data, _ := json.Marshal(map[string]any{"v": 1, "state": map[string]any{}, "changes": map[string]any{"log": nil}})
 			return f.UnmarshalJSON(data)
 		})
@@ -937,8 +928,8 @@ func TestStateRefs_DeletesAndNullsOfCarriedFields(t *testing.T) {
 		_, outcome, err := e.Run(ctx, "nullcarried/wf", map[string]any{"log": blob(20_000)}, nil)
 		if assert.NoError(err) {
 			assert.Equal(workflow.StatusCompleted, outcome.Status, outcome.Error)
-			assert.Equal(int64(20_000), lastSaw.Load())
-			assert.Len(outcome.State.GetString("log"), 20_000)
+			assert.Equal(int64(0), lastSaw.Load())
+			assert.False(outcome.State.Has("log"))
 		}
 	})
 }

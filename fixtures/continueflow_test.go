@@ -81,6 +81,64 @@ func TestContinueflow(t *testing.T) {
 	})
 }
 
+func TestContinue_FoldsOnlyFieldsGivenAValue(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx := context.Background()
+
+	const url = "continueentry.verify:428"
+	mux := hosts.NewMux()
+	graph := workflow.NewGraph("ContinueEntry")
+	graph.SetURL("Turn", url+"/turn")
+	graph.SetReducer("log", workflow.ReducerAppend)
+	graph.SetReducer("tags", workflow.ReducerUnion)
+	graph.SetReducer("scratch", workflow.ReducerReplace)
+	graph.AddTransition("Turn", workflow.End)
+	mux.HandleGraph(url+"/workflow", graph)
+	mux.HandleTask(url+"/turn", func(context.Context, *workflow.Flow) error { return nil })
+
+	eng := engine.NewEngineUnderTest(t.Name())
+	defer eng.Shutdown(ctx)
+	eng.SetHost(mux)
+	assert.Must(assert.NoError(eng.Startup(t.Context())))
+
+	key, outcome, err := eng.Run(ctx, url+"/workflow", map[string]any{
+		"log": 1, "tags": []string{"a", "a"}, "scratch": "keep",
+	}, nil)
+	assert.Must(assert.NoError(err))
+	assert.Must(assert.Equal(workflow.StatusCompleted, outcome.Status, outcome.Error))
+
+	for _, tc := range []struct {
+		name       string
+		additional map[string]any
+		log        any
+		tags       []any
+		scratch    bool
+	}{
+		{name: "omitted", log: 1.0, tags: []any{"a", "a"}, scratch: true},
+		{
+			name: "null", additional: map[string]any{"log": nil, "tags": nil, "scratch": nil},
+			log: 1.0, tags: []any{"a", "a"},
+		},
+		{
+			name: "value", additional: map[string]any{"log": 2, "tags": []string{"a", "b"}},
+			log: []any{1.0, 2.0}, tags: []any{"a", "b"}, scratch: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert := testarossa.For(t)
+			next, err := eng.Continue(ctx, key, tc.additional)
+			assert.Must(assert.NoError(err))
+			outcome, err := eng.Await(ctx, next)
+			assert.Must(assert.NoError(err))
+			assert.Equal(workflow.StatusCompleted, outcome.Status, outcome.Error)
+			assert.Equal(tc.log, stateVal(outcome.State, "log"))
+			assert.Equal(tc.tags, stateVal(outcome.State, "tags"))
+			assert.Equal(tc.scratch, outcome.State.Has("scratch"))
+		})
+	}
+}
+
 // TestContinueInheritsPolicy verifies a flow made by Continue (which takes no FlowOptions) inherits the policy of
 // the flow it continues: scheduling priority (not reset to the engine default).
 func TestContinueInheritsPolicy(t *testing.T) {

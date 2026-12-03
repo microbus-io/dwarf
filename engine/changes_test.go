@@ -79,9 +79,9 @@ func overWire(f *workflow.Flow, edit func(wire map[string]json.RawMessage)) erro
 	return json.Unmarshal(data, f)
 }
 
-// TestChanges_ReducersComeFromTheGraph pins that a task, local or remote, combines its writes through the
-// graph's reducers, which the carrier is handed at every dispatch, and that the reducers a remote host returns
-// are not read back. It also pins the stored form of a step's changes.
+// TestChanges_ReducersComeFromTheGraph pins that a task, local or remote, is handed the graph's reducers at every
+// dispatch, that the fan-in folds through the graph's and never the reducers a remote host returns, and the stored
+// form of a step's changes.
 func TestChanges_ReducersComeFromTheGraph(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -133,7 +133,7 @@ func TestChanges_ReducersComeFromTheGraph(t *testing.T) {
 			return err
 		}
 		// The re-dispatch after a Resume is handed the reducers too.
-		f.Set("log", []string{"resumed"})
+		f.Set("log", append(f.GetStrings("log"), "resumed"))
 		return overWire(f, see)
 	})
 
@@ -159,11 +159,10 @@ func TestChanges_ReducersComeFromTheGraph(t *testing.T) {
 	assert.Equal([]string{want, want, want}, seen)
 	mu.Unlock()
 
-	// A step's changes are stored as one object: a contribution under the field's name, an overwrite under the
-	// name with the suffix.
+	// A step's changes are stored as one object: each write under the field's name, a delete as a null.
 	seedChanges := stepColumn(t, e, "Seed", "changes")
 	if assert.Len(seedChanges, 1) {
-		assert.Equal(map[string]any{"scratch!": nil}, decoded(t, seedChanges[0]))
+		assert.Equal(map[string]any{"scratch": nil}, decoded(t, seedChanges[0]))
 	}
 	for _, c := range stepColumn(t, e, "Work", "changes") {
 		var stored map[string]any
@@ -173,10 +172,11 @@ func TestChanges_ReducersComeFromTheGraph(t *testing.T) {
 	}
 }
 
-// TestChanges_ReducedStaysWithTheInnerFanIn pins where a cohort's description lives: in the state_reduced
-// column of an inner fan-in's row, which an outer fan-in reads, and nowhere else - not on the step after it,
-// and not on a fan-in on the trunk, which no outer cohort reads.
-func TestChanges_ReducedStaysWithTheInnerFanIn(t *testing.T) {
+// TestChanges_LineageRecordsWhatTheBranchWrote pins the lineage_changes column: a trunk step and a branch's first
+// step record nothing; a fan-in inside a branch records what the branch wrote before its spawn, the spawn's own
+// writes and the fold's write set; and the step after it carries the same. The outer fan-in takes from the branch's
+// last step every field the column names.
+func TestChanges_LineageRecordsWhatTheBranchWrote(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	assert := testarossa.For(t)
@@ -218,29 +218,25 @@ func TestChanges_ReducedStaysWithTheInnerFanIn(t *testing.T) {
 	assert.Equal([]string{"x", "y", "x", "y"}, outcome.State.GetStrings("log"))
 	assert.Equal("by"+blob(60_000), outcome.State.GetString("big"))
 
-	// Only what the inner cohort wrote: lines is the inner spawn's own write.
-	reduced := stepColumn(t, e, "Inner", "state_reduced")
-	if assert.Len(reduced, 2) {
-		for _, r := range reduced {
-			assert.Equal(decoded(t, `{"big":{"keys":[]},"log":{"from":0}}`), decoded(t, r))
+	// lines is the inner spawn's own write; log and big are the inner fold's.
+	for _, task := range []string{"Inner", "After"} {
+		lineages := stepColumn(t, e, task, "lineage_changes")
+		if assert.Len(lineages, 2, task) {
+			for _, l := range lineages {
+				assert.Equal(decoded(t, `["big","lines","log"]`), decoded(t, l), "task %s", task)
+			}
 		}
 	}
-	// The outer fold reads the inner fan-in's row as stored, so what the cohort wrote is inline, never a ref.
-	for _, s := range stepColumn(t, e, "Inner", "state") {
-		st, err := workflow.NewState([]byte(s))
-		assert.NoError(err)
-		assert.True(st.Has("big"))
-	}
-	for _, task := range []string{"Seed", "Cell", "Chunk", "After", "Outer"} {
-		for _, r := range stepColumn(t, e, task, "state_reduced") {
-			assert.Equal(map[string]any{}, decoded(t, r), "task %s", task)
+	for _, task := range []string{"Seed", "Cell", "Chunk", "Outer"} {
+		for _, l := range stepColumn(t, e, task, "lineage_changes") {
+			assert.Equal([]any{}, decoded(t, l), "task %s", task)
 		}
 	}
 }
 
 // TestChanges_RemoteResultIsChecked pins what the engine accepts in a task's changes when the carrier was
-// bypassed: no overwrite or delete of a reduced field inside a fan-out branch, and no field name ending with
-// the overwrite suffix. The same delete on the trunk is allowed.
+// bypassed: only valid field names, and an addition only as a list of elements. A delete of a reduced field, and an
+// addition, are accepted on the trunk and in a branch alike.
 func TestChanges_RemoteResultIsChecked(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -279,7 +275,7 @@ func TestChanges_RemoteResultIsChecked(t *testing.T) {
 	}
 
 	// A delete of a reduced field on the trunk.
-	changes = `{"log!":null}`
+	changes = `{"log":null}`
 	_, outcome, err := e.Run(ctx, "changeschecked/wf", map[string]any{"log": []string{"a"}}, nil)
 	if assert.NoError(err) {
 		assert.Equal(workflow.StatusCompleted, outcome.Status, outcome.Error)
@@ -303,15 +299,14 @@ func TestChanges_RemoteResultIsChecked(t *testing.T) {
 	})
 	_, outcome, err = e.Run(ctx, "changeschecked/fan", map[string]any{"items": []string{"x"}, "log": []string{"a"}}, nil)
 	if assert.NoError(err) {
-		assert.Equal(workflow.StatusFailed, outcome.Status)
-		assert.Contains(outcome.Error, "inside a fan-out branch")
+		assert.Equal(workflow.StatusCompleted, outcome.Status, outcome.Error)
+		assert.Equal([]string{"a"}, outcome.State.GetStrings("log"), "the branch withdrew its value")
 	}
 
-	// An addition the engine could never have recorded: a name ending with the addition suffix, an addition on a
-	// reduced field, one whose value is not a list of elements, and one inside a fan-out branch.
+	// An addition the engine could never have recorded: a name ending with the addition suffix, and one whose value
+	// is not a list of elements.
 	for _, tc := range []struct{ changes, want string }{
 		{`{"x++":[1]}`, "invalid state field name"},
-		{`{"log+":["b"]}`, "never records there"},
 		{`{"x+":"b"}`, "not a list of elements"},
 		{`{"x+":null}`, "not a list of elements"},
 	} {
@@ -328,17 +323,23 @@ func TestChanges_RemoteResultIsChecked(t *testing.T) {
 		assert.Equal(workflow.StatusCompleted, outcome.Status, outcome.Error)
 		assert.Equal([]string{"a", "b"}, outcome.State.GetStrings("x"), "an addition on the trunk extends the field")
 	}
+	changes = `{"log+":["b"]}`
+	_, outcome, err = e.Run(ctx, "changeschecked/wf", map[string]any{"log": []string{"a"}}, nil)
+	if assert.NoError(err) {
+		assert.Equal(workflow.StatusCompleted, outcome.Status, outcome.Error)
+		assert.Equal([]string{"a", "b"}, outcome.State.GetStrings("log"), "an addition on a reduced field extends it")
+	}
+	changes = `{"x+":["b"]}`
 	_, outcome, err = e.Run(ctx, "changeschecked/fan", map[string]any{"items": []string{"x"}, "x": []string{"a"}}, nil)
 	if assert.NoError(err) {
-		assert.Equal(workflow.StatusFailed, outcome.Status)
-		assert.Contains(outcome.Error, "never records there")
+		assert.Equal(workflow.StatusCompleted, outcome.Status, outcome.Error)
+		assert.Equal([]string{"a", "b"}, outcome.State.GetStrings("x"), "a branch's addition reaches its fan-in")
 	}
 }
 
-// TestChanges_InterruptedSnapshotFoldsThroughTheReducers pins that an interrupted flow's Snapshot shows the
-// interrupted step's changes folded onto its state through the graph's reducers, as its successor would see
-// them.
-func TestChanges_InterruptedSnapshotFoldsThroughTheReducers(t *testing.T) {
+// TestChanges_InterruptedSnapshotShowsTheTasksView pins that an interrupted flow's Snapshot shows the interrupted
+// step's changes applied to its state, as the task sees them on Resume: a write replaces, whatever the reducer.
+func TestChanges_InterruptedSnapshotShowsTheTasksView(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	assert := testarossa.For(t)
@@ -356,6 +357,9 @@ func TestChanges_InterruptedSnapshotFoldsThroughTheReducers(t *testing.T) {
 	mux.HandleGraph("changessnap/wf", g)
 	mux.HandleTask("changessnap/ask", func(ctx context.Context, f *workflow.Flow) error {
 		f.Set("log", []string{"b"})
+		if f.GetStrings("log")[0] != "b" {
+			return errors.New("the write did not replace")
+		}
 		var answer map[string]any
 		_, err := f.Interrupt(map[string]any{"q": 1}, &answer)
 		return err
@@ -367,13 +371,13 @@ func TestChanges_InterruptedSnapshotFoldsThroughTheReducers(t *testing.T) {
 	}
 	outcome, err := e.Await(ctx, flowKey)
 	if assert.NoError(err) && assert.Equal(workflow.StatusInterrupted, outcome.Status, outcome.Error) {
-		assert.Equal([]string{"a", "b"}, outcome.State.GetStrings("log"))
+		assert.Equal([]string{"b"}, outcome.State.GetStrings("log"))
 	}
 }
 
-// TestChanges_ErrorRouteComposesThroughTheReducers pins that the onErr an error-routed step records composes
-// with what the step's earlier runs wrote through the graph's reducers, like any other write of the step.
-func TestChanges_ErrorRouteComposesThroughTheReducers(t *testing.T) {
+// TestChanges_ErrorRouteReplacesEarlierWrites pins that the onErr an error-routed step records replaces what the
+// step's earlier runs wrote to the field, like any other write of the step, whatever the field's reducer.
+func TestChanges_ErrorRouteReplacesEarlierWrites(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	assert := testarossa.For(t)
@@ -400,9 +404,9 @@ func TestChanges_ErrorRouteComposesThroughTheReducers(t *testing.T) {
 		}
 		return errors.New("second")
 	})
-	var errs []any
+	var routed map[string]any
 	mux.HandleTask("changeserr/handle", func(ctx context.Context, f *workflow.Flow) error {
-		_, err := f.Get("onErr", &errs)
+		_, err := f.Get("onErr", &routed)
 		return err
 	})
 
@@ -410,9 +414,7 @@ func TestChanges_ErrorRouteComposesThroughTheReducers(t *testing.T) {
 	if assert.NoError(err) {
 		assert.Equal(workflow.StatusCompleted, outcome.Status, outcome.Error)
 	}
-	if assert.Len(errs, 2) {
-		assert.Equal("first", errs[0])
-	}
+	assert.Equal("second", routed["error"])
 }
 
 // TestChanges_UnreadableColumnIsAnErrorNotNoChanges pins that a changes column that does not decode is reported,

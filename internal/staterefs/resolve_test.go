@@ -92,27 +92,6 @@ func TestLinker_ResolveReadsBothColumns(t *testing.T) {
 	assert.Equal("new", stateVal(state, "shadowed"), "changes shadows state - it is the newer of the two")
 }
 
-// TestLinker_ResolveReadsAnOverwriteBySuffix pins how the anchor's changes name a field the task overwrote:
-// with the overwrite suffix. No field name can end with the suffix (workflow.IsValidFieldName); the state's "doc!"
-// below proves only that the lookup never reads such a key as a field of its own.
-func TestLinker_ResolveReadsAnOverwriteBySuffix(t *testing.T) {
-	t.Parallel()
-	assert := testarossa.For(t)
-	ctx := context.Background()
-
-	anchors := &fakeAnchors{rows: map[int]Anchor{
-		7: {
-			State:   cols(map[string]any{"doc!": "the input doc", "doc": "old"}),
-			Changes: cols(map[string]any{"doc!": "overwritten doc"}),
-		},
-	}}
-	state := newState()
-	_, err := New(1, NewCache(testCacheBytes)).Resolve(ctx, testFlow, state, Refs{"doc": {Anchor: 7}, "doc!": {Anchor: 7}}, nil, anchors.load)
-	assert.NoError(err)
-	assert.Equal("overwritten doc", stateVal(state, "doc"))
-	assert.Equal("the input doc", stateVal(state, "doc!"))
-}
-
 // TestLinker_ResolveOneRoundTripPerBatch pins the cost model the free tier is priced on. Several fields at
 // one anchor, and several distinct anchors, must all be fetched in ONE Loader call - if resolution degraded
 // to one call per ref, "an already-fetched row's other fields are free" would stop being true and the
@@ -203,16 +182,10 @@ func TestLinker_ResolveWantSelects(t *testing.T) {
 	state := newState()
 	refs := Refs{"reduced": {Anchor: 7}, "carried": {Anchor: 7}}
 
-	err := New(1, NewCache(testCacheBytes)).ResolveReduced(ctx, testFlow, state, refs, map[string]workflow.Reducer{"reduced": workflow.ReducerAppend}, anchors.load)
+	_, err := New(1, NewCache(testCacheBytes)).Resolve(ctx, testFlow, state, refs, map[string]bool{"reduced": true}, anchors.load)
 	assert.NoError(err)
-	assert.Equal("R", stateVal(state, "reduced"), "a field a reducer folds must be materialized, or the fold loses its base")
+	assert.Equal("R", stateVal(state, "reduced"), "a field the fan-in folds must be materialized, or the fold loses its base")
 	assert.False(state.Has("carried"), "a merely-carried ref must cross the fan-in as a ref")
-
-	// No reducer registered for any ref'd field: nothing to fold, so nothing is read at all.
-	anchors.calls = nil
-	err = New(1, NewCache(testCacheBytes)).ResolveReduced(ctx, testFlow, newState(), refs, map[string]workflow.Reducer{"other": workflow.ReducerAdd}, anchors.load)
-	assert.NoError(err)
-	assert.Equal(0, len(anchors.calls))
 }
 
 // TestLinker_FlattenSplicesWithoutDecoding pins the detached-snapshot form: every ref'd field is spliced back

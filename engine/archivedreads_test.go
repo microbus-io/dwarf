@@ -1033,8 +1033,8 @@ func TestArchivedReads_ForkWhoseSourceIsArchivedMeanwhile(t *testing.T) {
 	})
 }
 
-// nestedFanMux serves a fan-out of fan-outs under an append reducer, so each inner fan-in records what its cohort
-// added (state_reduced) and a Fork at one reads its flow's graph to freeze that record.
+// nestedFanMux serves a fan-out of fan-outs under an append reducer, so each inner fan-in records what its branch
+// wrote (lineage_changes), its inner cohort's fold included.
 func nestedFanMux() *hosts.Mux {
 	mux := hosts.NewMux()
 	g := workflow.NewGraph("NestedFan")
@@ -1067,10 +1067,9 @@ func nestedFanMux() *hosts.Mux {
 	return mux
 }
 
-// TestArchivedReads_ForkReadsTheArchivedGraph pins the graph read behind a Fork at an inner fan-in: its fan-in record
-// is frozen against the flow's reducers, and a replica that never ran the flow has no parsed graph to take them from,
-// so it reads the graph from the table the flow is in. The fork is made by a second engine on the same database,
-// whose graph cache is cold.
+// TestArchivedReads_ForkReadsTheArchivedGraph pins a Fork at an inner fan-in of an archived flow, made by a replica
+// that never ran it: a second engine on the same database, whose graph cache is cold, reaches the same outcome as the
+// replica that ran it.
 func TestArchivedReads_ForkReadsTheArchivedGraph(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
@@ -1103,9 +1102,9 @@ func TestArchivedReads_ForkReadsTheArchivedGraph(t *testing.T) {
 	sh, err := e.db.Shard(1)
 	assert.Must(assert.NoError(err))
 	db := sh.DB()
-	var reduced string
-	assert.NoError(db.QueryRowContext(ctx, "SELECT state_reduced FROM dwarf_steps WHERE step_id=?", keyID(t, joinChunk)).Scan(&reduced))
-	assert.NotEqual("{}", reduced, "the inner fan-in records its cohort's part")
+	var lineage string
+	assert.NoError(db.QueryRowContext(ctx, "SELECT lineage_changes FROM dwarf_steps WHERE step_id=?", keyID(t, joinChunk)).Scan(&lineage))
+	assert.Contains(lineage, `"seen"`, "the inner fan-in records what its branch wrote, the inner fold included")
 	want, wantNames := forkOutcome(t, e, joinChunk, nil)
 	e.drainJanitors(ctx)
 

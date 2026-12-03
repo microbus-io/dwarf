@@ -27,10 +27,10 @@ import (
 	"github.com/microbus-io/testarossa"
 )
 
-// TestTerminalReducerFlow pins that a task's write to a reducer-managed field is a contribution wherever the task
-// runs, folded through the reducer at every hand-off: on the way to the next step, as the base its branches fold
-// onto when it fans out, and into the flow's final state. So the outcome does not depend on graph shape: a
-// do-nothing step after the write changes nothing. Del and Overwrite replace instead.
+// TestTerminalReducerFlow pins that a task's write to a reducer-managed field replaces it outside a fan-in, as on
+// any field: on the way to the next step, as the value a fan-out's branches are handed, and into the flow's final
+// state. The reducer acts only where branches meet. So the outcome does not depend on graph shape: a do-nothing
+// step after the write changes nothing.
 func TestTerminalReducerFlow(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
@@ -92,18 +92,17 @@ func TestTerminalReducerFlow(t *testing.T) {
 		for _, url := range shapes("Delta", add5) {
 			out := run(t, url, map[string]any{"total": 10})
 			assert.Equal(workflow.StatusCompleted, out.Status)
-			assert.Equal(15.0, stateVal(out.State, "total"), url)
+			assert.Equal(5.0, stateVal(out.State, "total"), url)
 		}
 	})
 
-	t.Run("read_modify_write_counts_the_input_twice", func(t *testing.T) {
+	t.Run("read_modify_write_accumulates", func(t *testing.T) {
 		assert := testarossa.For(t)
-		// Writing back the value read plus 5 contributes 15 onto 10. That is the contract - write the delta,
-		// not the result - and it holds whatever follows the write.
+		// Writing back the value read plus 5 makes 15 from 10, whatever follows the write.
 		for _, url := range shapes("ReadModify", readPlus5) {
 			out := run(t, url, map[string]any{"total": 10})
 			assert.Equal(workflow.StatusCompleted, out.Status)
-			assert.Equal(25.0, stateVal(out.State, "total"), url)
+			assert.Equal(15.0, stateVal(out.State, "total"), url)
 		}
 	})
 
@@ -159,6 +158,6 @@ func TestTerminalReducerFlow(t *testing.T) {
 		}))
 		out := run(t, url, map[string]any{"total": 10, "items": []string{"a", "bad"}})
 		assert.Equal(workflow.StatusFailed, out.Status)
-		assert.Equal(16.0, stateVal(out.State, "total"), "the input's 10, the source's 5, and the completed branch's 1")
+		assert.Equal(6.0, stateVal(out.State, "total"), "the source's 5, which replaced the input's 10, and the completed branch's 1")
 	})
 }

@@ -49,73 +49,62 @@ path, not task-facing.
 **A task writes field by field; do not add a typed-struct writer** (the write-side twin of `Parse`). Marshalling
 the struct decides which fields are written, so an `omitzero`/`omitempty` field left at zero is never written and
 a task cannot reset it to `false`, `0` or nil; a host's generated wrappers write each output with `Set`. Nor may a
-writer diff against a snapshot: a diff drops a branch's contribution that happens to equal the accumulated value
-(`total` 5 under `add`, contribution 5).
+writer diff against a snapshot: a diff drops a write whose value happens to equal what the field held, and in a
+branch that write is the branch's value - `total` 5 under `add` over an inherited 5 never reaches the fan-in.
 
-**A step's runs compose:** on `flow.Retry()`, a host's `flow.Redeliver()`, a resumed `Interrupt` or a `Subgraph` re-entry, the re-dispatched
-carrier's view is `state` with the earlier runs' `changes` folded in, and its `changes` are seeded with them, so
-the run's writes compose onto theirs and the carrier returns the step's WHOLE delta. The engine persists that
-delta as it is. **Never fold the earlier runs' changes onto the carrier's returned changes again**: that counts
-them twice, which a replay (whose carrier is the recorded changes) makes visible at once - pinned by the
-`reduced` case of `TestOrphanSweep_ReplaysSlowWorkersStep`. `Resume` does **not** mutate `state`: it writes the
-caller's data to `resume_data`, which `flow.Interrupt` returns on re-dispatch.
+**A step's runs compose:** on `flow.Retry()`, a host's `flow.Redeliver()`, a resumed `Interrupt` or a `Subgraph`
+re-entry, the re-dispatched carrier's view is `state` with the earlier runs' `changes` applied, and its `changes` are
+seeded with them, so the run's writes compose onto theirs (a later write replaces, an addition extends) and the
+carrier returns the step's WHOLE changes. The engine persists them as they are. **Never compose the earlier runs'
+changes onto the carrier's returned changes again**: an addition composed twice extends the field twice, which a
+replay (whose carrier is the recorded changes) makes visible at once - pinned by the `reduced` case of
+`TestOrphanSweep_ReplaysSlowWorkersStep`. `Resume` does **not** mutate `state`: it writes the caller's data to
+`resume_data`, which `flow.Interrupt` returns on re-dispatch.
 
-**On a reduced field every write is a delta, folded through the field's reducer at every hand-off** - the
-successor's state, the fan-out source's base, the fan-in, the final state, `Continue`'s `additionalState`.
-A read returns the combined value. So a task writes only its contribution, wherever it runs:
-`f.Set("messages", []any{m})` under `ReducerAppend`. A read-modify-write (`Set(k, append(Get(k), m))`) adds the
-history again, and that is the contract, not a bug - pinned by `terminalreducerflow`'s
-`read_modify_write_counts_the_input_twice`. Because every hand-off folds, the outcome does not depend on graph
-shape: a do-nothing step changes nothing (`padding_does_not_change_the_outcome`).
+**A write replaces the field, whatever its reducer; a reducer acts only where branches meet.** A field's reducer
+combines the values a cohort's branches hand their fan-in, and `Continue`'s `additionalState` with the final state it
+continues (`engine/CLAUDE.md`, "Fan-in"). Everywhere else - a successor's state, a re-run's view, the final state's
+tails, an interrupted Snapshot - a step's `changes` apply onto its input as plain values (`State.Apply`). So a task
+that accumulates (an agent loop) reads the field, appends and writes it back, on a field with or without a reducer;
+and inside a fan-out branch a task writes the branch's own value, which the fan-in combines. **A branch that writes back
+the value it was handed counts it once per branch at the fan-in** - documented as the anti-pattern, not detected: the
+engine cannot tell a branch's own value from one it copied. Pinned by `fixtures/reducehandoffflow_test.go` (a write
+replaces; a read-append-write accumulates) and `fixtures/terminalreducerflow_test.go` (padding does not change the
+outcome).
 
-Three alternatives were weighed against this rule and lost; do not re-propose them without new evidence:
-- **A branch's whole OUTPUT as its contribution** (instead of its writes). Consistent when nested, but one level
-  of `append` over base `[a]`, with branches writing `x` and `y`, gives `[a, x, a, y]` where everyone expects
-  `[a, x, y]` - and wrapping a step in a one-item `forEach` would change the result.
-- **A branch as ONE contributor** (writes replace inside a branch; its net addition over what it was handed is its
-  contribution). Every reducer then needs its own "net addition" (a suffix for `append`, a difference for `add`,
-  undefined for `min`/`max`), and a task reads a reduced field differently inside a branch than outside it.
-- **A re-run starts from the step's original input, and only its last run's writes count.** Safer against a
-  `Set` placed before `Interrupt`/`Subgraph`, but it loses the attempt log (one entry per `Retry`) and a task can
-  no longer see what its earlier runs wrote. The ordering rule is documented instead ([Writing Tasks](https://docs.dwarf.run/building-workflows/tasks/)).
+The rule was chosen over two others; do not re-propose them without new evidence:
+- **Every write to a reduced field a contribution, folded at every hand-off** (LangGraph's model). A task's habit then
+  differs from every other field's - a read-append-write counts the history twice - and a fan-in must read every step
+  of every branch, since each step's `changes` hold only its own contribution: O(steps) where the last steps give
+  O(branches). It also needs an `Overwrite` to reset a reduced field, which has no meaning inside a branch.
+- **A branch's whole output as its contribution, with no record of what it wrote.** One level of `append` over base
+  `[a]`, with branches writing `x` and `y`, gives `[a, x, a, y]`: every branch carries the base. The fan-in takes only
+  the fields a branch wrote (`lineage_changes`), and a fan-in inside a branch folds onto what its branch wrote, never
+  onto a value it inherited - the one place the engine itself would carry a base back.
 
-**The carrier (`flow.go`): every write lands in both `changes` and the view.** A `Set` on a field with no
-reducer folds nothing, so its encoded bytes go into both directly (`Changes.setPlain`, the rule `contribute`
-applies to such a field); every other write - a reduced field's `Set`, `Overwrite`, `Del` - is a one-field
-`Changes`, composed into `changes` and applied to the view (`Changes.Compose`, `State.Apply`) through the
-graph's reducers. The engine hands the carrier those
-reducers at every dispatch (`RawFlow.SetReducers`, the `reducers` wire field); nothing stores them, and the
-reducers a remote host returns are never read back. `Changes` holds each field it writes in one of two maps,
-never both: `contributions`, combined through the field's reducer, and `overwrites` - `Overwrite(k, v)`, and
-`Del(k)`, which is `Overwrite(k, nil)`. The traps the always-reduce model has to answer, each pinned:
+**The carrier (`flow.go`): every write lands in both `changes` and the view, as the value written.** `Set` writes the
+encoded bytes into both; `Del` writes a null into `changes` and removes the field from the view. The engine hands the
+carrier the graph's reducers at every dispatch (`RawFlow.SetReducers`, the `reducers` wire field) for one rule only:
+**a nil `Set` on a field a reducer combines records nothing**, so a task that collected nothing into a nil slice
+changes nothing - at the JSON level a nil slice and a bare nil cannot be told apart - and `Del` is how such a field is
+deleted. Nothing stores the reducers, and those a remote host returns are never read back. Two traps, each pinned:
 
-- **Plain input carries no overwrite.** `Create`'s input, `Continue`'s `additionalState` (`ChangesOf`), Fork's
-  overrides and a subgraph's `in` are plain values; only a task's `Changes` can overwrite a reduced field.
-- **An overwrite is STICKY within the step.** A later `Set` folds onto the overwritten value and the field stays
-  an overwrite (`Changes.contribute`; `TestChanges_ComposeTable`, `TestFlow_OverwriteAndDelThenSet`). Treating a
-  later `Set` as a fresh contribution undoes the overwrite - "trim to 5, then append" kept everything.
-- **Routing reads the ENGINE's fold, never the carrier's returned view** (`evaluateTransitions` takes the
+- **Routing reads the ENGINE's apply, never the carrier's returned view** (`evaluateTransitions` takes the
   successor base). A remote task is untrusted and may compute its view differently.
-- **A folded value exists in no row**, so a ref must never anchor it at the step that folded it: not its
-  `state` (before the fold) nor its `changes` (the contribution). Under `append` the engine stores it as a list
-  of the rows holding its elements; otherwise inline in the successor's state (`engine/CLAUDE.md`, "A fold's
-  result is in no row"). Never assume `reduce(nil, d) == d` - false for `append` of a single
-  value and for `union` with duplicates.
+- **A value in no row is never anchored at the step that made it**: a fan-in's fold, and a list a step extended by an
+  addition. Under `append`, or for an addition, the engine stores it as a list of the rows holding its elements;
+  otherwise inline in the successor's state (`engine/CLAUDE.md`, "A fold's result is in no row"). Never assume
+  `reduce(nil, d) == d` - false for `append` of a single value and for `union` with duplicates.
 
-**A delete is an overwrite with a null value, and a materialized state holds no deletes.** `State.Apply` enacts
-it. `Changes.Set` turns a nil on a plain field into such a delete and drops a nil on a reduced one. A null
-CONTRIBUTION can still arrive - from `ChangesOf` of plain input and from a remote host: it deletes a field with
-no reducer and is the reducer's IDENTITY on a reduced field. That
-identity is what lets a task that collected nothing into a nil slice write it safely - at the JSON level a nil
-slice and a bare nil cannot be told apart. `isCleared` therefore still recognizes both null spellings (a Go-nil
-`json.RawMessage` and the bytes `null`).
+**A stored null is a delete, and a materialized state holds no deletes.** `State.Apply` enacts it. A null reaches
+`changes` from `Del`, from a nil `Set` on a field with no reducer, and from a remote host, which the engine takes as a
+delete whatever the field. Folded - at a fan-in, or from `Continue`'s `additionalState` - a null is no value: it
+deletes a field with no reducer, and a field a reducer combines keeps what it held. `isCleared` therefore still
+recognizes both null spellings (a Go-nil `json.RawMessage` and the bytes `null`).
 
-**Overwriting or deleting a reduced field inside a fan-out branch fails the step**, at any depth: the branches
-are parallel, and a reset in one has no defined meaning for the others. The carrier refuses `Overwrite` when
-told it is in a branch (`RawFlow.SetInBranch`, carried on the wire), and the engine re-checks every result
-(`checkChanges`), since `Del` cannot return an error and a remote task is untrusted. A field with no reducer
-may be deleted in a branch; it folds in branch order. Pinned by `fixtures/reducerdeleteflow_test.go` and
-`TestChanges_RemoteResultIsChecked`.
+**Inside a fan-out branch, deleting a field a reducer combines withdraws the branch's value**: the fan-in folds the
+other branches onto what the field held, and nothing a branch does removes that. A field with no reducer may be deleted
+in a branch, and the delete takes its place in branch order. Pinned by `fixtures/reducerdeleteflow_test.go`.
 
 ### State field names (`fieldname.go`)
 
@@ -143,40 +132,35 @@ they are not checked.
 Pinned by `TestIsValidFieldName`, `TestFlow_InvalidNamePanicsInEveryWriter`, `TestChanges_RemoteResultIsChecked`
 and `fixtures/fieldnameflow_test.go`.
 
-### `Changes` is ONE JSON object, an overwrite named with the `!` suffix
+### `Changes` is ONE JSON object: a write under its name, an addition under `name+`
 
-`Changes.MarshalJSON` writes a contribution under the field's name and an overwrite under `name!`
-(`OverwriteSuffix`); a delete is `"name!": null`. That one object is the `changes` column, the carrier's
-`changes` wire field, and a remote host's result. `State`'s JSON stays plain data.
+`Changes.MarshalJSON` writes each write under the field's name, a delete as a null, and an addition under `name+`
+(`AdditionSuffix`). That one object is the `changes` column, the carrier's `changes` wire field, and a remote host's
+result. `State`'s JSON stays plain data.
 
-- **The suffix can never be part of a field name**: `!` is outside the name rule ("State field names" above), so
-  `x!` is never a field, only the overwrite spelling of `x`. A remote host can still send `x!!`, which decodes as
-  an overwrite of the invalid `x!`; `checkChanges` fails the step.
-- **A row with no `!` key reads as all contributions.** If both spellings of a field appear, the overwrite
-  wins.
+- **The suffix can never be part of a field name**: `+` is outside the name rule ("State field names" above), so
+  `x+` is never a field, only the addition spelling of `x`. A remote host can still send `x++`, which decodes as an
+  addition to the invalid `x+`; `checkChanges` fails the step.
 - **Every reader of a `changes` column decodes it as `Changes`** (`changesOf` in the engine). A plain `State`
-  decode reads `name!` as a field of its own. The state-refs anchor lookup is the one exception, reading the raw
-  object and trying `field!` before `field`: an anchored field is one the step replaced, so it is under one of
-  the two. `FlowStep.Changes` stays a `State`, showing an overwrite as its value and a delete as a null.
-- **Do not move overwrites into a column, wire field or `State` property of their own.** Each is a second
-  thing every writer and reader of `changes` must carry, nothing fails to compile when one misses it, and a miss
-  silently turns an overwrite into a contribution. In one object, a writer that stores `changes` stores both.
+  decode reads `name+` as a field of its own. The state-refs anchor lookup is the one exception, reading the raw
+  object and trying `field+` before `field` for a list entry. `FlowStep.Changes` stays a `State`, showing an addition
+  as the whole value the task wrote and a delete as a null.
 
 ### An addition: `name+`, the elements a list gained
 
-`Changes` holds a third kind, written under `name+` (`AdditionSuffix`): the elements appended to the array the
-field held in the step's input. Only the engine records one (`recordAdditions`, before storing a step's changes):
-a write to a field with no reducer whose new value begins with the whole input array. So a loop that rewrites a
-growing list each step stores each element once. Applying the Changes onto that input gives the value written.
+`Changes` holds a second kind, written under `name+`: the elements appended to the array the field held in the step's
+input. Only the engine records one (`recordAdditions`, before storing a step's changes): a write whose new value
+begins with the whole input array, whatever the field's reducer, on the trunk and in a branch. So a loop that rewrites
+a growing list each step stores each element once. Applying the Changes onto that input gives the value written.
 
 - **It is relative to the step's OWN input**, so it is correct only where a step's changes are applied onto its own
-  state: the successor base, a re-run's view, the final state's tails, the spawn's base at a fan-in. The engine
-  records none in a fan-out cohort, where the fan-in applies a member's changes onto the spawn's state and a replace
-  must win outright; `checkChanges` refuses one there, or on a reduced field.
-- **Compose:** a later replace or overwrite drops it; a later addition joins it; an addition onto an earlier write
-  extends that write (`Changes.add`). `Apply` appends it to the field's current value.
-- **`+` is outside the name rule**, like `!`, and the anchor lookup probes `field+` only for a list
-  entry reading the changes column - a whole-field ref never resolves to the elements a step gained.
+  state - and every apply is: the successor base, a re-run's view, the final state's tails, a fan-in's spawn base,
+  and a branch's last step at its fan-in, whose `changes` apply onto its own `state` before the fold. Never apply a
+  step's changes onto another step's state.
+- **Compose:** a later write drops it; a later addition joins it; an addition onto an earlier write extends that
+  write (`Changes.add`). `Apply` appends it to the field's current value.
+- **`+` is outside the name rule**, and the anchor lookup probes `field+` only for a list entry reading the changes
+  column - a whole-field ref never resolves to the elements a step gained.
 - **It reaches a task only on a re-run** (retry, resume, subgraph return), in the earlier runs' changes the carrier
   is seeded with; the task's own `Set` replaces it. Elements compare by bytes, else decoded and re-encoded, since a
   database reorders and respaces what it stores; a number spelled two ways, or a task that does not round-trip
@@ -269,8 +253,8 @@ explicit; `Parse` into a `map[string]any` is the escape hatch, visible at the ca
    accumulated bytes - roughly 500x the element encodes at width 1,000. The replace path (the default, and
    the overwhelming majority of fields) moves bytes and pays none of this.
    **`append` and `concat` are not decoded at all: they splice bytes** (`appendRaw`/`concatRaw`, used by
-   `ApplyAll` and `Changes`' fold). They are the reducers a long history or transcript sits under, and every
-   step that adds a message pays the fold twice (the carrier's `Set` and the successor base). **Do not fold
+   `ApplyAll`, and by an addition's extend). They are the reducers a long history or transcript sits under, and a
+   wide fan-in folds every branch's share of it. **Do not fold
    them by decoding:** a decoding fold costs time and allocation in proportion to the accumulated history on
    every fold, while the splice costs a fixed handful of allocations whatever the size (`BenchmarkFold_*`
    measures both). `ApplyAll` collects the pieces and joins them once, so a wide fan-in stays linear. The
@@ -299,9 +283,9 @@ explicit; `Parse` into a `map[string]any` is the escape hatch, visible at the ca
    unrecoverable runtime **throw** `errors.CatchPanic` cannot contain. Two reads of a field therefore yield
    independent values, which is also what makes sharing one stored value across fan-out branches safe.
 5. **`Has` and `IsDeleted` are different questions.** `Has` = present and holding a value; `IsDeleted` =
-   present as a null. A null contribution is the only place the difference is normally observable. Whether a
-   STEP rewrote a field is `Changes.Mentions` - a contribution or an overwrite, a delete included - which is
-   what the state-refs mint needs; `Has` alone would carry a deleted field's ref forward.
+   present as a null. A stored delete is the place the difference is observable. Whether a STEP rewrote a field is
+   `Changes.Mentions` - a write or an addition, a delete included - which is what the state-refs mint needs; `Has`
+   alone would carry a deleted field's ref forward.
 
 **Stored bytes are NOT canonical, and nothing compares them.** `Set` keeps what `json.Marshal` writes (a
 map's keys sorted, a struct's in declaration order), a `json.RawMessage` and `SetJSON` keep the caller's
@@ -348,8 +332,7 @@ ingress. It fails *silently*, which is why the punt is a real exposure to revisi
   64-bit range as a double (`12345678901234567890123` -> `1.2345678901234568e22`). **Do not decode carried fields at
   dispatch:** that stores `...800` from the first hop onward. A forEach decodes nothing either: it splits its source
   into raw elements (`engine/transitions.go`). A fold is the one place that decodes and writes
-  back, so it decodes numbers as `json.Number` (`decodeValue`, and the cohort record in
-  `engine/cohortfold.go`) and never reaches a reader: `add`/`min`/`max` fold integers in arbitrary precision
+  back, so it decodes numbers as `json.Number` (`decodeValue`) and never reaches a reader: `add`/`min`/`max` fold integers in arbitrary precision
   (`numberApply`; a fraction or exponent folds in float64, as an untyped reader sees it), `min`/`max` keep the
   winning literal, and `merge` keeps each entry's bytes. **`union` compares numbers by value, never by literal**
   (`unionKey`): an integer literal by its exact integer, any other number by its float64 in Go's shortest decimal,
@@ -357,8 +340,7 @@ ingress. It fails *silently*, which is why the punt is a real exposure to revisi
   binary integer: past 2^53 that is not the decimal any writer spells (`1e23` is `99999999999999991611392`), so
   `1e+23` from Go and `100000000000000000000000` from another writer would land twice. Do not compare literals:
   writers spell a number differently - Go writes `1e-7`, Python `1e-07` - so the same value arriving from two
-  writers would land twice. Pinned by `TestState_FoldsKeepNumbersExact`
-  and the large-integer cases of `TestCohortFold_ProjectionEqualsContributions`.
+  writers would land twice. Pinned by `TestState_FoldsKeepNumbersExact`.
 
   Two consequences worth holding. **The rounding is per-READER, not per-field**: a plain `Get` into an `any`
   (and `Parse` into a map) rounds, while `GetInt` does not - it unmarshals
@@ -437,7 +419,7 @@ rules, the duration conversion, the `Flow`'s own `MarshalJSON`/`UnmarshalJSON`, 
   input, reducers come from the graph, `attempt` from the step row. A host decoding a reply with the default
   `UnmarshalJSON` puts a forged state on the carrier, and nothing reads it. **Do not start reading anything else off
   the returned carrier** - `fixtures/carrierwireflow_test.go`'s `forged` mode (a reply forging state, reducers,
-  attempt, keys and `inBranch`) pins that the outcome cannot tell.
+  attempt and keys) pins that the outcome cannot tell.
 
 **The version, `v`.** `CarrierVersion` is 1. Every encoding writes `v`; every decode checks it:
 - **Missing: refused (400). Do not default a missing `v` to 1.** A body without `v` is an older sender's, whose
@@ -532,9 +514,9 @@ Tasks signal the engine via control methods on the `Flow` carrier (distinct from
 
   Pass `giveUpAfter <= 0` for unlimited; to bound by count instead, pass `0` and gate on `flow.Attempt()`. The step row
   is reused. The engine tracks `attempt` and computes the re-dispatch delay `min(initialDelay * delayMultiplier^attempt,
-  maxIntervalDelay)`. The rewind keeps the attempt's whole delta in `changes` and leaves `state` alone; the next
-  attempt sees it folded in and adds to it ("A step's runs compose"), so a fan-in, which reads a branch's `changes`,
-  takes every attempt's writes. `flow.Retry`
+  maxIntervalDelay)`. The rewind keeps the attempt's whole changes and leaves `state` alone; the next attempt sees
+  them applied and writes on from there ("A step's runs compose"), so a fan-in, which reads a branch's last step,
+  takes what its attempts left. `flow.Retry`
   rewinds the step row in place (it is task-initiated, while the flow is still `running` - distinct from `Fork`, which
   clones a *terminal* flow into a new one). **A retry clears the park
   slot** (`interrupt_done`/`subgraph_done` -> 0, `resume_data`/`subgraph_result`/`subgraph_error` -> `'{}'`),

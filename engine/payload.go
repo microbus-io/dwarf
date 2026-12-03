@@ -113,10 +113,10 @@ func fieldHolding(payload []byte, bad func(value []byte) bool) string {
 	return ""
 }
 
-// fieldOfKey is the field a payload's top-level key names: an overwrite or an addition in a changes column is
-// reported under its field's name.
+// fieldOfKey is the field a payload's top-level key names: an addition in a changes column is reported under its
+// field's name.
 func fieldOfKey(key string) string {
-	return strings.TrimSuffix(strings.TrimSuffix(key, workflow.OverwriteSuffix), workflow.AdditionSuffix)
+	return strings.TrimSuffix(key, workflow.AdditionSuffix)
 }
 
 // emptyJSON is the empty JSON object, as a BIND value rather than an inline SQL literal.

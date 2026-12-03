@@ -48,7 +48,7 @@ const successorArrayMax = 4096
 const successorRowSQL = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, DATE_ADD_MILLIS(NOW_UTC(), ?), ?, ?, ?, ?, ?)"
 
 // successorCols is a successor row's column list, shared by the single-row and multi-row INSERTs.
-const successorCols = "flow_id, step_depth, step_token, task_name, task_url, state, state_bytes, state_refs, state_reduced, status, parked, time_budget_ms, lineage_id, fan_out_ordinal, predecessor_id, not_before, priority, fairness_key, fairness_weight, engine_id, flow_created_hour"
+const successorCols = "flow_id, step_depth, step_token, task_name, task_url, state, state_bytes, state_refs, lineage_changes, status, parked, time_budget_ms, lineage_id, fan_out_ordinal, predecessor_id, not_before, priority, fairness_key, fairness_weight, engine_id, flow_created_hour"
 
 // successorInsertSQL inserts one successor row (successorRowSQL).
 const successorInsertSQL = "INSERT INTO dwarf_steps (" + successorCols + ") VALUES " + successorRowSQL
@@ -66,12 +66,12 @@ are decoded in the statement, so the transition holds no second copy of them bes
 const successorArraySQL = "INSERT INTO dwarf_steps (" + successorCols + ")" +
 	" SELECT CAST(? AS BIGINT), CAST(? AS INT), u.step_token, u.task_name, u.task_url," +
 	" convert_from(u.state, 'UTF8'), u.state_bytes, convert_from(u.state_refs, 'UTF8')," +
-	" convert_from(u.state_reduced, 'UTF8'), CAST(? AS VARCHAR), CAST(? AS SMALLINT), CAST(? AS INT)," +
+	" convert_from(u.lineage_changes, 'UTF8'), CAST(? AS VARCHAR), CAST(? AS SMALLINT), CAST(? AS INT)," +
 	" CAST(? AS BIGINT), u.fan_out_ordinal, CAST(? AS BIGINT), DATE_ADD_MILLIS(NOW_UTC(), CAST(? AS BIGINT)), CAST(? AS INT)," +
 	" CAST(? AS VARCHAR), CAST(? AS INT), CAST(? AS BIGINT), CAST(? AS INT)" +
 	" FROM unnest(CAST(? AS TEXT[]), CAST(? AS TEXT[]), CAST(? AS TEXT[]), CAST(? AS BYTEA[]), CAST(? AS INT[])," +
 	" CAST(? AS BYTEA[]), CAST(? AS BYTEA[]), CAST(? AS INT[]))" +
-	" AS u(step_token, task_name, task_url, state, state_bytes, state_refs, state_reduced, fan_out_ordinal)" +
+	" AS u(step_token, task_name, task_url, state, state_bytes, state_refs, lineage_changes, fan_out_ordinal)" +
 	" RETURNING step_id, step_token"
 
 // successorRow is what differs between the successors one transition inserts.
@@ -80,7 +80,7 @@ type successorRow struct {
 	taskURL     string
 	stateJSON   []byte
 	refsJSON    []byte
-	reducedJSON []byte // the fan-in's state_reduced record; nil stores an empty one
+	lineageJSON []byte // the fields the step's lineage wrote before it (lineage_changes); nil stores none
 	ordinal     int
 }
 
@@ -127,7 +127,7 @@ func (s *successorBatch) maxRows() int {
 
 // size is the bytes of the row's payload columns.
 func (r successorRow) size() int {
-	return len(r.stateJSON) + len(r.refsJSON) + len(r.reducedJSON)
+	return len(r.stateJSON) + len(r.refsJSON) + len(r.lineageJSON)
 }
 
 // full reports whether the pending rows must be sent before r joins them: they are maxRows, or r would take their
@@ -241,31 +241,31 @@ func queueInsertedByToken(b *txBatch, ids *[]int, tokens []string, stmt string, 
 func (s *successorBatch) arrayArgs(rows []successorRow, tokens []string) []any {
 	n := len(rows)
 	taskNames, taskURLs := make([]string, n), make([]string, n)
-	states, refs, reduced := make([][]byte, n), make([][]byte, n), make([][]byte, n)
+	states, refs, lineages := make([][]byte, n), make([][]byte, n), make([][]byte, n)
 	stateBytes, ordinals := make([]int32, n), make([]int32, n)
 	for i, r := range rows {
 		taskNames[i], taskURLs[i] = r.taskName, r.taskURL
-		states[i], refs[i], reduced[i] = r.stateJSON, r.refsJSON, orEmptyJSON(r.reducedJSON)
+		states[i], refs[i], lineages[i] = r.stateJSON, r.refsJSON, orEmptyList(r.lineageJSON)
 		stateBytes[i], ordinals[i] = int32(len(r.stateJSON)), int32(r.ordinal)
 	}
 	return []any{
 		s.flowID, s.stepDepth, workflow.StatusPending, parkedNone, s.timeBudgetMs, s.lineageID, s.predecessorID, s.sleepMs,
 		s.priority, s.fairnessKey, s.fairnessWeight, s.engineID, s.flowHour,
-		tokens, taskNames, taskURLs, states, stateBytes, refs, reduced, ordinals,
+		tokens, taskNames, taskURLs, states, stateBytes, refs, lineages, ordinals,
 	}
 }
 
 // rowArgs are successorRowSQL's arguments for r.
 func (s *successorBatch) rowArgs(r successorRow, token string) []any {
 	return []any{
-		s.flowID, s.stepDepth, token, r.taskName, r.taskURL, r.stateJSON, len(r.stateJSON), r.refsJSON, orEmptyJSON(r.reducedJSON), workflow.StatusPending, parkedNone, s.timeBudgetMs, s.lineageID, r.ordinal, s.predecessorID, s.sleepMs, s.priority, s.fairnessKey, s.fairnessWeight, s.engineID, s.flowHour,
+		s.flowID, s.stepDepth, token, r.taskName, r.taskURL, r.stateJSON, len(r.stateJSON), r.refsJSON, orEmptyList(r.lineageJSON), workflow.StatusPending, parkedNone, s.timeBudgetMs, s.lineageID, r.ordinal, s.predecessorID, s.sleepMs, s.priority, s.fairnessKey, s.fairnessWeight, s.engineID, s.flowHour,
 	}
 }
 
-// orEmptyJSON is b, or an empty JSON object if b is empty.
-func orEmptyJSON(b []byte) []byte {
+// orEmptyList is b, or an empty JSON array if b is empty.
+func orEmptyList(b []byte) []byte {
 	if len(b) == 0 {
-		return emptyJSON
+		return emptyListJSON
 	}
 	return b
 }

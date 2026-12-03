@@ -106,14 +106,14 @@ func TestState_FoldRejectsTrailingData(t *testing.T) {
 	base.SetJSON("f", json.RawMessage(`[1] [2]`))
 	good, err := NewState([]byte(`{"f":[3]}`))
 	assert.NoError(err)
-	assert.Error(base.Apply(ChangesOf(good), reducers), "a base with trailing data")
+	assert.Error(base.ApplyAll([]Changes{ChangesOf(good)}, reducers), "a base with trailing data")
 
 	base, err = NewState([]byte(`{"f":[1]}`))
 	assert.NoError(err)
 	bad, err := NewState()
 	assert.NoError(err)
 	bad.SetJSON("f", json.RawMessage(`[3] [4]`))
-	assert.Error(base.Apply(ChangesOf(bad), reducers), "a contribution with trailing data")
+	assert.Error(base.ApplyAll([]Changes{ChangesOf(bad)}, reducers), "a contribution with trailing data")
 }
 
 // TestState_FoldsKeepNumbersExact pins that a reduced field's fold writes back every number it did not compute
@@ -161,22 +161,21 @@ func TestState_FoldsKeepNumbersExact(t *testing.T) {
 			}
 
 			applied := newState()
-			assert.NoError(applied.Apply(contribution(tc.first), reducers))
-			assert.NoError(applied.Apply(contribution(tc.second), reducers))
+			assert.NoError(applied.ApplyAll([]Changes{contribution(tc.first)}, reducers))
+			assert.NoError(applied.ApplyAll([]Changes{contribution(tc.second)}, reducers))
 			assert.Equal(tc.want, string(applied.GetJSON("f")), "Apply")
 
 			all := newState()
 			assert.NoError(all.ApplyAll([]Changes{contribution(tc.first), contribution(tc.second)}, reducers))
 			assert.Equal(tc.want, string(all.GetJSON("f")), "ApplyAll")
 
+			// Within a task, writes replace: the second write's literal stands as written.
 			f := NewRawFlow()
 			f.SetRawState(newState())
 			f.SetReducers(reducers)
 			assert.NoError(f.Set("f", json.RawMessage(tc.first)))
 			assert.NoError(f.Set("f", json.RawMessage(tc.second)))
-			inTask := newState()
-			assert.NoError(inTask.Apply(f.RawChanges(), reducers))
-			assert.Equal(tc.want, string(inTask.GetJSON("f")), "two writes in one task")
+			assert.Equal(tc.second, string(f.RawChanges().Writes().GetJSON("f")), "two writes in one task")
 		})
 	}
 }

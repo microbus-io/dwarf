@@ -278,14 +278,14 @@ func (g *Graph) AddTransitionGoto(from, to string) {
 //	<as>Count   the number of elements, i.e. the cohort size
 //
 // The branches must converge on a single task marked with SetFanIn (Validate rejects a fan-out that does
-// not), where their outputs are merged by the fields' reducers - see SetReducer, and note that a branch
-// writing to a reducer-managed field writes its DELTA, not the accumulated value. The three injected
-// fields do not survive the fan-out: they are branch-private, so the flow's state past the fan-in - and
-// the final state of a flow whose fan-out failed - carries none of them. Forward an element value under a
-// different key if a downstream task needs it.
+// not), where the values the branches wrote are combined by the fields' reducers - see SetReducer, and note
+// that a branch writes its own value to a reducer-managed field, never the value it was handed with its own
+// added. The three injected fields do not survive the fan-out: they are branch-private, so at the fan-in each
+// holds what it held before the fan-out, or nothing, whatever a branch wrote to it. Forward an element value
+// under a different key if a downstream task needs it.
 //
 // An EMPTY array spawns no branches, but the flow does NOT stop there: it routes straight to the fan-in
-// task, which runs with the source task's own state and output and no branch contributions. So a fan-in
+// task, which runs with the source task's own state and output and no branch values. So a fan-in
 // task must tolerate a cohort of zero (a reducer-managed field simply keeps its incoming value, and any
 // per-element output it expected is absent), and the branch task must tolerate never running at all.
 //
@@ -412,11 +412,13 @@ func isFanOutSource(name string, transitions []Transition) bool {
 	return false
 }
 
-// SetReducer sets how writes to a state field combine. On a field with a reducer every write is a contribution,
-// combined with the field's value wherever one step hands its state to the next: a successor, a fan-in (in branch
-// order), the final state, and Continue. A task writes its contribution with Flow.Set; Flow.Overwrite and Flow.Del
-// replace instead. The field must be a valid state field name (IsValidFieldName) and the reducer one of the
-// Reducer constants, or Validate rejects the graph.
+// SetReducer sets how the values parallel branches give a state field combine at their fan-in, and how Continue's
+// additional state combines with the field. Everywhere else a write replaces the field.
+//
+// At a fan-in, only a field a branch wrote, with a value it still holds at the branch's end, is folded: what the
+// branch was handed first, if the branch's own path wrote the field, then each branch's value, in fan-out order.
+// A field no branch gave a value keeps what it held. The field must be a valid state field name
+// (IsValidFieldName) and the reducer one of the Reducer constants, or Validate rejects the graph.
 func (g *Graph) SetReducer(field string, reducer Reducer) {
 	if g.reducers == nil {
 		g.reducers = make(map[string]Reducer)

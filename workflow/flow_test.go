@@ -107,8 +107,8 @@ func TestFlow_SetTracksChanges(t *testing.T) {
 	f := NewFlow()
 	f.Set("a", "1")
 	f.Set("b", "2")
-	assert.Equal(2, f.changes.Contributions().Len())
-	assert.Equal("1", stateVal(f.changes.Contributions(), "a")) // stored decoded, not as raw JSON bytes
+	assert.Equal(2, f.changes.Writes().Len())
+	assert.Equal("1", stateVal(f.changes.Writes(), "a")) // stored decoded, not as raw JSON bytes
 }
 
 func TestFlow_Has(t *testing.T) {
@@ -137,7 +137,7 @@ func TestFlow_Delete(t *testing.T) {
 	// Changes records a cleared tombstone for each deleted key.
 	for _, k := range []string{"name", "score"} {
 		assert.True(f.changes.IsDeleted(k), "changes must record %q as a delete, not drop it", k)
-		assert.False(f.changes.Contributions().Has(k), "a delete holds no value")
+		assert.False(f.changes.Writes().Has(k), "a delete holds no value")
 	}
 	// Unlisted field is unaffected.
 	assert.True(f.Has("active"))
@@ -160,7 +160,7 @@ func TestFlow_Clear(t *testing.T) {
 	assert.Len(slices.Collect(f.changes.Names()), 2)
 	for _, k := range []string{"name", "score"} {
 		assert.True(f.changes.IsDeleted(k), "changes must record %q as a delete, not drop it", k)
-		assert.False(f.changes.Contributions().Has(k), "a delete holds no value")
+		assert.False(f.changes.Writes().Has(k), "a delete holds no value")
 	}
 }
 
@@ -616,7 +616,6 @@ func TestFlow_ZeroValueTakesEveryWrite(t *testing.T) {
 	writes := map[string]func(f *Flow) error{
 		"Set":       func(f *Flow) error { return f.Set("x", 1) },
 		"SetString": func(f *Flow) error { f.SetString("x", "v"); return nil },
-		"Overwrite": func(f *Flow) error { return f.Overwrite("x", 1) },
 		"reduced Set": func(f *Flow) error {
 			f.reducers = map[string]Reducer{"x": ReducerAppend}
 			return f.Set("x", []any{1})
@@ -639,64 +638,60 @@ func TestFlow_ZeroValueTakesEveryWrite(t *testing.T) {
 func TestFlow_ReducersAndChangesCrossTheWire(t *testing.T) {
 	assert := testarossa.For(t)
 
-	f := reducedFlow(true)
+	f := reducedFlow()
 	assert.NoError(f.Set("log", []string{"b"}))
 	f.Del("note")
 
-	// A task reached remotely receives the reducers and the branch flag, and returns its changes with the
-	// overwrite marked by the suffix.
+	// A task reached remotely receives the reducers, and returns its changes with the delete as a null.
 	data, err := json.Marshal(f)
 	assert.NoError(err)
 	assert.Contains(string(data), `"reducers":{"log":"append"}`)
-	assert.Contains(string(data), `"changes":{"log":["b"],"note!":null}`)
-	assert.Contains(string(data), `"inBranch":true`)
+	assert.Contains(string(data), `"changes":{"log":["b"],"note":null}`)
 	var remote Flow
 	assert.NoError(json.Unmarshal(data, &remote))
 	assert.Equal(map[string]Reducer{"log": ReducerAppend}, remote.reducers)
 	assert.True(remote.changes.IsDeleted("note"))
-	assert.NoError(remote.Set("log", []string{"c"}))
-	assert.Equal([]string{"a", "b", "c"}, remote.GetStrings("log"))
-	assert.Equal([]string{"b", "c"}, remote.changes.Contributions().GetStrings("log"))
+	var none []string
+	assert.NoError(remote.Set("log", none), "the remote side drops a nil on the reduced field too")
+	assert.Equal([]string{"b"}, remote.GetStrings("log"))
 }
 
 // reducedFlow returns a carrier whose input state holds log=[a] on ReducerAppend and note="n" with no reducer,
 // as the orchestrator hands it to a task.
-func reducedFlow(inBranch bool) *RawFlow {
+func reducedFlow() *RawFlow {
 	state, _ := NewState("log", []string{"a"}, "note", "n")
 	f := NewRawFlow()
 	f.SetRawState(state)
 	f.SetReducers(map[string]Reducer{"log": ReducerAppend})
-	f.SetInBranch(inBranch)
 	return f
 }
 
-func TestFlow_SetOnAReducedFieldContributes(t *testing.T) {
+// TestFlow_SetReplacesWhateverTheReducer pins that a write replaces the field whatever its reducer: the task reads
+// back what it wrote, and its changes hold the same value. A reducer reaches a write only to drop a nil.
+func TestFlow_SetReplacesWhateverTheReducer(t *testing.T) {
 	assert := testarossa.For(t)
 
-	f := reducedFlow(false)
+	f := reducedFlow()
 	assert.NoError(f.Set("log", []string{"b"}))
-	assert.NoError(f.Set("log", "c")) // a single value under append is one element
-	// The task reads the combined value; its changes hold its contribution alone.
-	assert.Equal([]string{"a", "b", "c"}, f.GetStrings("log"))
-	assert.Equal([]string{"b", "c"}, f.RawChanges().Contributions().GetStrings("log"))
-	assert.False(f.RawChanges().IsOverwritten("log"))
+	assert.NoError(f.Set("log", append(f.GetStrings("log"), "c")))
+	assert.Equal([]string{"b", "c"}, f.GetStrings("log"))
+	assert.Equal([]string{"b", "c"}, f.RawChanges().Writes().GetStrings("log"))
 
-	// A nil contributes nothing to a reduced field, and deletes a plain one.
+	// A nil records nothing on a reduced field, and deletes a plain one.
 	var none []string
 	assert.NoError(f.Set("log", none))
-	assert.Equal([]string{"a", "b", "c"}, f.GetStrings("log"))
+	assert.Equal([]string{"b", "c"}, f.GetStrings("log"))
 	assert.NoError(f.Set("note", nil))
 	assert.False(f.Has("note"))
 	assert.True(f.RawChanges().IsDeleted("note"))
 
-	// A value the reducer cannot combine is an error, and changes nothing.
+	// A type the reducer could not combine is still written: only a fold combines.
 	add := NewRawFlow()
 	st, _ := NewState("n", 1)
 	add.SetRawState(st)
 	add.SetReducers(map[string]Reducer{"n": ReducerAdd})
-	assert.Error(add.Set("n", "x"))
-	assert.Equal(1, add.GetInt("n"))
-	assert.False(add.RawChanges().Mentions("n"))
+	assert.NoError(add.Set("n", "x"))
+	assert.Equal("x", add.GetString("n"))
 }
 
 // TestFlow_InvalidNamePanicsInEveryWriter pins that every Flow writer panics on a name that is not a valid state
@@ -714,7 +709,6 @@ func TestFlow_InvalidNamePanicsInEveryWriter(t *testing.T) {
 		var f Flow
 		writers := map[string]func(){
 			"Set":         func() { _ = f.Set(name, 1) },
-			"Overwrite":   func() { _ = f.Overwrite(name, 1) },
 			"Del":         func() { f.Del(name) },
 			"SetString":   func() { f.SetString(name, "v") },
 			"SetStrings":  func() { f.SetStrings(name, []string{"v"}) },
@@ -741,48 +735,22 @@ func TestFlow_InvalidNamePanicsInEveryWriter(t *testing.T) {
 	assert.True(panics(func() { bad.Clear() }), "Clear of a state holding an invalid name")
 }
 
-func TestFlow_OverwriteAndDelThenSet(t *testing.T) {
+func TestFlow_DelThenSet(t *testing.T) {
 	assert := testarossa.For(t)
 
-	// Del then Sets: the field starts fresh, and the step's delta replaces it.
-	f := reducedFlow(false)
+	// Del then Set: the field is written again, and the step's changes hold the last write.
+	f := reducedFlow()
 	f.Del("log")
 	assert.False(f.Has("log"))
+	assert.True(f.RawChanges().IsDeleted("log"))
 	assert.NoError(f.Set("log", []string{"d1"}))
-	assert.NoError(f.Set("log", []string{"d2"}))
-	assert.Equal([]string{"d1", "d2"}, f.GetStrings("log"))
-	changes := f.RawChanges()
-	assert.True(changes.IsOverwritten("log"))
-	assert.Equal([]string{"d1", "d2"}, changes.Overwrites().GetStrings("log"))
+	assert.Equal([]string{"d1"}, f.GetStrings("log"))
+	assert.Equal([]string{"d1"}, f.RawChanges().Writes().GetStrings("log"))
 
-	// Overwrite then Set: the Set folds onto the overwritten value.
-	f = reducedFlow(false)
-	assert.NoError(f.Overwrite("log", []string{"x"}))
-	assert.NoError(f.Set("log", []string{"y"}))
-	assert.Equal([]string{"x", "y"}, f.GetStrings("log"))
-	assert.True(f.RawChanges().IsOverwritten("log"))
-
-	// Applying the delta to the input reproduces the task's view.
+	// Applying the changes to the input reproduces the task's view.
 	input, _ := NewState("log", []string{"a"}, "note", "n")
-	assert.NoError(input.Apply(f.RawChanges(), map[string]Reducer{"log": ReducerAppend}))
-	assert.Equal([]string{"x", "y"}, input.GetStrings("log"))
-}
-
-func TestFlow_OverwriteOfAReducedFieldInABranch(t *testing.T) {
-	assert := testarossa.For(t)
-
-	f := reducedFlow(true)
-	assert.Error(f.Overwrite("log", []string{"x"}))
-	assert.Equal([]string{"a"}, f.GetStrings("log"), "a refused overwrite changes nothing")
-	assert.NoError(f.Overwrite("note", "m"), "a field with no reducer may be overwritten anywhere")
-	assert.NoError(f.Set("log", []string{"b"}), "a contribution is what a branch writes")
-
-	// The flag survives the wire, so a remote task refuses the same call.
-	data, err := json.Marshal(&f.Flow)
-	assert.NoError(err)
-	var remote Flow
-	assert.NoError(json.Unmarshal(data, &remote))
-	assert.Error(remote.Overwrite("log", nil))
+	assert.NoError(input.Apply(f.RawChanges()))
+	assert.Equal([]string{"d1"}, input.GetStrings("log"))
 }
 
 // TestFlow_RetryHorizonIgnoresSleep pins that giveUpAfter bounds Retry's own backoff and not the run's Sleep,

@@ -70,6 +70,51 @@ func TestPayloadSize_OversizedChangesFailTheStepOnce(t *testing.T) {
 	assert.Equal(int32(1), runs.Load(), "the task must run exactly once")
 }
 
+// TestPayloadSize_LineageIsChecked pins the check on the lineage_changes column: it lists every field a branch
+// wrote, so it grows step by step though each step's changes fit. Two branch steps each delete a field with a long
+// name; the step after them would record both, over the limit, so the second step fails naming the column.
+func TestPayloadSize_LineageIsChecked(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	assert := testarossa.For(t)
+
+	mux := hosts.NewMux()
+	g := workflow.NewGraph("PayloadLineage")
+	for _, n := range []string{"Seed", "First", "Second", "Third", "Join"} {
+		g.SetURL(n, "ps/lineage/"+n)
+	}
+	g.SetFanIn("Join")
+	g.AddTransitionForEach("Seed", "First", "items", "item")
+	g.AddTransitionChain("First", "Second", "Third", "Join", workflow.End)
+	assert.NoError(g.Validate())
+	mux.HandleGraph("ps/lineage/wf", g)
+	noop := func(ctx context.Context, f *workflow.Flow) error { return nil }
+	mux.HandleTask("ps/lineage/Seed", noop)
+	mux.HandleTask("ps/lineage/First", func(ctx context.Context, f *workflow.Flow) error {
+		f.Del("a" + strings.Repeat("x", 600))
+		return nil
+	})
+	mux.HandleTask("ps/lineage/Second", func(ctx context.Context, f *workflow.Flow) error {
+		f.Del("b" + strings.Repeat("x", 600))
+		return nil
+	})
+	mux.HandleTask("ps/lineage/Third", noop)
+	mux.HandleTask("ps/lineage/Join", noop)
+
+	e := NewEngineUnderTest(t.Name())
+	defer e.Shutdown(ctx)
+	e.SetHost(mux)
+	e.persistBackoff = shortPersistBackoff
+	e.maxPayloadBytes = 1000
+	assert.Must(assert.NoError(e.Startup(t.Context())))
+
+	_, outcome, err := e.Run(ctx, "ps/lineage/wf", map[string]any{"items": []string{"x"}}, nil)
+	assert.NoError(err)
+	assert.Equal(workflow.StatusFailed, outcome.Status)
+	assert.Contains(outcome.Error, "lineage of task 'Second'")
+	assert.Contains(outcome.Error, "over the 1000-byte limit")
+}
+
 // TestPayloadSize_CreateRejectsWithoutInserting pins the check at the door: an oversized initial state or
 // baggage is a 413 and no flow is created.
 func TestPayloadSize_CreateRejectsWithoutInserting(t *testing.T) {

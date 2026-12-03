@@ -119,6 +119,8 @@ type dispatch struct {
 	linearRefsJSON   []byte
 	inlineFolded     map[string]bool
 	folds            map[string]staterefs.Fold
+	// successorLineageJSON is the lineage_changes every successor of the transition records.
+	successorLineageJSON []byte
 	// firedFault is a transition test seam that fired while the arrival batch consulted it for this step (see
 	// arrivalBatch). The step's own transaction then returns it on its first attempt, as if it had fired there.
 	firedFault error
@@ -669,22 +671,21 @@ func (e *Engine) load(ctx context.Context, d *dispatch) (done bool, err error) {
 		return true, e.failEntry(ctx, d, err)
 	}
 	// The carrier's view is the step's input with the changes of its earlier runs (a Retry, a resumed
-	// Interrupt, a Subgraph re-entry) folded in through the reducers, and its changes are those runs' delta: a
-	// step is one unit of work however many times its task runs, so this run's writes compose onto theirs.
-	// Clone so `state` stays the pristine resolved input the successors are folded from below.
+	// Interrupt, a Subgraph re-entry) applied, and its changes are those runs' changes: a step is one unit of work
+	// however many times its task runs, so this run's writes compose onto theirs.
+	// Clone so `state` stays the pristine resolved input the successors are built from below.
 	d.reducers = graph.Reducers()
 	mergedInputState := d.state.Clone()
-	if err := mergedInputState.Apply(d.priorChanges, d.reducers); err != nil {
+	if err := mergedInputState.Apply(d.priorChanges); err != nil {
 		return true, e.failEntry(ctx, d, err)
 	}
 	flow := workflow.NewRawFlow()
 	d.flow = flow
 	flow.SetRawState(mergedInputState)
 	flow.SetRawChanges(d.priorChanges)
-	// The graph's reducers travel with the carrier, so a task, local or remote, knows how each write combines.
-	// Inside a fan-out branch a task may not overwrite a reduced field; the carrier refuses it at the call.
+	// The graph's reducers travel with the carrier, so a task, local or remote, drops a nil written to a field
+	// one combines.
 	flow.SetReducers(d.reducers)
-	flow.SetInBranch(d.row.lineageID != 0)
 	flow.SetAttempt(d.row.attempt)
 	flow.SetRedeliveries(d.row.redeliveries)
 	flow.SetCreatedAt(d.row.flowCreatedAt)
@@ -875,9 +876,9 @@ func (e *Engine) outcome(ctx context.Context, d *dispatch, execErr error) (done 
 			// anything can be built on. failStep does the same (it writes status/error only), so the contract
 			// does not turn on whether the author declared a handler. Do not "restore" rawChanges here.
 			// Its state is the carrier's input, rebuilt here rather than kept on the dispatch: kept, the clone would
-			// escape on every step for the few that are error-routed. The fold succeeded in load on the same values.
+			// escape on every step for the few that are error-routed. The apply succeeded in load on the same values.
 			mergedInputState := d.state.Clone()
-			_ = mergedInputState.Apply(d.priorChanges, d.reducers)
+			_ = mergedInputState.Apply(d.priorChanges)
 			d.result = workflow.NewRawFlow()
 			d.result.SetRawState(mergedInputState)
 			d.result.SetRawChanges(d.priorChanges)
@@ -906,18 +907,14 @@ func (e *Engine) outcome(ctx context.Context, d *dispatch, execErr error) (done 
 	// The carrier was seeded with the earlier runs' changes, so what it returns is the step's whole delta. It is
 	// the task's output, so it is checked rather than trusted.
 	d.changes = d.result.RawChanges()
-	if err := checkChanges(d.changes, d.reducers, d.row.lineageID != 0); err != nil {
+	if err := checkChanges(d.changes); err != nil {
 		return true, errors.Trace(e.failAndReturn(ctx, d, err))
 	}
-	dropIdentityNulls(d.changes, d.reducers)
-	// A field with no reducer whose new value only extends the array it held is stored as what it gained, so a
-	// task that rewrites a growing list each step stores each element once. Only outside a cohort: an addition is
-	// relative to the step's own input, and the fan-in folds a member's changes onto the spawn's instead, where a
-	// replace must win outright. The common case is a byte compare; decoding both arrays, when that misses, runs
-	// with the turn handed back.
-	if d.row.lineageID == 0 {
-		recordAdditions(d.changes, d.state, d.reducers, func(decode func()) { yieldTurn(ctx, &d.pass, decode) })
-	}
+	// A field whose new value only extends the array it held is stored as what it gained, so a task that rewrites a
+	// growing list each step stores each element once - in a branch too: every step's changes apply onto its own
+	// input, a branch's last step's at its fan-in included. The common case is a byte compare; decoding both arrays,
+	// when that misses, runs with the turn handed back.
+	recordAdditions(d.changes, d.state, func(decode func()) { yieldTurn(ctx, &d.pass, decode) })
 	d.changesJSON, _ = json.Marshal(d.changes)
 	// Every outcome write below carries these changes (completion, retry, interrupt, subgraph park). A value the
 	// database cannot store fails the step now, before hundreds of megabytes go out to be refused, and without the
@@ -925,10 +922,10 @@ func (e *Engine) outcome(ctx context.Context, d *dispatch, execErr error) (done 
 	if err := e.checkPayload("changes of task '"+stripProto(taskName)+"'", d.changesJSON); err != nil {
 		return true, errors.Trace(e.failAndReturn(ctx, d, err))
 	}
-	// What the successors are handed, and what routing reads: the input with the step's delta folded in. A value
-	// the reducer cannot combine fails the step here, naming the field, before anything is written.
+	// What the successors are handed, and what routing reads: the input with the step's changes applied. An
+	// addition to a field that holds no list fails the step here, naming the field, before anything is written.
 	d.successorBase = d.state.Clone()
-	if err := d.successorBase.Apply(d.changes, d.reducers); err != nil {
+	if err := d.successorBase.Apply(d.changes); err != nil {
 		return true, errors.Trace(e.failAndReturn(ctx, d, err))
 	}
 
@@ -1478,7 +1475,7 @@ func (e *Engine) rerouteCancelled(ctx context.Context, d *dispatch, reason strin
 		return true, errors.Trace(e.failAndReturn(ctx, d, err))
 	}
 	d.successorBase = d.state.Clone()
-	if err := d.successorBase.Apply(d.changes, d.reducers); err != nil {
+	if err := d.successorBase.Apply(d.changes); err != nil {
 		return true, errors.Trace(e.failAndReturn(ctx, d, err))
 	}
 	// The route is part of the step's recorded outcome, so it goes through persist like the completion write.
@@ -1661,14 +1658,27 @@ func (e *Engine) transition(ctx context.Context, d *dispatch) error {
 			errors.New("task '%s' is routed to fan-in task '%s' but is not part of a fan-out cohort", taskName, d.fanInTaskName))
 	}
 
-	// The successors' base state is the input with the step's delta folded in (successorBase); a forEach branch
-	// re-mints per element below. A reduced field the step folded holds a value that exists in no row - not
-	// in this step's state, which predates the fold, nor its changes, which hold only the delta - so it is
-	// never ref'd at this step: an append or an addition is a list of the rows holding its elements (folds), and
-	// any other fold is stored inline in the successors' state.
-	folded := foldedFields(d.changes, d.reducers)
-	d.folds = appendFolds(d.state, d.changes, d.reducers, d.stepID)
-	d.inlineFolded = withoutKeys(folded, d.folds)
+	// The successors' base state is the input with the step's changes applied (successorBase); a forEach branch
+	// re-mints per element below. A field the step extended by an addition holds a value that is in no row - not
+	// in this step's state, which predates the addition, nor its changes, which hold only what it gained - so it is
+	// never ref'd at this step: it is a list of the rows holding its elements (folds), or stored inline.
+	added := addedFields(d.changes)
+	d.folds = appendFolds(d.state, d.changes, d.stepID)
+	d.inlineFolded = withoutKeys(added, d.folds)
+	// The successors record what their lineage wrote: a fan-out's branches start a lineage of their own, and a step
+	// continuing this one's adds what it wrote.
+	d.successorLineageJSON = emptyListJSON
+	if !d.isPushTransition {
+		var lerr error
+		if d.successorLineageJSON, lerr = continuedLineage(d.row.lineageID, d.row.lineageChangesJSON, d.changes); lerr != nil {
+			return errors.Trace(e.failAndReturn(ctx, d, lerr))
+		}
+		// The list grows with every field the branch writes, so it can outgrow the column though no step's
+		// changes did.
+		if err := e.checkPayload("lineage of task '"+stripProto(taskName)+"'", d.successorLineageJSON); err != nil {
+			return errors.Trace(e.failAndReturn(ctx, d, err))
+		}
+	}
 	// Mint state refs for the successors: a field big enough to be worth an anchor is omitted from their
 	// `state` and recorded in `state_refs` instead, pointing at THIS step (which holds the bytes in its
 	// `changes` if the task just wrote them, or in its `state` if it merely carried them). A field that
@@ -1937,6 +1947,7 @@ func (e *Engine) transitionTx(ctx context.Context, d *dispatch, tx *sequel.Tx) e
 		err := succ.add(batch, &d.newStepIDs, successorRow{
 			taskName: next.taskName, taskURL: dispatchURLOf(graph, next.taskName),
 			stateJSON: stepStateJSON, refsJSON: stepRefsJSON, ordinal: successorOrdinal,
+			lineageJSON: d.successorLineageJSON,
 		})
 		if err != nil {
 			return err

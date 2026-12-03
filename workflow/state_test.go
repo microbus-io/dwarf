@@ -292,7 +292,7 @@ func TestState_CloneRestoresAfterFailedApply(t *testing.T) {
 
 	safe := state.Clone()
 	incoming, _ := NewState("items", 3)
-	err := state.Apply(ChangesOf(incoming), reducers)
+	err := state.ApplyAll([]Changes{ChangesOf(incoming)}, reducers)
 	assert.Error(err)
 
 	// Roll back to the snapshot, then fold onto a list base successfully.
@@ -300,7 +300,7 @@ func TestState_CloneRestoresAfterFailedApply(t *testing.T) {
 	assert.Equal("not a list", state.GetString("items"), "the failed fold left the snapshot intact")
 	state, _ = NewState("items", []int{1, 2})
 	ok, _ := NewState("items", []int{3, 4})
-	err = state.Apply(ChangesOf(ok), reducers)
+	err = state.ApplyAll([]Changes{ChangesOf(ok)}, reducers)
 	assert.NoError(err)
 
 	var items []int
@@ -314,7 +314,7 @@ func TestState_ApplyReplaces(t *testing.T) {
 	a, _ := NewState("x", 1, "y", 2)
 	b, _ := NewState("y", 20, "z", 30)
 
-	err := a.Apply(ChangesOf(b), nil)
+	err := a.Apply(ChangesOf(b))
 	assert.NoError(err)
 
 	var x, y, z int
@@ -337,7 +337,7 @@ func TestState_ApplyNullDeletesAPlainField(t *testing.T) {
 	// A null for a field with no reducer, or ReducerReplace, deletes it.
 	for _, reducers := range []map[string]Reducer{nil, {"b": ReducerReplace}} {
 		base, _ := NewState("a", 1, "b", 2)
-		assert.NoError(base.Apply(ChangesOf(mustS("b", nil)), reducers))
+		assert.NoError(base.ApplyAll([]Changes{ChangesOf(mustS("b", nil))}, reducers))
 		assert.Equal(1, base.Len())
 		assert.False(base.Has("b"))
 		assert.False(base.IsDeleted("b"), "a materialized state holds no delete")
@@ -347,17 +347,17 @@ func TestState_ApplyNullDeletesAPlainField(t *testing.T) {
 func TestState_ApplyNullIsAReducersIdentity(t *testing.T) {
 	assert := testarossa.For(t)
 
-	// A null for a reduced field contributes nothing; only an overwrite clears it.
+	// Folded, a null for a reduced field contributes nothing; applied, it deletes the field.
 	base, _ := NewState("items", []int{1, 2})
 	reducers := map[string]Reducer{"items": ReducerAppend}
-	assert.NoError(base.Apply(ChangesOf(mustS("items", nil)), reducers))
+	assert.NoError(base.ApplyAll([]Changes{ChangesOf(mustS("items", nil))}, reducers))
 	var items []int
 	_, _ = base.Get("items", &items)
 	assert.Equal([]int{1, 2}, items)
 
 	del := NewChanges()
-	assert.NoError(del.Overwrite("items", nil))
-	assert.NoError(base.Apply(del, reducers))
+	assert.NoError(del.Del("items"))
+	assert.NoError(base.Apply(del))
 	assert.False(base.Has("items"))
 }
 
@@ -365,8 +365,8 @@ func TestState_ApplySequentialOrder(t *testing.T) {
 	assert := testarossa.For(t)
 
 	base, _ := NewState("k", "base")
-	assert.NoError(base.Apply(ChangesOf(mustS("k", "first")), nil))
-	assert.NoError(base.Apply(ChangesOf(mustS("k", "last")), nil))
+	assert.NoError(base.Apply(ChangesOf(mustS("k", "first"))))
+	assert.NoError(base.Apply(ChangesOf(mustS("k", "last"))))
 
 	var k string
 	_, _ = base.Get("k", &k)
@@ -507,7 +507,7 @@ func TestState_RawTombstoneIsCleared(t *testing.T) {
 
 	// Applying the delta enacts the delete: nothing deleted-and-present is left behind.
 	base, _ := NewState("gone", "was here", "other", 2)
-	assert.NoError(base.Apply(ChangesOf(s), nil))
+	assert.NoError(base.Apply(ChangesOf(s)))
 	assert.False(base.IsDeleted("gone"), "Apply enacts the delete")
 	assert.False(base.Has("gone"))
 	assert.True(base.Has("kept"))
@@ -525,7 +525,7 @@ func TestState_ReducerFoldsRawOperands(t *testing.T) {
 	incoming, err := NewState([]byte(`{"total":5,"list":["b"]}`))
 	assert.NoError(err)
 
-	err = base.Apply(ChangesOf(incoming), map[string]Reducer{"total": ReducerAdd, "list": ReducerAppend})
+	err = base.ApplyAll([]Changes{ChangesOf(incoming)}, map[string]Reducer{"total": ReducerAdd, "list": ReducerAppend})
 	assert.NoError(err)
 	assert.Equal(15, base.GetInt("total"), "a raw base and a raw incoming must add")
 	assert.Equal([]string{"a", "b"}, base.GetStrings("list"))
@@ -574,7 +574,7 @@ func TestState_SetNormalizesGoType(t *testing.T) {
 	incoming, _ := NewState()
 	assert.NoError(incoming.Set("list", []item{{Z: "z", A: "a"}}))
 
-	assert.NoError(base.Apply(ChangesOf(incoming), map[string]Reducer{"list": ReducerUnion}))
+	assert.NoError(base.ApplyAll([]Changes{ChangesOf(incoming)}, map[string]Reducer{"list": ReducerUnion}))
 	out := base.GetJSON("list")
 	assert.Equal(`[{"a":"a","z":"z"}]`, string(out),
 		"a struct-contributed element must dedupe against its decoded twin, not be kept alongside it")
@@ -663,7 +663,7 @@ func TestState_ApplyAllMatchesPerMember(t *testing.T) {
 
 	oneByOne := mustS("list", []int{0}, "total", 10, "txt", "z")
 	for _, m := range members() {
-		assert.NoError(oneByOne.Apply(m, reducers))
+		assert.NoError(oneByOne.ApplyAll([]Changes{m}, reducers))
 	}
 	allAtOnce := mustS("list", []int{0}, "total", 10, "txt", "z")
 	assert.NoError(allAtOnce.ApplyAll(members(), reducers))
@@ -766,7 +766,7 @@ func TestState_ApplyAllBareValueOntoNothing(t *testing.T) {
 		members := []Changes{ChangesOf(mustS("f", "x")), ChangesOf(mustS("f", []string{"y"}))}
 		oneByOne := mustS()
 		for _, m := range members {
-			assert.NoError(oneByOne.Apply(m, reducers), r)
+			assert.NoError(oneByOne.ApplyAll([]Changes{m}, reducers), r)
 		}
 		allAtOnce := mustS()
 		assert.NoError(allAtOnce.ApplyAll(members, reducers), r)

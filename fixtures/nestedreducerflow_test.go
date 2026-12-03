@@ -32,12 +32,11 @@ import (
 //
 //	Seed =forEach=> Cell =forEach=> Chunk =forEach=> Part -> JoinPart -> AfterPart -> JoinChunk -> AfterChunk -> JoinCell -> END
 //
-// An inner fan-in is a member of the next cohort out, and what it contributes there is everything its own
-// cohort added plus its own task's writes. A step between an inner fan-in and the next level up
-// (AfterPart, AfterChunk) contributes like any other member.
-//
-// Every task writes only its own contribution, so the expected values are the same whether a reduced field
-// is folded only at fan-ins or at every hand-off. One field per reducer shape:
+// A branch hands its fan-in the value it ends with. A task at the head of a branch (Cell, Chunk, Part) writes the
+// branch's first value; a task further along (the inner fan-ins, AfterPart, AfterChunk) reads the field and extends
+// it, as a write replaces the field. An inner fan-in folds its branches onto what its own branch wrote before the
+// fan-out, never onto a value the branch inherited, so nothing is counted twice on the way out. One field per
+// reducer shape:
 //
 //   - messages (append) records the fold ORDER: branch order at every level, never completion order;
 //   - tags (merge) records which keys arrived, and lastPart which write came last;
@@ -72,9 +71,14 @@ func TestNestedreducerflow(t *testing.T) {
 	graph.AddTransitionChain("Part", "JoinPart", "AfterPart", "JoinChunk", "AfterChunk", "JoinCell", workflow.End)
 	mux.HandleGraph(url+"g", graph)
 
-	contribute := func(f *workflow.Flow, message string, total int) {
+	// start writes a branch's first value; extend adds to the value the step read.
+	start := func(f *workflow.Flow, message string, total int) {
 		f.Set("messages", []string{message})
 		f.SetInt("total", total)
+	}
+	extend := func(f *workflow.Flow, message string, total int) {
+		f.Set("messages", append(f.GetStrings("messages"), message))
+		f.SetInt("total", f.GetInt("total")+total)
 	}
 	mux.HandleTask(url+"Seed", func(ctx context.Context, f *workflow.Flow) error {
 		f.Set("cells", []string{"A", "B"})
@@ -84,13 +88,13 @@ func TestNestedreducerflow(t *testing.T) {
 		c := f.GetString("cell")
 		f.Set("chunks", []string{c + "1", c + "2"})
 		f.Set("tags", map[string]any{c: "cell"})
-		contribute(f, "cell:"+c, 1)
+		start(f, "cell:"+c, 1)
 		return nil
 	})
 	mux.HandleTask(url+"Chunk", func(ctx context.Context, f *workflow.Flow) error {
 		k := f.GetString("chunk")
 		f.Set("parts", []string{k + "x", k + "y"})
-		contribute(f, "chunk:"+k, 10)
+		start(f, "chunk:"+k, 10)
 		return nil
 	})
 	mux.HandleTask(url+"Part", func(ctx context.Context, f *workflow.Flow) error {
@@ -100,17 +104,22 @@ func TestNestedreducerflow(t *testing.T) {
 		}
 		f.Set("tags", map[string]any{p: "part", "lastPart": p})
 		f.SetString("last", "part:"+p)
-		contribute(f, "part:"+p, 100)
+		start(f, "part:"+p, 100)
 		return nil
 	})
 	mux.HandleTask(url+"JoinPart", func(ctx context.Context, f *workflow.Flow) error {
-		contribute(f, "joinpart:"+f.GetString("chunk"), 1000)
+		extend(f, "joinpart:"+f.GetString("chunk"), 1000)
 		return nil
 	})
 	mux.HandleTask(url+"AfterPart", func(ctx context.Context, f *workflow.Flow) error {
 		k := f.GetString("chunk")
-		f.Set("tags", map[string]any{k: "afterpart"})
-		contribute(f, "after:"+k, 10000)
+		tags := map[string]any{}
+		if _, err := f.Get("tags", &tags); err != nil {
+			return err
+		}
+		tags[k] = "afterpart"
+		f.Set("tags", tags)
+		extend(f, "after:"+k, 10000)
 		return nil
 	})
 	mux.HandleTask(url+"JoinChunk", func(ctx context.Context, f *workflow.Flow) error {
@@ -118,7 +127,7 @@ func TestNestedreducerflow(t *testing.T) {
 		if f.GetString("failAt") == "joinchunk:"+c {
 			return errors.New("join-chunk %s is broken", c)
 		}
-		contribute(f, "joinchunk:"+c, 100000)
+		extend(f, "joinchunk:"+c, 100000)
 		return nil
 	})
 	mux.HandleTask(url+"AfterChunk", func(ctx context.Context, f *workflow.Flow) error {
@@ -126,7 +135,7 @@ func TestNestedreducerflow(t *testing.T) {
 		if f.GetString("failAt") == "afterchunk:"+c {
 			return errors.New("after-chunk %s is broken", c)
 		}
-		contribute(f, "after:"+c, 1000000)
+		extend(f, "after:"+c, 1000000)
 		return nil
 	})
 	mux.HandleTask(url+"JoinCell", func(ctx context.Context, f *workflow.Flow) error {
@@ -230,10 +239,9 @@ func TestNestedreducerflow(t *testing.T) {
 
 	t.Run("fork_at_inner_fan_in_with_overrides", func(t *testing.T) {
 		assert := testarossa.For(t)
-		// An override edits the forked step's INPUT. An inner fan-in hands its cohort's part to the next cohort
-		// out, and that part is what the cohort wrote, so overriding the fan-in's input does not change it -
-		// just as overriding an ordinary branch step's input does not change what that step wrote. JoinChunk B
-		// is the last branch, so a plain field's part is visible in the final state too.
+		// An override edits the forked step's INPUT, and inside a branch it counts as written by the branch: the
+		// re-run JoinChunk B extends the overridden values, and the branch hands the outer fan-in what it ends with,
+		// in place of the cell's original value. Cell A's branch is untouched.
 		flowKey, outcome, err := eng.Run(ctx, url+"g", map[string]any{
 			"messages": []string{"seed"},
 			"tags":     map[string]any{"seed": "init"},
@@ -272,10 +280,14 @@ func TestNestedreducerflow(t *testing.T) {
 			return
 		}
 		assert.Equal(workflow.StatusCompleted, forked.Status, forked.Error)
-		assert.Equal(stateVal(outcome.State, "messages"), stateVal(forked.State, "messages"))
-		assert.Equal(stateVal(outcome.State, "tags"), stateVal(forked.State, "tags"))
-		assert.Equal(stateVal(outcome.State, "total"), stateVal(forked.State, "total"))
-		assert.Equal("part:B2y", stateVal(forked.State, "last"))
+		messages := append([]any{"seed"}, cellMessages("A")...)
+		messages = append(messages, "over", "joinchunk:B", "after:B")
+		assert.Equal(messages, stateVal(forked.State, "messages"))
+		tags := map[string]any{"seed": "init", "lastPart": "A2y", "over": "ride"}
+		cellTags("A", tags)
+		assert.Equal(tags, stateVal(forked.State, "tags"))
+		assert.Equal(1122421.0+1100000.0, stateVal(forked.State, "total"))
+		assert.Equal("over", stateVal(forked.State, "last"))
 	})
 
 	t.Run("inner_cohort_failed", func(t *testing.T) {

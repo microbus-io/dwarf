@@ -62,12 +62,11 @@ import (
 // Fanning work out across STEPS (a forEach transition) is the first-class way to parallelize, and each
 // branch gets its own Flow.
 type Flow struct {
-	// State: the task's view (input combined with what it wrote) and what it wrote. reducers are the graph's
-	// field reducers, which every write combines through; inBranch says the step runs inside a fan-out branch.
+	// State: the task's view (input with what it wrote applied) and what it wrote. reducers are the graph's field
+	// reducers, read only to drop a nil written to a field one combines.
 	state    State
 	changes  Changes
 	reducers map[string]Reducer
-	inBranch bool
 
 	// Control
 	gotoNext         string
@@ -260,11 +259,8 @@ func (f *Flow) StepKey() string {
 // --- State mutation ---
 
 // A task's output is its changes; state is the in-task working view. Every setter writes BOTH: changes (which is
-// what the orchestrator persists) and state (so a later read in the same task sees the field's combined value). A
-// Set on a field with no reducer folds nothing, so its encoded bytes go into both directly (setPlain); every other
-// write is a one-field Changes, composed into changes and applied to state. On a field the graph declares a
-// reducer for, a write is a contribution: Set adds to the field rather than replacing it, and two Sets in one task
-// both count. Overwrite and Del replace instead.
+// what the orchestrator persists) and state (so a later read in the same task sees the value written). A write
+// replaces the field, whatever its reducer: a reducer only combines the values parallel branches hand their fan-in.
 
 // ready makes a zero Flow writable: every write goes into both state and changes.
 func (f *Flow) ready() {
@@ -276,57 +272,37 @@ func (f *Flow) ready() {
 	}
 }
 
-// write applies a one-field Changes to the view and composes it into changes, leaving both untouched on error.
-func (f *Flow) write(name string, one Changes) error {
-	f.ready()
-	prev, had := f.state.d[name]
-	if err := f.state.Apply(one, f.reducers); err != nil {
-		return errors.Trace(err)
-	}
-	if err := f.changes.Compose(one, f.reducers); err != nil {
-		if had {
-			f.state.d[name] = prev
-		} else {
-			delete(f.state.d, name)
-		}
-		return errors.Trace(err)
-	}
-	return nil
-}
-
-// Set writes a state field. Use this for complex types (structs, maps, etc.).
+// Set writes a state field, replacing what it held; nil deletes it. Use this for complex types (structs, maps,
+// etc.).
 //
-// On a field with no reducer, the value replaces the field, and nil deletes it. On a field the graph declares
-// a reducer for, the value is a contribution, combined through the reducer with what the field already holds:
-// under ReducerAppend, Set("messages", []any{m}) adds m to the history. Write only your contribution, never the
-// value you read, which would add it again. A nil contributes nothing there; use Del or Overwrite to clear or
-// replace such a field.
+// A write replaces the field whatever reducer the graph declares for it: a reducer combines only the values
+// parallel branches hand their fan-in, and Continue's additional state. So inside a fan-out branch, write the
+// branch's own value - under ReducerAppend, Set("results", r) - and the fan-in adds it to the field; writing back
+// the value read there would add what the branch was handed once per branch. A task that accumulates a list
+// along one path reads it, appends and writes it back, on a field with no reducer.
 //
-// It returns an error if the value cannot be marshalled to JSON (a NaN, an +Inf, a channel) or if the reducer
-// cannot combine it with the field's value (a string under ReducerAdd). It panics if name is not a valid state
-// field name (IsValidFieldName); the orchestrator turns the panic into a failure of the step.
+// A nil written to a field a reducer combines records nothing, so a task that collected nothing into a nil slice
+// changes nothing; use Del to delete such a field.
+//
+// It returns an error if the value cannot be marshalled to JSON (a NaN, an +Inf, a channel). It panics if name is
+// not a valid state field name (IsValidFieldName); the orchestrator turns the panic into a failure of the step.
 func (f *Flow) Set(name string, value any) error {
 	mustBeFieldName(name)
-	if r := f.reducers[name]; r == "" || r == ReducerReplace {
-		// No reducer, so nothing to fold: the bytes go straight into the view and the changes.
-		raw, err := marshalWrite(name, value)
-		if err != nil {
-			return errors.Trace(err)
-		}
-		f.ready()
-		f.changes.setPlain(name, raw)
-		if isCleared(raw) {
-			delete(f.state.d, name)
-		} else {
-			f.state.d[name] = raw
-		}
-		return nil
-	}
-	one := NewChanges()
-	if err := one.Set(name, value, f.reducers); err != nil {
+	raw, err := marshalWrite(name, value)
+	if err != nil {
 		return errors.Trace(err)
 	}
-	return f.write(name, one)
+	if isCleared(raw) && f.reducers[name].Combines() {
+		return nil
+	}
+	f.ready()
+	f.changes.write(name, raw)
+	if isCleared(raw) {
+		delete(f.state.d, name)
+	} else {
+		f.state.d[name] = raw
+	}
+	return nil
 }
 
 // mustSet is Set for the typed setters, which have no error to return. The panic is for a value the field's
@@ -360,38 +336,15 @@ func (f *Flow) SetBool(name string, value bool) { f.mustSet(name, value) }
 // encodes it, in nanoseconds, which GetDuration does not read.
 func (f *Flow) SetDuration(name string, value time.Duration) { f.mustSet(name, millisRounded(value)) }
 
-// Overwrite replaces a state field with value, whatever reducer the field has; a nil value deletes it. Later
-// Sets in the same task combine onto the new value. Use it to reset or trim a reduced field, such as a
-// conversation history.
-//
-// Overwriting a reduced field is not allowed inside a fan-out branch, at any depth: the branches are parallel,
-// and a reset in one of them has no defined meaning for the others. There it returns an error and records
-// nothing, so a task that ignores the error keeps the field as it was. A field with no reducer can be overwritten
-// anywhere. It also returns an error if the value cannot be marshalled, and panics, like Set, if name is not a
-// valid state field name.
-func (f *Flow) Overwrite(name string, value any) error {
-	mustBeFieldName(name)
-	if r := f.reducers[name]; f.inBranch && r != "" && r != ReducerReplace {
-		return errors.New("workflow: cannot overwrite reduced field %q inside a fan-out branch", name)
-	}
-	one := NewChanges()
-	if err := one.Overwrite(name, value); err != nil {
-		return errors.Trace(err)
-	}
-	return f.write(name, one)
-}
-
-// Del deletes the listed state fields, whatever reducer they have: it is Overwrite with nil. Later reads in the
-// task see each field as absent. Deleting a reduced field inside a fan-out branch fails the step, as Overwrite
-// does. It panics, like Set, if a name is not a valid state field name.
+// Del deletes the listed state fields, whatever reducer they have. Later reads in the task see each field as
+// absent. Inside a fan-out branch, deleting a field a reducer combines withdraws the branch's value from the fan-in:
+// the field there keeps what the branch was handed. It panics, like Set, if a name is not a valid state field name.
 func (f *Flow) Del(names ...string) {
 	for _, n := range names {
 		mustBeFieldName(n)
-		one := NewChanges()
-		if err := one.Overwrite(n, nil); err != nil {
-			panic(errors.Trace(err))
-		}
-		_ = f.write(n, one) // a delete combines with nothing, so it cannot fail
+		f.ready()
+		f.changes.write(n, nil)
+		delete(f.state.d, n)
 	}
 }
 

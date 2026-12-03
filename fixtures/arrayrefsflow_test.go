@@ -49,13 +49,10 @@ func readHistory(f *workflow.Flow) ([]arrayMsg, error) {
 	return history, nil
 }
 
-// addMessage contributes the next message to "messages": the message alone under the append reducer, or the
-// whole history plus the message on a field with no reducer, as a loop written before reducers does.
-func addMessage(f *workflow.Flow, history []arrayMsg, appendMode bool) error {
+// addMessage adds the next message to "messages": the loop writes back the history it read with the message
+// appended. A write replaces the field whatever its reducer, so the loop is the same with or without one.
+func addMessage(f *workflow.Flow, history []arrayMsg) error {
 	msg := arrayMsg{N: len(history), Text: strings.Repeat("m", 600)}
-	if appendMode {
-		return f.Set("messages", []arrayMsg{msg})
-	}
 	return f.Set("messages", append(history, msg))
 }
 
@@ -106,7 +103,7 @@ func TestArrayrefsflow(t *testing.T) {
 				if err != nil {
 					return err
 				}
-				return addMessage(f, history, appendMode)
+				return addMessage(f, history)
 			}
 			for _, n := range []string{"l0", "l4", "l5", "l6", "l7"} {
 				mux.HandleTask(prefix+"/"+n, plain)
@@ -122,7 +119,7 @@ func TestArrayrefsflow(t *testing.T) {
 						return err
 					}
 				}
-				return addMessage(f, history, appendMode)
+				return addMessage(f, history)
 			})
 			mux.HandleTask(prefix+"/wait", func(ctx context.Context, f *workflow.Flow) error {
 				history, err := readHistory(f)
@@ -132,7 +129,7 @@ func TestArrayrefsflow(t *testing.T) {
 				if yield, err := f.Interrupt(map[string]any{"waiting": len(history)}, nil); err != nil || yield {
 					return err
 				}
-				return addMessage(f, history, appendMode)
+				return addMessage(f, history)
 			})
 			mux.HandleTask(prefix+"/call", func(ctx context.Context, f *workflow.Flow) error {
 				history, err := readHistory(f)
@@ -144,7 +141,7 @@ func TestArrayrefsflow(t *testing.T) {
 					return err
 				}
 				f.SetString("reply", fmt.Sprint(out["reply"]))
-				return addMessage(f, history, appendMode)
+				return addMessage(f, history)
 			})
 
 			fk, err := eng.Create(ctx, prefix+"/wf", nil, nil)
@@ -207,7 +204,7 @@ func TestArrayrefsflow(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			return addMessage(f, history, true)
+			return addMessage(f, history)
 		})
 		mux.HandleTask(prefix+"/work", func(ctx context.Context, f *workflow.Flow) error {
 			if _, err := readHistory(f); err != nil {
@@ -263,7 +260,7 @@ func TestArrayrefsflow(t *testing.T) {
 		mux.HandleTask(prefix+"/joinitems", func(ctx context.Context, f *workflow.Flow) error { return nil })
 		mux.HandleTask(prefix+"/joingroups", func(ctx context.Context, f *workflow.Flow) error { return nil })
 		mux.HandleTask(prefix+"/tail", func(ctx context.Context, f *workflow.Flow) error {
-			return f.Set("log", entry("tail"))
+			return f.Set("log", append(f.GetStrings("log"), entry("tail")...))
 		})
 
 		_, out, err := eng.Run(ctx, prefix+"/wf", map[string]any{"groups": []string{"A", "B"}, "items": []string{"1", "2", "3"}}, nil)

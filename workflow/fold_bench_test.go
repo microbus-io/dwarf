@@ -52,7 +52,7 @@ func BenchmarkFold_AppendOneMessage(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				s := base.Clone()
-				if err := s.Apply(one, reducers); err != nil {
+				if err := s.ApplyAll([]Changes{one}, reducers); err != nil {
 					b.Fatal(err)
 				}
 			}

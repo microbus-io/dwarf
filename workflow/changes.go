@@ -25,79 +25,65 @@ import (
 	"github.com/microbus-io/errors"
 )
 
-// OverwriteSuffix marks a field in the JSON of Changes as overwritten rather than contributed to. A field name
-// that ends with it cannot be written by a task.
-const OverwriteSuffix = "!"
-
 // AdditionSuffix marks a field in the JSON of Changes as an addition: elements appended to the array the field
 // held in the step's input. A field name that ends with it cannot be written by a task.
 const AdditionSuffix = "+"
 
 /*
-Changes is what a step writes to its flow's state, as the orchestrator records it. Each field it writes is
-either a contribution - combined through the field's reducer with what the field already holds - or an
-overwrite, which replaces the field, or deletes it when its value is nil, or an addition (below). A field is
-exactly one of these. State.Apply folds Changes onto a state.
+Changes is what a step writes to its flow's state, as the orchestrator records it. Each field it writes is either
+a value, which replaces the field, or deletes it when the value is null, or an addition (below). A field is
+exactly one of these. State.Apply applies Changes onto a state.
 
-A task does not use Changes directly: Flow.Set, Flow.Overwrite and Flow.Del build them.
+A task does not use Changes directly: Flow.Set and Flow.Del build them.
 
-Its JSON is one object holding both kinds, an overwritten field's name carrying OverwriteSuffix:
+Its JSON is one object, a deleted field holding a null:
 
-	{"messages": ["m"], "summary!": "trimmed", "scratch!": null}
+	{"messages": ["m"], "scratch": null}
 
-adds "m" to messages, replaces summary and deletes scratch.
+replaces messages and deletes scratch.
 
-A third kind, an addition, is recorded only by the orchestrator: a field with no reducer whose new value only
-extends the array it held, stored as the elements it gained under the name with AdditionSuffix.
+An addition is recorded only by the orchestrator: a field whose new value only extends the array it held, stored
+as the elements it gained under the name with AdditionSuffix.
 
 A zero Changes is empty and safe to read (Names, Len, Mentions, MarshalJSON all work on it), but the mutating
-methods do not allocate, so Set, Overwrite and Compose panic on it: build one with NewChanges or UnmarshalJSON.
+methods do not allocate, so Set, Del and Compose panic on it: build one with NewChanges or UnmarshalJSON.
 */
 type Changes struct {
-	contributions State
-	overwrites    State
-	additions     State
+	writes    State
+	additions State
 }
 
 // NewChanges returns empty Changes.
 func NewChanges() Changes {
-	contributions, _ := NewState()
-	overwrites, _ := NewState()
+	writes, _ := NewState()
 	additions, _ := NewState()
-	return Changes{contributions: contributions, overwrites: overwrites, additions: additions}
+	return Changes{writes: writes, additions: additions}
 }
 
-// ChangesOf returns Changes that contribute every field of s with its value as given. Applied, each combines
-// through its field's reducer, and a null deletes a field with no reducer and contributes nothing to one with a
-// reducer.
+// ChangesOf returns Changes that write every field of s with its value as given. A null deletes the field when
+// the Changes are applied, and contributes nothing to a field a reducer combines when they are folded.
 func ChangesOf(s State) Changes {
 	c := NewChanges()
 	for k := range s.Names() {
-		c.contributions.d[k] = s.d[k]
+		c.writes.d[k] = s.d[k]
 	}
 	return c
 }
 
 // IsZero reports whether the Changes were never initialized.
 func (c Changes) IsZero() bool {
-	return c.contributions.IsZero()
+	return c.writes.IsZero()
 }
 
 // Clone returns a copy of the Changes that shares no map with them.
 func (c Changes) Clone() Changes {
-	return Changes{contributions: c.contributions.Clone(), overwrites: c.overwrites.Clone(), additions: c.additions.Clone()}
+	return Changes{writes: c.writes.Clone(), additions: c.additions.Clone()}
 }
 
-// Contributions returns the fields contributed to, and their contributions. It is the Changes' own State: a
-// mutation of it mutates the Changes.
-func (c Changes) Contributions() State {
-	return c.contributions
-}
-
-// Overwrites returns the fields overwritten, and their new values; a deleted field holds a null. It is the
-// Changes' own State: a mutation of it mutates the Changes.
-func (c Changes) Overwrites() State {
-	return c.overwrites
+// Writes returns the fields written, and their new values; a deleted field holds a null. It is the Changes' own
+// State: a mutation of it mutates the Changes.
+func (c Changes) Writes() State {
+	return c.writes
 }
 
 // Additions returns the fields extended, and the elements each gained. It is the Changes' own State: a mutation
@@ -106,10 +92,10 @@ func (c Changes) Additions() State {
 	return c.additions
 }
 
-// Names iterates the fields the Changes write, contributed to, overwritten or extended, in unspecified order.
+// Names iterates the fields the Changes write or extend, in unspecified order.
 func (c Changes) Names() iter.Seq[string] {
 	return func(yield func(string) bool) {
-		for _, m := range []State{c.contributions, c.overwrites, c.additions} {
+		for _, m := range []State{c.writes, c.additions} {
 			for k := range m.d {
 				if !yield(k) {
 					return
@@ -119,47 +105,52 @@ func (c Changes) Names() iter.Seq[string] {
 	}
 }
 
-// Len returns the number of fields the Changes write.
+// Len returns the number of fields the Changes write or extend.
 func (c Changes) Len() int {
-	return c.contributions.Len() + c.overwrites.Len() + c.additions.Len()
+	return c.writes.Len() + c.additions.Len()
 }
 
-// Mentions reports whether the Changes write the field, contributed to, overwritten or extended.
+// Mentions reports whether the Changes write or extend the field, a delete included.
 func (c Changes) Mentions(name string) bool {
-	_, contributed := c.contributions.d[name]
-	_, overwritten := c.overwrites.d[name]
+	_, written := c.writes.d[name]
 	_, added := c.additions.d[name]
-	return contributed || overwritten || added
+	return written || added
 }
 
-// IsOverwritten reports whether the Changes overwrite or delete the field.
-func (c Changes) IsOverwritten(name string) bool {
-	_, ok := c.overwrites.d[name]
-	return ok
-}
-
-// IsDeleted reports whether the Changes overwrite the field with nothing, which deletes it whatever its reducer.
+// IsDeleted reports whether the Changes delete the field.
 func (c Changes) IsDeleted(name string) bool {
-	return c.overwrites.IsDeleted(name)
+	return c.writes.IsDeleted(name)
 }
 
-// Set records a contribution of value to the field, combined with any earlier write to it in these Changes: a
-// contribution folds through the field's reducer onto the earlier one, the first onto nothing, so a single value
-// under ReducerAppend becomes a list; onto an overwrite, it folds onto the overwritten value and the field stays
-// overwritten. On a field with no reducer the value replaces, and a nil deletes, which is an overwrite with
-// nothing. On a reduced field a nil contributes nothing. It returns an error if the value cannot be marshalled,
-// if the reducer cannot combine it, or if name is not a valid state field name (IsValidFieldName); on an error
-// the Changes are unchanged.
+// Set records that value replaces the field, or deletes it if value is nil. A nil written to a field that
+// reducers combine (any reducer but ReducerReplace) records nothing: it is the reducer's identity, so a task that
+// collected nothing into a nil slice changes nothing; Del deletes such a field. It returns an error if the value
+// cannot be marshalled or if name is not a valid state field name (IsValidFieldName); on an error the Changes are
+// unchanged.
 func (c Changes) Set(name string, value any, reducers map[string]Reducer) error {
 	raw, err := marshalWrite(name, value)
 	if err != nil {
 		return errors.Trace(err)
 	}
-	return c.contribute(name, raw, reducers)
+	if isCleared(raw) && reducers[name].Combines() {
+		return nil
+	}
+	c.write(name, raw)
+	return nil
+}
+
+// Del records that the field is deleted, whatever its reducer. It returns an error if name is not a valid state
+// field name (IsValidFieldName).
+func (c Changes) Del(name string) error {
+	if err := checkFieldName(name); err != nil {
+		return errors.Trace(err)
+	}
+	c.write(name, nil)
+	return nil
 }
 
 // marshalWrite encodes a value written to a field of these Changes, rejecting a name that is not a valid state
-// field name (IsValidFieldName), which also keeps OverwriteSuffix and AdditionSuffix out of every name written.
+// field name (IsValidFieldName), which also keeps AdditionSuffix out of every name written.
 func marshalWrite(name string, value any) (json.RawMessage, error) {
 	if err := checkFieldName(name); err != nil {
 		return nil, errors.Trace(err)
@@ -167,33 +158,19 @@ func marshalWrite(name string, value any) (json.RawMessage, error) {
 	return marshalField(name, value)
 }
 
-// Overwrite records that the field is replaced by value, whatever its reducer; a nil value deletes it. It
-// returns an error if the value cannot be marshalled or name is not a valid state field name (IsValidFieldName).
-func (c Changes) Overwrite(name string, value any) error {
-	raw, err := marshalWrite(name, value)
-	if err != nil {
-		return errors.Trace(err)
-	}
-	delete(c.contributions.d, name)
+// write records that v replaces the field, or deletes it when v is null, dropping any addition to it.
+func (c Changes) write(name string, v json.RawMessage) {
 	delete(c.additions.d, name)
-	c.overwrites.d[name] = raw
-	return nil
+	c.writes.d[name] = orNull(v)
 }
 
-// Compose folds later Changes onto these, mutating the receiver, so that applying the result equals applying the
-// two in turn - up to floating-point rounding under ReducerAdd, which sums the contributions before adding them
-// to the field. Like State.ApplyAll, it does not validate the values it folds. On a reducer error the receiver is
-// left partly composed; discard it.
-func (c Changes) Compose(later Changes, reducers map[string]Reducer) error {
-	for k, v := range later.contributions.d {
-		if err := c.contribute(k, v, reducers); err != nil {
-			return errors.Trace(err)
-		}
-	}
-	for k, v := range later.overwrites.d {
-		delete(c.contributions.d, k)
-		delete(c.additions.d, k)
-		c.overwrites.d[k] = v
+// Compose applies later Changes onto these, mutating the receiver, so that applying the result equals applying
+// the two in turn: a later write replaces, and a later addition extends what the field was written or added.
+// Like State.ApplyAll, it does not validate the values it composes. On an error the receiver is left partly
+// composed; discard it.
+func (c Changes) Compose(later Changes) error {
+	for k, v := range later.writes.d {
+		c.write(k, v)
 	}
 	for k, v := range later.additions.d {
 		if err := c.add(k, v); err != nil {
@@ -203,10 +180,10 @@ func (c Changes) Compose(later Changes, reducers map[string]Reducer) error {
 	return nil
 }
 
-// add folds an addition, given as the JSON array of the elements gained, onto the Changes: onto an earlier write
-// to the field it extends that value, and onto nothing it is an addition of its own.
+// add applies an addition, given as the JSON array of the elements gained, onto the Changes: onto an earlier
+// write to the field it extends that value, and onto nothing it is an addition of its own.
 func (c Changes) add(name string, elems json.RawMessage) error {
-	for _, m := range []State{c.contributions, c.overwrites, c.additions} {
+	for _, m := range []State{c.writes, c.additions} {
 		if prev, ok := m.d[name]; ok {
 			extended, err := extend(name, prev, elems)
 			if err != nil {
@@ -231,86 +208,6 @@ func extend(name string, value, elems json.RawMessage) (json.RawMessage, error) 
 	return appendRaw(name, value, []json.RawMessage{elems}, false)
 }
 
-// contribute folds one contribution, given as JSON, onto the Changes.
-func (c Changes) contribute(name string, v json.RawMessage, reducers map[string]Reducer) error {
-	r := reducers[name]
-	if r == "" || r == ReducerReplace {
-		c.setPlain(name, v)
-		return nil
-	}
-	if prev, ok := c.overwrites.d[name]; ok {
-		// An overwrite is sticky: a later write folds onto the overwritten value, which stays an overwrite.
-		switch {
-		case isCleared(v):
-			// The reducer's identity.
-		default:
-			folded, err := fold(r, name, prev, v, false)
-			if err != nil {
-				return errors.Trace(err)
-			}
-			c.overwrites.d[name] = folded
-		}
-		return nil
-	}
-	switch {
-	case isCleared(v):
-		// The reducer's identity.
-	default:
-		folded, err := fold(r, name, c.contributions.d[name], v, true)
-		if err != nil {
-			return errors.Trace(err)
-		}
-		c.contributions.d[name] = folded
-	}
-	return nil
-}
-
-// setPlain records a write to a field with no reducer: v replaces the field, and a null deletes it, which is an
-// overwrite with nothing. A field already overwritten stays overwritten.
-func (c Changes) setPlain(name string, v json.RawMessage) {
-	delete(c.additions.d, name)
-	switch _, overwritten := c.overwrites.d[name]; {
-	case overwritten:
-		c.overwrites.d[name] = orNull(v)
-	case isCleared(v):
-		delete(c.contributions.d, name)
-		c.overwrites.d[name] = json.RawMessage("null")
-	default:
-		c.contributions.d[name] = v
-	}
-}
-
-// fold combines inc onto base through r. When base is a contribution (contributed), a bare value stored by an
-// older writer under append or union stands for the one-element list it is, so it is wrapped first.
-func fold(r Reducer, name string, base, inc json.RawMessage, contributed bool) (json.RawMessage, error) {
-	switch r {
-	case ReducerAppend:
-		return appendRaw(name, base, []json.RawMessage{inc}, contributed)
-	case ReducerConcat:
-		return concatRaw(name, base, []json.RawMessage{inc})
-	}
-	baseVal, err := decodeValue(r, base)
-	if err != nil {
-		return nil, errors.New("reducer '%s' for field %q: %w", string(r), name, err)
-	}
-	if _, isList := baseVal.([]any); contributed && baseVal != nil && !isList && r == ReducerUnion {
-		baseVal = []any{baseVal}
-	}
-	incVal, err := decodeValue(r, inc)
-	if err != nil {
-		return nil, errors.New("reducer '%s' for field %q: %w", string(r), name, err)
-	}
-	result, err := r.Reduce(baseVal, incVal)
-	if err != nil {
-		return nil, errors.New("reducer '%s' for field %q: %w", string(r), name, err)
-	}
-	b, err := json.Marshal(result)
-	if err != nil {
-		return nil, errors.New("reducer for field %q: %w", name, err)
-	}
-	return b, nil
-}
-
 // orNull is v, or the JSON null if v is empty.
 func orNull(v json.RawMessage) json.RawMessage {
 	if len(v) == 0 {
@@ -319,15 +216,12 @@ func orNull(v json.RawMessage) json.RawMessage {
 	return v
 }
 
-// MarshalJSON writes the Changes as one JSON object: each contribution under its field's name, each overwrite
-// under its name with OverwriteSuffix, a delete as a null, and each addition under its name with AdditionSuffix.
+// MarshalJSON writes the Changes as one JSON object: each write under its field's name, a delete as a null, and
+// each addition under its name with AdditionSuffix.
 func (c Changes) MarshalJSON() ([]byte, error) {
 	all := make(map[string]json.RawMessage, c.Len())
-	for k, v := range c.contributions.d {
+	for k, v := range c.writes.d {
 		all[k] = orNull(v)
-	}
-	for k, v := range c.overwrites.d {
-		all[k+OverwriteSuffix] = orNull(v)
 	}
 	for k, v := range c.additions.d {
 		all[k+AdditionSuffix] = v
@@ -336,10 +230,9 @@ func (c Changes) MarshalJSON() ([]byte, error) {
 	return b, errors.Trace(err)
 }
 
-// UnmarshalJSON reads Changes as MarshalJSON writes them. A name ending with OverwriteSuffix is an overwrite of
-// the field without it, one ending with AdditionSuffix an addition to it; any other name is a contribution. A
-// field written more than one way is an overwrite, else a contribution. An empty payload and a JSON null are
-// empty Changes; anything but an object is an error.
+// UnmarshalJSON reads Changes as MarshalJSON writes them. A name ending with AdditionSuffix is an addition to the
+// field without it, unless that field is written too, which wins; any other name is a write. An empty payload
+// and a JSON null are empty Changes; anything but an object is an error.
 func (c *Changes) UnmarshalJSON(data []byte) error {
 	*c = NewChanges()
 	data = bytes.TrimSpace(data)
@@ -351,13 +244,8 @@ func (c *Changes) UnmarshalJSON(data []byte) error {
 		return errors.Trace(err)
 	}
 	for k, v := range all.d {
-		if name, ok := strings.CutSuffix(k, OverwriteSuffix); ok {
-			c.overwrites.d[name] = v
-		}
-	}
-	for k, v := range all.d {
-		if _, overwritten := c.overwrites.d[k]; !strings.HasSuffix(k, OverwriteSuffix) && !strings.HasSuffix(k, AdditionSuffix) && !overwritten {
-			c.contributions.d[k] = v
+		if !strings.HasSuffix(k, AdditionSuffix) {
+			c.writes.d[k] = v
 		}
 	}
 	for k, v := range all.d {

@@ -156,22 +156,31 @@ func (e *Engine) fireFanInDirect(ctx context.Context, d *dispatch, fanInTarget s
 		if rerr != nil {
 			return errors.Trace(&permanentError{rerr})
 		}
-		// With no members there is nothing more to fold: the fan-in's state is this step's changes folded onto its
+		// With no branches there is nothing to fold: the fan-in's state is this step's changes applied to its
 		// state, exactly as fanInRow builds its base and as a linear transition does. So it mints as a linear
-		// successor would, carried refs and all - except that a field the step folded needs its base, which
-		// may be carried by a ref, and its folded value is in no row, so it is a list or inline.
-		reducers := graph.Reducers()
-		dropIdentityNulls(ourChanges, reducers)
-		folded := foldedFields(ourChanges, reducers)
-		if err := e.resolveReducedRefs(dbCtx, tx, shardNum, flowToken, ourState, ourRefs, onlyFields(reducers, folded), workflowURL); err != nil {
-			return errors.Trace(err)
+		// successor would, carried refs and all - except that a field the step extended by an addition needs its
+		// base, which may be carried by a ref, and its value is in no row, so it is a list or inline.
+		added := addedFields(ourChanges)
+		if len(added) > 0 && len(ourRefs) > 0 {
+			if _, err := e.resolveStateRefs(dbCtx, tx, shardNum, flowToken, ourState, ourRefs, added, workflowURL); err != nil {
+				return errors.Trace(err)
+			}
 		}
 		mergedState := ourState.Clone()
-		if err := mergedState.Apply(ourChanges, reducers); err != nil {
+		if err := mergedState.Apply(ourChanges); err != nil {
 			return errors.Trace(&permanentError{err})
 		}
-		folds := appendFolds(ourState, ourChanges, reducers, stepID)
-		mergedJSON, refsJSON, merr := e.linkerFor(shardNum).Mint(mergedState, ourChanges, ourRefs, stepID, staterefs.Linear, withoutKeys(folded, folds), nil, folds)
+		// The fan-in continues this step's lineage, so inside a branch it records what the branch wrote, this step's
+		// changes included.
+		lineageJSON, lerr := continuedLineage(lineageID, d.row.lineageChangesJSON, ourChanges)
+		if lerr != nil {
+			return errors.Trace(lerr)
+		}
+		if err := e.checkPayload("lineage of task '"+stripProto(fanInTarget)+"'", lineageJSON); err != nil {
+			return err
+		}
+		folds := appendFolds(ourState, ourChanges, stepID)
+		mergedJSON, refsJSON, merr := e.linkerFor(shardNum).Mint(mergedState, ourChanges, ourRefs, stepID, staterefs.Linear, withoutKeys(added, folds), nil, folds)
 		if merr != nil {
 			return errors.Trace(merr)
 		}
@@ -185,7 +194,7 @@ func (e *Engine) fireFanInDirect(ctx context.Context, d *dispatch, fanInTarget s
 		sleepMs := sleepDur.Milliseconds()
 		var err error
 		fanInStepID, err = tx.InsertReturnID(dbCtx, "step_id", successorInsertSQL,
-			flowID, nextStepDepth, keys.RandomIdentifier(16), fanInTarget, fanInURL, mergedJSON, len(mergedJSON), refsJSON, emptyJSON, workflow.StatusPending, parkedNone, timeBudgetMs, lineageID, fanOutOrdinal, stepID, sleepMs, priority, fairnessKey, fairnessWeight, e.engineID, flowHour,
+			flowID, nextStepDepth, keys.RandomIdentifier(16), fanInTarget, fanInURL, mergedJSON, len(mergedJSON), refsJSON, lineageJSON, workflow.StatusPending, parkedNone, timeBudgetMs, lineageID, fanOutOrdinal, stepID, sleepMs, priority, fairnessKey, fairnessWeight, e.engineID, flowHour,
 		)
 		if err != nil {
 			return errors.Trace(err)
@@ -246,98 +255,45 @@ func (c *stateByteCount) add(o stateByteCount) {
 	c.changesRead += o.changesRead
 }
 
-// cohortRead is what a resolving arrival reads of its cohort: the spawn step's row and every member's.
+// cohortRead is what a resolving arrival reads of its cohort: the spawn step's row and the last step of every
+// branch, flagged at its arrival (branch_exit).
 type cohortRead struct {
 	spawnTaskName      string
 	spawnStateJSON     []byte
 	spawnChangesJSON   []byte
 	spawnRefsJSON      []byte
+	spawnLineageJSON   []byte
 	spawnFanOutOrdinal int
 	spawnLineageID     int
-	members            []cohortMember
-	changesRead        int // bytes of the members' changes columns
+	exits              []exitRow
+	changesRead        int // bytes of the exits' changes columns
+	stateRead          int // bytes of the exits' state columns
 }
 
-// cohortMember is one row of a cohort, in fan_out_ordinal, step_depth, step_id order. changes is decoded as the
-// row is read, and only for a completed member - the only kind whose changes the fold takes. cancelling is its mark:
-// the cancellation reached it.
-type cohortMember struct {
-	stepID     int
-	taskName   string
-	completed  bool
-	cancelling bool
-	changes    workflow.Changes
-	depth      int
-	branchExit bool
-}
-
-// queueCohortRead queues the reads of a resolving arrival's cohort into c.
+// queueCohortRead queues the reads of a resolving arrival's cohort into c: the spawn, and each branch's last step in
+// fan-out order. A branch's every field is in its last step's state and changes, so no other member is read.
 func queueCohortRead(b *txBatch, flowID, cohortSpawnID int, c *cohortRead) {
 	b.queue(func(res *sequel.BatchResults) error {
-		err := res.QueryRow().Scan(&c.spawnStateJSON, &c.spawnChangesJSON, &c.spawnRefsJSON, &c.spawnTaskName, &c.spawnFanOutOrdinal, &c.spawnLineageID)
+		err := res.QueryRow().Scan(&c.spawnStateJSON, &c.spawnChangesJSON, &c.spawnRefsJSON, &c.spawnLineageJSON, &c.spawnTaskName, &c.spawnFanOutOrdinal, &c.spawnLineageID)
 		return errors.Trace(err)
-	}, "SELECT state, changes, state_refs, task_name, fan_out_ordinal, lineage_id FROM dwarf_steps WHERE step_id=?", cohortSpawnID)
+	}, "SELECT state, changes, state_refs, lineage_changes, task_name, fan_out_ordinal, lineage_id FROM dwarf_steps WHERE step_id=?", cohortSpawnID)
 	b.queue(func(res *sequel.BatchResults) error {
 		rows, err := res.Query()
 		if err != nil {
 			return errors.Trace(err)
 		}
 		for rows.Next() {
-			var m cohortMember
-			var status string
-			var changesJSON []byte
-			var branchExit, cancelling int
-			if err := rows.Scan(&m.stepID, &m.taskName, &status, &changesJSON, &m.depth, &branchExit, &cancelling); err != nil {
+			var r exitRow
+			if err := r.scan(rows); err != nil {
 				return errors.Trace(err)
 			}
-			m.branchExit = branchExit == 1
-			m.cancelling = cancelling != 0
-			c.changesRead += len(changesJSON)
-			if m.completed = status == workflow.StatusCompleted; m.completed {
-				if m.changes, err = changesOf(changesJSON); err != nil {
-					return errors.Trace(err)
-				}
-			}
-			c.members = append(c.members, m)
+			state, changes := r.payloadBytes()
+			c.stateRead += state
+			c.changesRead += changes
+			c.exits = append(c.exits, r)
 		}
 		return errors.Trace(rows.Err())
-	}, "SELECT step_id, task_name, status, changes, step_depth, branch_exit, cancelling FROM dwarf_steps WHERE flow_id=? AND lineage_id=? ORDER BY fan_out_ordinal, step_depth, step_id", flowID, cohortSpawnID)
-}
-
-// fanInBase is a fan-in's accumulator base: the spawn's changes folded onto its state, the value every branch
-// was handed. fanInRow builds its fold on it, and computeFinalState builds the fold of a cohort that never
-// converged on it too (simulatedFanInPart), so the two cannot disagree on where a cohort starts. It drops
-// identity nulls from spawnChanges in place, as fanInRow's mint needs.
-//
-// Only the ref'd fields a reducer will FOLD are materialized - a combining reducer (append/add/union/...) needs
-// its accumulated base, and folding a delta onto an absent base would silently lose everything so far. A
-// merely-carried ref is left alone, still pointing at its original anchor: resolving it would materialize the
-// payload and re-anchor it at EVERY fan-in, giving back the win in exactly the fan-out graphs refs exist for. A
-// reduced field the spawn OVERWROTE needs no base: its write replaces it, so reading the old value would be a
-// wasted anchor read inside the transaction.
-func (e *Engine) fanInBase(ctx context.Context, tx sequel.Executor, shardNum int, flowToken string, spawnState workflow.State, spawnChanges workflow.Changes, spawnRefs staterefs.Refs, reducers map[string]workflow.Reducer, workflowURL string) (workflow.State, error) {
-	dropIdentityNulls(spawnChanges, reducers)
-	folded := reducers
-	if spawnChanges.Overwrites().Len() > 0 || spawnChanges.Additions().Len() > 0 {
-		folded = make(map[string]workflow.Reducer, len(reducers)+spawnChanges.Additions().Len())
-		maps.Copy(folded, reducers)
-		for k := range spawnChanges.Overwrites().Names() {
-			delete(folded, k)
-		}
-		// An addition extends the spawn's input value, so that base is needed too.
-		for k := range spawnChanges.Additions().Names() {
-			folded[k] = workflow.ReducerReplace
-		}
-	}
-	// resolveReducedRefs mutates the state map in place, so it gets the live map.
-	if err := e.resolveReducedRefs(ctx, tx, shardNum, flowToken, spawnState, spawnRefs, folded, workflowURL); err != nil {
-		return workflow.State{}, errors.Trace(err)
-	}
-	merged := spawnState.Clone()
-	if err := merged.Apply(spawnChanges, reducers); err != nil {
-		return workflow.State{}, errors.Trace(&permanentError{err})
-	}
-	return merged, nil
+	}, "SELECT "+exitCols+" FROM dwarf_steps WHERE flow_id=? AND lineage_id=? AND branch_exit=1 ORDER BY fan_out_ordinal, step_id", flowID, cohortSpawnID)
 }
 
 // fanInRow folds a resolved cohort, as read by queueCohortRead, into its fan-in step's row. It returns the row,
@@ -347,7 +303,7 @@ func (e *Engine) fanInBase(ctx context.Context, tx sequel.Executor, shardNum int
 // cutoff is the cutoff of the Cancel the cohort resolves under, or 0. covered reports that an exit existed at the Cancel
 // and ran uncovered - at or under the cutoff, unmarked - so the fan-in is born covered.
 func (e *Engine) fanInRow(ctx context.Context, tx sequel.Executor, shardNum int, flowToken string, nextStepDepth, cohortSpawnID int, c *cohortRead, fanInTaskName string, graph *workflow.Graph, workflowURL string, cutoff int) (row successorRow, depth int, covered bool, bytes stateByteCount, err error) {
-	bytes = stateByteCount{stateRead: len(c.spawnStateJSON), changesRead: len(c.spawnChangesJSON) + c.changesRead}
+	bytes = stateByteCount{stateRead: len(c.spawnStateJSON) + c.stateRead, changesRead: len(c.spawnChangesJSON) + c.changesRead}
 	spawnState, err := workflow.NewState(c.spawnStateJSON)
 	if err != nil {
 		return row, 0, false, bytes, errors.Trace(&permanentError{err})
@@ -360,109 +316,104 @@ func (e *Engine) fanInRow(ctx context.Context, tx sequel.Executor, shardNum int,
 	if err != nil {
 		return successorRow{}, 0, false, stateByteCount{}, errors.Trace(&permanentError{err})
 	}
-	reducers := graph.Reducers()
-	// The members' contributions fold onto this base in branch order.
-	merged, err := e.fanInBase(ctx, tx, shardNum, flowToken, spawnState, spawnChanges, spawnRefs, reducers, workflowURL)
+	spawnLineage, err := lineageNames(c.spawnLineageJSON)
 	if err != nil {
 		return successorRow{}, 0, false, stateByteCount{}, errors.Trace(err)
 	}
-	// Fields a cohort MEMBER contributed. Their bytes are in that member's `changes` - not in the spawn's row -
-	// and a reducer's COMBINED output exists in no row at all, so neither can be anchored at the spawn. They are
-	// inlined into the fan-in step's own state, which becomes their anchor for everything downstream (the third
-	// of the three places an anchor's bytes can sit). A stale spawn ref for such a field is dropped with them.
-	// A field the spawn itself folded is the same case.
-	memberWrites := map[string]bool{}
-	for k := range foldedFields(spawnChanges, reducers) {
-		memberWrites[k] = true
-	}
-	var contributions []workflow.Changes
+	reducers := graph.Reducers()
+	excluded := forEachNames(graph, c.spawnTaskName)
 
-	// A member that is itself an inner fan-in contributes what its own cohort added, which is in its STATE, not
-	// its changes: its changes hold only its own task's writes. Its state records which part its cohort added
-	// (foldCohort), so one row per inner fan-in carries the whole subtree below it, at any depth.
-	var parts map[int]workflow.Changes
-	if ids := innerFanInIDs(graph, c.members); len(ids) > 0 {
-		var n int
-		parts, n, err = cohortParts(ctx, tx, ids, reducers)
+	// What each branch hands the fan-in, from its last step alone: the fields its lineage wrote before that step
+	// and the fields the step wrote, as the step's changes applied to its state leave them. Each row is let go as
+	// it is decoded; the refs every branch's fold reads are resolved together.
+	views := make([]*exitView, 0, len(c.exits))
+	maxExitDepth := 0
+	for i := range c.exits {
+		x := &c.exits[i]
+		maxExitDepth = max(maxExitDepth, x.depth)
+		covered = covered || cutoff > 0 && x.status == workflow.StatusCompleted && x.stepID <= cutoff && !x.cancelling
+		v, err := viewOf(x, excluded)
 		if err != nil {
 			return successorRow{}, 0, false, stateByteCount{}, errors.Trace(err)
 		}
-		bytes.stateRead += n
+		views = append(views, v)
+		*x = exitRow{}
+	}
+	if err := e.resolveExitRefs(ctx, tx, shardNum, flowToken, views, reducers, workflowURL); err != nil {
+		return successorRow{}, 0, false, stateByteCount{}, errors.Trace(err)
+	}
+	branches := make([]branchValue, 0, len(views))
+	for _, v := range views {
+		bv, err := branchValueFrom(v)
+		if err != nil {
+			return successorRow{}, 0, false, stateByteCount{}, errors.Trace(err)
+		}
+		branches = append(branches, bv)
 	}
 
-	maxCohortDepth := 0
-	for _, m := range c.members {
-		if m.depth > maxCohortDepth {
-			maxCohortDepth = m.depth
+	// The fold's base is the spawn's changes applied to its state. A spawn field the fold reads must be in hand,
+	// not carried by a ref: one it folds in as its first contribution, and one its addition extends. A merely
+	// carried ref is left alone, still pointing at its anchor, and Mint carries it forward from the spawn's refs.
+	own := spawnOwns(c.spawnLineageID, spawnLineage, spawnChanges)
+	need := addedFields(spawnChanges)
+	for _, b := range branches {
+		for k := range b.values.Names() {
+			if reducers[k].Combines() && b.values.Has(k) && own(k) && spawnChanges.Writes().GetJSON(k) == nil {
+				if need == nil {
+					need = map[string]bool{}
+				}
+				need[k] = true
+			}
 		}
-		covered = covered || cutoff > 0 && m.branchExit && m.completed && m.stepID <= cutoff && !m.cancelling
-		contribution, ok, cerr := memberContribution(parts[m.stepID], m.changes, reducers)
-		if cerr != nil {
-			return successorRow{}, 0, false, stateByteCount{}, errors.Trace(&permanentError{cerr})
-		}
-		if !ok {
-			continue
-		}
-		for k := range contribution.Names() {
-			memberWrites[k] = true
-		}
-		contributions = append(contributions, contribution)
 	}
-	// One fold for the whole cohort, not one per member: a combining reducer decodes its accumulator and
-	// re-encodes the result, so folding per member re-encodes a value that grows as it goes - quadratic in
-	// the accumulated bytes across the cohort's width, and a fan-out is exactly where width is large.
-	// Only a fan-in inside an outer cohort is ever read as a member, so only it describes what its cohort added.
-	// The fan-in takes its spawn's lineage.
-	rec, err := foldCohort(merged, contributions, reducers, c.spawnLineageID != 0)
+	if len(need) > 0 && len(spawnRefs) > 0 {
+		if _, err := e.resolveStateRefs(ctx, tx, shardNum, flowToken, spawnState, spawnRefs, need, workflowURL); err != nil {
+			return successorRow{}, 0, false, stateByteCount{}, errors.Trace(err)
+		}
+	}
+	merged := spawnState.Clone()
+	if err := merged.Apply(spawnChanges); err != nil {
+		return successorRow{}, 0, false, stateByteCount{}, errors.Trace(&permanentError{err})
+	}
+	written, entering, err := foldBranches(merged, own, branches, reducers)
 	if err != nil {
 		return successorRow{}, 0, false, stateByteCount{}, errors.Trace(&permanentError{err})
 	}
 
-	// The fan-in sits one level below the DEEPEST cohort branch, not merely below the last sibling to
-	// complete - branch lengths can differ (loops, gotos, varying chains), so step_depth must reflect the
-	// deepest path the flow took. nextStepDepth (last-completer+1) is the floor for the defensive empty case.
-	depth = max(maxCohortDepth+1, nextStepDepth)
-
-	// Drop the per-branch forEach bookkeeping of THIS cohort - the one spawnTaskName fanned out - and of no
-	// other. An outer cohort's bookkeeping must survive an inner fan-in: a step converging out of the inner
-	// cohort is still inside the outer branch and must still see which element that branch is working on. The
-	// same scoped strip runs in computeFinalState for a fan-out that FAILED (and so never reached this
-	// convergence), so the two paths agree on what a fan-out's state means once its cohort is behind it.
-	//
-	// A stripped name must also leave the spawn's refs, or the mint carries it forward from there: in a nested
-	// fan-out whose levels share an `as`, the spawn of the inner cohort holds the OUTER element as an item ref,
-	// and re-emitting it would bring that element back past the inner fan-in.
-	for _, k := range stripForEachBookkeeping(merged, graph, c.spawnTaskName) {
-		delete(spawnRefs, k)
-	}
+	// The fan-in sits one level below the DEEPEST branch, not merely below the last to complete - branch lengths
+	// differ (loops, gotos, varying chains). Each branch's last step is its deepest. nextStepDepth
+	// (last-completer+1) is the floor for the defensive empty case.
+	depth = max(maxExitDepth+1, nextStepDepth)
 
 	// Mint against the SPAWN step, not this one: a field the cohort merely carried has its bytes in the spawn's
 	// row (its `state` if the spawn received it - e.g. the entry step holding the flow's initial input - or its
 	// `changes` if the spawn's task wrote it), so the spawn is a legitimate anchor and the fan-in must not
 	// re-copy the payload into its own row. A field that arrived at the spawn as a ref keeps that ref, so the
-	// chain stays one hop. Member-contributed fields are excluded and therefore inline (above); a reduced field no
-	// member touched is carried or anchored at the spawn like any other.
-	// A field under append the cohort folded is a list - the spawn's base, the spawn's part, each member's - at a
-	// fan-in on the trunk. A fan-in inside an outer cohort keeps every field its cohort wrote inline: the outer
-	// fold projects its part from this row's raw state (projectReduced).
-	var folds map[string]staterefs.Fold
-	if c.spawnLineageID == 0 {
-		folds = cohortAppendFolds(spawnState, spawnChanges, cohortSpawnID, c.members, parts, reducers)
+	// chain stays one hop. A field the fold wrote, or the spawn's addition extended, holds a value in no row the
+	// spawn's refs could name: it is a list of the rows holding its elements (cohortListFolds), else inline.
+	folds := cohortListFolds(cohortSpawnID, spawnState, spawnRefs, spawnChanges, own, branches, written, entering, reducers)
+	inline := maps.Clone(written)
+	for k := range addedFields(spawnChanges) {
+		inline[k] = true
 	}
-	mergedJSON, refsJSON, err := e.linkerFor(shardNum).Mint(merged, spawnChanges, spawnRefs, cohortSpawnID, staterefs.Linear, withoutKeys(memberWrites, folds), nil, folds)
+	mergedJSON, refsJSON, err := e.linkerFor(shardNum).Mint(merged, spawnChanges, spawnRefs, cohortSpawnID, staterefs.Linear, withoutKeys(inline, folds), nil, folds)
 	if err != nil {
 		return successorRow{}, 0, false, stateByteCount{}, errors.Trace(err)
 	}
-	// The fold is where a cohort's contributions meet: an append over N branches can outgrow the column though no
+	// The fold is where the branches' values meet: an append over N branches can outgrow the column though no
 	// branch wrote that much.
 	if err := e.checkPayload("fan-in state of task '"+stripProto(fanInTaskName)+"'", mergedJSON); err != nil {
+		return successorRow{}, 0, false, stateByteCount{}, err
+	}
+	lineageJSON := fanInLineage(c.spawnLineageID, spawnLineage, spawnChanges, written)
+	if err := e.checkPayload("lineage of task '"+stripProto(fanInTaskName)+"'", lineageJSON); err != nil {
 		return successorRow{}, 0, false, stateByteCount{}, err
 	}
 	bytes.stateWritten = len(mergedJSON)
 	bytes.refsWritten = len(refsJSON)
 	row = successorRow{
 		taskName: fanInTaskName, taskURL: dispatchURLOf(graph, fanInTaskName),
-		stateJSON: mergedJSON, refsJSON: refsJSON, reducedJSON: reducedColumn(rec), ordinal: c.spawnFanOutOrdinal,
+		stateJSON: mergedJSON, refsJSON: refsJSON, ordinal: c.spawnFanOutOrdinal, lineageJSON: lineageJSON,
 	}
 	return row, depth, covered, bytes, nil
 }

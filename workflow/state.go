@@ -445,8 +445,9 @@ func (s State) Has(name string) bool {
 	return ok && !isCleared(v)
 }
 
-// IsDeleted reports whether the field is present and holds a JSON null - what Set(name, nil) stores. Applied as
-// a contribution (see Changes), a null deletes a field with no reducer and is a reducer's identity otherwise.
+// IsDeleted reports whether the field is present and holds a JSON null - what Set(name, nil) stores. Applied (see
+// Changes), a null deletes the field; folded, it deletes a field with no reducer and is a reducer's identity
+// otherwise.
 func (s State) IsDeleted(name string) bool {
 	v, ok := s.d[name]
 	return ok && isCleared(v)
@@ -493,22 +494,25 @@ func (s State) Clone() State {
 	return clone
 }
 
-// Apply folds a step's changes onto this State, mutating the receiver. It is ApplyAll of one Changes.
-func (s State) Apply(c Changes, reducers map[string]Reducer) error {
-	return s.ApplyAll([]Changes{c}, reducers)
+// Apply applies a step's changes onto this State, mutating the receiver: each write replaces its field, or
+// removes it if the value is null, and each addition appends its elements to the field's value, which must be a
+// list or absent. It is how a step's changes reach the state its successor runs on. It does not validate the values
+// it applies (see ApplyAll).
+func (s State) Apply(c Changes) error {
+	return s.ApplyAll([]Changes{c}, nil)
 }
 
-// ApplyAll folds several steps' changes onto this State in order, mutating the receiver. For each field:
+// ApplyAll folds several Changes onto this State in order, mutating the receiver: the fold of a fan-in and of
+// Continue's additional state. For each field:
 //
-//   - an overwrite takes the new value, or removes the field if the value is null;
-//   - a contribution to a field with no reducer, or ReducerReplace, takes the new value, or removes the field
-//     if the value is null;
-//   - a contribution to any other field is combined through its reducer, whose base is this State's current
-//     value or nil if it holds none. A null contributes nothing: it is the reducer's identity;
+//   - a write to a field with no reducer, or ReducerReplace, takes the new value, or removes the field if the
+//     value is null;
+//   - a write to any other field is combined through its reducer, whose base is this State's current value or
+//     nil if it holds none. A null contributes nothing: it is the reducer's identity;
 //   - an addition appends its elements to the field's current value, which must be a list or absent.
 //
-// Pass nil reducers to replace every field. Each combined field is decoded once and encoded once whatever the
-// number of changes. It does not validate the values it folds: each must
+// Pass nil reducers to replace every field, as Apply does. Each combined field is decoded once and encoded once
+// whatever the number of changes. It does not validate the values it folds: each must
 // be well-formed JSON, as SetJSON requires, and a malformed one can fold into a malformed field without an
 // error. On a reducer error the receiver is left partly folded; discard it.
 func (s State) ApplyAll(cs []Changes, reducers map[string]Reducer) error {
@@ -532,7 +536,7 @@ func (s State) ApplyAll(cs []Changes, reducers map[string]Reducer) error {
 		}
 	}
 	for _, c := range cs {
-		for k, v := range c.contributions.d {
+		for k, v := range c.writes.d {
 			r := reducers[k]
 			if r == "" || r == ReducerReplace {
 				set(k, v)
@@ -599,11 +603,8 @@ func (s State) ApplyAll(cs []Changes, reducers map[string]Reducer) error {
 			}
 			acc[k] = result
 		}
-		for k, v := range c.overwrites.d {
-			set(k, v)
-		}
-		// An addition is only ever recorded on a field with no reducer, so nothing is pending for it here: it
-		// extends the field's current value.
+		// An addition is relative to its own step's input, so it only ever reaches a plain apply, never a fold
+		// that has something pending for its field: it extends the field's current value.
 		for k, v := range c.additions.d {
 			extended, err := extend(k, s.d[k], v)
 			if err != nil {

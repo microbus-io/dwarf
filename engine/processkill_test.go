@@ -109,7 +109,9 @@ func newKillHost(child bool, point, runLog string) *killHost {
 	childGraph.AddTransition("Work", workflow.End)
 	mux.HandleGraph("kill/child", childGraph)
 
-	done := func(f *workflow.Flow, task string) error { return f.Set("done", []string{task}) }
+	// done extends the branch's own record: a write replaces the field, so Napper, the second step of Sleeper's
+	// branch, appends to what Sleeper wrote. The trunk writes none, so a branch head extends nothing inherited.
+	done := func(f *workflow.Flow, task string) error { return f.Set("done", append(f.GetStrings("done"), task)) }
 	mux.HandleTask("kill/seed", func(ctx context.Context, f *workflow.Flow) error {
 		k.log("Seed", f, "run", 0)
 		return nil
