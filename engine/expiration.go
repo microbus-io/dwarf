@@ -63,10 +63,10 @@ func expirationReason(d time.Duration) string {
 // The janitor's expiration job runs it, under a turn on the shard, and keeps the position.
 //
 // It reads no index of its own: flow_id is assigned in creation order, and every flow
-// row's created_at is the column default (Fork's clones and Continue's flows included), so the oldest flows by id are
+// row's created_at is the column default (Fork's flows and Continue's included), so the oldest flows by id are
 // the oldest by creation, and the walk stops at the first row that has not expired - one row when none has. Ids
-// are assigned, and created_at stamped, at different moments of a flow's insert - as long as a Fork's clone of a whole
-// tree takes, on PostgreSQL, whose NOW() is the transaction's start - which a lifetime of hours or days does not see. An index on (status, created_at)
+// are assigned, and created_at stamped, at different moments of a flow's insert - as long as a Fork's transaction
+// takes, on PostgreSQL, whose NOW() is the transaction's start - which a lifetime of hours or days does not see. An index on (status, created_at)
 // would cost an entry, and its WAL, on every flow insert and status change.
 //
 // A pass reads no page and starts no termination once it has run expireBudget, after its first page and its first

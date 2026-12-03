@@ -1438,11 +1438,20 @@ func (e *Engine) Cancel(ctx context.Context, flowKey string, reason string) (err
 	return e.cancel(ctx, flowKey, reason)
 }
 
-// Fork clones a closed flow's prefix up to the given step into a new, self-contained running flow and
-// re-executes from that step with optional stateOverrides applied to it. The original flow is never
-// modified. The fork inherits the original's scheduling and baggage (it does not take FlowOptions).
-// Returns the new flow's key. A 504 means the database did not confirm the commit in time: the fork may exist, and a
-// retry may make a second.
+// Fork starts a new, self-contained running flow that re-executes the given step of a closed flow, with optional
+// stateOverrides applied to its input; an override replaces the field it names, and a nil one deletes it. The step may
+// be any recorded step, in the flow or inside one of its subgraphs. The original flow is never modified. The fork
+// inherits the original's scheduling and baggage (it does not take FlowOptions). Returns the new flow's key.
+//
+// The fork holds only what re-executing the step needs: the step, the subgraph calls it runs inside, and the
+// fan-outs it runs inside, each with every other branch as the original ended it. Its History starts there; the
+// steps before, and subgraphs called off that path, stay in the original. Inside a fan-out, a branch that failed,
+// was cancelled or was terminated in the original is still lost in the fork, so the fork fails, or is cancelled, at
+// the fan-in: fork the fork at that branch to re-run it as well, or fork at the fan-out step to re-run every branch.
+// An override at a step inside a branch counts as that branch's own write at the fan-in.
+//
+// A flow that is not closed, or is scheduled for deletion, is a 409. A 504 means the database did not confirm the
+// commit in time: the fork may exist, and a retry may make a second.
 func (e *Engine) Fork(ctx context.Context, stepKey string, stateOverrides any) (flowKey string, err error) {
 	ctx, release, err := e.admitIngress(ctx, "fork")
 	if err != nil {

@@ -102,7 +102,7 @@ func TestFork_RejectsInterruptedKeptStep(t *testing.T) {
 	assert.Error(err)
 	assert.Equal("", forkKey)
 	assert.Equal(http.StatusConflict, errors.StatusCode(err))
-	assert.Contains(err.Error(), "interrupted step")
+	assert.Contains(err.Error(), "had not settled")
 }
 
 // mustFlowToken extracts the flow token component of a flow key.

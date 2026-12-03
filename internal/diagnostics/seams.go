@@ -97,7 +97,7 @@ const (
 	FaultTerminateCommit = "terminateCommit" // Terminate's mark transaction errors
 	FaultExpireTerminate = "expireTerminate" // the expiration pass's mark of a root fails, rolled back
 	FaultResumeCommit    = "resumeCommit"    // the Resume transaction errors
-	FaultForkCommit      = "forkCommit"      // the Fork clone transaction errors
+	FaultForkCommit      = "forkCommit"      // the Fork transaction errors
 
 	// Lost commit acknowledgements. Each transaction COMMITS, then reports a lost connection - an error
 	// sequel.IsConnectionError recognizes - as when the reply to its COMMIT is lost on the way back. Per attempt
@@ -113,7 +113,7 @@ const (
 	FaultCreateCommitLost       = "createCommitLost"       // by workflow URL: the transaction inserting a flow and its entry step (Create, Run, a subgraph spawn)
 	FaultResumeCommitLost       = "resumeCommitLost"       // by flow id: the Resume transaction
 	FaultTerminateCommitLost    = "terminateCommitLost"    // by the root's flow id: Terminate's mark; by the subtree's top: the orphaned-child sweep's termination (terminateSubtree)
-	FaultForkCommitLost         = "forkCommitLost"         // by the fork step's flow id: the Fork clone transaction
+	FaultForkCommitLost         = "forkCommitLost"         // by the fork step's flow id: the Fork transaction
 	// CheckpointCommitLost, by the fault's name (not its target): one of the faults above fired - its transaction
 	// committed - and the operation is about to see the lost connection and retry. A test holds it there to record
 	// what the commit left before the retry can touch it.
@@ -228,8 +228,8 @@ const (
 	CheckpointTerminateAfterScan        = "terminateAfterScan"        // terminateSubtree, after its pre-transaction scan of the tree, before its transaction
 	CheckpointTerminateAfterStepsLocked = "terminateAfterStepsLocked" // terminateSubtree, in its transaction, after its first step UPDATE and before it locks the flow rows
 	CheckpointTerminateAfterRescan      = "terminateAfterRescan"      // terminateSubtree, in its transaction, after its scan for children spawned since the first scan
-	CheckpointForkBeforeClone           = "forkBeforeClone"           // Fork, before its first clone transaction
-	CheckpointForkRootLocked            = "forkRootLocked"            // Fork, in a clone transaction, after it locked the source root and before it reads the source
+	CheckpointForkBeforeClone           = "forkBeforeClone"           // Fork, before its first transaction
+	CheckpointForkRootLocked            = "forkRootLocked"            // Fork, in its transaction, after it locked the source root and before it reads the source
 	CheckpointForkPublished             = "forkPublished"             // Fork classified a published live source; its archive pass follows
 	CheckpointContinuePublished         = "continuePublished"         // Continue read a published live source; its archive pass follows
 	CheckpointBeforeDeleteStamp         = "beforeDeleteStamp"         // Delete, after it read the root, before it acts on what it read

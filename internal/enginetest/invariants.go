@@ -83,7 +83,7 @@ var invariantChecks = []invariantCheck{
 		"SELECT COUNT(*) FROM dwarf_flows f WHERE f.status='" + workflow.StatusRunning + "'" +
 			" AND NOT EXISTS (SELECT 1 FROM dwarf_steps s WHERE s.flow_id=f.flow_id AND s.status IN " + nonTerminalSQL + ")"},
 
-	// created is transient: Fork's clone holds its rows created until its mapping is complete, in one transaction.
+	// Nothing writes created: every flow is inserted running, and every step pending or later.
 	{"flow at rest in created",
 		"SELECT COUNT(*) FROM dwarf_flows WHERE status='" + workflow.StatusCreated + "'"},
 	{"step at rest in created",

@@ -28,13 +28,11 @@ import (
 	"github.com/microbus-io/testarossa"
 )
 
-// TestForkStraggler_NormalizedToTerminated pins that a kept non-terminal (running/pending) step
-// off the fork path - a straggler sibling that had not settled when the origin terminalized - is normalized
-// to terminated in the fork, not copied verbatim. Copied verbatim it would (a) be re-dispatched by lease
-// recovery in the running fork and (b) as a cohort member wedge the fork's fan-in. The state is a race the
-// cohort accounting normally prevents (a flow does not terminalize with a live sibling), so it is injected
-// directly: run a single-task flow to completion, insert a running straggler off the fork path, then fork.
-func TestForkStraggler_NormalizedToTerminated(t *testing.T) {
+// TestForkStraggler_OffTheChainIsNotCopied pins that a non-terminal step a closed flow still holds - a straggler that
+// had not settled when the origin terminalized - is not carried into a fork made outside its cohort: the fork copies
+// the chain step alone. The state is a race the cohort accounting normally prevents, so it is injected directly: run
+// a single-task flow to completion, insert a running straggler on the flow's root branch, then fork at A.
+func TestForkStraggler_OffTheChainIsNotCopied(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
 	ctx := context.Background()
@@ -94,12 +92,10 @@ func TestForkStraggler_NormalizedToTerminated(t *testing.T) {
 		assert.Equal(workflow.StatusCompleted, out.Status)
 	}
 
-	// The cloned straggler is terminated, not copied verbatim as running.
+	// A is on the flow's root branch, so the fork copies it alone: the straggler is left in the source.
 	_, _, forkFlowID, _, err := keys.ParseFlowKey(forkKey)
 	assert.NoError(err)
-	var bStatus string
-	err = db.QueryRowContext(ctx, "SELECT status FROM dwarf_steps WHERE flow_id=? AND task_name='B'", forkFlowID).Scan(&bStatus)
-	if assert.NoError(err) {
-		assert.Equal(workflow.StatusTerminated, bStatus)
-	}
+	var bRows int
+	assert.NoError(db.QueryRowContext(ctx, "SELECT COUNT(*) FROM dwarf_steps WHERE flow_id=? AND task_name='B'", forkFlowID).Scan(&bRows))
+	assert.Zero(bRows)
 }

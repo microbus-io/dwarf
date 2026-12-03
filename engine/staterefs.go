@@ -241,6 +241,12 @@ func (e *Engine) resolvedStepState(ctx context.Context, db sequel.Executor, step
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
+	return e.flattenRefs(ctx, db, steps, shardNum, flowToken, stateJSON, refs, workflowURL)
+}
+
+// flattenRefs is resolvedStepState for the given refs alone: their fields are spliced into the state column, and any
+// other ref'd field stays absent from it.
+func (e *Engine) flattenRefs(ctx context.Context, db sequel.Executor, steps string, shardNum int, flowToken string, stateJSON []byte, refs staterefs.Refs, workflowURL string) ([]byte, error) {
 	var readBytes int
 	resolved, err := e.linkerFor(shardNum).Flatten(ctx, flowToken, stateJSON, refs, anchorLoaderIn(db, steps, &readBytes))
 	if readBytes > 0 {

@@ -449,20 +449,19 @@ output; [Backup and Restore](https://docs.dwarf.run/operating/backup-and-restore
 - **A content-addressed side table** (`(hash, bytes)`, flow-scoped). It buys field-granular fetches (read exactly
   the value, not the anchor's whole JSON row) and cross-flow dedup. It costs a new table, a new GC path, a new
   orphan class, and a `Fork`/`Continue` story for blobs whose owning flow may be deleted. Step rows are *already*
-  immutable, flow-scoped, deleted with the flow, and remapped by `Fork`'s id map — a ref into one reuses a lifecycle
+  immutable, flow-scoped, deleted with the flow, and re-pointed by `Fork` as it copies them — a ref into one reuses a lifecycle
   that is entirely paid for. It stays the escape hatch if **overfetch** ever binds (resolving pulls the anchor's
   whole `state + changes`, so a fat anchor row makes the reader pay for bulk nobody wanted).
 - **Delta-encoded step state** (a step's `state` as a delta over its predecessor's, with a bounded lookback). It
   **cuts writes, not reads** — the task still receives fully materialized state at dispatch, so the large field is
   still read and decoded at every one of the N branch dispatches; refs plus the cache improve the read side too. And
   the cost lands on the multi-step-in-one-transaction paths (`computeFinalState`, `Cancel`'s cascade, `Fork`'s
-  DB-side clone, `History`), where a trivial row read becomes a chain resolution. If it is ever revived, do **not**
+  DB-side copy, `History`), where a trivial row read becomes a chain resolution. If it is ever revived, do **not**
   revive the bounded-lookback walk: store an anchor id plus the *cumulative* delta, so materialization is always two
   rows. Note that this is the same skeleton as refs — refs are that idea applied per *field* rather than per *state
   map*, which is what makes them one-hop and cache-friendly.
-- **An inline `"pdf$ref": 1234` key instead of a separate refs column.** Rejected because `Fork` remaps ref targets
-  through its clone id map while cloning rows DB-side, so an inline ref would force every large `state` blob through
-  the engine to remap. Plus: unresolved state would be the same Go type as resolved state, so a missed resolve is
+- **An inline `"pdf$ref": 1234` key instead of a separate refs column.** Rejected because `Fork` re-points ref targets
+  while copying rows DB-side, so an inline ref would force every large `state` blob through the engine to rewrite. Plus: unresolved state would be the same Go type as resolved state, so a missed resolve is
   silent (and its symptom — a missing field — reads as an absent optional); and a user field literally named
   `pdf$ref` becomes a collision.
 - **`JSON_FIELD` extraction for resolution** (available in sequel). Deferred, not adopted: SQL Server's `JSON_VALUE`

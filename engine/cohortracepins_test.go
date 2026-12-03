@@ -32,6 +32,7 @@ import (
 	"github.com/microbus-io/dwarf/hosts"
 	"github.com/microbus-io/dwarf/internal/diagnostics"
 	"github.com/microbus-io/dwarf/internal/enginetest"
+	"github.com/microbus-io/dwarf/internal/janitor"
 	"github.com/microbus-io/dwarf/internal/keys"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/sequel"
@@ -307,6 +308,9 @@ func TestFork_ReconnectsCompletedSiblingWithFencedArrival(t *testing.T) {
 	assert.Must(assert.NotEqual("", xKey))
 	forkKey, err := r.e.Fork(ctx, xKey, nil)
 	assert.Must(assert.NoError(err))
+	// Y is copied with its fenced transition and its lease expired: the orphan repair replays it, and its arrival
+	// resolves the fan-in.
+	r.e.drainJanitorKinds(ctx, janitor.JobOrphanRepair)
 	out, err := r.e.Await(ctx, forkKey)
 	assert.Must(assert.NoError(err))
 	assert.Equal(workflow.StatusCompleted, out.Status)
@@ -330,4 +334,101 @@ func TestFork_ReconnectsCompletedSiblingWithFencedArrival(t *testing.T) {
 	assert.Must(assert.NoError(err))
 	assert.Equal(1, enginetest.CountRows(t, r.e, r.shard,
 		"SELECT COUNT(*) FROM dwarf_steps WHERE flow_id=? AND task_name='Y' AND branch_exit=1 AND successor_id=0", forkID))
+}
+
+// TestFork_ReplaysAFencedArrivalInAnInnerCohort is the nested form of TestFork_ReconnectsCompletedSiblingWithFencedArrival:
+// the fenced arrival is inside a sibling's inner fan-out, which therefore never converged. Fork copies that fan-out as
+// a frame of its own, the fenced step to replay. Its copy must lead to its branches as its source did: with no forward
+// edge, once the replay converges its cohort it reads as a completed tail, and the fork's final state is taken from it
+// rather than from the outer fan-in.
+func TestFork_ReplaysAFencedArrivalInAnInnerCohort(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second*enginetest.TimeoutScale())
+	defer cancel()
+
+	mux := hosts.NewMux()
+	g := workflow.NewGraph("InnerFencedArrival")
+	for _, name := range []string{"Outer", "Rerun", "Inner", "Fast", "Held", "InnerJoin", "OuterJoin"} {
+		g.SetURL(name, "innerfenced/"+name)
+	}
+	g.AddTransitionFanOut("Outer", "Rerun", "Inner")
+	g.AddTransitionFanOut("Inner", "Fast", "Held")
+	g.AddTransitionChain("Fast", "InnerJoin", "OuterJoin", workflow.End)
+	g.AddTransition("Held", "InnerJoin")
+	g.AddTransition("Rerun", "OuterJoin")
+	g.SetFanIn("InnerJoin")
+	g.SetFanIn("OuterJoin")
+	assert.Must(assert.NoError(g.Validate()))
+	mux.HandleGraph("innerfenced/g", g)
+	for _, name := range []string{"Outer", "Rerun", "Inner", "Fast", "InnerJoin"} {
+		mux.HandleTask("innerfenced/"+name, func(context.Context, *workflow.Flow) error { return nil })
+	}
+	gate := make(chan struct{})
+	open := sync.OnceFunc(func() { close(gate) })
+	mux.HandleTask("innerfenced/Held", func(context.Context, *workflow.Flow) error {
+		<-gate
+		return nil
+	})
+	var outerJoins atomic.Int32
+	mux.HandleTask("innerfenced/OuterJoin", func(_ context.Context, f *workflow.Flow) error {
+		outerJoins.Add(1)
+		f.SetString("joined", "yes")
+		return nil
+	})
+
+	e := NewEngineUnderTest(t.Name())
+	defer e.Shutdown(context.Background())
+	defer open() // below the Shutdown, so no worker is left in Held when it drains
+	e.SetHost(mux)
+	assert.Must(assert.NoError(e.SetWorkers(5)))
+	assert.Must(assert.NoError(e.Startup(ctx)))
+	fk, err := e.Create(ctx, "innerfenced/g", nil, nil)
+	assert.Must(assert.NoError(err))
+	shard, _, flowID, _, err := keys.ParseFlowKey(fk)
+	assert.Must(assert.NoError(err))
+	sh, err := e.db.Shard(shard)
+	assert.Must(assert.NoError(err))
+	r := &cohortRaceRig{e: e, fk: fk, db: sh.DB(), shard: shard, flowID: flowID}
+
+	// Rerun has arrived at OuterJoin and Fast at InnerJoin; Held's arrival is held before its transition, then fenced by
+	// the tree's termination.
+	assert.Must(assert.True(enginetest.WaitUntil(t, 5*time.Second, func() bool {
+		return enginetest.CountRows(t, e, shard,
+			"SELECT COUNT(*) FROM dwarf_steps WHERE flow_id=? AND task_name IN ('Outer', 'Inner') AND cohort_arrivals=1", flowID) == 2
+	})))
+	seams := e.diags.Seams()
+	seams.Break(diagnostics.CheckpointBeforeTransitionTx)
+	defer seams.Resume(diagnostics.CheckpointBeforeTransitionTx)
+	open()
+	assert.Must(assert.True(seams.WaitTimeout(ctx, diagnostics.CheckpointBeforeTransitionTx, 5*time.Second*enginetest.TimeoutScale())))
+	assert.Must(assert.NoError(terminateTree(ctx, e, fk, "test")))
+	r.releaseFenced(t, "Held")
+
+	var rerunKey string
+	steps, err := e.History(ctx, fk)
+	assert.Must(assert.NoError(err))
+	for _, step := range steps {
+		if step.TaskName == "Rerun" {
+			rerunKey = step.StepKey
+		}
+	}
+	assert.Must(assert.NotEqual("", rerunKey))
+	forkKey, err := e.Fork(ctx, rerunKey, nil)
+	assert.Must(assert.NoError(err))
+	e.drainJanitorKinds(ctx, janitor.JobOrphanRepair)
+	out, err := e.Await(ctx, forkKey)
+	assert.Must(assert.NoError(err))
+	assert.Equal(workflow.StatusCompleted, out.Status)
+	assert.Equal(int32(1), outerJoins.Load())
+	assert.Equal("yes", out.State.GetString("joined"), "the outer fan-in's output must reach the final state")
+
+	_, _, forkID, _, err := keys.ParseFlowKey(forkKey)
+	assert.Must(assert.NoError(err))
+	assert.Equal(1, enginetest.CountRows(t, e, shard,
+		"SELECT COUNT(*) FROM dwarf_steps WHERE flow_id=? AND task_name='InnerJoin'", forkID))
+	assert.Equal(0, enginetest.CountRows(t, e, shard,
+		"SELECT COUNT(*) FROM dwarf_steps WHERE flow_id=? AND task_name='Inner' AND successor_id=0", forkID),
+		"the inner fan-out's copy leads to its branches")
+	enginetest.AssertInvariants(t, e)
 }

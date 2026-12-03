@@ -62,7 +62,7 @@ left behind.
 | A stop is an open root's alone; a terminate or delete-once-stopped bit keeps its janitor work stamped, a cancel bit's ends with its walk | `stop bits on a child or a closed root`, `terminate or delete bit with no janitor work stamped` | `engine/terminatedrain_test.go`, `engine/cancelwalk_test.go` |
 | A root with a due stamp and no stop bit is closed: the stamp asks for its deletion | `open root stamped for deletion` | |
 | A running flow has a step that will advance it | `running flow with zero non-terminal steps` | |
-| `created` is transient (Fork's clone only) | `flow at rest in created`, `step at rest in created` | |
+| Nothing writes `created` | `flow at rest in created`, `step at rest in created` | |
 | Tree links resolve within one tree | `dangling surgraph link`, `root_flow_id not resolving to a self-root`, `cross-flow DAG edge` | |
 | A flow's depth is its parent's plus one, a root's 0 | `depth not one below the parent's` | `fixtures/subgraphdepthflow_test.go` |
 | One durable advancement per obligation | `completed step still advancing on an open flow`, `successor inserted twice by one transition`, `cohort converged more than once` | `lostcommit_test.go` |
@@ -175,7 +175,7 @@ stop signal - so each post-commit action needs a backstop, named here.
 | Expiration's mark (`expireRoot`, one statement) | an open root `d` past its creation | the root's row | root open and not both its terminate and delete bits set: marked by an earlier pass, a no-op not counted | as Terminate's mark; the close stamps the tree for deletion | none yet |
 | Delete of a terminating root (`deleteFlow`, one statement) | an open root with its terminate bit set | the root's row | root open, terminate bit set, delete bit clear: asked already, nil - or closed since, a closed root's deletion | the root's closing write stamps it for deletion (`closedUnpark`) | none yet |
 | The orphan sweep's termination (`terminateSubtree`) | an open subtree under a closed parent | the subtree's step rows, then its flow rows, then steps again | flows `status NOT IN (terminal)` all zero: already closed, no-op; new children: roll back and re-run | stop signals (the latch board polls) | none yet (the race pins drive it directly, `terminateTree`) |
-| Fork (`forkFrom`) | a closed source | the source root | the source gone or marked: 404 / 409 | the leaf's doorbell (the piston); a retried Fork is a second fork | `FaultForkCommitLost`, `TestLostCommit_Fork` |
+| Fork (`forkFrom`) | a closed source | the source root | the source gone or marked: 404 / 409; a sibling branch not settled: 409 | the leaf's doorbell (the piston); a copied step left to replay its transition, the orphan repair; a retried Fork is a second fork | `FaultForkCommitLost`, `TestLostCommit_Fork` |
 | Retry rewind (`retry`) | step `running`, this `lease_seq` | the step row | `status='running' AND lease_seq=?`: fenced | none | none yet |
 | Redeliver rewind (`redeliverStep`, one statement) | step `running`, this `lease_seq` | the step row | `status='running' AND lease_seq=?`: fenced | none | none yet |
 | Interrupt (`handleInterrupt`) | leaf `running`, this `lease_seq` | the chain's step rows | the leaf must move to `interrupted` under its generation: roll back. Its flows write leaves a cancelling root's work alone | stop signal | none yet |

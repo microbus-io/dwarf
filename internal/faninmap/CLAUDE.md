@@ -62,4 +62,3 @@ cohort resolves through ordinary arrival accounting. `For` returning `""` means
 that is effectively unreachable for any graph `Validate` accepted, and is a defensive fallback rather than
 documented behavior.
 
-Fork uses the map to find the fan-in task of a kept completed branch whose transition was fenced.

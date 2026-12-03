@@ -299,10 +299,10 @@ func TestPayloadVer_ForkRefusesANewerFlow(t *testing.T) {
 	}
 }
 
-// TestPayloadVer_ForkRefusesANewerSubgraph pins that Fork checks every flow it clones, not only the fork step's: a
-// subgraph child is created in its creator's format, so a tree can mix formats, and cloning the child copies rows
-// and remaps refs this build may not read.
-func TestPayloadVer_ForkRefusesANewerSubgraph(t *testing.T) {
+// TestPayloadVer_ForkRefusesANewerChainFlow pins that Fork checks every flow of the chain it copies, not only the fork
+// step's: a subgraph child is created in its creator's format, so a tree can mix formats. A subgraph child off the
+// chain is not copied, so its format does not stop a fork.
+func TestPayloadVer_ForkRefusesANewerChainFlow(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	assert := testarossa.For(t)
@@ -343,10 +343,20 @@ func TestPayloadVer_ForkRefusesANewerSubgraph(t *testing.T) {
 	var doneToken string
 	assert.NoError(db.QueryRowContext(ctx, "SELECT flow_id FROM dwarf_flows WHERE surgraph_flow_id=?", flowID).Scan(&childID))
 	assert.NoError(db.QueryRowContext(ctx, "SELECT step_id, step_token FROM dwarf_steps WHERE flow_id=? AND task_name='Done'", flowID).Scan(&doneID, &doneToken))
-	setFlowPayloadVer(t, db, childID, payloadVer+1)
+	var xID, childHour int
+	var xToken string
+	assert.NoError(db.QueryRowContext(ctx, "SELECT step_id, step_token, flow_created_hour FROM dwarf_steps WHERE flow_id=? AND task_name='X'", childID).
+		Scan(&xID, &xToken, &childHour))
 
-	// Forking at Done keeps Call, whose child is cloned whole.
+	// A newer child off the chain of a fork at Done is not read.
+	setFlowPayloadVer(t, db, childID, payloadVer+1)
 	_, err = e.Fork(ctx, keys.NewStepKey(shard, hour, flowID, doneID, doneToken), nil)
+	assert.NoError(err)
+
+	// A fork at the child's X copies the root as its caller's flow: a newer root is refused.
+	setFlowPayloadVer(t, db, childID, payloadVer)
+	setFlowPayloadVer(t, db, flowID, payloadVer+1)
+	_, err = e.Fork(ctx, keys.NewStepKey(shard, childHour, childID, xID, xToken), nil)
 	if assert.Error(err) {
 		assert.Contains(err.Error(), "payload is in format")
 	}

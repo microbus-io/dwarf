@@ -127,13 +127,18 @@ func TestInsertFlowTx_SelfColumnsInTheInsert(t *testing.T) {
 	if !assert.NoError(err) {
 		return
 	}
-	var tailKey string
+	// The fork is made at the child's Leaf, so it copies a chain of two flows: the root's and the child's.
+	var childKey string
 	for _, s := range steps {
-		if s.TaskName == "Tail" {
-			tailKey = s.StepKey
+		if s.TaskName == "Call" {
+			childKey = s.SubgraphKey
 		}
 	}
-	forkKey, err := e.Fork(ctx, tailKey, nil)
+	childSteps, err := e.History(ctx, childKey)
+	if !assert.NoError(err) || !assert.Len(childSteps, 1) {
+		return
+	}
+	forkKey, err := e.Fork(ctx, childSteps[0].StepKey, nil)
 	if !assert.NoError(err) {
 		return
 	}
@@ -142,8 +147,7 @@ func TestInsertFlowTx_SelfColumnsInTheInsert(t *testing.T) {
 		return
 	}
 
-	// Six flows: the root and its child, the Continue turn and its child, the fork and the clone of the root's
-	// child. Only off PostgreSQL does an UPDATE write a root id, and only for the three roots. The count is a lower
+	// Six flows: the root and its child, the Continue turn and its child, the fork and its child. Only off PostgreSQL does an UPDATE write a root id, and only for the three roots. The count is a lower
 	// bound, since a transaction retry fixes up again.
 	fixups := e.diags.Seams().Visits(diagnostics.CheckpointFlowSelfFixup)
 	if db.DriverName() == "pgx" {

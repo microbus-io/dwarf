@@ -148,8 +148,8 @@ the most. The stops job's walk of a stopping tree still scales with the tree's w
 through the tree a budget a round.
 - **Each flow row holds its `depth`**: 0 for a root (`Create`, `Continue`, Fork's new root), its parent's plus
   one at a spawn's insert (`createSubgraphFlow` reads the parent's with the rest of what the child inherits), and
-  the origin's in Fork's clone, which keeps the tree's shape. A clone left at the column's default puts every
-  cloned flow at depth 0, and a fork at the deepest step then nests 64 levels further.
+  the origin's in each flow Fork copies, which keeps the chain's shape. A copy left at the column's default puts
+  every copied flow at depth 0, and a fork at the deepest step then nests 64 levels further.
 - **The check is in `parkSubgraph`, before the host's `LoadGraph`**, on the depth the claim read with the flow's
   other columns (it never changes, so the claim's copy is current). It refuses through `resolveFailedSpawn` with a
   508 (`http.StatusLoopDetected`), so `flow.Subgraph` returns it as any failed spawn, and the task can route it by
@@ -158,8 +158,8 @@ through the tree a budget a round.
 
 Pinned by `fixtures/subgraphdepthflow_test.go` (a chain to the limit, the spawn past it, and a Fork at the deepest
 step, which nests 64 levels further with the depth uncopied) and by the invariant checker's `depth not one below
-the parent's`. `Fork` clones the tree with an explicit LIFO worklist (`cloneTree` drives `cloneOneFlow` per flow),
-not recursion, so only one flow's clone state - its `graph`/`baggage` JSON among it - is live at a time.
+the parent's`. `Fork` copies only the chain of flows from the root to its step, so it holds at most 65 flows' rows -
+their `graph`/`baggage` JSON among them - for its transaction.
 
 ### Configuration (`Set*` methods)
 
@@ -664,9 +664,10 @@ counts, beside `cohort_failures`, the losses that were cancellations; `propagate
 `cancelled` flag up through nested cohorts, and a cohort that resolves passes on a cancellation only if
 `cohort_cancellations == cohort_failures` - so a real failure anywhere below makes every enclosing resolution a
 failure. A trunk step decides from its own error (`workflow.IsCancelled`). **A `cancelled` step counts as a
-loss everywhere a `failed` one does** (`cohort_failures`, Fork's branch recompute), and Fork rebuilds
-`cohort_cancellations` by the same rule the counters apply: a branch is a cancellation if it holds cancelled
-steps and no failed or terminated one. Get that wrong and a fork resolves `cancelled`, or converges, where the original failed.
+loss everywhere a `failed` one does** (`cohort_failures`, Fork's frame count), and Fork counts
+`cohort_cancellations` by the same rule the counters apply: a branch is a cancellation if every loss in it is a
+cancelled step, or an inner cohort that resolved as one. Get that wrong and a fork resolves `cancelled`, or converges,
+where the original failed.
 
 *`flowLossError` picks the error a resolving flow delivers to its surgraph caller.* It runs inside
 `failFlowTx`, the one in-transaction flow-fail that `failStep` and the cohort-fail branch in `processStep` both
@@ -762,95 +763,117 @@ and the generated histories, whose model marks the tree and walks it at once aft
 that ran across it (`historymodel_test.go`'s `drain`).
 
 **Fork** - The sole recovery/exploration operation, given closed-flow immutability. `Fork(stepKey,
-stateOverrides)` clones a closed flow's execution tree up to a chosen step into a brand-new,
-self-contained **root** flow, then re-runs from that step (optionally with `stateOverrides` merged onto it). The
-original is never mutated. It takes no `FlowOptions` - as a derived operation it inherits the origin flow's
-scheduling and baggage. The fork point may be **any recorded step** - in the
-root flow or deep inside a subgraph (so an execution-DAG UI can fork from any clickable node). Returns the new
-flow's key.
+stateOverrides)` copies what re-running a chosen step of a closed flow needs into a brand-new, self-contained
+**root** flow, then re-runs from that step (optionally with `stateOverrides` applied onto its input). The original is
+never mutated. It takes no `FlowOptions` - as a derived operation it inherits the origin flow's scheduling and
+baggage. The fork point may be **any recorded step** - in the root flow or deep inside a subgraph (so an
+execution-DAG UI can fork from any clickable node). Returns the new flow's key.
 
-*Copy-only-keep, iterative tree walk.* `surgraphChain(forkStepFlow)` yields `rewindByFlow`: each flow on the path
-root→fork-flow maps to its rewind step (the leaf fork step in its own flow; the caller step in each ancestor). Per
-cloned flow, only the steps that are **not** strict DAG-descendants of that flow's rewind step are copied
-(everything, for an off-path completed-prefix subgraph); a per-step `INSERT…SELECT` copies all columns DB-side
-(native timestamps) under a fresh `flow_id`/`step_token`, building an old→new id map; predecessor/successor/lineage
-references are remapped (a ref to a pruned step → 0); cohort `arrivals`/`failures` are recomputed on cloned spawns
-by **counting BRANCHES**, **excluding the whole rewound branch** (so the existing fan-in path converges/
-fails the fork with no special escalation). *Branches, not lineage members:* `lineage_id` is a
-cohort-**counting** device, not a DAG - every step of a per-element sub-pipeline inherits the spawn's lineage, so a
-3-branch cohort of 2-step branches has 6 members, and counting members overshoots `cohort_size`. The walk starts
-at each direct child of the spawn that shares its lineage and descends the branch's sub-DAG; one arrival per
-surviving branch, one failure if any step in it failed, was cancelled or was terminated. The whole rewound *branch* is excluded, not just the
-rewind *step* (a mid-branch rewind keeps its earlier completed steps, and they are not arrivals). A source with a
-direct edge into its own fan-in also arrives on itself as it spawns; no branch carries that arrival, so the
-recount adds `cohort_size` minus the heads, or the clone never converges.
+*Fork duplicates; it never merges, replays a fold or reasons about outcomes* (user, 2026-12-02). A step's `state` is
+a complete snapshot of everything its flow accumulated before it ran, so re-running the cut step needs nothing
+before it in its flow - only what is still waiting for it: the callers it returns to, and the fan-ins it arrives
+at. So the fork copies, for the cut step `CUT` in flow `F_n`, called by `C_(n-1)` in `F_(n-1)` and so on up to the
+root (`surgraphChainIn`, at most 65 flows):
+- **each flow of that chain**, `F_k'`, with its chain step: `CUT` in `F_n`, the caller `C_k` in an ancestor;
+- **each fan-out the chain step runs inside** (a *frame*, `forkFramePlan`): the spawn, and the last step of every
+  other branch, copied as it is. Spawns nest outermost first, each the next one's predecessor and lineage:
 
-*Membership is the lineage CHAIN, not the lineage id.* A **nested** fan-out re-lineages its own children
-(`childLineageID = stepID`), so in `Seed -forEach-> Cell -forEach-> Chunk -> JoinChunk -> JoinCell` the `Chunk`
-steps carry `lineage_id = Cell` while `JoinChunk` carries `Seed` and is reachable only **through** the `Chunk`s.
-Filtering the descent on `lineage_id == spawn` dead-ends the outer walk at the inner spawn: a rewind past the inner
-frame goes unseen (arrivals overshoot) and a failure inside a **kept** branch's inner cohort goes unseen (a fork
-that must re-fail COMPLETES instead). So a step is in spawn `S`'s cohort, at any depth, iff its lineage chain
-upward reaches `S`. That costs no query - Fork holds every step in memory, and a kept step's lineage ancestors
-are always kept - so do not materialize a `lineage_path` column (unbounded length, reindexed on every insert).
-Pinned by `fixtures/forkcohort_test.go`; single-step, non-nested branches (members == branches) cannot show
-either trap.
+```
+SPAWN1' -> SPAWN2' -> { CUT', the other branches' last steps of SPAWN2 }
+        -> { the other branches' last steps of SPAWN1 }
+```
 
-`cloneTree` drives this per flow (`cloneOneFlow`) over an explicit
-LIFO worklist of kept subgraph-caller children, skipping the leaf fork step (which re-spawns a fresh child) -
-iterative rather than recursive, so one flow's clone state is live at a time. Each cloned flow keeps its origin's
-`depth` (see "Size and count limits").
+Nothing else: no step before a flow's first copied one, no member of a branch but its last step, and no subgraph
+child off the chain - a sibling's last step that called one is copied with its outcome, and without the child. A fork's `History` therefore starts at each flow's first copied
+step, and forking a fork reaches only what it copied. Pinned by `TestFork_CopiesOnlyTheChain`,
+`TestForkStraggler_OffTheChainIsNotCopied`, `fixtures/forkcohort_test.go` and `fixtures/forkframe_test.go`.
 
-*Interrupted-kept-step guard.* `cloneOneFlow` copies a kept step's status verbatim, so a kept `interrupted`
-step would clone into the running fork as an orphan - unresumable (`Resume` needs the flow `interrupted`, but the
-fork is `running`) and, as a cohort member, uncountable at fan-in (the cohort recompute scores `interrupted` as
-neither arrival nor failure), wedging the fork permanently. This *cannot* arise from a valid origin: an interrupt
-keeps the whole surgraph chain open (up to the root), and Fork rejects an open root - so a
-closed fork origin never holds an interrupted step (a failed branch of a cohort that also has an interrupted
-branch rests the flow `interrupted`, not `failed`, because the cohort can never fully arrive). The guard is
-therefore defense-in-depth against a broken invariant: cloneOneFlow rejects the fork with 409 if any kept
-(non-rewind) step is `interrupted`, turning a would-be silent permanent wedge into a loud, clean, transactional
-failure that never mutates the origin. The rewind steps themselves (leaf fork step, re-parked ancestor callers)
-are exempt - they are reset/re-parked, so forking *at* an interrupted step is fine.
+*A branch's last step is what the fan-in reads of it* - the same rows `foldLostCohort` rebuilds a cohort from: a
+step of the cohort with no forward edge (`successor_id=0`), or an inner spawn whose cohort never converged
+(`cohort_size>0 AND fan_in_step_id=0`), ordered by `fan_out_ordinal` and grouped into branches by it. Each is:
+- **an arrival** (`branch_exit=1`): counted on the spawn's copy, and read by the fan-in when the cohort converges;
+- **a loss** (`failed`, `terminated`, `cancelled`, or an inner cohort that resolved with a loss): counted an arrival
+  and a failure, and a cancellation only when every loss in it was one. **A lost sibling is copied as a loss** (user,
+  2026-12-02): the fork runs `CUT` until it reaches the fan-in and fails there, as the source did, and forking that
+  fork at the sibling repairs it - one lost branch per fork. A fork whose only losses are cancellations resolves
+  `cancelled`, with the source's `cancel_reason`, which every copied flow carries; a terminated branch is a real
+  loss, never an arrival, since nothing in the fork runs the rest of it (`TestForkCohort_TerminatedBranchIsALoss`);
+- **a fenced transition** (completed, `advancing=1`, no successor, fan-in or cohort - the source closed between the
+  step's completion and its transition): copied still `advancing`, its lease expired, and counted nothing. After the
+  commit the orphan repair re-pends it and dispatch replays the transition, which arrives, or inserts the branch's
+  next step. **Do not count it as an arrival**: no arrival flagged it, and its successor may not be the fan-in. An
+  inner cohort whose every branch arrived but whose fan-in was fenced has its last arrival copied the same way
+  (`branch_exit=0`, one arrival fewer), so its replay resolves the cohort. Pinned by
+  `TestFork_ReconnectsCompletedSiblingWithFencedArrival` (which drives the orphan repair, as a test engine's
+  janitors run only when driven);
+- **anything else - a step still open, an `interrupted` one included - refuses the fork with a 409** ("had not
+  settled"). A closed source never holds one (an interrupt keeps its whole chain open, and Fork refuses an open
+  root), so this is defense in depth: copied into a running fork, such a step would wedge it. Pinned by
+  `TestFork_RejectsInterruptedKeptStep`.
 
-*Chain rewind.* The leaf fork step is reset (merged overrides, cleared output/park/cohort) and **held `created`
-until the full id mapping is in place, then flipped to `pending`** - so a crash mid-clone leaves an inert flow that
-never dispatches (the clone is also one transaction, so a crash rolls back). Each **ancestor caller** up the
-surgraph chain is **re-parked** (`running`/`parkedSubgraph`, `subgraph_done=0`, `changes='{}'`); the re-run
-child's completion revives the caller and execution bubbles back to the root. **Clear the
-caller's `changes`**: the revived run re-executes the task from the top with `changes` as its prior changes, so
-keeping the origin's would hand the re-run the origin's post-`Subgraph` writes, and a read-append-write would extend
-them again. The fork's caller is therefore one run,
-not the origin's runs plus one (pinned by `TestForkflow_InsideSubgraphCallerFoldsOnce`). Chain flows are set `running`
-and start with an empty outcome; off-path prefix subgraphs keep their closed status **and the outcome frozen with
-it** (`final_state`, `error`), since nothing recomputes a closed flow's outcome and `Snapshot` of the cloned child's
-key would otherwise report the defaults (pinned by `TestFork_KeptChildKeepsItsOutcome`).
+A spawn's copy also counts the branches with no members - a source with an edge into its own fan-in arrives on
+itself as it spawns - as `cohort_size` minus the branches seen, the chain's own branch among them, or the fork never
+converges (`TestForkCohort_SourceEdgeIntoItsOwnFanIn`). An inner cohort that converged is no frame: its fan-in
+carries the outer branch's lineage and ordinal, so the outer branch's last step is past it. One that never converged
+is planned as a frame of its own (`forkFramePlan` recurses into its spawn): a loss in it is the outer branch's loss,
+and a replay in it leaves the outer branch to arrive through that replay
+(`TestForkCohort_NestedFailureInAKeptBranchStillFailsTheFork`, `TestForkCohort_NestedRewindExcludesTheWholeOuterBranch`).
+**Its copy leads to the first row copied under it**, as a fan-out's `successor_id` names its first branch. Left at 0,
+once a replay converges its cohort the copy reads as a completed tail - the final state becomes the failed-cohort
+rebuild, without the outer fan-in's output - and as its branch's last step, folded beside the branch's exit and
+refusing a fork of the fork. Pinned by `TestFork_ReplaysAFencedArrivalInAnInnerCohort`,
+`TestForkFrame_AnInnerFrameLeadsToItsBranches` and `TestForkFrame_AnInnerFrameInAFailedForkFoldsOnce`. A cut inside
+the second of two fan-outs in sequence in a branch passes through the first one's fan-in, whose fold the branch holds
+as its own (`TestForkFrame_ACutInTheSecondOfTwoInnerFanOuts`).
 
-*Scheduling and identity.* Scheduling (priority/fairness/time-budget) is inherited from the **root's
-frozen values**, resolved once and applied **uniformly to every cloned flow and step**, because the original
-tree is uniform (subgraph children inherit the parent's scheduling) and a deep-subgraph fork's re-running leaf
-lives in a descendant, so it must carry the same values. The new root mints a fresh detached trace (like
-`Continue`), sets `forked_from_step` to the *original* fork step's id (provenance), and does **not** notify or
-auto-delete. A failed-fan-out
-fork-of-fork is the partial-recovery path: fork one failed branch at a time; the first fork re-fails cleanly via
-cohort accounting (no limbo) until every failed branch is fixed. **A branch lost to a graceful `Cancel` is kept
-exactly like a failed one** - Fork has one rewind point, so it re-runs the chosen step and inherits every sibling's
-recorded loss - and a fork whose only remaining losses are cancelled branches resolves `cancelled`. **A branch a
-`Terminate` stopped is a loss too, never an arrival**: nothing in the fork runs it again, and counted as an
-arrival the fan-in converges on what the branch finished and silently lacks the rest, at any depth - an inner
-cohort the branch had started has no fan-in row to carry its work. A fork that fails on one names it
-(`flowLossError`'s fallback, since no step failed); re-running it means forking at or before its fan-out.
-Pinned by `TestForkCohort_TerminatedBranchIsALoss`. Each cloned
-flow therefore copies its origin's `cancel_reason`, so such a fork reports the reason for the cancellation it
-inherited rather than a reasonless one - but NOT its `cancel_watermark` (see **Cancel**). Re-running every lost
-branch in one fork would need multiple rewind points
-in the cohort recount above; it is deliberately not offered.
+*What a branch wrote before the cut reaches the fan-in through `lineage_changes`*, which the chain step's copy keeps
+(`TestForkFrame_WhatTheBranchWroteBeforeTheCutReachesTheFanIn`). The cut step's overrides are added to it
+(`continuedLineage`, in `forkSource`): an override inside a branch is the branch's write, so the fan-in folds it as
+the branch's own (`TestForkFrame_AnOverrideInABranchReachesTheFanIn`). On the root branch, outside every fan-out, a
+lineage records nothing.
 
-*Caveat:* the cloned-prefix steps keep the **origin's** timestamps (the `INSERT…SELECT` copies `created_at`/
-`started_at`/`updated_at` verbatim); only the **rewound** rows (the leaf fork step and re-parked ancestor
-callers) are stamped fork-time (`NOW_UTC()`). So a cloned prefix's timings match the original, and only the
-re-run boundary reads as new. Every cloned step still carries the CLONE's creation hour (`flow_created_hour`), so for
-the prefix that hour and `created_at` disagree: the hour is the flow's, never the row's.
+*State refs: each flow's first copied step holds its state resolved whole* - the outermost spawn, or the chain step
+on the root branch - and so does the chain step's copy (the leaf's with the overrides applied). Every other copied
+row's refs follow one rule, which duplicates and never merges (`forkRef`):
+- a ref to a copied row reads the copy, which keeps the columns the ref reads;
+- a plain ref the first step's own source state held - same anchor, column and field - reads the first step's
+  state, which holds the value: a document set before the fan-out is stored once there, however many siblings carry
+  it;
+- any other ref is resolved into its row, **by field, never the row**: resolving the whole row inlines every shared
+  field into every sibling. The resolved state passes `checkPayload`.
+
+Every anchor is then in the fork's flow, settled, earlier than the rows reading it, and one hop. Pinned by
+`TestForkFrame_RefsStayInTheFork` (on an unseeded engine).
+
+*Chain rewind.* The cut step's copy is reset - its input the merged state, no output, park, error, cohort,
+interrupt or prompt, attempt 0 - and written `pending`. Each **ancestor caller** is **re-parked** (`running`/`parkedSubgraph`,
+`subgraph_done=0`, `changes='{}'`, no prompt) on the copy of the child below it (`parked_child_flow_id`); the re-run child's
+completion revives the caller and execution bubbles back to the root. **Clear the caller's `changes`**: the revived
+run re-executes the task from the top with `changes` as its prior changes, so keeping the origin's would hand the
+re-run the origin's post-`Subgraph` writes, and a read-append-write would extend them again
+(`TestForkflow_InsideSubgraphCallerFoldsOnce`). **Clear every chain step's prompt** (`interrupt_payload`): an interrupt
+writes its payload onto each step of its chain that holds none, and a Terminate's wake keeps a waiting prompt, so a
+kept one hides the prompt the re-run raises (`TestFork_AReRaisedPromptIsTheForks`). Every copied flow is `running`, with no outcome, and keeps its
+origin's `depth` (see "Size and count limits").
+
+*One transaction, under the Medium deadline, and no size bound* (user, 2026-12-02). Nothing is visible until it
+commits, so a failure is a rollback and nothing is cleaned up. The source root is locked as the transaction's first
+statement (see the comment in `forkFrom`), which holds off the janitor's move and a Delete of the source; the live
+tables are tried first, then the archive day the tree is in. A fork is as large as its widest frame - a cut in one
+branch of a million-branch fan-out copies a million last steps - and one too large for its deadline fails. **Do not
+refuse a fork by size**: the engine does not know how fast the user's database is.
+
+*Scheduling and identity.* Scheduling (priority/fairness/time-budget) is inherited from the **root's frozen
+values**, resolved once and applied **uniformly to every copied flow and step**, because the original tree is
+uniform (subgraph children inherit the parent's scheduling) and a deep-subgraph fork's re-running leaf lives in a
+descendant, so it must carry the same values. The new root mints a fresh detached trace (like `Continue`), sets
+`forked_from_step` to the *original* fork step's id (provenance), and does **not** notify or auto-delete. Each copied
+flow copies its origin's `cancel_reason`, but NOT its `cancel_watermark` (see **Cancel**).
+
+*Caveat:* a copied row keeps the **origin's** timestamps (`created_at`/`started_at`/`updated_at`); only the chain
+steps are stamped fork-time (`NOW_UTC()`), the cut step's creation and start included. Every copied step carries the
+FORK's creation hour (`flow_created_hour`), so for a copied row that hour and `created_at` disagree: the hour is the
+flow's, never the row's.
 
 **Summary** - One flow's `FlowSummary` by key, open or closed, live or archived (`queryLiveOrArchive`), read with
 the lists' `summaryColumns`, `summaryJoins` and `scanListRow`, so a summary by key and a listed row cannot differ.
@@ -1494,10 +1517,10 @@ not parallelism:
   indexed, so that UPDATE can
   never be HOT: a dead row version, and a new entry in each of the row's indexes, for every flow. The other
   dialects keep that fix-up UPDATE, which updates in place, after the entry step; it writes only the self
-  column, since the INSERT stamped `updated_at` in the same transaction. Fork's clone builds its flow rows with
-  the same helper. Pinned by `TestInsertFlowTx_ConcurrentCreates` (every new flow's root id points at its own
-  row, and its entry step belongs to it) and `TestInsertFlowTx_SelfColumnsInTheInsert` (no fix-up on PostgreSQL;
-  the root ids of Create, a subgraph spawn, Continue and both kinds of Fork clone).
+  column, since the INSERT stamped `updated_at` in the same transaction. Fork builds its flow rows with the same
+  helper. Pinned by `TestInsertFlowTx_ConcurrentCreates` (every new flow's root id points at its own row, and its
+  entry step belongs to it) and `TestInsertFlowTx_SelfColumnsInTheInsert` (no fix-up on PostgreSQL; the root ids of
+  Create, a subgraph spawn, Continue, and a Fork's root and copied child).
 - **A batch reader scans with the PostgreSQL driver's own type conversions** when the batch is pipelined, and
   they are stricter than `database/sql`'s: **scan a column into the Go type it is stored as.** A `SMALLINT` flag
   (`delete_on_completion`, `cancelling`, `advancing`, ...) does not scan into a `bool` - it scans into an `int`.
@@ -1530,7 +1553,7 @@ task. It is a defensive fallback, not the documented behavior of an empty array.
 
 **A task name read back from a step row matches the graph exactly - never normalize it.** `Validate` refuses a
 name with leading or trailing whitespace, since a SQL comparison on MySQL or SQL Server ignores trailing spaces and
-a Go map does not; past it, `IsFanIn`, Fork's fan-in edge lookup and `forEachNames` look the stored name up as it
+a Go map does not; past it, `IsFanIn` and `forEachNames` look the stored name up as it
 is. A `TrimSpace` at one of those lookups is a no-op for every valid graph, and if the rule is ever relaxed it misses
 the task at that site alone: a padded spawn's forEach names would enter its fold.
 
@@ -2075,12 +2098,12 @@ merely carried ref is absent from the fan-in's `merged` state, and `Mint`'s re-e
 (`internal/staterefs/CLAUDE.md`, invariants 4 and 5) are what keep the field. Pinned by
 `fixtures/staterefscarryreview_test.go` (populated / empty / nested cohorts, plus `Continue`/`Fork`).
 
-**`Fork` remaps ref targets** through its clone id map, and this is *why refs live in their own column*: Fork
-clones step rows with a DB-side `INSERT...SELECT`, so the payload bytes never pass through the engine — remapping
-a ref buried inside the state JSON would have meant reading every large blob into Go to rewrite it, hauling
-precisely the payloads this feature exists to stop hauling. An anchor is always an ancestor of the step that refs
-it, and pruning removes only descendants of the rewind step, so a kept step's anchors are always kept; a zero
-mapping is caught, not written as a dangling ref. The fork *leaf* gets materialized state and cleared refs.
+**`Fork` re-points ref targets** into the rows it copies (under **Fork**: a copied anchor, the flow's first step,
+or the field resolved into its row), and this is *why refs live in their own column*: Fork copies step rows with a
+DB-side `INSERT...SELECT`, so a payload whose refs all re-point never passes through the engine — rewriting a ref
+buried inside the state JSON would have meant reading every large blob into Go, hauling precisely the payloads this
+feature exists to stop hauling. The fork's first step in each flow and its chain steps get materialized state and
+cleared refs.
 
 **The forEach ordinal context is never ref'd** (`<as>Index`/`<as>Count`) — the engine synthesizes it per branch,
 so its bytes are in no step row and a ref to it would dangle. The engine passes those names as the mint's
@@ -2109,13 +2132,13 @@ belongs to the same flow (anchors never cross a flow; a cohort is one flow). So 
 format" is decided once, at the claim, and holds for everything the dispatch reaches afterwards.
 
 - **Stamped at creation, never raised.** `insertFlowTx` (`Create`, `Continue`, subgraph spawn) stamps `payloadVer`;
-  Fork's clone copies its origin's, since it copies the rows. **Do not let a newer replica raise an open flow's
+  each flow Fork copies keeps its origin's, since it copies the rows. **Do not let a newer replica raise an open flow's
   version when it writes**: an older replica that passed the claim check could then meet the newer rows mid-
   transition - at the fan-in, the anchor resolve, the tails - and none of those can wait. **Do not move the version
   onto the step either**: a step's version says nothing about its anchors or its siblings, so every read site needs
   its own check, and the fan-in's must run after a pure arrival's terminal bail or it rolls back a cohort bump the
   bail must commit.
-- **Separate flows are separate formats.** A subgraph child, a `Continue` turn and a Fork clone of a subgraph
+- **Separate flows are separate formats.** A subgraph child, a `Continue` turn and a Fork's copy of a subgraph
   each carry their own. What crosses between flows - `in`, `final_state`, `subgraph_result`, `Continue`'s
   initial state - is plain JSON, readable in any format, so a v1 parent may run a v2 child. **So `Continue` does
   not check its source's version**: it reads only that `final_state` and the graph, and a check would make an older
@@ -2126,7 +2149,7 @@ format" is decided once, at the claim, and holds for everything the dispatch rea
   to `running`, before anything decodes it. The reads of a flow's steps that are not one of its dispatches -
   `Snapshot` (interrupted), `Step`, `Fork` and the final-state tails (the wedge sweep, a `failStep` past the bound) -
   cannot wait and return a `permanentError` via `checkPayloadVer`. Fork checks twice: the fork step's
-  flow at the leaf read in `forkSource`, before the leaf is decoded, and every cloned flow in `cloneOneFlow`, since a
+  flow at the leaf read in `forkSource`, before the leaf is decoded, and every copied flow in `forkPlan`, since a
   tree can mix formats. Permanent is load-bearing: `failFlowTx` takes it as `{}`, so a newer flow can still fail
   closed, and a terminated flow computes no final state, so one can still be stopped. The tails query joins the flow row for its version rather than paying a read.
 - **Nothing routes a deferred step to a newer replica.** It keeps its `step_id`, so it stays in this replica's
@@ -2164,10 +2187,10 @@ at version 1; the release that first needs it does all of this:
    flow can rest for months. The writers and where each gets the flow's version:
    - **everything a dispatch writes** - the completion, retry and interrupt writes, successors, fan-in rows,
      `fireFanInDirect` - from the claim (`claimRow.flowPayloadVer`);
-   - **Fork's leaf rewrite** (`mergedLeafState`, `forkLeafReduced`, computed in `forkSource`) from the leaf read
+   - **Fork's leaf rewrite** (`mergedLeafState`, `leafLineage`, computed in `forkSource`) from the leaf read
      there;
-   - **Fork's ref remap** in `cloneOneFlow`, which re-marshals every kept step's `state_refs` with this build's
-     encoder, from that function's per-flow read - a respelled ref form would otherwise land in a clone stamped
+   - **Fork's ref re-pointing** in `forkRefs`, which re-marshals every copied row's `state_refs` with this build's
+     encoder, from `forkPlan`'s read of each flow - a respelled ref form would otherwise land in a copy stamped
      with the old version;
    - **a new flow** (`insertFlowTx`) is always written in `payloadVer`, so its first rows need no gate.
 
@@ -2217,18 +2240,17 @@ least one endpoint:
   subgraph-entry steps** have `predecessor_id=0`.
 
 Every reader of a forward edge follows a flagged exit to its spawn: `History` from the spawn rows its tree scan already
-loaded; `Step` (its own row and its caller's) and Fork's descendant walk in SQL (`effectiveSuccessorSQL`); and the
+loaded; `Step` (its own row and its caller's), in SQL (`effectiveSuccessorSQL`); and the
 tail reads, the final state's and `Step`'s backward skip out of a subgraph (`tailStepSQL`). A new reader of
 `successor_id` must too, or it reads every exit as a tail. The renderer ignores
 `step_depth` and `lineage_id` and draws the deduped union of `PredecessorKey` and `SuccessorKey` edges; heads are
 nodes with no incoming edge, tails with no outgoing.
 
-**Fork** remaps a kept spawn's `fan_in_step_id` to the clone's fan-in, or to `0` when the fan-in was pruned, so kept
-exits link to the fan-in the clone inserts. Fork counts a kept completed branch as arrived even when its transition
-never committed - the flow closed first and fenced it - and no arrival flagged that step, so Fork flags its clone when
-the step's task has an edge into the fan-in of its own cohort, found from the task of the spawn its `lineage_id` names
-(`faninmap`). Unflagged, the branch is counted but its step stays a tail, and the fork's `final_state` loses the
-fan-in's output. Pinned by `TestFork_ReconnectsCompletedSiblingWithFencedArrival`.
+**Fork** writes every spawn it copies with `fan_in_step_id=0`, since the fork's cohort has not converged, and every
+copied exit keeps its flag, so the fan-in the fork's cohort inserts links them. A completed branch step whose
+transition the source's close fenced is not flagged and not counted: Fork copies it still `advancing`, and its
+replay arrives, or carries the branch on (under **Fork**). Pinned by
+`TestFork_ReconnectsCompletedSiblingWithFencedArrival`.
 
 **A failed fan-out's terminal state is rebuilt the way the convergence would have built it, not from the tails.**
 When the merge base tail is a cohort member (`lineage_id != 0`), the cohort resolved with failures and never reached
@@ -2684,8 +2706,8 @@ the sole, precise link.
 `parkOwnerGuard` in `subgraph.go`). `running` + `parkedSubgraph` identify a park, not which child owns it: a Retry
 reaps the child and parks the same `step_id` again on a new one, so a stalled worker's late revive, or a sweep
 acting on what it read before the Retry, would settle the new park with the old child's outcome. The spawn's insert
-batch writes the owner (`insertFlowTx`), a delivery that consumes the park and the Retry rewind clear it, and Fork's
-clone points a re-parked ancestor at its cloned child. The wedge sweep fences on the owner its scan read, also when
+batch writes the owner (`insertFlowTx`), a delivery that consumes the park and the Retry rewind clear it, and Fork
+points a re-parked ancestor at its copied child. The wedge sweep fences on the owner its scan read, also when
 that child's row is gone. **Do not derive the owner from the child flows in the delivery's predicate** (`MAX(flow_id)
 WHERE surgraph_step_id=...`): PostgreSQL rechecks a row it waited to lock against the row's new version, but reads
 every other table from the statement's older snapshot, so a delivery that waited out a Retry and re-park still sees
@@ -2705,10 +2727,9 @@ immutable** thereafter:
   The own-id convention - rather than `0`-means-self - keeps the root's *own* row matching the membership scan with no `COALESCE`/`OR` predicate.
 - A subgraph child **inherits** the parent's `root_flow_id` (`createSubgraphFlow` reads it alongside the inherited
   scheduling/budget and passes it into `createWithGraph`).
-- A `Fork` clone is a fresh self-contained tree: the new root is its **own** root, and the fork's cloned subgraph
-  descendants inherit the **new** root's id (`cloneOneFlow` stamps `cc.newRootFlowID`, set right after the root
-  insert and before any descendant is taken off the worklist). The fork does **not** inherit the origin's
-  `root_flow_id`.
+- A `Fork` is a fresh self-contained tree: the new root is its **own** root, and each copied subgraph flow below
+  it takes the **new** root's id (`forkWriteFlow`, which writes the chain root first). The fork does **not** inherit
+  the origin's `root_flow_id`.
 
 Single-shard by construction: subgraph flows have parent-shard affinity, so a whole tree lives on one shard and
 `root_flow_id` never crosses shards. (If that affinity ever changed, tree scans would need cross-shard fan-out.)
@@ -2744,8 +2765,8 @@ nesting is deep, the tree as wide as its widest fan-out, and every leaf interrup
 interrupting a fan-out of W subgraph leaves read O(W^2) rows (`TestWideflow/subgraph_tree_past_the_ceiling`, at
 W=2,200, is where it shows).
 
-`Fork`'s own tree-discovery uses `surgraphChain` + per-flow child queries while it walks its worklist (it needs the
-structure to clone, not just membership), and `deleteSubgraphFlowsRootedAt` stays step-scoped (`surgraph_step_id`).
+`Fork` walks up with `surgraphChainIn` and copies only that chain, so it needs no tree scan, and
+`deleteSubgraphFlowsRootedAt` stays step-scoped (`surgraph_step_id`).
 
 `History` assembly rides the same principle with its own two inline `root_flow_id` queries rather than a named
 walk (it needs a *caller-step*-keyed child map with each child's `workflow_url`/`workflow_name`, a shape the
@@ -3576,7 +3597,7 @@ Propagation onto step rows: where the resolved values are in hand (the entry ste
 in the deep `processStep` paths (fan-out and the two fan-in inserts), the values - including the flow's frozen
 `time_budget_ms` - are read once per step execution with the flow row (the claim's join on PostgreSQL, the
 flow-row read elsewhere) and threaded through the call chain into the INSERTs as bind parameters. **Do not read
-them by a scalar subquery on `dwarf_flows` per inserted row** - that is 3N PK lookups per N-way fan-out. `Fork` resolves scheduling once for the whole cloned tree and binds it on every cloned flow and step
+them by a scalar subquery on `dwarf_flows` per inserted row** - that is 3N PK lookups per N-way fan-out. `Fork` resolves scheduling once for the whole fork and binds it on every copied flow and step
 (see "Fork").
 
 **Why the scheduling design is shaped this way:**
@@ -3617,8 +3638,9 @@ Once terminal (`completed`/`failed`/`terminated`/`cancelled`), the park slot is 
 terminal-transition code path resets `parked` in the same UPDATE (the `failStep` write, the `terminateSubtree`
 cascade, the `processStep` terminal-flow guard). Without this, a step that was parked
 when its flow reached a terminal status would sit terminal with non-zero `parked` - invisible to the selection index but never
-re-leased. A `Fork` clone writes each step's `parked` explicitly (the re-parked ancestor callers to `parkedSubgraph`,
-all other cloned steps to `parkedNone`), so cloned rows never inherit a stale non-zero `parked`.
+re-leased. A `Fork` writes its chain steps' `parked` explicitly (the re-parked ancestor callers to `parkedSubgraph`,
+the cut step to `parkedNone`); every other row it copies is terminal or a spawn, whose `parked` is already
+`parkedNone`.
 
 ## Metrics (`engine/metrics.go`)
 
@@ -3784,9 +3806,9 @@ so a chart can split task data from engine snapshots from human-in-the-loop payl
 read (state+changes+resume_data+subgraph_result), completion/retry/park/interrupt `changes` writes, the
 interrupt payload write, successor/fan-in `state` snapshot and `state_refs` writes, the entry `state` write, and the fan-in merge's cohort
 reads. Deliberately NOT counted: introspection reads (the lists/`History`/`Snapshot`), flow-row payloads
-(`final_state`, `baggage`, `graph` - per-flow context, not per-step data), Fork's clone (a DB-side
-`INSERT…SELECT`; the bytes never pass through the engine - though its leaf's flatten does count, as `state_ref`
-reads), and the `Resume`/surgraph-revive *writes* of
+(`final_state`, `baggage`, `graph` - per-flow context, not per-step data), Fork's copies (a DB-side
+`INSERT…SELECT`; the bytes never pass through the engine - though the refs it resolves, the cut step's among them,
+do count, as `state_ref` reads), and the `Resume`/surgraph-revive *writes* of
 `resume_data`/`subgraph_result` (cold paths where the workflow URL is not in hand - those bytes are
 counted on the claim *read* at the re-dispatch they trigger, so every payload is counted in at least one
 direction). The metric exists to track against the database's byte-throughput ceiling (disk/WAL), which
@@ -3933,9 +3955,9 @@ once, by its own path (`TestMetrics_TerminateCountsOnlyTheFlowsItClosed`).
 `cancelled` (a graceful `Cancel` whose every loss was a cancellation) is tallied the same way, from both
 `failStep` and the cohort-fail path. **Every path that starts a flow must call
 `metricFlowStarted`** - `Create`, `Continue`, AND `Fork` (which builds its new root through its own
-`INSERT...SELECT` clone and so is the easy one to miss): a fork's completion runs through the same `completeFlow`
+writes, not `insertFlowTx`, and so is the easy one to miss): a fork's completion runs through the same `completeFlow`
 that increments `dwarf_flows_closed`, so a missing start makes the standard in-flight panel
-(`started - closed`) drift negative by one per fork. **Fork counts every flow it clones `running`** - the new root
+(`started - closed`) drift negative by one per fork. **Fork counts every flow it copies** - the new root
 AND each subgraph flow on the path down to a fork step inside a subgraph, since each of them ends through
 `completeFlow` (`TestMetrics_StartedAndClosedBalanceAcrossTrees`). Subgraph flows are counted too - the start
 path and `completeFlow` run for them - so no `surgraph_flow_id` filter; the `workflow` label lets dashboards
@@ -4267,7 +4289,7 @@ Each shard keeps a pair of archive tables per UTC day (the mechanism and its tra
   `Snapshot` and `Await` report the terminated outcome; the lists and `History` leave the tree out once it is stamped,
 as for any marked tree. **The pass reads no index of its own: it walks the primary key oldest first** and stops at
   the first row that has not expired, which works because `flow_id` follows creation order and every flow row's
-  `created_at` is the column default - Fork's clone writes none (it lists its columns), and `Continue` is a Create.
+  `created_at` is the column default - Fork writes none on a flow (it lists its columns), and `Continue` is a Create.
   Keep it so: a flow insert that copied an older `created_at` would sit past a young row and never expire. **Do not
   add a `(status, created_at)` index for it**: one more index entry, and its WAL, on every flow insert and every
   flow-row update (none is HOT, since nearly every one sets the indexed `updated_at`). The walk passes over closed flows waiting for archiving and subgraph children (ended with their
@@ -4377,10 +4399,10 @@ as for any marked tree. **The pass reads no index of its own: it walks the prima
   - **State refs resolve from the table the step was read from** (`resolveStateRefsIn`): an anchor never crosses a
     flow, so it is in the same day. The ref cache is keyed by step id, which the move keeps, so a cached anchor stays
     right.
-  - **Fork reads its source from either side and writes the clone into the live tables** (`forkFrom`, once per
+  - **Fork reads its source from either side and writes the fork into the live tables** (`forkFrom`, once per
     side). Each pass is one transaction that opens by locking the source root - named by the step key's flow, in
     that side's flows table - and reads the source only under the lock (`forkSource`). The janitor locks a root
-    before it moves its tree, so a root the live pass locked stays live for the whole clone; a live pass that locks
+    before it moves its tree, so a root the live pass locked stays live for the whole fork; a live pass that locks
     nothing (`errForkSourceNotHere`) means the tree is archived or never existed, and the archive pass forks from
     the day. An archived root is locked in its day's table: a `touch` flip on SQLite and SQL Server, and on
     PostgreSQL a `FOR NO KEY UPDATE` that marks the row too, clearing its page's all-frozen bit in a table set to
@@ -4658,14 +4680,14 @@ ordering:
 
 `Create` inserts the flow row (already `running`), then the entry step, then - off PostgreSQL - fixes a new root's
 root id - flow-row-first in statement order, but into a **brand-new** flow whose rows no concurrent transaction can reach until commit, so it
-honors no existing-row lock order and cannot cycle. `Fork` performs its entire tree clone (an iterative worklist) in one
-transaction (so a crash mid-clone rolls back), and the leaf fork step is held `created` until the mapping is complete.
-**Fork's transaction opens by locking the origin root (`lockRows`), because the clone reads before it writes.** On
+honors no existing-row lock order and cannot cycle. `Fork` writes its whole fork in one transaction, into brand-new
+flows the same way, so a crash mid-fork rolls back and no half-built fork is ever visible.
+**Fork's transaction opens by locking the origin root (`lockRows`), because the fork reads before it writes.** On
 SQLite a read-first transaction cannot upgrade against a concurrent writer and gets `SQLITE_BUSY` (`SQLITE_LOCKED`
 under a shared cache, as in the test suite) at once on every `Transact` retry - measured as ~1 Fork in 8 failing under the bench soak. Pinned by
 `TestFork_TransactionOpensWithAWrite`, which reads each attempt's first statement off the database spans; the soak
 in `fixtures/forkconcurrentflow_test.go` catches a read-first Fork only now and then. Do not try to make that race
-deterministic with a checkpoint inside the clone: modernc waits on a shared-cache lock with `sqlite3_unlock_notify`,
+deterministic with a checkpoint inside the fork: modernc waits on a shared-cache lock with `sqlite3_unlock_notify`,
 which cannot be interrupted, so a probing writer blocks rather than being refused, and blocked cannot be told from
 held without a timer. Every other `Transact` in the engine already opens with a write; a new one
 that reads first needs the same. Fork reads its origin only under that lock, so a Delete that stamped the
@@ -4995,9 +5017,10 @@ engine's own, an operator session, a host query or a replication slot can each s
   There is no separate `Start`, so no inert `created` window. Self-healing.
 - **Resume** - one transaction (steps -> `pending`, flow -> `running`). A crash after commit but before the
   doorbell leaves a due `pending` leaf for the next piston cycle. Self-healing.
-- **Fork** - one transaction clones the whole tree (new flow + step rows, id remap, re-parked ancestor callers), with
-  the leaf fork step held `created` until the mapping completes, then enqueue. A pre-commit crash rolls back entirely
-  (no partial clone); after a post-commit crash before the doorbell, the next piston cycle selects the `pending` leaf. The original flow is
+- **Fork** - one transaction writes the whole fork (the chain's flows, their frames' copied rows, the re-parked
+  callers and the `pending` cut step), then enqueue. A pre-commit crash rolls back entirely (no partial fork); after a
+  post-commit crash before the doorbell, the next piston cycle selects the `pending` leaf, and the orphan repair
+  re-pends any copied step left to replay its transition. The original flow is
   read-only throughout, so it is never at risk. Self-healing.
 - **Terminate** - one statement on the root's row. A crash before it commits leaves the tree untouched; after it, the
   mark is durable and the drain is dispatch's and the stops job's, both of which start over from the rows after a
