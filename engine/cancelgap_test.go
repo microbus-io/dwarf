@@ -303,8 +303,7 @@ func TestCancel_TheCutoffCoversAStepCommittedWhileItWaited(t *testing.T) {
 	e.SetHost(mux)
 	assert.Must(assert.NoError(e.Startup(ctx)))
 	db := firstShard(e).DB()
-	waiting := lockWaitsSQL(db.DriverName())
-	if waiting == "" {
+	if !readsLockWaits(db.DriverName()) {
 		t.Skip("no lock wait to observe on " + db.DriverName())
 	}
 
@@ -340,8 +339,8 @@ func TestCancel_TheCutoffCoversAStepCommittedWhileItWaited(t *testing.T) {
 			t.Fatal("Cancel returned while the root's row was held", err)
 		default:
 		}
-		var n int
-		assert.Must(assert.NoError(db.QueryRowContext(ctx, waiting).Scan(&n)))
+		n, err := lockWaits(ctx, db)
+		assert.Must(assert.NoError(err))
 		if n > 0 {
 			break
 		}
@@ -360,16 +359,4 @@ func TestCancel_TheCutoffCoversAStepCommittedWhileItWaited(t *testing.T) {
 	var cutoff int64
 	assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT cancel_watermark FROM dwarf_flows WHERE flow_id=?", rootID).Scan(&cutoff)))
 	assert.True(cutoff >= inserted, "the cutoff covers the step committed while Cancel waited", cutoff, inserted)
-}
-
-// lockWaitsSQL counts the transactions of this database waiting on a lock, or is empty where the test does not read it.
-func lockWaitsSQL(driver string) string {
-	switch driver {
-	case "pgx":
-		return "SELECT COUNT(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock'"
-	case "mysql", "mariadb":
-		return "SELECT COUNT(*) FROM information_schema.INNODB_TRX WHERE trx_state='LOCK WAIT'" +
-			" AND trx_mysql_thread_id IN (SELECT ID FROM information_schema.PROCESSLIST WHERE DB=DATABASE())"
-	}
-	return ""
 }

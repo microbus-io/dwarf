@@ -1224,8 +1224,7 @@ func TestClaim_ACoveredFanInHeldBehindARivalClaimIsLost(t *testing.T) {
 	e.SetHost(mux)
 	assert.NoError(e.SetWorkers(0))
 	assert.Must(assert.NoError(e.Startup(t.Context())))
-	waiting := lockWaitsSQL(firstShard(e).DB().DriverName())
-	if waiting == "" {
+	if !readsLockWaits(firstShard(e).DB().DriverName()) {
 		t.Skip("no lock wait to observe on " + firstShard(e).DB().DriverName())
 	}
 
@@ -1258,7 +1257,7 @@ func TestClaim_ACoveredFanInHeldBehindARivalClaimIsLost(t *testing.T) {
 	claimed := make(chan error, 1)
 	go func() { claimed <- e.processStep(ctx, shard, jID, noTurn) }()
 	// The wait is read on the rival's own connection: with no workers the pool has none to spare while the rival and
-	// the waiting claim each hold one. PostgreSQL keeps a transaction's view of pg_stat_activity until it is cleared.
+	// the waiting claim each hold one.
 	deadline := time.Now().Add(30 * time.Second * enginetest.TimeoutScale())
 	for {
 		select {
@@ -1266,12 +1265,8 @@ func TestClaim_ACoveredFanInHeldBehindARivalClaimIsLost(t *testing.T) {
 			t.Fatalf("the claim returned without waiting on the rival's row: %v", err)
 		default:
 		}
-		if db.DriverName() == "pgx" {
-			_, err := rival.ExecContext(ctx, "SELECT pg_stat_clear_snapshot()")
-			assert.Must(assert.NoError(err))
-		}
-		var n int
-		assert.Must(assert.NoError(rival.QueryRowContext(ctx, waiting).Scan(&n)))
+		n, err := lockWaits(ctx, rival)
+		assert.Must(assert.NoError(err))
 		if n > 0 {
 			break
 		}

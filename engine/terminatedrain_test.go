@@ -477,9 +477,9 @@ func loseDeliveryUnderTheMark(t *testing.T, fault, childStatus string) {
 // dialect where the wait cannot be read.
 func awaitLockWait(t *testing.T, e *Engine, done <-chan error) (returned bool, err error) {
 	t.Helper()
-	waiting := lockWaitsSQL(firstShard(e).DB().DriverName())
-	if waiting == "" {
-		t.Skip("no lock wait to observe on " + firstShard(e).DB().DriverName())
+	db := firstShard(e).DB()
+	if !readsLockWaits(db.DriverName()) {
+		t.Skip("no lock wait to observe on " + db.DriverName())
 	}
 	deadline := time.Now().Add(30 * time.Second * enginetest.TimeoutScale())
 	for {
@@ -488,8 +488,8 @@ func awaitLockWait(t *testing.T, e *Engine, done <-chan error) (returned bool, e
 			return true, err
 		default:
 		}
-		var n int
-		if err := firstShard(e).DB().QueryRowContext(t.Context(), waiting).Scan(&n); err != nil {
+		n, err := lockWaits(t.Context(), db)
+		if err != nil {
 			t.Fatal(err)
 		}
 		if n > 0 {
@@ -522,7 +522,7 @@ func TestTerminateDrain_ADeleteDuringTheRootsCloseIsKept(t *testing.T) {
 		return errors.New("boom")
 	})
 	e := drainEngine(t, mux, true)
-	if lockWaitsSQL(firstShard(e).DB().DriverName()) == "" {
+	if !readsLockWaits(firstShard(e).DB().DriverName()) {
 		t.Skip("no lock wait to observe on " + firstShard(e).DB().DriverName())
 	}
 
@@ -572,7 +572,7 @@ func TestTerminateDrain_ATakeBackLosesToAParkCommittedFirst(t *testing.T) {
 	})
 	mux.HandleTask("takebackpark/work", noopTask)
 	e := drainEngine(t, mux, true)
-	if lockWaitsSQL(firstShard(e).DB().DriverName()) == "" {
+	if !readsLockWaits(firstShard(e).DB().DriverName()) {
 		t.Skip("no lock wait to observe on " + firstShard(e).DB().DriverName())
 	}
 
