@@ -260,12 +260,12 @@ func TestMetrics_EmittedOnRun(t *testing.T) {
 	assert.True(ok, "dwarf_steps_executed{status=completed} should be present")
 	assert.Equal(int64(2), executed)
 
-	// State byte throughput: both counters fire on the execution path, labelled by workflow and by the
-	// column the bytes moved through. Even no-op tasks carry at least the empty-object JSON ("{}"), so the
-	// workflow-level sums are strictly positive; per-column, the entry snapshot ("state"), the successor's refs
-	// ("state_refs") and the completion delta ("changes") must all appear for this two-task linear flow.
-	writeBytes, ok := sumCounter(rm, "dwarf_state_write_bytes", "workflow", "metricsflow.verify:428/g")
-	assert.True(ok, "dwarf_state_write_bytes{workflow} should be present")
+	// State byte throughput: both counters fire on the execution path, labelled by the column the bytes moved
+	// through. Even no-op tasks carry at least the empty-object JSON ("{}"), so the sums are strictly positive;
+	// per-column, the entry snapshot ("state"), the successor's refs ("state_refs") and the completion delta
+	// ("changes") must all appear for this two-task linear flow.
+	writeBytes, ok := sumCounter(rm, "dwarf_state_write_bytes", "", "")
+	assert.True(ok, "dwarf_state_write_bytes should be present")
 	assert.True(writeBytes > 0, "state write bytes should be positive, got %d", writeBytes)
 	stateW, ok := sumCounter(rm, "dwarf_state_write_bytes", "column", "state")
 	assert.True(ok, "dwarf_state_write_bytes{column=state} should be present")
@@ -277,13 +277,53 @@ func TestMetrics_EmittedOnRun(t *testing.T) {
 	refsW, ok := sumCounter(rm, "dwarf_state_write_bytes", "column", "state_refs")
 	assert.True(ok, "dwarf_state_write_bytes{column=state_refs} should be present")
 	assert.True(refsW > 0)
-	readBytes, ok := sumCounter(rm, "dwarf_state_read_bytes", "workflow", "metricsflow.verify:428/g")
-	assert.True(ok, "dwarf_state_read_bytes{workflow} should be present")
+	readBytes, ok := sumCounter(rm, "dwarf_state_read_bytes", "", "")
+	assert.True(ok, "dwarf_state_read_bytes should be present")
 	assert.True(readBytes > 0, "state read bytes should be positive, got %d", readBytes)
+
+	// The workflow URL is the host's to choose, so no instrument records it: its values would be unbounded.
+	assert.Equal(0, pointsWith(rm, "workflow"), "no data point carries a workflow attribute")
 
 	// The queue-depth observable gauge always emits a point at collection time.
 	assert.True(gaugePresent(rm, "dwarf_steps_queue_depth"), "dwarf_steps_queue_depth gauge should be present")
 	assert.True(gaugePresent(rm, "dwarf_state_cache_bytes"), "dwarf_state_cache_bytes gauge should be present")
+}
+
+// pointsWith counts the data points of every instrument in rm that carry the attribute key.
+func pointsWith(rm metricdata.ResourceMetrics, key string) int {
+	n := 0
+	count := func(set attribute.Set) {
+		if _, ok := set.Value(attribute.Key(key)); ok {
+			n++
+		}
+	}
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			switch d := m.Data.(type) {
+			case metricdata.Sum[int64]:
+				for _, dp := range d.DataPoints {
+					count(dp.Attributes)
+				}
+			case metricdata.Sum[float64]:
+				for _, dp := range d.DataPoints {
+					count(dp.Attributes)
+				}
+			case metricdata.Gauge[int64]:
+				for _, dp := range d.DataPoints {
+					count(dp.Attributes)
+				}
+			case metricdata.Gauge[float64]:
+				for _, dp := range d.DataPoints {
+					count(dp.Attributes)
+				}
+			case metricdata.Histogram[float64]:
+				for _, dp := range d.DataPoints {
+					count(dp.Attributes)
+				}
+			}
+		}
+	}
+	return n
 }
 
 // failingAt is dwarf_archive_failing_seconds on shard: the largest of its archiving jobs' series, and whether any is
@@ -853,8 +893,8 @@ func TestOrphanDetection_EmitsMetric(t *testing.T) {
 	if !assert.NoError(reader.Collect(ctx, &rm)) {
 		return
 	}
-	orphaned, ok := sumCounter(rm, "dwarf_flows_orphaned", "workflow", "orphanmetric.verify:428/g")
-	assert.True(ok, "dwarf_flows_orphaned{workflow} should be present")
+	orphaned, ok := sumCounter(rm, "dwarf_flows_orphaned", "", "")
+	assert.True(ok, "dwarf_flows_orphaned should be present")
 	assert.Equal(int64(1), orphaned, "the forged orphan is counted exactly once")
 }
 

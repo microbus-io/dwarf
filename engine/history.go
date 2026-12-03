@@ -300,7 +300,7 @@ func (e *Engine) stepIn(ctx context.Context, db *sequel.DB, t flowTables, shardN
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
-	if _, err = e.resolveStateRefsIn(ctx, db, t.steps, shardNum, flowToken, fs.State, refs, nil, ""); err != nil {
+	if err = e.inspectStateRefs(ctx, db, t.steps, shardNum, flowToken, fs.State, refs); err != nil {
 		return nil, errors.Trace(err)
 	}
 	// A write shows as its new value and a delete as a null, which is how a caller reads a delete.

@@ -753,7 +753,7 @@ every replica; 0 derives it from `GOMEMLIMIT` or the host's memory - the artifac
 (periodic readout), `-pprof` (CPU + heap profiles), `-log-level` (the engines' own log on stderr, `warn` by
 default; the engine's default logger discards everything, so without it a role change or a stale peer row
 leaves no trace in a rig's log), `-mix "0.85:linear:1K,0.15:fanout:4K:8"` (per-flow classes, each its own
-payload and shape under its own graph URLs; usable in any mode), `-volume-checkpoints` (the step-row counts a
+payload and shape under its own graph and task URLs; usable in any mode), `-volume-checkpoints` (the step-row counts a
 `-volume` fill probes at), `-volume-side live|archive` (which tables the fill grows: `archive`, the default, lets flows close and counts both
 sides' rows and sizes, probing `History`/`Step` of the fill's first flow from the archive and `ListClosed` beside
 the live probes; `live` runs every flow under a root that interrupts and is never resumed, so the live tables grow -
@@ -784,9 +784,12 @@ retention drops whole days. Four things about it:
 - **Percentiles do not add up across intervals or replicas, so every latency is also kept as a histogram**
   (`latencyHist`, buckets 10% apart: bucket b holds [1.1^b, 1.1^(b+1)) ms). Sum the buckets over a minute, a phase
   or both replicas, then read the percentile; it is within 10%. Never average two p99s.
-- **Steps by class are closed flows x steps per flow**, because the engine counts executed steps by status and shard
-  only, never by task or workflow. They lag executed steps by the flows in flight, so they agree over a run, not
-  over a burst. The backlog by band is reported by the shard's backlog leader alone, refreshed every 30 s: take a
+- **Steps by class are the tasks the bench's host starts for the class, and closed flows by class those steps over
+  the class's steps per flow** (`classTasks`), because the engine labels no counter by task or workflow. The host
+  tells a class by its task URL's prefix, so each `-mix` class is registered under a namespace of its own, even
+  beside a class of the same payload and shape. A task started again (a retry, a recovered step) counts again, and
+  closed flows by class run ahead of the engine's closes by the flows in flight, so they agree over a run, not over
+  a burst. The backlog by band is reported by the shard's backlog leader alone, refreshed every 30 s: take a
   fleet's reading as the max over its processes.
 - **SIGTERM is a graceful stop** (stop creating, write the artifact, let the engines drain), which is what a
   rolling restart sends. At the schedule's end a process instead waits until no flow is running on the shard,

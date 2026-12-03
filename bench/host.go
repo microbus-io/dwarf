@@ -19,6 +19,7 @@ package main
 import (
 	"context"
 	"math/rand/v2"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -62,12 +63,31 @@ func (h *benchHost) LoadGraph(ctx context.Context, workflowURL string) (*workflo
 // is still progress.
 var tasksStarted atomic.Int64
 
+// classTasks counts the tasks started for each -real class, matched by task URL prefix: the engine counts its steps
+// by status and shard only, never by task or workflow, so the bench counts each class's steps itself. main sets it before
+// any engine starts, and only for -real. Each -mix class is registered under a namespace of its own (buildMix), so a
+// prefix names one class.
+var classTasks []*classTaskCount
+
+// classTaskCount is one class's started tasks, with its steps per flow, which converts them into flows.
+type classTaskCount struct {
+	class, prefix string
+	stepsPerFlow  int
+	started       atomic.Int64
+}
+
 func (h *benchHost) ExecuteTask(ctx context.Context, taskURL string, f *workflow.Flow) error {
 	task := h.tasks[taskURL]
 	if task == nil {
 		return errors.New("unknown task %q", taskURL)
 	}
 	tasksStarted.Add(1)
+	for _, c := range classTasks {
+		if strings.HasPrefix(taskURL, c.prefix) {
+			c.started.Add(1)
+			break
+		}
+	}
 	delay := h.profile.delayAt(time.Now())
 	if len(h.delayDist) > 0 {
 		delay = h.delayDist.sample(rand.Float64())

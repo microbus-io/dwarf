@@ -155,8 +155,8 @@ func (e *Engine) forkFrom(ctx context.Context, db *sequel.DB, src flowTables, sh
 	// Every flow of the fork - the new root and each subgraph flow between it and the fork step - starts running and
 	// ends through completeFlow, which counts it in dwarf_flows_closed. Each is counted as started too, or the in-flight
 	// panel (started - ended) drifts by one per flow.
-	for _, fl := range fk.flows {
-		e.metricFlowStarted(ctx, fl.workflowURL, fk.priority, shardNum)
+	for range fk.flows {
+		e.metricFlowStarted(ctx, fk.priority, shardNum)
 	}
 	e.enqueueStep(ctx, shardNum, fk.newLeafStepID)
 	return newFlowKey, nil
@@ -263,7 +263,7 @@ func (e *Engine) forkSource(ctx context.Context, tx *sequel.Tx, src flowTables, 
 
 	// The fork's leaf step is written with fully MATERIALIZED state (and no state refs): the caller's overrides merge
 	// onto the real values, and the leaf is the one row the fork re-runs from. Its successors mint refs normally.
-	resolvedLeafState, err := e.resolvedStepState(ctx, tx, src.steps, shardNum, leafFlowToken, forkStepState, forkStepRefs, rootWorkflowURL)
+	resolvedLeafState, err := e.resolvedStepState(ctx, tx, src.steps, shardNum, leafFlowToken, forkStepState, forkStepRefs)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -538,7 +538,7 @@ func (e *Engine) forkPlan(ctx context.Context, tx *sequel.Tx, fk *forkCopy) erro
 		if fl == fk.flows[len(fk.flows)-1] {
 			fl.chainState = fk.mergedLeafState
 		} else {
-			fl.chainState, err = e.resolvedStepState(ctx, tx, src.steps, fk.shard, fl.token, chainStateJSON, fl.chainStep.refs, fl.workflowURL)
+			fl.chainState, err = e.resolvedStepState(ctx, tx, src.steps, fk.shard, fl.token, chainStateJSON, fl.chainStep.refs)
 			if err == nil {
 				err = e.checkPayload("state of a forked caller", fl.chainState)
 			}
@@ -554,7 +554,7 @@ func (e *Engine) forkPlan(ctx context.Context, tx *sequel.Tx, fk *forkCopy) erro
 		if err := tx.QueryRowContext(ctx, "SELECT state FROM "+src.steps+" WHERE step_id=?", first.id).Scan(&firstStateJSON); err != nil {
 			return errors.Trace(err)
 		}
-		fl.firstState, err = e.resolvedStepState(ctx, tx, src.steps, fk.shard, fl.token, firstStateJSON, first.refs, fl.workflowURL)
+		fl.firstState, err = e.resolvedStepState(ctx, tx, src.steps, fk.shard, fl.token, firstStateJSON, first.refs)
 		if err == nil {
 			err = e.checkPayload("state of a forked fan-out", fl.firstState)
 		}
@@ -838,7 +838,7 @@ func (e *Engine) forkRefs(ctx context.Context, tx *sequel.Tx, fk *forkCopy, fl *
 		if err := tx.QueryRowContext(ctx, "SELECT state FROM "+fk.src.steps+" WHERE step_id=?", s.id).Scan(&stateJSON); err != nil {
 			return errors.Trace(err)
 		}
-		resolved, err := e.flattenRefs(ctx, tx, fk.src.steps, fk.shard, fl.token, stateJSON, unmapped, fl.workflowURL)
+		resolved, err := e.flattenRefs(ctx, tx, fk.src.steps, fk.shard, fl.token, stateJSON, unmapped)
 		if err == nil {
 			err = e.checkPayload("state of a forked step", resolved)
 		}

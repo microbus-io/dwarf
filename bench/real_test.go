@@ -230,9 +230,9 @@ func TestLatencyBucket(t *testing.T) {
 func TestSplitKey(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
-	name, attrs := splitKey("dwarf_flows_closed|priority=50|shard=1|status=completed|workflow=bench/m1/linear")
+	name, attrs := splitKey("dwarf_flows_closed|priority=3|shard=1|status=completed")
 	assert.Equal("dwarf_flows_closed", name)
-	assert.Equal(map[string]string{"priority": "50", "shard": "1", "status": "completed", "workflow": "bench/m1/linear"}, attrs)
+	assert.Equal(map[string]string{"priority": "3", "shard": "1", "status": "completed"}, attrs)
 	name, attrs = splitKey("dwarf_steps_executed")
 	assert.Equal("dwarf_steps_executed", name)
 	assert.Len(attrs, 0)

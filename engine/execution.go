@@ -87,7 +87,7 @@ var errTransitionFlowTerminal = errors.New("flow terminal at transition")
 // handleInterrupt pauses a flow for external input.
 func (e *Engine) handleInterrupt(ctx context.Context, d *dispatch, interruptPayload workflow.State) error {
 	shardNum, db, stepID, leaseSeq, changesJSON := d.shard, d.db, d.stepID, d.row.leaseSeq, d.changesJSON
-	flowID, flowHour, flowToken, workflowURL := d.row.flowID, d.row.createdHour, d.row.flowToken, d.row.workflowURL
+	flowID, flowHour, flowToken := d.row.flowID, d.row.createdHour, d.row.flowToken
 	// Short: a chain is at most maxDepth+1 flows, read a query per level and written a statement per kind of row.
 	dbCtx, dbCancel := e.deadlineShort(ctx, shardNum)
 	chainFlowIDs, chainStepIDs, chainCompositeIDs, err := e.surgraphChain(dbCtx, shardNum, flowID, flowHour, flowToken)
@@ -249,8 +249,8 @@ func (e *Engine) handleInterrupt(ctx context.Context, d *dispatch, interruptPayl
 		return errors.Trace(err)
 	}
 
-	e.metricStateWriteBytes(ctx, workflowURL, "changes", len(changesJSON))
-	e.metricStateWriteBytes(ctx, workflowURL, "interrupt_payload", payloadLen)
+	e.metricStateWriteBytes(ctx, "changes", len(changesJSON))
+	e.metricStateWriteBytes(ctx, "interrupt_payload", payloadLen)
 	for _, compositeID := range chainCompositeIDs {
 		e.signalStop(ctx, compositeID, workflow.StatusInterrupted)
 	}

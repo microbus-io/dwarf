@@ -40,6 +40,8 @@ type workload struct {
 	check func(*workflow.FlowOutcome) error
 	// class names the -mix class a workload was registered for ("linear:1K"), empty outside a mix.
 	class string
+	// taskPrefix begins the URL of every task of the set the workload was registered in, and no other set's.
+	taskPrefix string
 	// holdURL is the graph that runs this workload's flow as its subgraph and then holds the tree open
 	// (-volume-side live).
 	holdURL string
@@ -594,6 +596,7 @@ func registerWorkloads(h *benchHost, ns string, payloadBytes int, payloadJSON bo
 	}
 	for _, w := range workloads {
 		w.holdURL = pre + "hold"
+		w.taskPrefix = pre
 	}
 	return workloads
 }

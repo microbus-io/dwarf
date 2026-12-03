@@ -3730,17 +3730,18 @@ SDK, so unconfigured/standalone/test use pays nothing. Instruments are built onc
 `initRuntime`, so every `Startup` gets them) from `mp.Meter("github.com/microbus-io/dwarf")` - that
 scope distinguishes dwarf's metrics; **service identity lives in the provider's Resource, not in per-metric
 attributes** (no `service.name` on data points - cardinality explosion, off-spec). The only attributes attached are
-the metric-specific labels: `workflow`, `status`, `priority` (on the
+the metric-specific labels: `status`, `priority` (on the
 flow lifecycle counters and the per-band backlog gauges), `park_type`, `role` (on the db-phase pair), `op` (on
 `dwarf_shard_operation_seconds`, `dwarf_ingress_operations` and `dwarf_flows_removed`), `status_code` (on
 `dwarf_ingress_operations`), `shard`, `column` (on the byte counters), `reason` (on `dwarf_flows_reaped` and
-`dwarf_steps_recovered`) and `side` (on `dwarf_flows_removed`). `workflow` assumes the host uses a bounded set; the
-host drops it with a metric View if it does not. `priority` is a fixed set (`priorityLabel`): 1 to 5 as they are, any
-other as `other`. **Never `fairness_key` or
-`task_name`** (unbounded cardinality: a tenant per key, and a host may build a graph per flow): per-priority backlog
-and age are aggregate-only gauges, and a step a counter needs to name - one lease recovery takes back, one whose
-outcome could not be stored - is named in the line logged beside the count, by task name and the flow's correlation
-id.
+`dwarf_steps_recovered`) and `side` (on `dwarf_flows_removed`). `priority` is a fixed set (`priorityLabel`): 1 to 5
+as they are, any other as `other`. **Never `fairness_key`, `task_name` or the workflow URL** (unbounded cardinality:
+a tenant per key, a host may build a graph per flow, and the host chooses its workflow URLs - on the close counter
+21 URLs on 4 shards reach the SDK's limit below): per-priority backlog and age are aggregate-only gauges, and a flow
+or step a counter needs to name - one lease recovery takes back, one whose outcome could not be stored, an orphaned
+flow - is named in the line logged beside the count, by task name or workflow URL and the flow's correlation id. The
+logs, the spans (`workflow.name`) and the lists' `WorkflowURL` filter are where a flow's workflow shows. Pinned by
+`TestMetrics_EmittedOnRun` (no data point carries a `workflow` attribute).
 
 **Every instrument's attribute sets stay under the OpenTelemetry Go SDK's limit**: 2,000 per instrument and reader by
 default (`sdk/metric`'s `defaultCardinalityLimit`), one of them the overflow set, counted in each replica. A set past
@@ -3748,7 +3749,7 @@ it is folded into `otel.metric.overflow=true`: totals stay right, its labels are
 can raise the limit (`OTEL_GO_X_CARDINALITY_LIMIT`, `sdkmetric.WithCardinalityLimit`), and the engine, on the metric
 API alone, cannot read it, so the engine is designed to the default.
 - **The bound is the product of an instrument's attributes**, so a new attribute, or a new value of one, is checked
-  against the product, not alone: `dwarf_flows_closed` is 4 statuses x shards x 6 priority labels (x workflows), and
+  against the product, not alone: `dwarf_flows_closed` is 4 statuses x shards x 6 priority labels, and
   `dwarf_janitor_batch_seconds` up to 18 job names x 2 parts x shards. A replica that dispatches every shard reaches
   the limit on the second at 56 shards, and on the first at 84.
 - **A counter or histogram never releases a set** under cumulative export (the Prometheus reader's): its count is
@@ -3757,7 +3758,7 @@ API alone, cannot read it, so the engine is designed to the default.
 - **A new label's values are the engine's own enumeration, or a fixed set.** A value a caller or host chooses is folded
   to a fixed set, as `status_code` is (`ingressStatusLabel`), or not recorded, and so is a configured range that can
   outgrow the limit: `priority` (`priorityLabel`), since `SetMaxPriority` allows 100 levels, where 4 statuses x 100
-  levels reach the limit at 5 shards. `workflow` is the exception above, bounded only by the host.
+  levels reach the limit at 5 shards.
 - **A gauge folds its readings before it observes them**, summing the counts and taking the oldest age
   (`queryBacklog`'s bands past 5). A gauge observed twice under one attribute set in a callback keeps the last
   observation, so folding at the observe silently reports one band of the several it folds. Pinned by
@@ -3884,7 +3885,7 @@ end is load-bearing (`internal/piston/CLAUDE.md`).
 `dwarf_steps_claim_preempted` / `dwarf_steps_claim_lost` / `dwarf_peer_changes` / `dwarf_placement_skipped`, plus
 `dwarf_ingress_operations` (below), plus the archive's five (below), plus `dwarf_flows_expired` / `dwarf_flows_expire_failed`, plus the three the pistons
 own (`dwarf_refill_candidates_selected` / `_discarded`, `dwarf_steps_stolen`), plus the two byte counters,
-`dwarf_state_write_bytes` / `dwarf_state_read_bytes` (labels `workflow` + `column`, unit `By`) - payload
+`dwarf_state_write_bytes` / `dwarf_state_read_bytes` (label `column`, unit `By`) - payload
 bytes the engine writes to / reads from **step rows on the execution path**. The `column` label is the
 dwarf_steps column the bytes moved through (`state` snapshots, `changes` task-output deltas,
 `resume_data`, `interrupt_payload`, `subgraph_result`, on writes `state_refs` - the refs written beside each
@@ -3898,9 +3899,9 @@ reads. Deliberately NOT counted: introspection reads (the lists/`History`/`Snaps
 (`final_state`, `baggage`, `graph` - per-flow context, not per-step data), Fork's copies (a DB-side
 `INSERT…SELECT`; the bytes never pass through the engine - though the refs it resolves, the cut step's among them,
 do count, as `state_ref` reads), and the `Resume`/surgraph-revive *writes* of
-`resume_data`/`subgraph_result` (cold paths where the workflow URL is not in hand - those bytes are
-counted on the claim *read* at the re-dispatch they trigger, so every payload is counted in at least one
-direction). The metric exists to track against the database's byte-throughput ceiling (disk/WAL), which
+`resume_data`/`subgraph_result` (those bytes are counted on the claim *read* at the re-dispatch they trigger, so
+every payload is counted in at least one direction). An introspection read resolves its refs through
+`inspectStateRefs`, which counts nothing; every other resolve counts its anchor reads as `state_ref`. The metric exists to track against the database's byte-throughput ceiling (disk/WAL), which
 binds separately from its steps ceiling ([Cloud Benchmarks](https://docs.dwarf.run/performance/benchmark-cloud/)). Transition-tx byte counts are accumulated in the closure
 (`stateByteCount`) and emitted only after commit - a contention retry re-runs the closure, so counting
 inline would double on every rollback. Unit-denominated instrument names end with the unit (`_bytes`),
@@ -3935,8 +3936,6 @@ calls that take no turn and still count per shard.
 - **No `shard` label:** a cross-shard call, and one that fails before placement, has none, so the label would cover
   some calls and not others and a sum by shard would mislead. A shard in trouble shows in
   `dwarf_peer_blind_seconds{shard}`, `dwarf_placement_skipped{shard}` and `dwarf_shard_operation_seconds{shard}`.
-- **No `workflow` label:** `dwarf_flows_started` already splits started flows by workflow, and on the reads it
-  would multiply the series by the graph count.
 
 Pinned by `TestMetrics_IngressOperations` (every operation once, then each failure shape; the collected points must
 equal the calls made).
@@ -4049,8 +4048,7 @@ that increments `dwarf_flows_closed`, so a missing start makes the standard in-f
 (`started - closed`) drift negative by one per fork. **Fork counts every flow it copies** - the new root
 AND each subgraph flow on the path down to a fork step inside a subgraph, since each of them ends through
 `completeFlow` (`TestMetrics_StartedAndClosedBalanceAcrossTrees`). Subgraph flows are counted too - the start
-path and `completeFlow` run for them - so no `surgraph_flow_id` filter; the `workflow` label lets dashboards
-slice root-vs-subgraph. `TestMetrics_EmittedOnRun` pins emission with an in-memory SDK `ManualReader`.
+path and `completeFlow` run for them - so no `surgraph_flow_id` filter. `TestMetrics_EmittedOnRun` pins emission with an in-memory SDK `ManualReader`.
 Both lifecycle counters carry the flow's `priority`, which is immutable for the flow's life, so the panel
 subtracts per band. **Every end path must label with it too**, and each reads it from a flow-row read it
 already makes rather than a query of its own: `completeFlow`'s lock grab, `dynamicSubgraphParent` (failStep),
@@ -4485,7 +4483,7 @@ as for any marked tree. **The pass reads no index of its own: it walks the prima
     branch reads the live tables only.
   - **The latch detector reads only the live tables.** It settles a key naming no row as unresolved, and the woken
     caller's `Snapshot` finds the outcome in the archive. Do not add the archive to the sweep.
-  - **State refs resolve from the table the step was read from** (`resolveStateRefsIn`): an anchor never crosses a
+  - **State refs resolve from the table the step was read from** (`inspectStateRefs`): an anchor never crosses a
     flow, so it is in the same day. The ref cache is keyed by step id, which the move keeps, so a cached anchor stays
     right.
   - **Fork reads its source from either side and writes the fork into the live tables** (`forkFrom`, once per
@@ -4925,7 +4923,7 @@ sized in the claim CAS - see "Time Budgets") lapses, and `recoverExpiredLeases` 
    its lease rolls its transition back at its fenced step-row write. The rewind runs behind a write-first flow-row
    lock guarded on `running` or `interrupted`, so a close between the scan and the rewind wins. Rewinds count
    in `dwarf_steps_recovered` (a dead worker's step, like lease recovery). A stranded flow with **no** flagged step is a bug signal: logged at
-   error level and counted by `dwarf_flows_orphaned{workflow}`, the flow-level sibling of `dwarf_steps_unwedged`,
+   error level, naming the flow and its workflow URL, and counted by `dwarf_flows_orphaned`, the flow-level sibling of `dwarf_steps_unwedged`,
    and not repaired. That verdict is re-taken under the flow-row lock - still running, every step terminal, none
    flagged - so a flow that went terminal, was repaired by a peer's sweep (every dispatcher of a shard sweeps it), or
    moved on after the unlocked scan is not miscounted. Pinned by

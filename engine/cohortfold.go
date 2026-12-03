@@ -193,7 +193,7 @@ func (v *exitView) carried(k string) bool {
 // write is the one that stands. A cohort of N branches so costs one anchor read on a cache miss, not one per branch,
 // inside the transaction that holds the spawn's row. Each view's refs are renamed apart (its index, then the field),
 // and every renamed ref keeps the field's name at its anchor, so the resolve cache is shared with a plain resolve.
-func (e *Engine) resolveExitRefs(ctx context.Context, db sequel.Executor, shardNum int, flowToken string, views []*exitView, reducers map[string]workflow.Reducer, workflowURL string) error {
+func (e *Engine) resolveExitRefs(ctx context.Context, db sequel.Executor, shardNum int, flowToken string, views []*exitView, reducers map[string]workflow.Reducer) error {
 	last := map[string]int{}
 	for i, v := range views {
 		for k := range v.written {
@@ -213,7 +213,7 @@ func (e *Engine) resolveExitRefs(ctx context.Context, db sequel.Executor, shardN
 		return nil
 	}
 	combined, _ := workflow.NewState()
-	if _, err := e.resolveStateRefs(ctx, db, shardNum, flowToken, combined, refs, nil, workflowURL); err != nil {
+	if _, err := e.resolveStateRefs(ctx, db, shardNum, flowToken, combined, refs, nil); err != nil {
 		return errors.Trace(err)
 	}
 	for key := range refs {

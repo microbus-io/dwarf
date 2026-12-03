@@ -379,7 +379,7 @@ func TestTelemetry_CarriesNoKeyToken(t *testing.T) {
 	corr := keys.CorrelationID(shard, hour, flowID)
 	assert.Contains(sinks["logs"], corr)
 	assert.Contains(sinks["spans"], corr)
-	assert.Contains(sinks["metrics"], `"tk/main"`) // the workflow label
+	assert.Contains(sinks["metrics"], `"dwarf_flows_started"`) // the flows were counted
 
 	tokens := seen.tokens(t)
 	assert.True(len(tokens) >= 20, "collected %d keys", len(tokens))

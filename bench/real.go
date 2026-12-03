@@ -192,10 +192,6 @@ type realConfig struct {
 	deleteOnCompletion bool          // create every flow with DeleteOnCompletion
 	interval           time.Duration
 	seriesPath         string
-	// classOf names the class each workflow URL runs, and stepsOf its steps per flow, so the engine's flow counters
-	// (labelled by workflow) give each class's rate.
-	classOf map[string]string
-	stepsOf map[string]int
 }
 
 // realPoint is one interval of the series. Rates are this process's; a fleet's are the sum over its processes.
@@ -502,6 +498,10 @@ func runReal(ctx context.Context, engines []*engine.Engine, readers []*sdkmetric
 	prevT, prevCreated, prevEnded, prevOffered, prevDropped, prevThrottled, prevErr, prevPurged :=
 		start, int64(0), ended(), int64(0), int64(0), int64(0), int64(0), int64(0)
 	prevCommanded := 0.0
+	prevClassTasks := make([]int64, len(classTasks))
+	for i, c := range classTasks {
+		prevClassTasks[i] = c.started.Load()
+	}
 	tick := time.NewTicker(cfg.interval)
 	defer tick.Stop()
 	fmt.Printf("%-8s %5s %7s %9s %9s %9s %9s %9s %8s %9s %9s\n",
@@ -555,11 +555,14 @@ func runReal(ctx context.Context, engines []*engine.Engine, readers []*sdkmetric
 					continue
 				}
 				p.EndedBy[band(attrs)] += float64(n) / sec
-				if c, ok := cfg.classOf[attrs["workflow"]]; ok {
-					p.EndedBy["class:"+c] += float64(n) / sec
-					p.StepsBy["class:"+c] += float64(n*int64(cfg.stepsOf[attrs["workflow"]])) / sec
-				}
 			}
+		}
+		// A class's closed flows are its steps over its steps per flow: the engine labels no counter by workflow.
+		for i, c := range classTasks {
+			n := c.started.Load()
+			p.StepsBy["class:"+c.class] = float64(n-prevClassTasks[i]) / sec
+			p.EndedBy["class:"+c.class] = float64(n-prevClassTasks[i]) / float64(c.stepsPerFlow) / sec
+			prevClassTasks[i] = n
 		}
 		for key, v := range gauges {
 			name, attrs := splitKey(key)

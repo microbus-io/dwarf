@@ -511,10 +511,10 @@ func (e *Engine) claim(ctx context.Context, d *dispatch) (done bool, err error) 
 	if d.row.flowTimeBudgetMs <= 0 {
 		d.row.flowTimeBudgetMs = int(e.taskTimeBudget().Milliseconds())
 	}
-	e.metricStateReadBytes(ctx, d.row.workflowURL, "state", len(d.row.stateJSON))
-	e.metricStateReadBytes(ctx, d.row.workflowURL, "changes", len(d.row.priorChangesJSON))
-	e.metricStateReadBytes(ctx, d.row.workflowURL, "resume_data", len(d.row.resumeDataJSON))
-	e.metricStateReadBytes(ctx, d.row.workflowURL, "subgraph_result", len(d.row.subgraphResultJSON))
+	e.metricStateReadBytes(ctx, "state", len(d.row.stateJSON))
+	e.metricStateReadBytes(ctx, "changes", len(d.row.priorChangesJSON))
+	e.metricStateReadBytes(ctx, "resume_data", len(d.row.resumeDataJSON))
+	e.metricStateReadBytes(ctx, "subgraph_result", len(d.row.subgraphResultJSON))
 
 	if workflow.IsTerminalStatus(d.row.flowStatus) {
 		reapPass := database.WaitTurn(ctx)
@@ -652,7 +652,7 @@ func (e *Engine) load(ctx context.Context, d *dispatch) (done bool, err error) {
 		if e.diags.Seams().Enabled() && e.diags.Seams().IsFault(diagnostics.FaultStateRefsDeadline) {
 			err = errors.Join(errors.New("injected fault: "+diagnostics.FaultStateRefsDeadline), context.DeadlineExceeded)
 		} else {
-			refBytes, err = e.resolveDispatchRefs(ctx, d.db, d.shard, d.row.flowToken, d.state, d.inheritedRefs, d.row.workflowURL)
+			refBytes, err = e.resolveDispatchRefs(ctx, d.db, d.shard, d.row.flowToken, d.state, d.inheritedRefs)
 		}
 		// A read that failed is the database's trouble, not the step's: the step goes back for another dispatch
 		// (recoverStep) before its task has run. Only a ref the stored rows cannot satisfy is the step's.
@@ -1123,7 +1123,7 @@ func (e *Engine) parkSubgraph(ctx context.Context, d *dispatch, subgraphURL stri
 	if spawnCancelled {
 		return errors.Trace(e.resolveFailedSpawn(ctx, d, subgraphURL, cancelmarker.New(cancelledBy)))
 	}
-	e.metricStateWriteBytes(ctx, d.row.workflowURL, "changes", len(d.changesJSON))
+	e.metricStateWriteBytes(ctx, "changes", len(d.changesJSON))
 	e.metricStepExecuted(ctx, "subgraph", d.shard)
 	return nil
 }
@@ -1177,7 +1177,7 @@ func (e *Engine) resolveFailedSpawn(ctx context.Context, d *dispatch, subgraphUR
 	// Re-pended in place for re-dispatch; drop this replica's reservation so the offer below is not skipped by its
 	// own still-live entry.
 	e.claims.RelinquishClaim(d.shard, d.stepID)
-	e.metricStateWriteBytes(ctx, d.row.workflowURL, "changes", len(d.changesJSON))
+	e.metricStateWriteBytes(ctx, "changes", len(d.changesJSON))
 	e.metricStepExecuted(ctx, "subgraph", d.shard)
 	e.enqueueStepDue(ctx, d.shard, d.stepID, d.row.lineageID, d.row.flowPriority)
 	return nil
@@ -1246,7 +1246,7 @@ func (e *Engine) retry(ctx context.Context, d *dispatch) error {
 	// The step was rewound in place for re-dispatch; drop this replica's reservation so the immediate
 	// re-offer below (enqueueStepDue on a zero-backoff retry) is not skipped by its own still-live entry.
 	e.claims.RelinquishClaim(d.shard, d.stepID)
-	e.metricStateWriteBytes(ctx, d.row.workflowURL, "changes", len(d.changesJSON))
+	e.metricStateWriteBytes(ctx, "changes", len(d.changesJSON))
 	if retrySleepMs == 0 {
 		// The step was reset in place (same row, same denormalized priority) due now. A BACKED-OFF
 		// retry needs nothing here: its not_before is in the future, so the piston's scan picks it up
@@ -1295,7 +1295,7 @@ func (e *Engine) redeliverStep(ctx context.Context, d *dispatch) error {
 		return err
 	}
 	e.claims.RelinquishClaim(d.shard, d.stepID)
-	e.metricStateWriteBytes(ctx, d.row.workflowURL, "changes", len(d.changesJSON))
+	e.metricStateWriteBytes(ctx, "changes", len(d.changesJSON))
 	if redeliverSleepMs == 0 {
 		e.enqueueStepDue(ctx, d.shard, d.stepID, d.row.lineageID, d.row.flowPriority)
 	}
@@ -1420,7 +1420,7 @@ func (e *Engine) complete(ctx context.Context, d *dispatch) (done bool, err erro
 		return true, nil
 	}
 	d.markedComplete = true
-	e.metricStateWriteBytes(ctx, d.row.workflowURL, "changes", len(d.changesJSON))
+	e.metricStateWriteBytes(ctx, "changes", len(d.changesJSON))
 
 	// A step its claim covered that ran anyway - a revived caller, or the replay of a covered run, which finishes the
 	// cancellation the run may have left outstanding: the task genuinely ran, so its changes stand (the write above
@@ -1619,7 +1619,7 @@ func (e *Engine) transition(ctx context.Context, d *dispatch) error {
 			return e.failAndReturn(ctx, d, errors.New("fan-out source '%s' is inside a cohort but %s", taskName, reason))
 		}
 		return e.persistStepYielding(ctx, d, heldAdvancing, func() error {
-			return e.completeFlowSequential(ctx, d.shard, d.row.flowID, d.stepID, d.row.leaseSeq, d.row.createdHour, d.row.flowToken, d.row.workflowURL)
+			return e.completeFlowSequential(ctx, d.shard, d.row.flowID, d.stepID, d.row.leaseSeq, d.row.createdHour, d.row.flowToken)
 		})
 	}
 
@@ -1638,7 +1638,7 @@ func (e *Engine) transition(ctx context.Context, d *dispatch) error {
 				errors.New("task '%s' is inside a fan-out cohort but matched no onward transition; every branch must reach a fan-in task", taskName))
 		}
 		return e.persistStepYielding(ctx, d, heldAdvancing, func() error {
-			return e.completeFlowSequential(ctx, d.shard, d.row.flowID, d.stepID, d.row.leaseSeq, d.row.createdHour, d.row.flowToken, d.row.workflowURL)
+			return e.completeFlowSequential(ctx, d.shard, d.row.flowID, d.stepID, d.row.leaseSeq, d.row.createdHour, d.row.flowToken)
 		})
 	}
 
@@ -1826,14 +1826,13 @@ func (e *Engine) advance(ctx context.Context, d *dispatch) error {
 // advanced is what follows a transition that committed: the byte metrics, a lost flow's post-commit tail, and the
 // doorbell for the first successor.
 func (e *Engine) advanced(ctx context.Context, d *dispatch) error {
-	workflowURL := d.row.workflowURL
-	e.metricStateWriteBytes(ctx, workflowURL, "state", d.txBytes.stateWritten)
-	e.metricStateWriteBytes(ctx, workflowURL, "state_refs", d.txBytes.refsWritten)
-	e.metricStateReadBytes(ctx, workflowURL, "state", d.txBytes.stateRead)
-	e.metricStateReadBytes(ctx, workflowURL, "changes", d.txBytes.changesRead)
+	e.metricStateWriteBytes(ctx, "state", d.txBytes.stateWritten)
+	e.metricStateWriteBytes(ctx, "state_refs", d.txBytes.refsWritten)
+	e.metricStateReadBytes(ctx, "state", d.txBytes.stateRead)
+	e.metricStateReadBytes(ctx, "changes", d.txBytes.changesRead)
 
 	if d.loss.status != "" {
-		e.endLostFlow(ctx, d.shard, d.row.flowID, d.row.createdHour, d.row.flowToken, flowLabel{workflowURL: workflowURL, priority: d.row.flowPriority}, d.loss)
+		e.endLostFlow(ctx, d.shard, d.row.flowID, d.row.createdHour, d.row.flowToken, d.row.flowPriority, d.loss)
 		return nil
 	}
 
@@ -2196,7 +2195,7 @@ func (e *Engine) resolveCohort(ctx context.Context, d *dispatch, tx *sequel.Tx, 
 		if stops&(stopCancel|stopTerminate) != stopCancel {
 			cutoff = 0
 		}
-		row, depth, covered, fanInBytes, err := e.fanInRow(ctx, tx, d.shard, d.row.flowToken, d.row.stepDepth+1, d.cohortSpawnID, &cohort, d.fanInTaskName, d.graph, d.row.workflowURL, cutoff)
+		row, depth, covered, fanInBytes, err := e.fanInRow(ctx, tx, d.shard, d.row.flowToken, d.row.stepDepth+1, d.cohortSpawnID, &cohort, d.fanInTaskName, d.graph, cutoff)
 		if err != nil {
 			return errors.Trace(err)
 		}

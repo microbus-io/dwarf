@@ -129,9 +129,9 @@ func TestCohortExits_Measure(t *testing.T) {
 	db := sh.DB()
 	driver := db.DriverName()
 	var flowID, spawnID int
-	var flowToken, workflowURL string
+	var flowToken string
 	assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT flow_id, step_id FROM dwarf_steps WHERE task_name='Seed'").Scan(&flowID, &spawnID)))
-	assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT flow_token, workflow_url FROM dwarf_flows WHERE flow_id=?", flowID).Scan(&flowToken, &workflowURL)))
+	assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT flow_token FROM dwarf_flows WHERE flow_id=?", flowID).Scan(&flowToken)))
 	var steps int
 	assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT COUNT(*) FROM dwarf_steps WHERE flow_id=?", flowID).Scan(&steps)))
 	t.Logf("shape=%dx%d loop=%v driver=%s steps=%d total=%v join-after-last-branch=%v",
@@ -197,7 +197,7 @@ func TestCohortExits_Measure(t *testing.T) {
 			}
 			anchors = len(distinct)
 			t1 := time.Now()
-			_, _, _, _, err = e.fanInRow(ctx, tx, 1, flowToken, 0, spawnID, &c, "Join", g, workflowURL, 0)
+			_, _, _, _, err = e.fanInRow(ctx, tx, 1, flowToken, 0, spawnID, &c, "Join", g, 0)
 			folds = append(folds, time.Since(t1))
 			assert.Must(assert.NoError(err))
 			assert.NoError(tx.Rollback())

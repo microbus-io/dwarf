@@ -119,7 +119,7 @@ func (e *Engine) terminateSubtree(ctx context.Context, shardNum, flowID, flowHou
 		return false, errors.Trace(err)
 	}
 	db := sh.DB()
-	descendantFlowIDs, descendantCompositeIDs, labelByFlowID, err := e.allSubgraphFlows(ctx, db, shardNum, flowID)
+	descendantFlowIDs, descendantCompositeIDs, priorityByFlowID, err := e.allSubgraphFlows(ctx, db, shardNum, flowID)
 	if err != nil {
 		return false, errors.Trace(err)
 	}
@@ -209,7 +209,7 @@ func (e *Engine) terminateSubtree(ctx context.Context, shardNum, flowID, flowHou
 			// its snapshot is taken now - a second scan in this transaction would reuse it and miss a grandchild
 			// spawned in between. A scan that finds new flows therefore rolls back, and the whole transaction re-runs
 			// over the larger set.
-			rescannedIDs, rescannedComposite, rescannedLabels, err := e.allSubgraphFlows(ctx, tx, shardNum, flowID)
+			rescannedIDs, rescannedComposite, rescannedPriorities, err := e.allSubgraphFlows(ctx, tx, shardNum, flowID)
 			if err != nil {
 				return errors.Trace(err)
 			}
@@ -241,7 +241,7 @@ func (e *Engine) terminateSubtree(ctx context.Context, shardNum, flowID, flowHou
 				grew = true
 				allFlowIDs = append(allFlowIDs, fid)
 				allCompositeIDs = append(allCompositeIDs, rescannedComposite[i])
-				labelByFlowID[fid.(int)] = rescannedLabels[fid.(int)]
+				priorityByFlowID[fid.(int)] = rescannedPriorities[fid.(int)]
 			}
 			if grew {
 				return errTreeGrew
@@ -310,8 +310,7 @@ func (e *Engine) terminateSubtree(ctx context.Context, shardNum, flowID, flowHou
 		fid := allFlowIDs[i].(int)
 		_, fHour, _, _, _ := keys.ParseFlowKey(cid) // parsed once already, in the transaction
 		e.diags.Logger().InfoContext(ctx, "Flow status transition", "flow", keys.CorrelationID(shardNum, fHour, fid), "to", workflow.StatusTerminated)
-		label := labelByFlowID[fid]
-		e.metricFlowClosed(ctx, label.workflowURL, workflow.StatusTerminated, label.priority, shardNum)
+		e.metricFlowClosed(ctx, workflow.StatusTerminated, priorityByFlowID[fid], shardNum)
 		e.signalStop(ctx, cid, workflow.StatusTerminated)
 	}
 	return len(terminalized) > 0 && terminalized[0], nil
@@ -384,21 +383,21 @@ func (e *Engine) completeSurgraphFlow(ctx context.Context, shardNum int, surgrap
 }
 
 // dynamicSubgraphParent returns the caller step of the given flow when it is a subgraph child, else 0.
-// The flow's workflow URL and priority ride this read rather than costing one of their own: failStep needs
-// them to label the flow's termination, and this is the flow row it was already fetching.
-func (e *Engine) dynamicSubgraphParent(ctx context.Context, db *sequel.DB, flowID int) (parentStepID int, label flowLabel, err error) {
+// The flow's priority rides this read rather than costing one of its own: failStep needs it to label the flow's
+// termination, and this is the flow row it was already fetching.
+func (e *Engine) dynamicSubgraphParent(ctx context.Context, db *sequel.DB, flowID int) (parentStepID int, priority int, err error) {
 	var surgraphFlowID, surgraphStepID int
 	err = db.QueryRowContext(ctx,
-		"SELECT surgraph_flow_id, surgraph_step_id, workflow_url, priority FROM dwarf_flows WHERE flow_id=?",
+		"SELECT surgraph_flow_id, surgraph_step_id, priority FROM dwarf_flows WHERE flow_id=?",
 		flowID,
-	).Scan(&surgraphFlowID, &surgraphStepID, &label.workflowURL, &label.priority)
+	).Scan(&surgraphFlowID, &surgraphStepID, &priority)
 	if err != nil {
-		return 0, flowLabel{}, errors.Trace(err)
+		return 0, 0, errors.Trace(err)
 	}
 	if surgraphFlowID == 0 {
-		return 0, label, nil
+		return 0, priority, nil
 	}
-	return surgraphStepID, label, nil
+	return surgraphStepID, priority, nil
 }
 
 // deliverSubgraphError re-arms a parked caller step with the error, so the caller's flow.Subgraph call
@@ -529,13 +528,12 @@ func subgraphErrorOf(col []byte) error {
 // only, one round-trip regardless of depth. root_flow_id gives tree membership; surgraph_flow_id
 // gives the parent/child structure the BFS walks.
 //
-// labelByFlowID carries every scanned flow's workflow_url and priority, keyed by flow id and covering the ROOT
-// as well as the returned descendants, so a caller terminalizing the tree can count each flow under the
-// attributes its start was counted under. It rides the scan that was already happening: the columns are two
-// more in a projection, not a query.
-func (e *Engine) allSubgraphFlows(ctx context.Context, db sequel.Executor, shardNum int, flowID int) (flowIDs []any, compositeFlowIDs []string, labelByFlowID map[int]flowLabel, err error) {
+// priorityByFlowID carries every scanned flow's priority, keyed by flow id and covering the ROOT as well as the
+// returned descendants, so a caller terminalizing the tree can count each flow under the priority its start was
+// counted under. It rides the scan that was already happening: the column is one more in a projection, not a query.
+func (e *Engine) allSubgraphFlows(ctx context.Context, db sequel.Executor, shardNum int, flowID int) (flowIDs []any, compositeFlowIDs []string, priorityByFlowID map[int]int, err error) {
 	rows, err := db.QueryContext(ctx,
-		"SELECT flow_id, flow_token, created_hour, surgraph_flow_id, status, workflow_url, priority FROM dwarf_flows WHERE root_flow_id=(SELECT root_flow_id FROM dwarf_flows WHERE flow_id=?)",
+		"SELECT flow_id, flow_token, created_hour, surgraph_flow_id, status, priority FROM dwarf_flows WHERE root_flow_id=(SELECT root_flow_id FROM dwarf_flows WHERE flow_id=?)",
 		flowID,
 	)
 	if err != nil {
@@ -545,19 +543,19 @@ func (e *Engine) allSubgraphFlows(ctx context.Context, db sequel.Executor, shard
 		token    string
 		hour     int
 		terminal bool
-		label    flowLabel
+		priority int
 	}
 	byID := map[int]node{}
 	childrenByParent := map[int][]int{}
 	for rows.Next() {
 		var id, hour, parent, priority int
-		var token, status, workflowURL string
-		if err := rows.Scan(&id, &token, &hour, &parent, &status, &workflowURL, &priority); err != nil {
+		var token, status string
+		if err := rows.Scan(&id, &token, &hour, &parent, &status, &priority); err != nil {
 			rows.Close()
 			return nil, nil, nil, errors.Trace(err)
 		}
 		term := workflow.IsTerminalStatus(status)
-		byID[id] = node{token: token, hour: hour, terminal: term, label: flowLabel{workflowURL: workflowURL, priority: priority}}
+		byID[id] = node{token: token, hour: hour, terminal: term, priority: priority}
 		if parent != 0 {
 			childrenByParent[parent] = append(childrenByParent[parent], id)
 		}
@@ -584,18 +582,12 @@ func (e *Engine) allSubgraphFlows(ctx context.Context, db sequel.Executor, shard
 		}
 	}
 	// Every flow in the tree, root included - not just the collected descendants - because the caller
-	// terminalizes the root too and each flow carries its own workflow name.
-	labelByFlowID = make(map[int]flowLabel, len(byID))
+	// terminalizes the root too.
+	priorityByFlowID = make(map[int]int, len(byID))
 	for id, n := range byID {
-		labelByFlowID[id] = n.label
+		priorityByFlowID[id] = n.priority
 	}
-	return flowIDs, compositeFlowIDs, labelByFlowID, nil
-}
-
-// flowLabel is what a flow's lifecycle counters are attributed by, besides the shard and status.
-type flowLabel struct {
-	workflowURL string
-	priority    int
+	return flowIDs, compositeFlowIDs, priorityByFlowID, nil
 }
 
 // interruptedSubgraphChain walks down from a flow through interrupted subgraph steps to find the leaf. It

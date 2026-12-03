@@ -111,7 +111,7 @@ func (e *Engine) failStep(ctx context.Context, d *dispatch, taskErr error, held 
 	// on: the interrupt/resume/terminate tree walks all skip a closed flow, so nothing could ever release
 	// them. parentStepID>0 iff this flow is a subgraph child.
 	dbCtx, dbCancel := sh.DeadlineShort(ctx)
-	parentStepID, lostLabel, err := e.dynamicSubgraphParent(dbCtx, db, flowID)
+	parentStepID, priority, err := e.dynamicSubgraphParent(dbCtx, db, flowID)
 	err = database.Deadlined(dbCtx, err)
 	dbCancel()
 	if err != nil {
@@ -246,7 +246,7 @@ func (e *Engine) failStep(ctx context.Context, d *dispatch, taskErr error, held 
 	if !failFlow || loss.status == "" {
 		return false, nil
 	}
-	e.endLostFlow(ctx, shardNum, flowID, flowHour, flowToken, lostLabel, loss)
+	e.endLostFlow(ctx, shardNum, flowID, flowHour, flowToken, priority, loss)
 	return false, nil
 }
 
@@ -304,7 +304,7 @@ func (e *Engine) failFlowTx(ctx context.Context, tx sequel.Executor, shardNum, f
 	if cancelled && underCancel {
 		writeReason = 1
 	}
-	finalStateJSON, _, err := e.computeFinalState(ctx, tx, shardNum, flowID, flowToken)
+	finalStateJSON, err := e.computeFinalState(ctx, tx, shardNum, flowID, flowToken)
 	if err == nil && e.diags.Seams().IsFault(diagnostics.FaultFailFlowFinalState) {
 		err = errors.New("injected fault: " + diagnostics.FaultFailFlowFinalState)
 	}
@@ -390,8 +390,8 @@ func (e *Engine) deliverLoss(ctx context.Context, tx sequel.Executor, loss flowL
 // endLostFlow is failFlowTx's post-commit tail. It counts the flow ended - a subgraph child included, since every
 // flow was counted as started - and wakes any Await on it, including on a subgraph child's key (legal read-only
 // introspection), whose failure otherwise travels only to its parent's flow.Subgraph call.
-func (e *Engine) endLostFlow(ctx context.Context, shardNum, flowID, flowHour int, flowToken string, label flowLabel, loss flowLoss) {
-	e.metricFlowClosed(ctx, label.workflowURL, loss.status, label.priority, shardNum)
+func (e *Engine) endLostFlow(ctx context.Context, shardNum, flowID, flowHour int, flowToken string, priority int, loss flowLoss) {
+	e.metricFlowClosed(ctx, loss.status, priority, shardNum)
 	e.diags.Logger().InfoContext(ctx, "Flow status transition", "flow", keys.CorrelationID(shardNum, flowHour, flowID), "to", loss.status)
 	e.signalStop(ctx, keys.NewFlowKey(shardNum, flowHour, flowID, flowToken), loss.status)
 	if loss.reDispatchParent {

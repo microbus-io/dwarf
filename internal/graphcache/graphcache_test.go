@@ -52,7 +52,6 @@ func TestCache_FlowsOfOneGraphShareOneParse(t *testing.T) {
 	shared, ok := c.Shared("cache/g", HashOf(g))
 	assert.True(ok)
 	assert.True(shared == first, "the hash finds the parse")
-	assert.Equal("cache/g", first.WorkflowURL)
 	assert.NotNil(first.FanIn)
 
 	other := graphJSON(t, "Second")
@@ -62,7 +61,6 @@ func TestCache_FlowsOfOneGraphShareOneParse(t *testing.T) {
 	u, err := c.Intern(g, "cache/other", HashOf(g))
 	assert.NoError(err)
 	assert.True(u != first, "the workflow URL is part of the key")
-	assert.Equal("cache/other", u.WorkflowURL)
 }
 
 // TestCache_EmptyHash pins the two readings of an empty graph hash: Shared misses on it, and Intern computes it

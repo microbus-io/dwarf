@@ -841,8 +841,8 @@ func (e *Engine) sweepOpenFlows(ctx context.Context, db *sequel.DB, shard int, a
 			}
 		case alarm && locked && held == 0:
 			e.diags.Logger().ErrorContext(ctx, "Orphaned flow: running with all steps terminal and no successor",
-				"flow", keys.CorrelationID(shard, o.hour, o.flowID))
-			e.metricOrphanedFlow(ctx, o.workflowURL)
+				"flow", keys.CorrelationID(shard, o.hour, o.flowID), "workflow", o.workflowURL)
+			e.metricOrphanedFlow(ctx)
 		}
 	}
 	return failed

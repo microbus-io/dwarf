@@ -116,7 +116,7 @@ func bumpCohortArrivals(ctx context.Context, tx *sequel.Tx, spawnID, n, stepID, 
 func (e *Engine) fireFanInDirect(ctx context.Context, d *dispatch, fanInTarget string) error {
 	shardNum, db, flowID, flowHour, flowToken := d.shard, d.db, d.row.flowID, d.row.createdHour, d.row.flowToken
 	stepID, leaseSeq, stepDepth, lineageID, fanOutOrdinal := d.stepID, d.row.leaseSeq, d.row.stepDepth, d.row.lineageID, d.row.fanOutOrdinal
-	workflowURL, graph, sleepDur := d.row.workflowURL, d.graph, d.sleep
+	graph, sleepDur := d.graph, d.sleep
 	priority, fairnessKey, fairnessWeight, timeBudgetMs := d.row.flowPriority, d.row.flowFairnessKey, d.row.flowFairnessWeight, d.row.flowTimeBudgetMs
 	fanInURL := dispatchURLOf(graph, fanInTarget)
 	var fanInStepID int64
@@ -162,7 +162,7 @@ func (e *Engine) fireFanInDirect(ctx context.Context, d *dispatch, fanInTarget s
 		// base, which may be carried by a ref, and its value is in no row, so it is a list or inline.
 		added := addedFields(ourChanges)
 		if len(added) > 0 && len(ourRefs) > 0 {
-			if _, err := e.resolveStateRefs(dbCtx, tx, shardNum, flowToken, ourState, ourRefs, added, workflowURL); err != nil {
+			if _, err := e.resolveStateRefs(dbCtx, tx, shardNum, flowToken, ourState, ourRefs, added); err != nil {
 				return errors.Trace(err)
 			}
 		}
@@ -224,10 +224,10 @@ func (e *Engine) fireFanInDirect(ctx context.Context, d *dispatch, fanInTarget s
 		// step was inserted, nothing to dispatch.
 		return nil
 	}
-	e.metricStateWriteBytes(ctx, workflowURL, "state", txBytes.stateWritten)
-	e.metricStateWriteBytes(ctx, workflowURL, "state_refs", txBytes.refsWritten)
-	e.metricStateReadBytes(ctx, workflowURL, "state", txBytes.stateRead)
-	e.metricStateReadBytes(ctx, workflowURL, "changes", txBytes.changesRead)
+	e.metricStateWriteBytes(ctx, "state", txBytes.stateWritten)
+	e.metricStateWriteBytes(ctx, "state_refs", txBytes.refsWritten)
+	e.metricStateReadBytes(ctx, "state", txBytes.stateRead)
+	e.metricStateReadBytes(ctx, "changes", txBytes.changesRead)
 
 	// A sleeping fan-in step is left to the piston; see the sibling site above.
 	if sleepDur == 0 {
@@ -302,7 +302,7 @@ func queueCohortRead(b *txBatch, flowID, cohortSpawnID int, c *cohortRead) {
 //
 // cutoff is the cutoff of the Cancel the cohort resolves under, or 0. covered reports that an exit existed at the Cancel
 // and ran uncovered - at or under the cutoff, unmarked - so the fan-in is born covered.
-func (e *Engine) fanInRow(ctx context.Context, tx sequel.Executor, shardNum int, flowToken string, nextStepDepth, cohortSpawnID int, c *cohortRead, fanInTaskName string, graph *workflow.Graph, workflowURL string, cutoff int) (row successorRow, depth int, covered bool, bytes stateByteCount, err error) {
+func (e *Engine) fanInRow(ctx context.Context, tx sequel.Executor, shardNum int, flowToken string, nextStepDepth, cohortSpawnID int, c *cohortRead, fanInTaskName string, graph *workflow.Graph, cutoff int) (row successorRow, depth int, covered bool, bytes stateByteCount, err error) {
 	bytes = stateByteCount{stateRead: len(c.spawnStateJSON) + c.stateRead, changesRead: len(c.spawnChangesJSON) + c.changesRead}
 	spawnState, err := workflow.NewState(c.spawnStateJSON)
 	if err != nil {
@@ -339,7 +339,7 @@ func (e *Engine) fanInRow(ctx context.Context, tx sequel.Executor, shardNum int,
 		views = append(views, v)
 		*x = exitRow{}
 	}
-	if err := e.resolveExitRefs(ctx, tx, shardNum, flowToken, views, reducers, workflowURL); err != nil {
+	if err := e.resolveExitRefs(ctx, tx, shardNum, flowToken, views, reducers); err != nil {
 		return successorRow{}, 0, false, stateByteCount{}, errors.Trace(err)
 	}
 	branches := make([]branchValue, 0, len(views))
@@ -367,7 +367,7 @@ func (e *Engine) fanInRow(ctx context.Context, tx sequel.Executor, shardNum int,
 		}
 	}
 	if len(need) > 0 && len(spawnRefs) > 0 {
-		if _, err := e.resolveStateRefs(ctx, tx, shardNum, flowToken, spawnState, spawnRefs, need, workflowURL); err != nil {
+		if _, err := e.resolveStateRefs(ctx, tx, shardNum, flowToken, spawnState, spawnRefs, need); err != nil {
 			return successorRow{}, 0, false, stateByteCount{}, errors.Trace(err)
 		}
 	}

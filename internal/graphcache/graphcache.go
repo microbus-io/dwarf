@@ -58,11 +58,10 @@ type Key struct {
 	Token  string
 }
 
-// Entry is a parsed graph with its fan-in map and the workflow URL it was stored under. Every field is frozen.
+// Entry is a parsed graph with its fan-in map. Every field is frozen.
 type Entry struct {
-	Graph       *workflow.Graph
-	FanIn       *faninmap.Map
-	WorkflowURL string
+	Graph *workflow.Graph
+	FanIn *faninmap.Map
 }
 
 // sharedKey names a parsed graph in the shared layer.
@@ -125,7 +124,7 @@ func (c *Cache) Intern(graphJSON []byte, workflowURL, graphHash string) (*Entry,
 	if err := json.Unmarshal(graphJSON, parsed); err != nil {
 		return nil, errors.New("stored graph of %s: %v", workflowURL, err)
 	}
-	e := &Entry{Graph: parsed, FanIn: faninmap.New(parsed), WorkflowURL: workflowURL}
+	e := &Entry{Graph: parsed, FanIn: faninmap.New(parsed)}
 	c.graphs.Store(key, e)
 	return e, nil
 }

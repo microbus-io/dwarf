@@ -52,7 +52,6 @@ func TestCreate_SeedsGraphCache(t *testing.T) {
 	assert.NoError(err)
 	cg, ok := e.graphs.Flow(graphcache.Key{Shard: shard, FlowID: flowID, Token: flowToken})
 	if assert.True(ok, "the creating replica caches the graph it just stored") {
-		assert.Equal("seedcache/g", cg.WorkflowURL)
 		hostGraph, err := mux.LoadGraph(ctx, "seedcache/g")
 		assert.NoError(err)
 		assert.True(cg.Graph != hostGraph, "the cached graph is a parse of the stored JSON, not the host's object")
@@ -129,7 +128,7 @@ func TestGraphCache_FlowsShareOneParse(t *testing.T) {
 	sameJSON := mustGraphJSON(t, entries[0].Graph)
 	sameBytesOtherURL, err := e.internGraph(sameJSON, "sharecache/other", graphcache.HashOf(sameJSON))
 	if assert.NoError(err) {
-		assert.Equal("sharecache/other", sameBytesOtherURL.WorkflowURL, "the workflow URL is part of the key")
+		assert.True(sameBytesOtherURL != entries[0], "the workflow URL is part of the key")
 	}
 }
 

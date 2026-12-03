@@ -185,20 +185,21 @@ func readAnchors(ctx context.Context, db sequel.Executor, steps string, ids []in
 // raw columns scanned (whole anchor rows, and zero on a cache hit). Only the dispatch path needs it; every
 // other caller resolves inside a transaction and discards it.
 //
-// An introspection read (Snapshot, Step) passes an empty workflowURL and is not counted: the metric tracks the
-// execution path's byte throughput, and introspection reads are documented as outside it.
-func (e *Engine) resolveStateRefs(ctx context.Context, db sequel.Executor, shardNum int, flowToken string, state workflow.State, refs staterefs.Refs, want map[string]bool, workflowURL string) (int, error) {
-	return e.resolveStateRefsIn(ctx, db, liveTables.steps, shardNum, flowToken, state, refs, want, workflowURL)
+// An introspection read (Snapshot, Step) resolves through inspectStateRefs instead, which counts nothing.
+func (e *Engine) resolveStateRefs(ctx context.Context, db sequel.Executor, shardNum int, flowToken string, state workflow.State, refs staterefs.Refs, want map[string]bool) (int, error) {
+	var readBytes int
+	materialized, err := e.linkerFor(shardNum).Resolve(ctx, flowToken, state, refs, want, anchorLoaderIn(db, liveTables.steps, &readBytes))
+	e.metricStateReadBytes(ctx, "state_ref", readBytes)
+	return materialized, errors.Trace(err)
 }
 
-// resolveStateRefsIn is resolveStateRefs reading anchors from the given steps table.
-func (e *Engine) resolveStateRefsIn(ctx context.Context, db sequel.Executor, steps string, shardNum int, flowToken string, state workflow.State, refs staterefs.Refs, want map[string]bool, workflowURL string) (int, error) {
+// inspectStateRefs is resolveStateRefs for an introspection read (Snapshot, Step), reading anchors from the given
+// steps table and resolving every ref. It is not counted in dwarf_state_read_bytes: the metric tracks the execution
+// path's byte throughput, and introspection reads are documented as outside it.
+func (e *Engine) inspectStateRefs(ctx context.Context, db sequel.Executor, steps string, shardNum int, flowToken string, state workflow.State, refs staterefs.Refs) error {
 	var readBytes int
-	materialized, err := e.linkerFor(shardNum).Resolve(ctx, flowToken, state, refs, want, anchorLoaderIn(db, steps, &readBytes))
-	if readBytes > 0 && workflowURL != "" {
-		e.metricStateReadBytes(ctx, workflowURL, "state_ref", readBytes)
-	}
-	return materialized, errors.Trace(err)
+	_, err := e.linkerFor(shardNum).Resolve(ctx, flowToken, state, refs, nil, anchorLoaderIn(db, steps, &readBytes))
+	return errors.Trace(err)
 }
 
 // resolveDispatchRefs is resolveStateRefs for a step about to be dispatched, which holds no transaction: a
@@ -209,7 +210,7 @@ func (e *Engine) resolveStateRefsIn(ctx context.Context, db sequel.Executor, ste
 // connection. A cache hit or a wait on another dispatch's read never reaches the loader, so neither queues at
 // the turnstile or parks a turn. Do not take the turn around the whole resolve: a cohort's branches dispatch
 // together, and with more of them than the shard has turns, every turn sits idle behind one anchor read.
-func (e *Engine) resolveDispatchRefs(ctx context.Context, db sequel.Executor, shardNum int, flowToken string, state workflow.State, refs staterefs.Refs, workflowURL string) (int, error) {
+func (e *Engine) resolveDispatchRefs(ctx context.Context, db sequel.Executor, shardNum int, flowToken string, state workflow.State, refs staterefs.Refs) (int, error) {
 	var readBytes int
 	load := anchorLoader(db, &readBytes)
 	materialized, err := e.linkerFor(shardNum).ResolveShared(ctx, flowToken, state, refs, func(ctx context.Context, reads []staterefs.Read) (map[int]staterefs.Anchor, error) {
@@ -225,9 +226,7 @@ func (e *Engine) resolveDispatchRefs(ctx context.Context, db sequel.Executor, sh
 		fetched, err := load(ctx, reads)
 		return fetched, database.Deadlined(ctx, err)
 	})
-	if readBytes > 0 {
-		e.metricStateReadBytes(ctx, workflowURL, "state_ref", readBytes)
-	}
+	e.metricStateReadBytes(ctx, "state_ref", readBytes)
 	return materialized, errors.Trace(err)
 }
 
@@ -236,22 +235,20 @@ func (e *Engine) resolveDispatchRefs(ctx context.Context, db sequel.Executor, sh
 // (Fork's leaf step, whose anchor ids are about to be remapped into a different flow).
 //
 // steps is the table the step's anchors are in: the live one, or its archive day's.
-func (e *Engine) resolvedStepState(ctx context.Context, db sequel.Executor, steps string, shardNum int, flowToken string, stateJSON, refsJSON []byte, workflowURL string) ([]byte, error) {
+func (e *Engine) resolvedStepState(ctx context.Context, db sequel.Executor, steps string, shardNum int, flowToken string, stateJSON, refsJSON []byte) ([]byte, error) {
 	refs, err := staterefs.Parse(refsJSON)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
-	return e.flattenRefs(ctx, db, steps, shardNum, flowToken, stateJSON, refs, workflowURL)
+	return e.flattenRefs(ctx, db, steps, shardNum, flowToken, stateJSON, refs)
 }
 
 // flattenRefs is resolvedStepState for the given refs alone: their fields are spliced into the state column, and any
 // other ref'd field stays absent from it.
-func (e *Engine) flattenRefs(ctx context.Context, db sequel.Executor, steps string, shardNum int, flowToken string, stateJSON []byte, refs staterefs.Refs, workflowURL string) ([]byte, error) {
+func (e *Engine) flattenRefs(ctx context.Context, db sequel.Executor, steps string, shardNum int, flowToken string, stateJSON []byte, refs staterefs.Refs) ([]byte, error) {
 	var readBytes int
 	resolved, err := e.linkerFor(shardNum).Flatten(ctx, flowToken, stateJSON, refs, anchorLoaderIn(db, steps, &readBytes))
-	if readBytes > 0 {
-		e.metricStateReadBytes(ctx, workflowURL, "state_ref", readBytes)
-	}
+	e.metricStateReadBytes(ctx, "state_ref", readBytes)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}

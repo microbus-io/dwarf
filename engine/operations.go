@@ -404,9 +404,9 @@ func (e *Engine) createWithGraph(ctx context.Context, shardNum int, workflowURL 
 		}
 	}
 	e.diags.Logger().DebugContext(ctx, "Flow created and started", "workflow", workflowURL, "task", entryPoint)
-	e.metricFlowStarted(ctx, workflowURL, opts.Priority, shardNum)
+	e.metricFlowStarted(ctx, opts.Priority, shardNum)
 	// The entry step's initial-state snapshot, written by insertFlowTx above.
-	e.metricStateWriteBytes(ctx, workflowURL, "state", len(seed.stateJSON))
+	e.metricStateWriteBytes(ctx, "state", len(seed.stateJSON))
 	// Ring the doorbell so a replica with spare capacity claims the entry step immediately, rather than
 	// waiting out a piston cycle. A missed doorbell costs only that: the step is `pending` and due, so the
 	// shard's next cycle selects it like any other. (Lease recovery is NOT the backstop here - it only
@@ -549,7 +549,7 @@ func (e *Engine) snapshot(ctx context.Context, flowKey string, waiting bool) (_ 
 			// actually saw. resolveStateRefs mutates the map in place, so it gets the live map.
 			stepRefs, rerr := staterefs.Parse(stepRefsJSON)
 			if rerr == nil {
-				_, rerr = e.resolveStateRefs(ctx, db, shardNum, flowToken, stepState, stepRefs, nil, "")
+				rerr = e.inspectStateRefs(ctx, db, liveTables.steps, shardNum, flowToken, stepState, stepRefs)
 			}
 			if rerr != nil {
 				return nil, errors.Trace(rerr)
@@ -1509,7 +1509,7 @@ func (e *Engine) continueFlow(ctx context.Context, flowKey string, additionalSta
 
 	nextKey = keys.NewFlowKey(shardNum, newFlowHour, int(newFlowID), newFlowToken)
 	e.diags.Logger().DebugContext(ctx, "Flow continued and started", "workflow", workflowURL)
-	e.metricFlowStarted(ctx, workflowURL, priority, shardNum)
+	e.metricFlowStarted(ctx, priority, shardNum)
 	// Ring the local doorbell so this replica claims the entry step without waiting for a refiller scan. The
 	// entry step is due now and its priority is in hand, so no lookup is needed.
 	e.enqueueStepDue(ctx, shardNum, int(newStepID), 0, priority)

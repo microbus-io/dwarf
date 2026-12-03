@@ -297,8 +297,8 @@ func run() error {
 		return err
 	}
 	meanSteps := float64(pick().stepsPerFlow)
-	// classOf and stepsOf name the class each workflow URL runs and its steps per flow, for -real's per-class rates.
-	classOf, stepsOf := map[string]string{}, map[string]int{}
+	// classes are -real's per-class step counts, by the task URL prefix of each class's workload set.
+	var classCounts []*classTaskCount
 	if *mixFlag != "" {
 		classes, err := parseMix(*mixFlag, *fanOutWidth)
 		if err != nil {
@@ -308,17 +308,20 @@ func run() error {
 		pick, picked, meanSteps = buildMix(regHost, classes, *linearStepsFlag, *payloadJSON)
 		for i, c := range classes {
 			classShares[c.name] = c.share
-			classOf[picked[i].graphURL], stepsOf[picked[i].graphURL] = c.name, picked[i].stepsPerFlow
+			classCounts = append(classCounts, &classTaskCount{class: c.name, prefix: picked[i].taskPrefix, stepsPerFlow: picked[i].stepsPerFlow})
 		}
 	} else if *workloadName != "mixed" {
 		// One class, named for the workload.
 		w := *pick()
 		w.class = *workloadName
 		pick = func() *workload { return &w }
-		classOf[w.graphURL], stepsOf[w.graphURL] = w.class, w.stepsPerFlow
+		classCounts = append(classCounts, &classTaskCount{class: w.class, prefix: w.taskPrefix, stepsPerFlow: w.stepsPerFlow})
 	}
 	if *realDur > 0 && *arrivalProfile == "" {
 		return fmt.Errorf("-real needs -arrival-profile")
+	}
+	if *realDur > 0 {
+		classTasks = classCounts // before any engine starts, so no task runs uncounted
 	}
 	if *fairnessSkew != 0 && *fairnessSkew <= 1 {
 		return fmt.Errorf("-fairness-skew %g must be above 1 (or 0 for uniform)", *fairnessSkew)
@@ -511,7 +514,7 @@ func run() error {
 			profile: profile, epoch: epoch, until: epoch.Add(*realDur), share: *arrivalShare, meanSteps: meanSteps,
 			creators: ks[0], maxOutstanding: *maxOutstanding, fairnessKeys: *fairnessKeys, fairnessSkew: *fairnessSkew,
 			priorities: priorities, retention: *retention, deleteOnCompletion: *deleteOnDone, interval: interval,
-			seriesPath: seriesPath, classOf: classOf, stepsOf: stepsOf,
+			seriesPath: seriesPath,
 		})
 		if err != nil {
 			return err

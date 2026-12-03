@@ -42,8 +42,8 @@ import (
 // bump the step's updated_at to AFTER completeFlow's transaction, inflating the step's recorded task duration
 // (History and the FlowRenderer read updated_at - started_at) by the cost of completing the flow. It would also
 // be a post-execution step write with neither a status guard nor a lease_seq fence.
-func (e *Engine) completeFlowSequential(ctx context.Context, shardNum int, flowID int, stepID int, leaseSeq int, flowHour int, flowToken string, workflowURL string) error {
-	e.diags.Logger().DebugContext(ctx, "Flow completed", "workflow", workflowURL)
+func (e *Engine) completeFlowSequential(ctx context.Context, shardNum int, flowID int, stepID int, leaseSeq int, flowHour int, flowToken string) error {
+	e.diags.Logger().DebugContext(ctx, "Flow completed", "flow", keys.CorrelationID(shardNum, flowHour, flowID))
 	_, err := e.completeFlow(ctx, shardNum, flowID, stepID, leaseSeq, flowHour, flowToken)
 	return errors.Trace(err)
 }
@@ -181,7 +181,7 @@ func terminalTailsOf(ctx context.Context, db sequel.Executor, flowID int, comple
 // mergeTerminalSteps computes a flow's terminal state from the execution-DAG tail: the tails' changes fold onto
 // the first tail's state through the reducers, as a linear transition's do. A flow with no tails has an empty
 // state.
-func (e *Engine) mergeTerminalSteps(ctx context.Context, db sequel.Executor, shardNum int, flowToken string, t *terminalTails, workflowURL string) (workflow.State, error) {
+func (e *Engine) mergeTerminalSteps(ctx context.Context, db sequel.Executor, shardNum int, flowToken string, t *terminalTails) (workflow.State, error) {
 	if !t.found {
 		return workflow.State{}, nil
 	}
@@ -206,7 +206,7 @@ func (e *Engine) mergeTerminalSteps(ctx context.Context, db sequel.Executor, sha
 	// flow would dangle, so the terminal merge always materializes, whatever it costs on this one row.
 	// Materializing costs nothing extra here: final_state holds every field inline anyway.
 	// resolveStateRefs mutates the state map in place, so it gets the live map.
-	if _, err := e.resolveStateRefs(ctx, db, shardNum, flowToken, base, baseRefs, nil, workflowURL); err != nil {
+	if _, err := e.resolveStateRefs(ctx, db, shardNum, flowToken, base, baseRefs, nil); err != nil {
 		return workflow.State{}, errors.Trace(err)
 	}
 	// A tail's changes apply onto its input like any hand-off's. An addition onto a field that holds no list is a
@@ -217,17 +217,17 @@ func (e *Engine) mergeTerminalSteps(ctx context.Context, db sequel.Executor, sha
 	return base, nil
 }
 
-// flowGraph returns a flow's parsed graph and workflow URL, from the graph cache when the flow has been
+// flowGraph returns a flow's parsed graph, from the graph cache when the flow has been
 // dispatched on this replica and from its row otherwise. The returned graph may be shared with concurrent
 // dispatches and must not be mutated. A cache hit reads nothing, so it does not prove the flow row still exists.
-func (e *Engine) flowGraph(ctx context.Context, db sequel.Executor, shardNum, flowID int, flowToken string) (*workflow.Graph, string, error) {
+func (e *Engine) flowGraph(ctx context.Context, db sequel.Executor, shardNum, flowID int, flowToken string) (*workflow.Graph, error) {
 	return e.flowGraphIn(ctx, db, liveTables, shardNum, flowID, flowToken)
 }
 
 // flowGraphIn is flowGraph reading the row, on a cache miss, from the flows table of t.
-func (e *Engine) flowGraphIn(ctx context.Context, db sequel.Executor, t flowTables, shardNum, flowID int, flowToken string) (*workflow.Graph, string, error) {
+func (e *Engine) flowGraphIn(ctx context.Context, db sequel.Executor, t flowTables, shardNum, flowID int, flowToken string) (*workflow.Graph, error) {
 	if cg, ok := e.graphs.Flow(graphcache.Key{Shard: shardNum, FlowID: flowID, Token: flowToken}); ok {
-		return cg.Graph, cg.WorkflowURL, nil
+		return cg.Graph, nil
 	}
 	var workflowURL, graphHash string
 	var graphJSON []byte
@@ -236,13 +236,13 @@ func (e *Engine) flowGraphIn(ctx context.Context, db sequel.Executor, t flowTabl
 		flowID,
 	).Scan(&graphJSON, &graphHash, &workflowURL)
 	if err != nil {
-		return nil, "", errors.Trace(err)
+		return nil, errors.Trace(err)
 	}
 	cg, err := e.internGraph(graphJSON, workflowURL, graphHash)
 	if err != nil {
-		return nil, "", errors.Trace(err)
+		return nil, errors.Trace(err)
 	}
-	return cg.Graph, workflowURL, nil
+	return cg.Graph, nil
 }
 
 // internGraph is graphcache's Intern with its parse failure made a permanentError: the stored bytes will not parse
@@ -257,24 +257,24 @@ func (e *Engine) internGraph(graphJSON []byte, workflowURL, graphHash string) (*
 }
 
 // computeFinalState computes the merged state for a flow.
-func (e *Engine) computeFinalState(ctx context.Context, db sequel.Executor, shardNum, flowID int, flowToken string) ([]byte, string, error) {
+func (e *Engine) computeFinalState(ctx context.Context, db sequel.Executor, shardNum, flowID int, flowToken string) ([]byte, error) {
 	var completed terminalTails
 	if err := readTerminalTails(ctx, db, false, flowID, &completed); err != nil {
-		return nil, "", errors.Trace(err)
+		return nil, errors.Trace(err)
 	}
 	return e.computeFinalStateFrom(ctx, db, shardNum, flowID, flowToken, &completed)
 }
 
 // computeFinalStateFrom is computeFinalState from the flow's completed tails, already read (queueCompletedTails).
-func (e *Engine) computeFinalStateFrom(ctx context.Context, db sequel.Executor, shardNum, flowID int, flowToken string, completed *terminalTails) ([]byte, string, error) {
-	graph, workflowURL, err := e.flowGraph(ctx, db, shardNum, flowID, flowToken)
+func (e *Engine) computeFinalStateFrom(ctx context.Context, db sequel.Executor, shardNum, flowID int, flowToken string, completed *terminalTails) ([]byte, error) {
+	graph, err := e.flowGraph(ctx, db, shardNum, flowID, flowToken)
 	if err != nil {
-		return nil, "", errors.Trace(err)
+		return nil, errors.Trace(err)
 	}
 
 	tails, err := terminalTailsOf(ctx, db, flowID, completed)
 	if err != nil {
-		return nil, "", errors.Trace(err)
+		return nil, errors.Trace(err)
 	}
 
 	// When the tails are COHORT MEMBERS (lineage_id != 0), a fan-out resolved with failures and so never reached
@@ -297,11 +297,11 @@ func (e *Engine) computeFinalStateFrom(ctx context.Context, db sequel.Executor, 
 	// would drop everything outside it - the flow's base state and every other branch at every level.
 	outermost, err := e.outermostSpawn(ctx, db, shardNum, tails.baseLineage)
 	if err != nil {
-		return nil, "", errors.Trace(err)
+		return nil, errors.Trace(err)
 	}
 	var merged workflow.State
 	if outermost != 0 {
-		merged, err = e.mergeCohortState(ctx, db, shardNum, flowID, flowToken, outermost, graph, workflowURL)
+		merged, err = e.mergeCohortState(ctx, db, shardNum, flowID, flowToken, outermost, graph)
 	} else {
 		// A tail outside every cohort - the ordinary completed flow, whose terminal step is downstream of every
 		// fan-in - is stripped of NOTHING: every fan-in it passed already stripped its own cohort's names. Its rows
@@ -309,27 +309,27 @@ func (e *Engine) computeFinalStateFrom(ctx context.Context, db sequel.Executor, 
 		if tails.rowsSQL != "" {
 			lazy := &terminalTails{}
 			if err := readTailRows(ctx, db, tails.rowsSQL, flowID, lazy); err != nil {
-				return nil, "", errors.Trace(err)
+				return nil, errors.Trace(err)
 			}
 			tails = lazy
 		}
-		merged, err = e.mergeTerminalSteps(ctx, db, shardNum, flowToken, tails, workflowURL)
+		merged, err = e.mergeTerminalSteps(ctx, db, shardNum, flowToken, tails)
 	}
 	if err != nil {
-		return nil, "", errors.Trace(err)
+		return nil, errors.Trace(err)
 	}
 
 	data, err := json.Marshal(merged)
 	if err != nil {
-		return nil, "", errors.Trace(err)
+		return nil, errors.Trace(err)
 	}
 	// The final state is flattened - every ref resolved - so it holds the whole state, which can exceed what one
 	// column stores though no step's row did. A permanentError, so the flow fails with an empty final state
 	// (failFlowTx); a terminated flow computes none.
 	if err := e.checkPayload("final state", data); err != nil {
-		return nil, "", err
+		return nil, err
 	}
-	return data, workflowURL, nil
+	return data, nil
 }
 
 // missingSpawnLog begins the error logged when a final state's rebuild names a spawn step that is not there. A
@@ -340,7 +340,7 @@ const missingSpawnLog = "Computing final_state found a fan-out's spawn step miss
 
 // mergeCohortState rebuilds the state of a cohort that resolved with failures, and so never reached its fan-in, as
 // its fan-in would have folded it (foldLostCohort), flattened: final_state is a flow-boundary value.
-func (e *Engine) mergeCohortState(ctx context.Context, db sequel.Executor, shardNum, flowID int, flowToken string, cohortSpawnID int, graph *workflow.Graph, workflowURL string) (workflow.State, error) {
+func (e *Engine) mergeCohortState(ctx context.Context, db sequel.Executor, shardNum, flowID int, flowToken string, cohortSpawnID int, graph *workflow.Graph) (workflow.State, error) {
 	var spawn exitRow
 	var spawnTask string
 	var spawnLineageID int
@@ -354,7 +354,7 @@ func (e *Engine) mergeCohortState(ctx context.Context, db sequel.Executor, shard
 	if err != nil {
 		return workflow.State{}, errors.Trace(err)
 	}
-	merged, _, err := e.foldLostCohort(ctx, db, shardNum, flowID, flowToken, &spawn, spawnTask, spawnLineageID, nil, graph, workflowURL)
+	merged, _, err := e.foldLostCohort(ctx, db, shardNum, flowID, flowToken, &spawn, spawnTask, spawnLineageID, nil, graph)
 	return merged, errors.Trace(err)
 }
 
@@ -368,7 +368,7 @@ func (e *Engine) mergeCohortState(ctx context.Context, db sequel.Executor, shard
 // one the step that failed, was cancelled or was terminated - or a fan-out source in the cohort whose own cohort
 // never converged, which hands on that inner cohort's rebuild in turn. A lost step's changes count: they are the
 // facts its runs left.
-func (e *Engine) foldLostCohort(ctx context.Context, db sequel.Executor, shardNum, flowID int, flowToken string, spawn *exitRow, spawnTask string, spawnLineageID int, want map[string]bool, graph *workflow.Graph, workflowURL string) (workflow.State, map[string]bool, error) {
+func (e *Engine) foldLostCohort(ctx context.Context, db sequel.Executor, shardNum, flowID int, flowToken string, spawn *exitRow, spawnTask string, spawnLineageID int, want map[string]bool, graph *workflow.Graph) (workflow.State, map[string]bool, error) {
 	spawnState, err := workflow.NewState(spawn.stateJSON)
 	if err != nil {
 		return workflow.State{}, nil, errors.Trace(&permanentError{err})
@@ -426,7 +426,7 @@ func (e *Engine) foldLostCohort(ctx context.Context, db sequel.Executor, shardNu
 		if l.row.cohortSize > 0 && l.row.fanInStepID == 0 {
 			// The branch ends at an inner fan-out whose cohort was lost: it hands on what that cohort's fan-in would
 			// have, and its write set takes the inner fold's.
-			inner, innerWritten, err := e.foldLostCohort(ctx, db, shardNum, flowID, flowToken, &l.row, l.task, spawn.stepID, maps.Clone(v.written), graph, workflowURL)
+			inner, innerWritten, err := e.foldLostCohort(ctx, db, shardNum, flowID, flowToken, &l.row, l.task, spawn.stepID, maps.Clone(v.written), graph)
 			if err != nil {
 				return workflow.State{}, nil, errors.Trace(err)
 			}
@@ -440,7 +440,7 @@ func (e *Engine) foldLostCohort(ctx context.Context, db sequel.Executor, shardNu
 		}
 		plain = append(plain, v)
 	}
-	if err := e.resolveExitRefs(ctx, db, shardNum, flowToken, plain, graph.Reducers(), workflowURL); err != nil {
+	if err := e.resolveExitRefs(ctx, db, shardNum, flowToken, plain, graph.Reducers()); err != nil {
 		return workflow.State{}, nil, errors.Trace(err)
 	}
 	branches := make([]branchValue, 0, len(views))
@@ -482,7 +482,7 @@ func (e *Engine) foldLostCohort(ctx context.Context, db sequel.Executor, shardNu
 		}
 	}
 	if len(spawnRefs) > 0 && (need == nil || len(need) > 0) {
-		if _, err := e.resolveStateRefs(ctx, db, shardNum, flowToken, spawnState, spawnRefs, need, workflowURL); err != nil {
+		if _, err := e.resolveStateRefs(ctx, db, shardNum, flowToken, spawnState, spawnRefs, need); err != nil {
 			return workflow.State{}, nil, errors.Trace(err)
 		}
 	}
@@ -537,7 +537,7 @@ func (e *Engine) completeFlow(ctx context.Context, shardNum int, flowID int, ste
 		return false, errors.Trace(err)
 	}
 	db := sh.DB()
-	var workflowURL, currentStatus string
+	var currentStatus string
 	var finalStateJSON []byte
 	var surgraphFlowID, surgraphStepID, priority, stops int
 	var deleteOnCompletion bool
@@ -568,13 +568,13 @@ func (e *Engine) completeFlow(ctx context.Context, shardNum int, flowID int, ste
 		// locking read on PostgreSQL and MySQL, a flip of the non-indexed `touch` elsewhere, never `updated_at`,
 		// which moves only on the status transition below, so idx_dwarf_flows_status is not churned twice.
 		//
-		// The lock grab also reads back the surgraph linkage, the disposable flag, the priority, the stops asked of
-		// the flow and its workflow URL - needed for the caller's revive, the atomic disposable delete below, the ended
-		// counter and the close of a terminating root - and it goes out in one statement batch with the read of the
+		// The lock grab also reads back the surgraph linkage, the disposable flag, the priority and the stops asked
+		// of the flow - needed for the caller's revive, the atomic disposable delete below, the ended counter and the
+		// close of a terminating root - and it goes out in one statement batch with the read of the
 		// flow's completed tails, which the final state is merged from. It stays unguarded on
 		// status: the status gate is the later UPDATE, and the status read here tells a fenced step on an open flow
 		// from a retry that finds the flow already closed.
-		const lockedCols = "surgraph_flow_id, surgraph_step_id, delete_on_completion, status, priority, parked, workflow_url"
+		const lockedCols = "surgraph_flow_id, surgraph_step_id, delete_on_completion, status, priority, parked"
 		const lockGrab = "UPDATE dwarf_flows SET touch=1-touch"
 		const lockWhere = " WHERE flow_id=?"
 		batch := newTxBatch(dbCtx, tx)
@@ -582,7 +582,7 @@ func (e *Engine) completeFlow(ctx context.Context, shardNum int, flowID int, ste
 			// A pipelined batch scans with the PostgreSQL driver's own conversions, which do not turn a SMALLINT
 			// into a bool, so the flag is scanned as the integer it is stored as.
 			var disposable int
-			err := res.QueryRow().Scan(&surgraphFlowID, &surgraphStepID, &disposable, &currentStatus, &priority, &stops, &workflowURL)
+			err := res.QueryRow().Scan(&surgraphFlowID, &surgraphStepID, &disposable, &currentStatus, &priority, &stops)
 			deleteOnCompletion = disposable != 0
 			return errors.Trace(err)
 		}
@@ -592,7 +592,7 @@ func (e *Engine) completeFlow(ctx context.Context, shardNum int, flowID int, ste
 		case "mysql", "mariadb":
 			batch.queue(readLocked, "SELECT "+lockedCols+" FROM dwarf_flows"+lockWhere+" FOR UPDATE", flowID)
 		case "mssql":
-			batch.queue(readLocked, lockGrab+" OUTPUT INSERTED.surgraph_flow_id, INSERTED.surgraph_step_id, INSERTED.delete_on_completion, INSERTED.status, INSERTED.priority, INSERTED.parked, INSERTED.workflow_url"+lockWhere, flowID)
+			batch.queue(readLocked, lockGrab+" OUTPUT INSERTED.surgraph_flow_id, INSERTED.surgraph_step_id, INSERTED.delete_on_completion, INSERTED.status, INSERTED.priority, INSERTED.parked"+lockWhere, flowID)
 		default:
 			batch.queue(readLocked, lockGrab+lockWhere+" RETURNING "+lockedCols, flowID)
 		}
@@ -654,12 +654,11 @@ func (e *Engine) completeFlow(ctx context.Context, shardNum int, flowID int, ste
 			completed, closedAs, revived = loss.status != "", workflow.StatusTerminated, loss.reDispatchParent
 			return nil
 		}
-		fs, wf, err := e.computeFinalStateFrom(dbCtx, tx, shardNum, flowID, flowToken, &tails)
+		fs, err := e.computeFinalStateFrom(dbCtx, tx, shardNum, flowID, flowToken, &tails)
 		if err != nil {
 			return errors.Trace(err)
 		}
 		finalStateJSON = fs
-		workflowURL = wf
 		// A DeleteOnCompletion root schedules its own deletion by stamping unpark_after_ms = deletionGrace, so
 		// the janitor removes it (and its subgraph descendants, keyed on root_flow_id) after the grace window.
 		// It is NOT deleted inline: the flow stays `completed` for the window so its outcome is
@@ -715,7 +714,7 @@ func (e *Engine) completeFlow(ctx context.Context, shardNum int, flowID int, ste
 	}
 
 	e.diags.Logger().InfoContext(ctx, "Flow status transition", "flow", keys.CorrelationID(shardNum, flowHour, flowID), "to", closedAs)
-	e.metricFlowClosed(ctx, workflowURL, closedAs, priority, shardNum)
+	e.metricFlowClosed(ctx, closedAs, priority, shardNum)
 	compositeID := keys.NewFlowKey(shardNum, flowHour, flowID, flowToken)
 
 	e.signalStop(ctx, compositeID, closedAs)

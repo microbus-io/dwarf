@@ -82,7 +82,7 @@ func TestFinalState_AMissingSpawnIsLogged(t *testing.T) {
 	n, _ := res.RowsAffected()
 	assert.Must(assert.Equal(int64(1), n))
 
-	_, _, err = eng.computeFinalState(ctx, sh.DB(), shard, flowID, flowToken)
+	_, err = eng.computeFinalState(ctx, sh.DB(), shard, flowID, flowToken)
 	assert.NoError(err, "the merge returns")
 	assert.Equal(1, logs.count(missingSpawnLog), "the missing spawn is logged")
 }
