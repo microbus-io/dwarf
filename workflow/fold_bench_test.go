@@ -44,7 +44,7 @@ func BenchmarkFold_AppendOneMessage(b *testing.B) {
 	for _, n := range historySizes {
 		base, _ := NewState("messages", history(n))
 		one := NewChanges()
-		if err := one.Set("messages", history(1), reducers); err != nil {
+		if err := one.Set("messages", history(1)); err != nil {
 			b.Fatal(err)
 		}
 		b.Run(fmt.Sprintf("%dKB", len(base.GetJSON("messages"))/1024), func(b *testing.B) {
@@ -53,28 +53,6 @@ func BenchmarkFold_AppendOneMessage(b *testing.B) {
 			for b.Loop() {
 				s := base.Clone()
 				if err := s.ApplyAll([]Changes{one}, reducers); err != nil {
-					b.Fatal(err)
-				}
-			}
-		})
-	}
-}
-
-// BenchmarkFold_FlowSet measures a task's Set of one message onto a reduced field holding the whole history: the
-// carrier folds it into the task's view.
-func BenchmarkFold_FlowSet(b *testing.B) {
-	reducers := map[string]Reducer{"messages": ReducerAppend}
-	msg := history(1)
-	for _, n := range historySizes {
-		base, _ := NewState("messages", history(n))
-		b.Run(fmt.Sprintf("%dKB", len(base.GetJSON("messages"))/1024), func(b *testing.B) {
-			b.SetBytes(int64(len(base.GetJSON("messages"))))
-			b.ReportAllocs()
-			for b.Loop() {
-				f := NewRawFlow()
-				f.SetRawState(base)
-				f.SetReducers(reducers)
-				if err := f.Set("messages", msg); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -107,10 +85,10 @@ func BenchmarkFold_UnionFanIn(b *testing.B) {
 		members := make([]Changes, n)
 		for i := range members {
 			c := NewChanges()
-			if err := c.Set("ids", []int{i}, reducers); err != nil {
+			if err := c.Set("ids", []int{i}); err != nil {
 				b.Fatal(err)
 			}
-			if err := c.Set("seen", []map[string]any{{"id": i, "tag": "t"}}, reducers); err != nil {
+			if err := c.Set("seen", []map[string]any{{"id": i, "tag": "t"}}); err != nil {
 				b.Fatal(err)
 			}
 			members[i] = c

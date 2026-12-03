@@ -53,11 +53,6 @@ func (f *RawFlow) SetRawState(state State) {
 	f.state = state.Clone()
 }
 
-// SetReducers sets the graph's field reducers, which Set reads to drop a nil written to a field one combines.
-func (f *RawFlow) SetReducers(reducers map[string]Reducer) {
-	f.reducers = reducers
-}
-
 // SetRawChanges replaces what the task has written with a copy of the given changes.
 func (f *RawFlow) SetRawChanges(changes Changes) {
 	f.changes = changes.Clone()

@@ -10,10 +10,6 @@
     "name": "Ada",
     "total": 1
   },
-  "reducers": {
-    "log": "append",
-    "total": "add"
-  },
   "changes": {
     "answer": "yes",
     "log": [

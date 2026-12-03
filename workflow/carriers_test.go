@@ -64,7 +64,7 @@ func checkGolden(t *testing.T, name string, got []byte) {
 }
 
 // dispatchedFlow builds the carrier the engine hands a task: the state with an earlier run's changes applied,
-// those changes, the reducers, the keys, the timestamps and the attempt.
+// those changes, the keys, the timestamps and the attempt.
 func dispatchedFlow(t *testing.T) *RawFlow {
 	t.Helper()
 	f := NewRawFlow()
@@ -72,16 +72,14 @@ func dispatchedFlow(t *testing.T) *RawFlow {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reducers := map[string]Reducer{"log": ReducerAppend, "total": ReducerAdd}
 	prior := NewChanges()
-	if err := prior.Set("log", []any{"b"}, reducers); err != nil {
+	if err := prior.Set("log", []any{"b"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := state.Apply(prior); err != nil {
 		t.Fatal(err)
 	}
 	f.SetRawState(state)
-	f.SetReducers(reducers)
 	f.SetRawChanges(prior)
 	f.SetAttempt(1)
 	f.SetFlowKey("1-480000-7-AbCdEfGh")
@@ -322,7 +320,7 @@ func TestReducerGolden(t *testing.T) {
 		rc := reducerCase{Reducer: in.reducer, Base: json.RawMessage(in.base)}
 		for _, c := range in.contributions {
 			ch := NewChanges()
-			if !assert.NoError(ch.Set("x", json.RawMessage(c), reducers), "%s %s", in.reducer, c) {
+			if !assert.NoError(ch.Set("x", json.RawMessage(c)), "%s %s", in.reducer, c) {
 				return
 			}
 			if !assert.NoError(state.ApplyAll([]Changes{ch}, reducers), "%s %s", in.reducer, c) {
@@ -369,11 +367,10 @@ func TestCarriers_EachDirectionAppliesOnlyItsFields(t *testing.T) {
 
 	// The host reading a reply whose state is not the host's: only the changes and signals land.
 	host := dispatchedFlow(t)
-	reply := []byte(`{"v":1,"state":{"name":"Mallory"},"reducers":{"name":"add"},"attempt":99,"redeliveries":99,` +
+	reply := []byte(`{"v":1,"state":{"name":"Mallory"},"attempt":99,"redeliveries":99,` +
 		`"flowKey":"forged","changes":{"greeting":"hi"},"goto":"Review","sleepMillis":1500,"redeliver":true}`)
 	if assert.NoError(json.Unmarshal(reply, ResultCarrier(&host.Flow))) {
 		assert.Equal("Ada", host.GetString("name"), "the state is the host's own")
-		assert.Equal(ReducerAppend, host.reducers["log"], "the reducers are the host's own")
 		assert.Equal(1, host.attempt)
 		assert.Equal(0, host.redeliveries)
 		assert.Equal("1-480000-7-AbCdEfGh", host.flowKey)

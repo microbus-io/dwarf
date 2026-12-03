@@ -616,10 +616,7 @@ func TestFlow_ZeroValueTakesEveryWrite(t *testing.T) {
 	writes := map[string]func(f *Flow) error{
 		"Set":       func(f *Flow) error { return f.Set("x", 1) },
 		"SetString": func(f *Flow) error { f.SetString("x", "v"); return nil },
-		"reduced Set": func(f *Flow) error {
-			f.reducers = map[string]Reducer{"x": ReducerAppend}
-			return f.Set("x", []any{1})
-		},
+		"list Set":  func(f *Flow) error { return f.Set("x", []any{1}) },
 	}
 	for name, write := range writes {
 		var f Flow
@@ -635,63 +632,53 @@ func TestFlow_ZeroValueTakesEveryWrite(t *testing.T) {
 	assert.True(f.changes.IsDeleted("x"))
 }
 
-func TestFlow_ReducersAndChangesCrossTheWire(t *testing.T) {
+func TestFlow_ChangesCrossTheWire(t *testing.T) {
 	assert := testarossa.For(t)
 
-	f := reducedFlow()
+	f := inputFlow()
 	assert.NoError(f.Set("log", []string{"b"}))
 	f.Del("note")
 
-	// A task reached remotely receives the reducers, and returns its changes with the delete as a null.
+	// A task reached remotely returns its changes with the delete as a null, and carries no reducers.
 	data, err := json.Marshal(f)
 	assert.NoError(err)
-	assert.Contains(string(data), `"reducers":{"log":"append"}`)
 	assert.Contains(string(data), `"changes":{"log":["b"],"note":null}`)
+	assert.NotContains(string(data), `"reducers"`)
 	var remote Flow
 	assert.NoError(json.Unmarshal(data, &remote))
-	assert.Equal(map[string]Reducer{"log": ReducerAppend}, remote.reducers)
 	assert.True(remote.changes.IsDeleted("note"))
 	var none []string
-	assert.NoError(remote.Set("log", none), "the remote side drops a nil on the reduced field too")
-	assert.Equal([]string{"b"}, remote.GetStrings("log"))
+	assert.NoError(remote.Set("log", none), "a nil deletes on the remote side too")
+	assert.False(remote.Has("log"))
+	assert.True(remote.changes.IsDeleted("log"))
 }
 
-// reducedFlow returns a carrier whose input state holds log=[a] on ReducerAppend and note="n" with no reducer,
-// as the orchestrator hands it to a task.
-func reducedFlow() *RawFlow {
+// inputFlow returns a carrier whose input state holds log=[a] and note="n", as the orchestrator hands it to a task.
+func inputFlow() *RawFlow {
 	state, _ := NewState("log", []string{"a"}, "note", "n")
 	f := NewRawFlow()
 	f.SetRawState(state)
-	f.SetReducers(map[string]Reducer{"log": ReducerAppend})
 	return f
 }
 
-// TestFlow_SetReplacesWhateverTheReducer pins that a write replaces the field whatever its reducer: the task reads
-// back what it wrote, and its changes hold the same value. A reducer reaches a write only to drop a nil.
-func TestFlow_SetReplacesWhateverTheReducer(t *testing.T) {
+// TestFlow_SetReplaces pins that a write replaces the field: the task reads back what it wrote, and its changes hold
+// the same value. A nil deletes the field, a nil slice included, as Del does.
+func TestFlow_SetReplaces(t *testing.T) {
 	assert := testarossa.For(t)
 
-	f := reducedFlow()
+	f := inputFlow()
 	assert.NoError(f.Set("log", []string{"b"}))
 	assert.NoError(f.Set("log", append(f.GetStrings("log"), "c")))
 	assert.Equal([]string{"b", "c"}, f.GetStrings("log"))
 	assert.Equal([]string{"b", "c"}, f.RawChanges().Writes().GetStrings("log"))
 
-	// A nil records nothing on a reduced field, and deletes a plain one.
 	var none []string
 	assert.NoError(f.Set("log", none))
-	assert.Equal([]string{"b", "c"}, f.GetStrings("log"))
+	assert.False(f.Has("log"))
+	assert.True(f.RawChanges().IsDeleted("log"))
 	assert.NoError(f.Set("note", nil))
 	assert.False(f.Has("note"))
 	assert.True(f.RawChanges().IsDeleted("note"))
-
-	// A type the reducer could not combine is still written: only a fold combines.
-	add := NewRawFlow()
-	st, _ := NewState("n", 1)
-	add.SetRawState(st)
-	add.SetReducers(map[string]Reducer{"n": ReducerAdd})
-	assert.NoError(add.Set("n", "x"))
-	assert.Equal("x", add.GetString("n"))
 }
 
 // TestFlow_InvalidNamePanicsInEveryWriter pins that every Flow writer panics on a name that is not a valid state
@@ -739,7 +726,7 @@ func TestFlow_DelThenSet(t *testing.T) {
 	assert := testarossa.For(t)
 
 	// Del then Set: the field is written again, and the step's changes hold the last write.
-	f := reducedFlow()
+	f := inputFlow()
 	f.Del("log")
 	assert.False(f.Has("log"))
 	assert.True(f.RawChanges().IsDeleted("log"))

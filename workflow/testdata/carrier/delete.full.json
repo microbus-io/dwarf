@@ -6,10 +6,6 @@
     "log": [],
     "total": 1
   },
-  "reducers": {
-    "log": "append",
-    "total": "add"
-  },
   "changes": {
     "log": [],
     "name": null

@@ -236,9 +236,9 @@ func TestReducehandoffflow(t *testing.T) {
 		assert.Equal([]any{"d1", "d2"}, stateVal(outcome.State, "messages"))
 	})
 
-	t.Run("bare_nil_is_identity", func(t *testing.T) {
+	t.Run("nil_deletes", func(t *testing.T) {
 		assert := testarossa.For(t)
-		// A task that collected nothing into a nil slice changes nothing; only Del clears a reduced field.
+		// A nil written to a field deletes it, a nil slice included, as Del does, whatever the field's reducer.
 		handle("Nil", map[string]func(f *workflow.Flow) error{
 			"Collect": func(f *workflow.Flow) error {
 				var none []string
@@ -252,7 +252,7 @@ func TestReducehandoffflow(t *testing.T) {
 			return
 		}
 		assert.Equal(workflow.StatusCompleted, outcome.Status)
-		assert.Equal([]any{"a"}, stateVal(outcome.State, "messages"))
+		assert.False(outcome.State.Has("messages"))
 	})
 
 	t.Run("trim_then_append", func(t *testing.T) {

@@ -153,7 +153,7 @@ func TestLineage_RecordsWhatTheBranchWrote(t *testing.T) {
 	assert := testarossa.For(t)
 
 	changes := workflow.NewChanges()
-	assert.NoError(changes.Set("b", 1, nil))
+	assert.NoError(changes.Set("b", 1))
 	assert.NoError(changes.Del("c"))
 
 	trunk, err := continuedLineage(0, []byte(`["a"]`), changes)

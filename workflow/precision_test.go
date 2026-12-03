@@ -172,7 +172,6 @@ func TestState_FoldsKeepNumbersExact(t *testing.T) {
 			// Within a task, writes replace: the second write's literal stands as written.
 			f := NewRawFlow()
 			f.SetRawState(newState())
-			f.SetReducers(reducers)
 			assert.NoError(f.Set("f", json.RawMessage(tc.first)))
 			assert.NoError(f.Set("f", json.RawMessage(tc.second)))
 			assert.Equal(tc.second, string(f.RawChanges().Writes().GetJSON("f")), "two writes in one task")

@@ -914,8 +914,7 @@ func TestStateRefs_DeletesAndNullsOfCarriedFields(t *testing.T) {
 		g.AddTransitionChain("First", "Last", workflow.End)
 		mux.HandleGraph("nullcarried/wf", g)
 		mux.HandleTask("nullcarried/first", func(ctx context.Context, f *workflow.Flow) error {
-			// What a remote host's decoded result can carry; the carrier itself records nothing for a nil, and Del
-			// records the same null.
+			// What a remote host's decoded result can carry, and what the carrier records for a nil Set or a Del.
 			data, _ := json.Marshal(map[string]any{"v": 1, "state": map[string]any{}, "changes": map[string]any{"log": nil}})
 			return f.UnmarshalJSON(data)
 		})

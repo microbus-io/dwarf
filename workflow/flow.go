@@ -62,11 +62,9 @@ import (
 // Fanning work out across STEPS (a forEach transition) is the first-class way to parallelize, and each
 // branch gets its own Flow.
 type Flow struct {
-	// State: the task's view (input with what it wrote applied) and what it wrote. reducers are the graph's field
-	// reducers, read only to drop a nil written to a field one combines.
-	state    State
-	changes  Changes
-	reducers map[string]Reducer
+	// State: the task's view (input with what it wrote applied) and what it wrote.
+	state   State
+	changes Changes
 
 	// Control
 	gotoNext         string
@@ -272,8 +270,8 @@ func (f *Flow) ready() {
 	}
 }
 
-// Set writes a state field, replacing what it held; nil deletes it. Use this for complex types (structs, maps,
-// etc.).
+// Set writes a state field, replacing what it held; nil deletes it, as Del does. Use this for complex types
+// (structs, maps, etc.).
 //
 // A write replaces the field whatever reducer the graph declares for it: a reducer combines only the values
 // parallel branches hand their fan-in, and Continue's additional state. So inside a fan-out branch, write the
@@ -282,9 +280,6 @@ func (f *Flow) ready() {
 // it, appends and writes it back, and the engine stores what the write added; inside a branch, it starts from the
 // branch's own first write.
 //
-// A nil written to a field a reducer combines records nothing, so a task that collected nothing into a nil slice
-// changes nothing; use Del to delete such a field.
-//
 // It returns an error if the value cannot be marshalled to JSON (a NaN, an +Inf, a channel). It panics if name is
 // not a valid state field name (IsValidFieldName); the orchestrator turns the panic into a failure of the step.
 func (f *Flow) Set(name string, value any) error {
@@ -292,9 +287,6 @@ func (f *Flow) Set(name string, value any) error {
 	raw, err := marshalWrite(name, value)
 	if err != nil {
 		return errors.Trace(err)
-	}
-	if isCleared(raw) && f.reducers[name].Combines() {
-		return nil
 	}
 	f.ready()
 	f.changes.write(name, raw)

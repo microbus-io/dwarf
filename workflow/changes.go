@@ -122,18 +122,13 @@ func (c Changes) IsDeleted(name string) bool {
 	return c.writes.IsDeleted(name)
 }
 
-// Set records that value replaces the field, or deletes it if value is nil. A nil written to a field that
-// reducers combine (any reducer but ReducerReplace) records nothing: it is the reducer's identity, so a task that
-// collected nothing into a nil slice changes nothing; Del deletes such a field. It returns an error if the value
-// cannot be marshalled or if name is not a valid state field name (IsValidFieldName); on an error the Changes are
+// Set records that value replaces the field, or deletes it if value is nil. It returns an error if the value cannot
+// be marshalled or if name is not a valid state field name (IsValidFieldName); on an error the Changes are
 // unchanged.
-func (c Changes) Set(name string, value any, reducers map[string]Reducer) error {
+func (c Changes) Set(name string, value any) error {
 	raw, err := marshalWrite(name, value)
 	if err != nil {
 		return errors.Trace(err)
-	}
-	if isCleared(raw) && reducers[name].Combines() {
-		return nil
 	}
 	c.write(name, raw)
 	return nil

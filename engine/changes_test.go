@@ -79,9 +79,8 @@ func overWire(f *workflow.Flow, edit func(wire map[string]json.RawMessage)) erro
 	return json.Unmarshal(data, f)
 }
 
-// TestChanges_ReducersComeFromTheGraph pins that a task, local or remote, is handed the graph's reducers at every
-// dispatch, that the fan-in folds through the graph's and never the reducers a remote host returns, and the stored
-// form of a step's changes.
+// TestChanges_ReducersComeFromTheGraph pins that a task, local or remote, is handed no reducers, that the fan-in
+// folds through the graph's and never any a remote host returns, and the stored form of a step's changes.
 func TestChanges_ReducersComeFromTheGraph(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -104,7 +103,6 @@ func TestChanges_ReducersComeFromTheGraph(t *testing.T) {
 	g.AddTransitionForEach("Seed", "Work", "items", "item")
 	g.AddTransitionChain("Work", "Join", "Ask", workflow.End)
 	mux.HandleGraph("changes/wf", g)
-	want := `{"log":"append","total":"add"}`
 
 	var mu sync.Mutex
 	var seen []string
@@ -132,7 +130,7 @@ func TestChanges_ReducersComeFromTheGraph(t *testing.T) {
 		if yield || err != nil {
 			return err
 		}
-		// The re-dispatch after a Resume is handed the reducers too.
+		// The re-dispatch after a Resume is handed none either.
 		f.Set("log", append(f.GetStrings("log"), "resumed"))
 		return overWire(f, see)
 	})
@@ -156,7 +154,7 @@ func TestChanges_ReducersComeFromTheGraph(t *testing.T) {
 	assert.False(outcome.State.Has("scratch"))
 
 	mu.Lock()
-	assert.Equal([]string{want, want, want}, seen)
+	assert.Equal([]string{"", "", ""}, seen, "no dispatch carries the reducers")
 	mu.Unlock()
 
 	// A step's changes are stored as one object: each write under the field's name, a delete as a null.

@@ -82,7 +82,7 @@ type Host interface {
 	//
 	// After ExecuteTask returns, the engine reads only the flow's changes and its control signals. A host that
 	// reaches its task across a process boundary carries the flow as JSON - workflow.RequestCarrier going out,
-	// workflow.ResultCarrier coming back - and the reply need not carry the state or the reducers; whatever
+	// workflow.ResultCarrier coming back - and the reply need not carry the state; whatever
 	// else it carries is not read.
 	ExecuteTask(ctx context.Context, taskURL string, flow *workflow.Flow) error
 }

@@ -58,13 +58,13 @@ func TestChanges_AdditionsApplyAndCompose(t *testing.T) {
 	// Addition then replace: the replace.
 	c = added(`[3]`)
 	later := NewChanges()
-	assert.NoError(later.Set("f", []int{9}, nil))
+	assert.NoError(later.Set("f", []int{9}))
 	assert.NoError(c.Compose(later))
 	assert.False(c.Additions().Has("f"))
 	assert.Equal(`[9]`, string(c.Writes().GetJSON("f")))
 	// Replace then addition: the replace, extended.
 	c = NewChanges()
-	assert.NoError(c.Set("f", []int{7}, nil))
+	assert.NoError(c.Set("f", []int{7}))
 	assert.NoError(c.Compose(added(`[8]`)))
 	assert.Equal(`[7,8]`, string(c.Writes().GetJSON("f")))
 	assert.False(c.Additions().Has("f"))
@@ -81,7 +81,7 @@ func TestChanges_AdditionSuffixIsReserved(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
 	c := NewChanges()
-	assert.Error(c.Set("x+", 1, nil))
+	assert.Error(c.Set("x+", 1))
 	assert.Error(c.Del("x+"))
 	assert.Equal(0, c.Len())
 }

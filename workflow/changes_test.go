@@ -25,13 +25,12 @@ import (
 
 func TestChanges_JSON(t *testing.T) {
 	assert := testarossa.For(t)
-	reducers := map[string]Reducer{"log": ReducerAppend}
 
 	c := NewChanges()
-	assert.NoError(c.Set("log", []string{"m"}, reducers))
-	assert.NoError(c.Set("summary", "trimmed", reducers))
+	assert.NoError(c.Set("log", []string{"m"}))
+	assert.NoError(c.Set("summary", "trimmed"))
 	assert.NoError(c.Del("scratch"))
-	assert.NoError(c.Set("note", nil, reducers)) // a nil on a plain field deletes it
+	assert.NoError(c.Set("note", nil)) // a nil deletes the field
 
 	data, err := json.Marshal(c)
 	assert.NoError(err)
@@ -56,32 +55,29 @@ func TestChanges_JSON(t *testing.T) {
 	assert.Error(back.UnmarshalJSON([]byte(`[1]`)))
 }
 
-// TestChanges_NilOnACombinedFieldIsDropped pins the one place a reducer reaches a write: a nil written to a field
-// a reducer combines records nothing, so a task that collected nothing into a nil slice changes nothing, while Del
-// deletes the field whatever its reducer.
-func TestChanges_NilOnACombinedFieldIsDropped(t *testing.T) {
+// TestChanges_NilDeletes pins that a nil written to a field deletes it, as Del does, replacing an earlier write: a
+// nil slice is a nil at the JSON level, so a task that collected nothing into one deletes the field.
+func TestChanges_NilDeletes(t *testing.T) {
 	assert := testarossa.For(t)
-	reducers := map[string]Reducer{"log": ReducerAppend, "plain": ReducerReplace}
 
 	c := NewChanges()
-	assert.NoError(c.Set("log", []string{"m"}, reducers))
+	assert.NoError(c.Set("log", []string{"m"}))
 	var none []string
-	assert.NoError(c.Set("log", none, reducers))
-	assert.Equal([]string{"m"}, c.Writes().GetStrings("log"), "the earlier write stands")
-	assert.NoError(c.Set("fresh", nil, map[string]Reducer{"fresh": ReducerAdd}))
-	assert.False(c.Mentions("fresh"))
+	assert.NoError(c.Set("log", none))
+	assert.True(c.IsDeleted("log"), "a nil slice replaces the earlier write with a delete")
+	assert.NoError(c.Set("fresh", nil))
+	assert.True(c.IsDeleted("fresh"))
 
-	assert.NoError(c.Set("plain", nil, reducers))
-	assert.True(c.IsDeleted("plain"), "replace deletes on nil")
-	assert.NoError(c.Del("log"))
-	assert.True(c.IsDeleted("log"))
+	data, err := json.Marshal(c)
+	assert.NoError(err)
+	assert.Equal(`{"fresh":null,"log":null}`, string(data))
 }
 
 func TestChanges_ReservedSuffix(t *testing.T) {
 	assert := testarossa.For(t)
 	c := NewChanges()
-	assert.Error(c.Set("x!", 1, nil))
-	assert.Error(c.Set("x+", 1, nil))
+	assert.Error(c.Set("x!", 1))
+	assert.Error(c.Set("x+", 1))
 	assert.Error(c.Del("x+"))
 	assert.Equal(0, c.Len())
 }
@@ -90,13 +86,12 @@ func TestChanges_ReservedSuffix(t *testing.T) {
 // writes compose as plain values, and only a fold combines them.
 func TestChanges_ComposeTable(t *testing.T) {
 	assert := testarossa.For(t)
-	reducers := map[string]Reducer{"f": ReducerAppend}
 	write := func(v any) Changes {
 		c := NewChanges()
 		if v == nil {
 			assert.NoError(c.Del("f"))
 		} else {
-			assert.NoError(c.Set("f", v, reducers))
+			assert.NoError(c.Set("f", v))
 		}
 		return c
 	}
@@ -138,7 +133,7 @@ func TestChanges_ComposeIsApplyInTurn(t *testing.T) {
 			if value == nil {
 				assert.NoError(c.Del("f"))
 			} else {
-				assert.NoError(c.Set("f", value, nil))
+				assert.NoError(c.Set("f", value))
 			}
 			return c
 		}

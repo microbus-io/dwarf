@@ -1982,12 +1982,11 @@ its steps; `internal/piston`'s STEAL is the answer** (measured: a crippled peer 
 ### Reducers come from the graph; `changes` holds every kind of write
 
 **Every fold reads the reducers from the flow's frozen graph** (`graph.Reducers()`), and no row stores them: the
-fan-in, the failed-cohort rebuild and `Continue` take them as an argument. Dispatch hands them to the carrier
-(`flow.SetReducers`, the error-route carrier too) for the one rule a write reads them for, dropping a nil `Set` on a
-field a reducer combines. A reducer stored on a row could go stale or be forged by a remote host; one read from the
+fan-in, the failed-cohort rebuild and `Continue` take them as an argument. No carrier carries them: a write replaces
+the field whatever its reducer, and a nil deletes it. A reducer stored on a row could go stale or be forged by a remote host; one read from the
 graph cannot. Every other apply - the successor base, a re-run's view, the interrupted `Snapshot`, the error route's
-`onErr` - is plain and reads none. Pinned by `TestChanges_ReducersComeFromTheGraph` (including a remote host returning
-other reducers), `TestChanges_InterruptedSnapshotShowsTheTasksView` and `TestChanges_ErrorRouteReplacesEarlierWrites`.
+`onErr` - is plain and reads none. Pinned by `TestChanges_ReducersComeFromTheGraph` (no dispatch carries them, and a
+remote host returning reducers changes nothing), `TestChanges_InterruptedSnapshotShowsTheTasksView` and `TestChanges_ErrorRouteReplacesEarlierWrites`.
 
 - **The `changes` column is `workflow.Changes` JSON** (`workflow/CLAUDE.md`): read it with `changesOf`, never
   `workflow.NewState`, and write it with `json.Marshal`; `Step` shows it as a `State` (`changesView`). An unreadable

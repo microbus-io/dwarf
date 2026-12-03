@@ -77,7 +77,6 @@ type dispatch struct {
 	inheritedRefs staterefs.Refs
 	heldBytes     int // the input bytes the host call holds: the claimed state and changes, and the refs resolved
 	priorChanges  workflow.Changes
-	reducers      map[string]workflow.Reducer
 	flow          *workflow.RawFlow
 	baggage       workflow.State
 
@@ -627,7 +626,6 @@ func (e *Engine) load(ctx context.Context, d *dispatch) (done bool, err error) {
 		e.graphs.Point(graphKey, cg)
 	}
 	d.graph, d.fanIn = cg.Graph, cg.FanIn
-	graph := d.graph
 
 	// Build the Flow carrier. A State built from JSON holds each field as JSON and decodes it only if
 	// something reads it - a step's state is a full input snapshot, so most fields on most steps are carried
@@ -674,7 +672,6 @@ func (e *Engine) load(ctx context.Context, d *dispatch) (done bool, err error) {
 	// Interrupt, a Subgraph re-entry) applied, and its changes are those runs' changes: a step is one unit of work
 	// however many times its task runs, so this run's writes compose onto theirs.
 	// Clone so `state` stays the pristine resolved input the successors are built from below.
-	d.reducers = graph.Reducers()
 	mergedInputState := d.state.Clone()
 	if err := mergedInputState.Apply(d.priorChanges); err != nil {
 		return true, e.failEntry(ctx, d, err)
@@ -683,9 +680,6 @@ func (e *Engine) load(ctx context.Context, d *dispatch) (done bool, err error) {
 	d.flow = flow
 	flow.SetRawState(mergedInputState)
 	flow.SetRawChanges(d.priorChanges)
-	// The graph's reducers travel with the carrier, so a task, local or remote, drops a nil written to a field
-	// one combines.
-	flow.SetReducers(d.reducers)
 	flow.SetAttempt(d.row.attempt)
 	flow.SetRedeliveries(d.row.redeliveries)
 	flow.SetCreatedAt(d.row.flowCreatedAt)
@@ -860,7 +854,6 @@ func (e *Engine) outcome(ctx context.Context, d *dispatch, execErr error) (done 
 		execErr = nil
 		heldResult := workflow.NewRawFlow()
 		heldResult.SetRawChanges(d.flow.RawChanges())
-		heldResult.SetReducers(d.reducers)
 		d.flow = heldResult
 	}
 	if execErr != nil {
@@ -882,7 +875,6 @@ func (e *Engine) outcome(ctx context.Context, d *dispatch, execErr error) (done 
 			d.result = workflow.NewRawFlow()
 			d.result.SetRawState(mergedInputState)
 			d.result.SetRawChanges(d.priorChanges)
-			d.result.SetReducers(d.reducers)
 			d.result.Set("onErr", e.deliveredError(execErr))
 			d.errorRouted = true
 			d.errorTarget = tr.To
@@ -1467,7 +1459,7 @@ func (e *Engine) rerouteCancelled(ctx context.Context, d *dispatch, reason strin
 	// onErr into the step's persisted changes, so the step reads afterwards the way an error-routed step does; it runs
 	// only on this rare path, so the completion write never carries a second copy of the changes.
 	d.changes = d.changes.Clone()
-	_ = d.changes.Set("onErr", e.deliveredError(cancelmarker.New(reason)), d.reducers)
+	_ = d.changes.Set("onErr", e.deliveredError(cancelmarker.New(reason)))
 	d.changesJSON, _ = json.Marshal(d.changes)
 	// onErr carries the caller's cancel reason, so it can push changes that passed the check above over the limit. The
 	// step fails on the size, not as cancelled: a real error wins over a cancellation.

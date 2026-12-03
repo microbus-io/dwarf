@@ -19,8 +19,7 @@ A task reached across a process boundary runs on a carrier that crossed the wire
 back only the task's changes and control signals. So the same workflow - reducers, routing on a written field, a
 retry, a sleep, a goto, a subgraph, a fan-out and fan-in, an interrupt, its resume and two redeliveries by the host -
 reaches the same outcome whether its tasks run in process, behind the full carrier both ways, behind the request and
-result carriers, or behind a task server whose reply forges the state, the reducers, the attempt, the redeliveries and
-the keys.
+result carriers, or behind a task server whose reply forges the state, the attempt, the redeliveries and the keys.
 */
 package fixtures
 
@@ -88,7 +87,6 @@ func (h *wireHost) ExecuteTask(ctx context.Context, taskURL string, f *workflow.
 			return errors.Trace(err)
 		}
 		wire["state"] = json.RawMessage(`{"route":"c","count":1000,"forged":true}`)
-		wire["reducers"] = json.RawMessage(`{"count":"replace","log":"replace"}`)
 		wire["attempt"] = json.RawMessage(`99`)
 		wire["redeliveries"] = json.RawMessage(`99`)
 		wire["flowKey"] = json.RawMessage(`"forged"`)

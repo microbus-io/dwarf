@@ -83,11 +83,11 @@ The rule was chosen over two others; do not re-propose them without new evidence
   onto a value it inherited - the one place the engine itself would carry a base back.
 
 **The carrier (`flow.go`): every write lands in both `changes` and the view, as the value written.** `Set` writes the
-encoded bytes into both; `Del` writes a null into `changes` and removes the field from the view. The engine hands the
-carrier the graph's reducers at every dispatch (`RawFlow.SetReducers`, the `reducers` wire field) for one rule only:
-**a nil `Set` on a field a reducer combines records nothing**, so a task that collected nothing into a nil slice
-changes nothing - at the JSON level a nil slice and a bare nil cannot be told apart - and `Del` is how such a field is
-deleted. Nothing stores the reducers, and those a remote host returns are never read back. Two traps, each pinned:
+encoded bytes into both; a nil `Set` and `Del` write a null into `changes` and remove the field from the view,
+whatever its reducer. The carrier holds no reducers and none crosses the wire: no write depends on one. **Do not give
+a nil `Set` on a field a reducer combines a meaning of its own** (recording nothing, say): a nil slice and a bare nil
+cannot be told apart at the JSON level, so the rule needs the graph's reducers on every carrier, and a remote host's
+`null` deletes the field regardless, so Go and remote tasks would disagree. Two traps, each pinned:
 
 - **Routing reads the ENGINE's apply, never the carrier's returned view** (`evaluateTransitions` takes the
   successor base). A remote task is untrusted and may compute its view differently.
@@ -97,10 +97,10 @@ deleted. Nothing stores the reducers, and those a remote host returns are never 
   `reduce(nil, d) == d` - false for `append` of a single value and for `union` with duplicates.
 
 **A stored null is a delete, and a materialized state holds no deletes.** `State.Apply` enacts it. A null reaches
-`changes` from `Del`, from a nil `Set` on a field with no reducer, and from a remote host, which the engine takes as a
-delete whatever the field. Folded - at a fan-in, or from `Continue`'s `additionalState` - a null is no value: it
-deletes a field with no reducer, and a field a reducer combines keeps what it held. `isCleared` therefore still
-recognizes both null spellings (a Go-nil `json.RawMessage` and the bytes `null`).
+`changes` from `Del`, from a nil `Set` and from a remote host, a delete whatever the field. Folded - at a fan-in, or
+from `Continue`'s `additionalState` - a null is no value: it deletes a field with no reducer, and a field a reducer
+combines keeps what it held. `isCleared` therefore still recognizes both null spellings (a Go-nil `json.RawMessage`
+and the bytes `null`).
 
 **Inside a fan-out branch, deleting a field a reducer combines withdraws the branch's value**: the fan-in folds the
 other branches onto what the field held, and nothing a branch does removes that. A field with no reducer may be deleted
@@ -412,14 +412,14 @@ rules, the duration conversion, the `Flow`'s own `MarshalJSON`/`UnmarshalJSON`, 
   the version check and the duration encoding live there, on the path nothing can skip.
 - **The views are an optimization over the same field names**, each direction's fields and no others, so they add
   nothing to the frozen format. `RequestCarrier`'s decode clears the control signals (a request cannot arm one);
-  `ResultCarrier`'s decode sets only the changes and signals, leaving the host's state, reducers, keys and attempt.
+  `ResultCarrier`'s decode sets only the changes and signals, leaving the host's state, keys and attempt.
   They return the exported `Carrier` interface holding a pointer, because `json.Unmarshal` refuses a non-pointer.
 - **The trust boundary is what the engine READS, not how a reply is decoded.** After `ExecuteTask` the engine reads
   only `RawChanges()` and the `...Requested` signals (`d.result` in `engine/dispatch.go`); routing folds onto its own
   input, reducers come from the graph, `attempt` from the step row. A host decoding a reply with the default
   `UnmarshalJSON` puts a forged state on the carrier, and nothing reads it. **Do not start reading anything else off
-  the returned carrier** - `fixtures/carrierwireflow_test.go`'s `forged` mode (a reply forging state, reducers,
-  attempt and keys) pins that the outcome cannot tell.
+  the returned carrier** - `fixtures/carrierwireflow_test.go`'s `forged` mode (a reply forging state, attempt and
+  keys) pins that the outcome cannot tell.
 
 **The version, `v`.** `CarrierVersion` is 1. Every encoding writes `v`; every decode checks it:
 - **Missing: refused (400). Do not default a missing `v` to 1.** A body without `v` is an older sender's, whose

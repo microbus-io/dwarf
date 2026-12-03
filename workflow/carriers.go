@@ -46,17 +46,17 @@ const CarrierVersion = 1
 //
 // Both are optional: a Flow's own MarshalJSON and UnmarshalJSON carry every field in both directions, and the
 // engine reads back only the task's changes and control signals either way. The carriers leave the request's
-// state and reducers out of the result, which can halve what crosses the wire for a large state, and keep a
+// state out of the result, which can halve what crosses the wire for a large state, and keep a
 // reply from writing anything onto the host's Flow but the task's changes and control signals.
 type Carrier interface {
 	json.Marshaler
 	json.Unmarshaler
 }
 
-// RequestCarrier returns the request direction of f's JSON format, from host to task server: the state, the
-// graph's reducers, the changes of the step's earlier runs, the flow and step keys, the timestamps, the attempt and
-// the redeliveries, whether the step runs in a fan-out branch, how an earlier Interrupt or Subgraph was resolved, and
-// the flow's cancellation when the step runs after its flow was cancelled. It carries no control signals. Decoding sets
+// RequestCarrier returns the request direction of f's JSON format, from host to task server: the state, the changes
+// of the step's earlier runs, the flow and step keys, the timestamps, the attempt and the redeliveries, how an
+// earlier Interrupt or Subgraph was resolved, and the flow's cancellation when the step runs after its flow was
+// cancelled. It carries no control signals. Decoding sets
 // those fields on f and clears its control signals, so a request cannot arm one.
 func RequestCarrier(f *Flow) Carrier {
 	return &requestCarrier{f: f}
@@ -80,7 +80,6 @@ type flowJSON struct {
 	FlowKey                   string              `json:"flowKey,omitzero"`
 	StepKey                   string              `json:"stepKey,omitzero"`
 	State                     State               `json:"state,omitzero"`
-	Reducers                  map[string]Reducer  `json:"reducers,omitzero"`
 	Changes                   Changes             `json:"changes,omitzero"`
 	Goto                      string              `json:"goto,omitzero"`
 	Retry                     bool                `json:"retry,omitzero"`
@@ -181,7 +180,6 @@ func (f *Flow) putRequest(w *flowJSON) {
 	w.FlowKey = f.flowKey
 	w.StepKey = f.stepKey
 	w.State = f.state
-	w.Reducers = f.reducers
 	w.Changes = f.changes
 	w.InterruptDone = f.interruptDone
 	w.ResumeData = f.resumeData
@@ -219,7 +217,6 @@ func (f *Flow) takeRequest(w *flowJSON) {
 	f.state = w.State
 	f.changes = w.Changes
 	f.ready() // either may be absent from the wire
-	f.reducers = w.Reducers
 	f.interruptDone = w.InterruptDone
 	f.resumeData = w.ResumeData
 	f.subgraphDone = w.SubgraphDone
