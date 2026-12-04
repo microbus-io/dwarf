@@ -557,7 +557,7 @@ func TestOrphanSweep_RecoversLostTransitionBesideLiveSibling(t *testing.T) {
 			if sibling == "interrupted" {
 				assert.NoError(e.Resume(ctx, fk, nil))
 			} else {
-				_, err = db.ExecContext(ctx, "UPDATE dwarf_steps SET not_before=NOW_UTC() WHERE step_id=?", bID)
+				_, err = db.ExecContext(ctx, "UPDATE dwarf_steps SET not_before=NOW_UTC(), parked=0 WHERE step_id=?", bID)
 				assert.NoError(err)
 			}
 			assert.NoError(e.processStep(ctx, shard, bID, noTurn))

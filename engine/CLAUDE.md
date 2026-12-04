@@ -637,7 +637,7 @@ one path that can split them.
 
 *The stops job wakes the covered waits, and does nothing else* (`cancelSteps`, under the cancel bit without the
 terminate bit; its discovery and pace are `internal/janitor/CLAUDE.md`'s): a sleep, a Retry's or a Redeliver's
-backoff made due; an interrupted leaf woken with its chain as Resume wakes one, keeping no record, so its claim
+backoff made due and unparked (under "A long wait is parked"); an interrupted leaf woken with its chain as Resume wakes one, keeping no record, so its claim
 preempts it and its prompt is withdrawn. It never touches an executing step, and a parked caller is covered by its
 claim when its child revives it. An uncovered step is left alone - a recovered handler's sleep keeps its time and its
 interrupt waits for its human (`TestCancelWalk_LeavesARecoveredHandlersWaitsAlone`). A page's predecessors are read
@@ -771,7 +771,8 @@ of the tree up, so the root closes last.
   from its grab's read, a child from the plain read of its root that `completeFlow` batches with the grab, its
   termination delivered to its caller.
 - **The stops job wakes what dispatch would not reach** (`stopPass`; its discovery, positions and pace are
-  `internal/janitor/CLAUDE.md`'s): a pending step due later - a Sleep, a Retry's or a Redeliver's backoff - made due; an
+  `internal/janitor/CLAUDE.md`'s): a pending step due later or parked asleep - a Sleep, a Retry's or a Redeliver's
+  backoff - made due and unparked; an
   interrupted leaf woken with its chain, from the leaf up, by Resume's routine (`wakeChain`), so each caller is
   re-parked only once its child holds no interrupted step and a caller is never claimed before its child closes -
   every flow keeping the step it records it stopped at and every caller its prompt (`keepStopped`); an
@@ -1133,7 +1134,8 @@ shard holding the key's oldest step, the rest proportional and deterministic) an
 **A cycle is UNCONDITIONAL, and that is what makes an entire class of liveness machinery unnecessary.** There
 is no trigger, no nudge, no wake channel and no timer goroutine: a piston scans on its period whether or not
 anything happened, so the scan after a completion always sees the freed slot, a sleeping or backed-off step
-becomes visible on its own (`not_before<=NOW_UTC()` is in every scan predicate), and a failed cycle's retry
+becomes visible on its own (`not_before<=NOW_UTC()` is in every scan predicate; a wait past the park lead is unparked
+by the wake job a lead before it is due, "A long wait is parked"), and a failed cycle's retry
 *is* the next cycle. A triggered refiller would need machinery to decide *when* to scan - single-slot triggers,
 a census watch on a better band, a starvation self-re-arm - because a parked refiller is woken only by
 shard-LOCAL activity, so a shard holding work nothing local announced would sleep. Do not add, each being
@@ -3716,6 +3718,9 @@ the step is held:
   lease deadline - the row sits until its child's completion or failure flips it back to `(pending, parked=0)`. **Do not
   model a park as a far-future lease** (`lease_expires = NOW + 7 days`): it breaks for any subgraph running longer
   than the lease - the lease lapses, the parent is recovered, the task re-runs, launching a duplicate child.
+- `parked=2` (`parkedAsleep`) - the step is `pending` and waits out a sleep or a backoff longer than the park lead.
+  Excluded from selection and refused by the claim until the wake job unparks it, a lead before it is due. See "A long
+  wait is parked" below.
 
 **Terminal status implies `parked=parkedNone`.** The park value is meaningful only while a step is actively waiting.
 Once terminal (`completed`/`failed`/`terminated`/`cancelled`), the park slot is gone, and the column must read
@@ -3726,6 +3731,79 @@ when its flow reached a terminal status would sit terminal with non-zero `parked
 re-leased. A `Fork` writes its chain steps' `parked` explicitly (the re-parked ancestor callers to `parkedSubgraph`,
 the cut step to `parkedNone`); every other row it copies is terminal or a spawn, whose `parked` is already
 `parkedNone`.
+
+### A long wait is parked (`sleepwake.go`)
+
+**Why.** The lateral fetch (PostgreSQL, SQL Server) reads each planned key's pending steps oldest first through
+`idx_dwarf_steps_selection` and tests `not_before` after the seek, so every sleeper older than its key's due work is
+walked by every fetch of the key, on every dispatcher, several times a second. `now()` cannot be a partial index's
+predicate, so no index leaves out "not due yet" by itself; a stored bit can. Parked, the sleeper is outside the
+`parked=0` seek that the fetch, the band scan, the backlog aggregate and the claim already state, so none of them
+changes. The band scan and the MySQL, MariaDB and SQLite fetches never read a sleeper anyway: they seek `not_before`
+on the due index.
+
+**A park value, not a status and not a column of its own.** A `sleeping` status would have to join every
+`status IN` list, and a missed one fails silently: Cancel's would leave a cancelled flow's sleepers to wake and run. A
+missed `parked` check fails safe, since a parked step that is selected is refused at the claim. A column of its own
+would reshape both hot indexes, whose column order is measured (`internal/migrations/CLAUDE.md`). A subgraph park is
+`running` and a sleeper `pending`, so the two never meet on one row.
+
+**One constant, `parkLead` (a minute), sets both ends.** The write that arms a wait parks it when the wait is longer
+than the lead (`parkFor`): a Sleep's successor (`successorsOf`), a fan-in a Sleep arms (`fanin.go`), a Retry's and a
+Redeliver's backoff. A payload deferral (`deferNewerPayload`) passes its backoff through `parkFor` too, but caps it at
+the lead, so it is never parked. The wake job unparks a sleeper once it is due within the lead, so the tally
+and the refiller find it due on time; `not_before` is untouched, and with it its meaning of "due since". A shorter
+wait is never parked: a park costs one write, the wake. The lead has a price: a cohort armed together wakes
+together, and sits in the fetch's range, not yet due, for up to the lead. It is a constant, not a setting, and the
+tests run at it.
+
+**The wake job is on the path of every long wait**, the janitor's `wake` (`internal/janitor/CLAUDE.md`, "Wake"): a
+parked step comes due only through it. Its pass (`wakePass`) reads a batch of the sleepers due within the lead,
+earliest first, off `idx_dwarf_steps_sleepers` (`wakeBatchSQL`), and unparks them by id list, `makeDue`'s pattern.
+**Do not make it one unbounded statement**:
+a cohort of a million waking together would run past the batch's deadline, roll back and retry the same statement
+every round, waking nothing. One batch a round keeps ahead of dispatch, since an unpark is one write where
+dispatching a step is several. **Accepted (user):** a cohort enters the tally a batch at a time, so its keys' tallied
+demand trails their due count while it wakes, which bends the fairness split for that long.
+- **Each row it writes is rechecked against what picked it** - parked asleep, due within the lead (`unparkSQL`) -
+  since the row can move between the read and the write. A step claimed and parked on a subgraph since keeps its park,
+  and one a peer woke, claimed and parked again for a new long wait stays parked: rechecked on its park alone, a step
+  three hours out was unparked. Pinned by `TestSleepPark_AStaleWakeLeavesANewParkAlone`.
+- **The unpark states no status, and must not.** Parked asleep is always pending (the invariant checker's "asleep
+  park on a step that is not pending"), and every partial index that holds a sleeper - `idx_dwarf_steps_selection`,
+  `_due`, `_sleepers` - requires the status, so without it the update can be planned onto none of them under any
+  statistics. With it, PostgreSQL takes one whenever its statistics predate a burst of parks, and reads every due
+  sleeper - through the selection index, every sleeper - for each list of ids: measured on PostgreSQL 18 through the
+  sleeper index, 4.3 s and a million sleepers read to unpark 2,000. A `step_id<>0` gate, as the due index carries,
+  would not keep the update off: under a custom plan a list of up to 100 ids implies it. Pinned by
+  `TestSleepPark_TheUnparkCannotUseAPartialIndex`.
+- **Do not fold the read into the update** (`UPDATE ... WHERE step_id IN (subquery)`) to save its round trips. On
+  PostgreSQL a prepared statement may switch to a generic plan after five runs, planned without the limit, and that
+  plan hashed the batch and scanned the whole table for it (measured on PostgreSQL 18 with 1M parked sleepers: 343 ms
+  to wake 4,000, against 55 ms as a custom plan); MySQL refuses the subquery. By id list, stating no status, the update is primary-key
+  lookups on every dialect under any plan, at three statements a batch of 4,000 (`database.MaxListIDs` ids a
+  statement), and a poll that finds nothing due is the read alone.
+
+**`dwarf_steps_wake_lag_seconds` is the job's alarm, and it is read apart from the job.** The band scan's lag and the
+backlog aggregate read `parked=0` only, so a step left parked past its time shows nowhere else. The shard's leader
+reads it on the backlog's loop, so a stalled job shows: one probe of the sleeper index's first entry
+(`readWakeLag`), under a turn and a short deadline of its own, and kept on its own failure. **Do
+not chain it after the backlog aggregate**: that aggregate times out against a deep backlog, the one time the alarm
+must still be read (`TestSleepPark_TheWakeLagIsReadWhenTheBacklogCountFails`). Past the lead, a step already due is
+still parked.
+
+**Every write that makes a pending step due unparks it**: `makeDue`, Cancel's and Terminate's walk, sets
+`parked=0` beside `not_before`. Every other write that stamps `not_before=NOW_UTC()` returns a `running`,
+`completed` or `interrupted` step to `pending`, never one parked asleep, and a terminal write resets `parked` as it
+does a subgraph park. `FlowStep.Parked` reports both parks: the step's dispatch is held (user).
+- **The stop walk takes a parked sleeper for asleep whatever its time** (`stoppingSteps`' `sleeping`, `makeDue`'s
+  guard): past its time and still parked, it is not dispatched until the wake job reaches it, and the job may be
+  behind or stopped. Read as due by its time alone, it waits on the job, and the stop with it
+  (`TestSleepPark_AStopReachesAnOverdueParkedSleeper`, with the job stopped).
+
+Pinned by `TestSleepPark_*`, `internal/janitor`'s `TestWake_*`, `internal/piston`'s
+`TestFetchQuery_AParkedSleeperIsNotWalked` (PostgreSQL: every older sleeper walked unparked, none parked), and, for
+`makeDue`, `TestTerminateDrain_ATreeWaitingEverywhereCloses` and the Cancel tests, whose hour-long sleeps are parked.
 
 ## Metrics (`engine/metrics.go`)
 
@@ -3951,7 +4029,7 @@ de-duplicates, so a name already ending in `_total` is not doubled), while the O
 instrument name verbatim. So the instruments are named `dwarf_flows_started` etc., and a Prometheus query
 references them as `dwarf_flows_started_total`. Do not bake `_total` into a counter's instrument name.
 
-**19 gauges, observable (async)** via a single `RegisterCallback`. The callback runs at metric-collection
+**20 gauges, observable (async)** via a single `RegisterCallback`. The callback runs at metric-collection
 time and reads engine state from memory only - **it makes no query, and must not.** A collector may scrape at
 any rate and every replica runs the callback, so a query here costs `R x shards x scrape rate`: an O(backlog)
 aggregate at the bench's 50 ms collection is 20 aggregates a second per replica per shard, against the database
@@ -3967,6 +4045,10 @@ being measured. The gauges that need the database get it another way (`backlog.g
   series goes absent rather than holding a count that froze while the backlog grew. Each replica decides
   leadership from its own registry reading on its own tick, so a handoff can leave two reporters for up to an
   interval (the documented `max` absorbs it) or none (the series is absent for up to an interval).
+- **`dwarf_steps_wake_lag_seconds` {shard}** comes from the same refresh: one probe of `idx_dwarf_steps_sleepers`'
+  first entry (`readWakeLag`), zero when no sleeper is parked, under its own short deadline and kept and aged on its
+  own, so a failed aggregate leaves it read. Read apart from the wake job, so a stalled job shows ("A long wait is
+  parked").
 - **`dwarf_steps_dispatch_lag_seconds` {shard}** rides the band scan as a passenger (`Piston.DispatchLag`: how it
   is computed, why it grows between scans and stops at the plan's reach, in `internal/piston/CLAUDE.md`, "The band
   scan also publishes the dispatch lag"). Each dispatcher of the shard reports it, and the max across them covers
@@ -4263,7 +4345,7 @@ wiring (`janitor.go`):
 - **A batch's turn is a common turn** (`WaitTurn`), dispatch's band, taken fresh on its shard for each batch.
 - **The jobs are built from the engine's fields** (`addJanitorJobs`: archive retention; the fast archiving jobs, each
   with sweep archiving behind it, and the large-tree archiving jobs into the shard's archive; the fast deletion jobs,
-  each with sweep deletion behind it; live retention; the archive deletion sweep), at Startup. Archive retention is added first because a drain runs the jobs in
+  each with sweep deletion behind it; live retention; the archive deletion sweep; the stops job; the wake job), at Startup. Archive retention is added first because a drain runs the jobs in
   the order they were added: fast archiving archives only once tomorrow is whole, and in a test of short days with
   Manual janitors, nothing else makes the days ahead. Tests change those fields on a running engine, so a drain
   (`drainEach`, behind `drainJanitors` and `drainJanitorKinds`) rebuilds the jobs - adding new ones under the same

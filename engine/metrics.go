@@ -284,7 +284,7 @@ func (e *Engine) initMetrics() error {
 	// must aggregate them across replicas:
 	//   - PER-REPLICA (this replica's own state): queueDepth and most of the rest. Sum across replicas.
 	//   - PER-SHARD (a fact about the shared shard database, reported by the replicas responsible for it):
-	//     stepsPending and oldestAge from the shard's leader, dispatchLag from each of its dispatchers.
+	//     stepsPending, oldestAge and wakeLag from the shard's leader, dispatchLag from each of its dispatchers.
 	//     More than one replica can report the same shard - two dispatchers, or an old and a new leader
 	//     mid-handoff - so take the max per shard, never the sum.
 	// Each description says so, because that is where an operator building a panel actually reads it.
@@ -298,6 +298,7 @@ func (e *Engine) initMetrics() error {
 	queueDepth := gauge("dwarf_steps_queue_depth", "Per-replica: steps waiting in this replica's local worker cache. Sum across replicas.", "")
 	stepsPending := gauge("dwarf_steps_pending", "Per-shard: due pending steps in each priority band of that shard (1 to 5, every other band summed as other), refreshed every 30s by the one replica leading the shard. Take the max per shard and priority (two replicas can briefly both report one shard while the lead passes), then sum across shards.", "")
 	oldestAge := gauge("dwarf_steps_oldest_pending_age_seconds", "Per-shard: how long the longest-due pending step in each priority band of that shard (1 to 5, every other band as other) has been due, refreshed every 30s by the one replica leading the shard. It covers every band, including those strict priority is holding back; dwarf_steps_dispatch_lag_seconds is the live reading for the band being served. Aggregate with max.", "s")
+	wakeLag := gaugeF("dwarf_steps_wake_lag_seconds", "Per-shard: how long the parked step first to wake on that shard has waited past its wake time, refreshed every 30s by the one replica leading the shard. A step that sleeps or backs off for longer than a minute is parked, out of dispatch, and a background job on the shard's dispatchers unparks it a minute before it is due. Zero while that job keeps up; past 60 s a step already due is still parked, and nothing dispatches it until the job reaches it. Aggregate with max.", "s")
 	dispatchLag := gaugeF("dwarf_steps_dispatch_lag_seconds", "Per-shard: how long the most overdue step in the priority bands being served has been due on that shard, as seen by each replica dispatching the shard. It is read from the selection scan the replica runs several times a second, so it is current to within a cycle and costs no query. Under a second in a fleet that keeps up; rising means dispatch is falling behind. A band that better-priority work leaves no capacity for is left out, since strict priority, not dispatch, is holding that work. Aggregate with max - the max across a shard's dispatchers covers the whole shard. It sees the bands being served only; dwarf_steps_oldest_pending_age_seconds covers the others.", "s")
 	// The two peer gauges are PER-REPLICA readings of a per-shard fact, and both are pulled from the Sonars
 	// rather than emitted by them - internal/peers deliberately owns no meter, so this is the one scope that
@@ -343,6 +344,7 @@ func (e *Engine) initMetrics() error {
 				queueDepth:       queueDepth,
 				stepsPending:     stepsPending,
 				oldestAge:        oldestAge,
+				wakeLag:          wakeLag,
 				dispatchLag:      dispatchLag,
 				peerReplicas:     peerReplicas,
 				shardDispatching: shardDispatching,
@@ -360,7 +362,7 @@ func (e *Engine) initMetrics() error {
 				dbDeadlines:      dbDeadlines,
 			})
 		},
-		queueDepth, stepsPending, oldestAge, dispatchLag, peerReplicas, shardDispatching, peerBlind, tallyAge,
+		queueDepth, stepsPending, oldestAge, wakeLag, dispatchLag, peerReplicas, shardDispatching, peerBlind, tallyAge,
 		turnstileAvail, turnstileWaiting, workersResident, inFlightBytes, inFlightSteps, stateCacheBytes,
 		dbPhaseWorkers, archiveOldest,
 		janitorProgress, dbDeadlines,
@@ -389,6 +391,7 @@ type observableGauges struct {
 	queueDepth       metric.Int64ObservableGauge
 	stepsPending     metric.Int64ObservableGauge
 	oldestAge        metric.Int64ObservableGauge
+	wakeLag          metric.Float64ObservableGauge
 	dispatchLag      metric.Float64ObservableGauge
 	peerReplicas     metric.Int64ObservableGauge
 	shardDispatching metric.Int64ObservableGauge
@@ -500,13 +503,15 @@ func (e *Engine) observeGauges(ctx context.Context, o metric.Observer, g observa
 	e.backlogMu.Lock()
 	defer e.backlogMu.Unlock()
 	for shard, b := range e.backlogByShard {
-		if time.Since(b.at) > backlogStaleIntervals*backlogInterval {
-			continue
+		if time.Since(b.at) <= backlogStaleIntervals*backlogInterval {
+			for priority, n := range b.pending {
+				attrs := metric.WithAttributes(shardAttr(shard), attribute.String("priority", priority))
+				o.ObserveInt64(g.stepsPending, n, attrs)
+				o.ObserveInt64(g.oldestAge, b.oldestS[priority], attrs)
+			}
 		}
-		for priority, n := range b.pending {
-			attrs := metric.WithAttributes(shardAttr(shard), attribute.String("priority", priority))
-			o.ObserveInt64(g.stepsPending, n, attrs)
-			o.ObserveInt64(g.oldestAge, b.oldestS[priority], attrs)
+		if time.Since(b.wakeAt) <= backlogStaleIntervals*backlogInterval {
+			o.ObserveFloat64(g.wakeLag, b.wakeLag.Seconds(), metric.WithAttributes(shardAttr(shard)))
 		}
 	}
 	return nil

@@ -80,7 +80,7 @@ func fastJobs(n int, driver string) int {
 // addJanitorJobs adds a shard's janitor its jobs - archive retention; the fast archiving jobs, each with sweep
 // archiving behind it, and large-tree archiving into the shard's archive; the fast deletion jobs, each with sweep
 // deletion behind it; live retention; the archive deletion sweep; the stops job, the work on the roots asked to stop;
-// expiration, when the flow expiration is on - built
+// the wake job, which unparks the sleepers parked for a long wait; expiration, when the flow expiration is on - built
 // with s, replacing the ones it has, which start over. Archive retention comes first: a drain runs the jobs in that
 // order, and fast archiving archives only into days archive retention has made.
 func (e *Engine) addJanitorJobs(j *janitor.Janitor, shard int, archive *archiver.Archive, s janitorSettings) {
@@ -141,6 +141,7 @@ func (e *Engine) addJanitorJobs(j *janitor.Janitor, shard int, archive *archiver
 	dm.SetBatch(s.batchRoots, s.batchRows, s.batchBytes)
 	j.AddJob(janitor.JobArchiveDeletionSweep, dm)
 	j.AddJob(janitor.JobStops, janitor.NewStops(e.stopPass(shard), s.backstop, s.batchRows))
+	j.AddJob(janitor.JobWake, janitor.NewWake(e.wakePass(shard, parkLead), parkLead, s.batchRows))
 	if s.expiration <= 0 {
 		j.RemoveJob(janitor.JobExpiration)
 		return

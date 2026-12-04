@@ -1226,8 +1226,8 @@ func (e *Engine) retry(ctx context.Context, d *dispatch) error {
 		err := d.db.Transact(dbCtx, func(tx *sequel.Tx) error {
 			rewound = false
 			res, execErr := tx.ExecContext(dbCtx,
-				"UPDATE dwarf_steps SET status=?, changes=?, changes_bytes=?, attempt=?, redeliveries=0, not_before=DATE_ADD_MILLIS(NOW_UTC(), ?), lease_expires=NOW_UTC(), updated_at=NOW_UTC(), interrupt_done=0, resume_data=?, resume_data_bytes=?, subgraph_done=0, subgraph_result=?, subgraph_result_bytes=?, subgraph_error=?, parked_child_flow_id=0 WHERE step_id=? AND status='"+workflow.StatusRunning+"' AND lease_seq=?",
-				workflow.StatusPending, d.changesJSON, len(d.changesJSON), d.row.attempt+1, retrySleepMs, emptyJSON, len(emptyJSON), emptyJSON, len(emptyJSON), emptyJSON, d.stepID, d.row.leaseSeq,
+				"UPDATE dwarf_steps SET status=?, changes=?, changes_bytes=?, attempt=?, redeliveries=0, not_before=DATE_ADD_MILLIS(NOW_UTC(), ?), parked=?, lease_expires=NOW_UTC(), updated_at=NOW_UTC(), interrupt_done=0, resume_data=?, resume_data_bytes=?, subgraph_done=0, subgraph_result=?, subgraph_result_bytes=?, subgraph_error=?, parked_child_flow_id=0 WHERE step_id=? AND status='"+workflow.StatusRunning+"' AND lease_seq=?",
+				workflow.StatusPending, d.changesJSON, len(d.changesJSON), d.row.attempt+1, retrySleepMs, parkFor(retrySleepMs), emptyJSON, len(emptyJSON), emptyJSON, len(emptyJSON), emptyJSON, d.stepID, d.row.leaseSeq,
 			)
 			if execErr != nil {
 				return errors.Trace(execErr)
@@ -1278,8 +1278,8 @@ func (e *Engine) redeliverStep(ctx context.Context, d *dispatch) error {
 			redelivered = false
 			dbCtx, dbCancel := d.sh.DeadlineShort(ctx)
 			res, err := d.db.ExecContext(dbCtx,
-				"UPDATE dwarf_steps SET status=?, changes=?, changes_bytes=?, redeliveries=?, not_before=DATE_ADD_MILLIS(NOW_UTC(), ?), lease_expires=NOW_UTC(), updated_at=NOW_UTC() WHERE step_id=? AND status='"+workflow.StatusRunning+"' AND lease_seq=?",
-				workflow.StatusPending, d.changesJSON, len(d.changesJSON), d.row.redeliveries+1, redeliverSleepMs, d.stepID, d.row.leaseSeq,
+				"UPDATE dwarf_steps SET status=?, changes=?, changes_bytes=?, redeliveries=?, not_before=DATE_ADD_MILLIS(NOW_UTC(), ?), parked=?, lease_expires=NOW_UTC(), updated_at=NOW_UTC() WHERE step_id=? AND status='"+workflow.StatusRunning+"' AND lease_seq=?",
+				workflow.StatusPending, d.changesJSON, len(d.changesJSON), d.row.redeliveries+1, redeliverSleepMs, parkFor(redeliverSleepMs), d.stepID, d.row.leaseSeq,
 			)
 			err = database.Deadlined(dbCtx, err)
 			dbCancel()
@@ -2040,7 +2040,7 @@ func (e *Engine) transitionTx(ctx context.Context, d *dispatch, tx *sequel.Tx) e
 func (e *Engine) successorsOf(d *dispatch) successorBatch {
 	return successorBatch{
 		flowID: d.row.flowID, flowHour: d.row.createdHour, stepDepth: d.row.stepDepth + 1, timeBudgetMs: d.row.flowTimeBudgetMs, lineageID: d.childLineageID,
-		predecessorID: d.stepID, sleepMs: d.sleep.Milliseconds(), priority: d.row.flowPriority, fairnessKey: d.row.flowFairnessKey,
+		predecessorID: d.stepID, sleepMs: d.sleep.Milliseconds(), parked: parkFor(d.sleep.Milliseconds()), priority: d.row.flowPriority, fairnessKey: d.row.flowFairnessKey,
 		fairnessWeight: d.row.flowFairnessWeight, engineID: e.engineID,
 		maxBytes: successorBatchBytes(d.db.DriverName(), e.maxPayloadBytes), maxChunk: successorBatchRows(d.db.DriverName()),
 		arrays: d.db.DriverName() == "pgx",

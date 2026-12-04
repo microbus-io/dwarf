@@ -521,7 +521,7 @@ func TestCancelWalk_APartialWakeThroughASharedCaller(t *testing.T) {
 	awaitRows(t, e, fk, 1, "s.task_name='Y' AND s.status='pending' AND s.not_before>NOW_UTC()", "Y never fell asleep")
 	stampCancel(t, e, fk, "partly")
 	// Y, covered, made due as the stops job would and preempted at its claim: its handler interrupts, uncovered.
-	_, err = firstShard(e).DB().ExecContext(ctx, "UPDATE dwarf_steps SET not_before=NOW_UTC() WHERE task_name='Y' AND status='pending'")
+	_, err = firstShard(e).DB().ExecContext(ctx, "UPDATE dwarf_steps SET not_before=NOW_UTC(), parked=0 WHERE task_name='Y' AND status='pending'")
 	assert.Must(assert.NoError(err))
 	awaitRows(t, e, fk, 1, "s.task_name='H' AND s.status='interrupted'", "the handler never interrupted")
 

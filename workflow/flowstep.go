@@ -81,8 +81,9 @@ type FlowStep struct {
 	InterruptPayload State `json:"interruptPayload,omitzero"`
 	// Status is the step's status: one of the Status constants.
 	Status string `json:"status,omitzero"`
-	// Parked reports whether the step is currently held out of dispatch (a subgraph caller waiting on
-	// its child). A terminal step is never parked.
+	// Parked reports whether the step's dispatch is held: a subgraph caller waiting on its child, or a pending step
+	// waiting out a sleep or a backoff of more than a minute, held until shortly before it is due. A terminal step is
+	// never parked.
 	Parked bool `json:"parked,omitzero"`
 	// Error is the step's error message, empty when it has none. A message over 16 KB is cut to that size and
 	// ends with " ... [truncated]".

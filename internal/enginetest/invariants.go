@@ -64,6 +64,10 @@ var invariantChecks = []invariantCheck{
 
 	{"terminal step with parked<>0",
 		"SELECT COUNT(*) FROM dwarf_steps WHERE status IN " + terminalSQL + " AND parked<>0"},
+	// A step parked asleep (2) waits out a sleep or a backoff, which only a pending step does: one claimed or terminal
+	// while parked would never be unparked, and the claim refuses a parked step.
+	{"asleep park on a step that is not pending",
+		"SELECT COUNT(*) FROM dwarf_steps WHERE parked=2 AND status<>'" + workflow.StatusPending + "'"},
 
 	// The stops asked of a flow are an open root's alone: the write that closes the root clears them, and a bit left on
 	// a closed root would keep it from ever being archived or deleted. A terminate or delete-once-stopped bit (1, 4)
@@ -180,7 +184,7 @@ var invariantChecks = []invariantCheck{
 	// A waiting caller's child is still open: a closed child's delivery settles its caller, and the wedge sweep
 	// exists for the park whose delivery was lost.
 	{"waiting caller without an open child owning its park",
-		"SELECT COUNT(*) FROM dwarf_steps s WHERE (s.parked<>0 AND s.status IN " + nonTerminalSQL + "" +
+		"SELECT COUNT(*) FROM dwarf_steps s WHERE (s.parked=1 AND s.status IN " + nonTerminalSQL + "" +
 			" OR s.parked_child_flow_id<>0 AND s.status='" + workflow.StatusInterrupted + "')" +
 			" AND NOT EXISTS (SELECT 1 FROM dwarf_flows c WHERE c.flow_id=s.parked_child_flow_id" +
 			" AND c.surgraph_step_id=s.step_id AND c.status IN " + openFlowSQL + ")" + notDoomedStep},
@@ -190,12 +194,12 @@ var invariantChecks = []invariantCheck{
 	{"open child whose caller does not hold its park",
 		"SELECT COUNT(*) FROM dwarf_flows f WHERE f.surgraph_step_id<>0 AND f.status IN " + openFlowSQL +
 			" AND NOT EXISTS (SELECT 1 FROM dwarf_steps s WHERE s.step_id=f.surgraph_step_id AND s.parked_child_flow_id=f.flow_id" +
-			" AND (s.parked<>0 OR s.status='" + workflow.StatusInterrupted + "'))" + notDoomedFlow},
+			" AND (s.parked=1 OR s.status='" + workflow.StatusInterrupted + "'))" + notDoomedFlow},
 
 	// The delivery that consumes a park clears its owner, as does the Retry rewind, so a step that is neither waiting
 	// nor terminal names no child: a stale owner would let a late delivery from that child settle a later park.
 	{"step neither waiting nor terminal still naming a park owner",
-		"SELECT COUNT(*) FROM dwarf_steps WHERE parked=0 AND parked_child_flow_id<>0" +
+		"SELECT COUNT(*) FROM dwarf_steps WHERE parked<>1 AND parked_child_flow_id<>0" +
 			" AND status IN ('" + workflow.StatusPending + "', '" + workflow.StatusRunning + "')"},
 }
 

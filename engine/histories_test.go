@@ -400,7 +400,7 @@ func (r *hRunner) wakeSleepers(all bool, tasks []string) {
 		r.t.Fatal(err)
 	}
 	for _, s := range sleepers {
-		if _, err := db.ExecContext(ctx, "UPDATE dwarf_steps SET not_before=NOW_UTC() WHERE step_id=?", s[0]); err != nil {
+		if _, err := db.ExecContext(ctx, "UPDATE dwarf_steps SET not_before=NOW_UTC(), parked=0 WHERE step_id=?", s[0]); err != nil {
 			r.t.Fatal(err)
 		}
 		r.e.enqueueStepDue(ctx, r.shard, s[0], 0, s[1])

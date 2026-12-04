@@ -91,9 +91,13 @@ func (s *ShardSummary) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// The values of a step's parked column: why its dispatch is held. A step at parkedSubgraph is running and waits on a
+// child flow; one at parkedAsleep is pending and waits out a sleep or a backoff longer than the park lead, until the
+// wake job unparks it shortly before it is due.
 const (
 	parkedNone     = 0
 	parkedSubgraph = 1
+	parkedAsleep   = 2
 )
 
 // The bounds of the two parsed-graph cache layers. Memory is bounded by graphCacheGraphs parses, since the

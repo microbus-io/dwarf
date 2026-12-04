@@ -98,6 +98,72 @@ func TestFetchQuery_PostgresPlan(t *testing.T) {
 	assert.True(strings.Contains(controlPlan, "idx_dwarf_steps_due"), "control: with the guard the due index serves it:\n%s", controlPlan)
 }
 
+// TestFetchQuery_AParkedSleeperIsNotWalked pins why the engine parks a long sleeper: the lateral fetch reads a key's
+// pending steps oldest first and tests not_before after the seek, so a sleeper older than the key's due work is walked
+// by every fetch of the key - unless it is parked, which puts it outside the seek on parked=0. With sleepers older than
+// one due step, the rows the fetch's filter removes are every sleeper while they wait at parked=0 (the control, which
+// keeps this able to fail) and none at parked=2.
+func TestFetchQuery_AParkedSleeperIsNotWalked(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx := context.Background()
+	r := newRig(t)
+	if r.db.DriverName() != "pgx" {
+		t.Skip("the rows a plan walked are read off Postgres's EXPLAIN ANALYZE")
+	}
+	const sleepers = 500
+	_, err := r.db.ExecContext(ctx,
+		"INSERT INTO dwarf_steps (flow_id, step_depth, step_token, task_name, task_url, status, parked,"+
+			" time_budget_ms, priority, fairness_key, fairness_weight, not_before, lease_expires, created_at, flow_created_hour)"+
+			" SELECT 1, 0, 'tok0123456789ab', 'T', 'u', 'pending', 2, 60000, 3, 'k', 1,"+
+			" DATE_ADD_MILLIS(NOW_UTC(), 3600000), NOW_UTC(), DATE_ADD_MILLIS(NOW_UTC(), -3600000), 0 FROM generate_series(1, ?)",
+		sleepers)
+	assert.Must(assert.NoError(err))
+	due := r.insertStep(t, 1, 3, "k", 1)
+
+	stmt, args, err := fetchQuery("pgx", pairsAt(3, "k"), 4, "", nil)
+	assert.Must(assert.NoError(err))
+	removed := regexp.MustCompile(`Rows Removed by Filter: (\d+)`)
+	walked := func(parked int) (n int) {
+		errRollback := errors.New("rollback")
+		err := r.db.Transact(ctx, func(tx *sequel.Tx) error {
+			if _, err := tx.ExecContext(ctx, "UPDATE dwarf_steps SET parked=? WHERE step_id<>?", parked, due); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, "SET LOCAL enable_seqscan = off"); err != nil {
+				return err
+			}
+			rows, err := tx.QueryContext(ctx, "EXPLAIN (ANALYZE, COSTS OFF) "+stmt, args...)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var line string
+				if err := rows.Scan(&line); err != nil {
+					return err
+				}
+				if m := removed.FindStringSubmatch(line); m != nil {
+					_, _ = fmt.Sscan(m[1], &n)
+				}
+			}
+			if err := rows.Err(); err != nil {
+				return err
+			}
+			return errRollback
+		})
+		if !errors.Is(err, errRollback) {
+			assert.NoError(err)
+		}
+		return n
+	}
+	assert.Equal(sleepers, walked(0), "control: unparked, every older sleeper is walked")
+	assert.Equal(0, walked(2), "parked, no sleeper is walked")
+	got, err := r.fetch(ctx, 3, []string{"k"}, 4)
+	assert.NoError(err)
+	assert.Equal([]int{due}, got["k"])
+}
+
 // TestScanBand_CanSeekTheDueIndex pins the other half of dueIndexGuard: the queries that want
 // idx_dwarf_steps_due still reach it. With the selection index dropped and sequential scans priced out, both of
 // the band scan's statements - the counts and the tally - must seek the due index on not_before, on every dialect
@@ -313,9 +379,9 @@ func TestScanBand_PlanningReadsNoIndexEnd(t *testing.T) {
 			" fairness_weight, not_before, lease_expires, created_at, flow_created_hour FROM dwarf_steps")
 		assert.NoError(err)
 	}
-	// An interrupted step and a branch exit, so the partial idx_dwarf_steps_interrupted and idx_dwarf_steps_exits each
-	// have a root: PostgreSQL caches a btree's root height only once it has one, and reads an empty index's metapage at
-	// every plan, once for each reference to the table.
+	// An interrupted step, a branch exit and a parked sleeper, so the partial idx_dwarf_steps_interrupted,
+	// idx_dwarf_steps_exits and idx_dwarf_steps_sleepers each have a root: PostgreSQL caches a btree's root height only
+	// once it has one, and reads an empty index's metapage at every plan, once for each reference to the table.
 	_, err = r.db.ExecContext(ctx, "INSERT INTO dwarf_steps (flow_id, step_depth, step_token, task_name, task_url,"+
 		" status, time_budget_ms, priority, fairness_key, fairness_weight, not_before, lease_expires, created_at, flow_created_hour)"+
 		" SELECT flow_id, step_depth, step_token, task_name, task_url, 'interrupted', time_budget_ms, priority, fairness_key,"+
@@ -325,6 +391,11 @@ func TestScanBand_PlanningReadsNoIndexEnd(t *testing.T) {
 		" status, branch_exit, time_budget_ms, priority, fairness_key, fairness_weight, not_before, lease_expires, created_at, flow_created_hour)"+
 		" SELECT flow_id, step_depth, step_token, task_name, task_url, 'completed', 1, time_budget_ms, priority, fairness_key,"+
 		" fairness_weight, not_before, lease_expires, created_at, flow_created_hour FROM dwarf_steps LIMIT 1")
+	assert.NoError(err)
+	_, err = r.db.ExecContext(ctx, "INSERT INTO dwarf_steps (flow_id, step_depth, step_token, task_name, task_url,"+
+		" status, parked, time_budget_ms, priority, fairness_key, fairness_weight, not_before, lease_expires, created_at, flow_created_hour)"+
+		" SELECT flow_id, step_depth, step_token, task_name, task_url, 'pending', 2, time_budget_ms, priority, fairness_key,"+
+		" fairness_weight, DATE_ADD_MILLIS(NOW_UTC(), 3600000), lease_expires, created_at, flow_created_hour FROM dwarf_steps LIMIT 1")
 	assert.NoError(err)
 	_, err = r.db.ExecContext(ctx, "ANALYZE dwarf_steps")
 	assert.NoError(err)

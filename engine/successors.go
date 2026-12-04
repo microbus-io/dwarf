@@ -152,6 +152,7 @@ type successorBatch struct {
 	lineageID      int
 	predecessorID  int
 	sleepMs        int64
+	parked         int // parkedAsleep for a sleep longer than the park lead (parkFor), else parkedNone
 	priority       int
 	fairnessKey    string
 	fairnessWeight int
@@ -301,7 +302,7 @@ func (s *successorBatch) arrayArgs(rows []successorRow, tokens []string) []any {
 		stateBytes[i], ordinals[i] = int32(len(r.stateJSON)), int32(r.ordinal)
 	}
 	return []any{
-		s.flowID, s.stepDepth, workflow.StatusPending, parkedNone, s.timeBudgetMs, s.lineageID, s.predecessorID, s.sleepMs,
+		s.flowID, s.stepDepth, workflow.StatusPending, s.parked, s.timeBudgetMs, s.lineageID, s.predecessorID, s.sleepMs,
 		s.priority, s.fairnessKey, s.fairnessWeight, s.engineID, s.flowHour,
 		tokens, taskNames, taskURLs, states, stateBytes, refs, lineages, ordinals,
 	}
@@ -310,7 +311,7 @@ func (s *successorBatch) arrayArgs(rows []successorRow, tokens []string) []any {
 // rowArgs are successorRowSQL's arguments for r.
 func (s *successorBatch) rowArgs(r successorRow, token string) []any {
 	return []any{
-		s.flowID, s.stepDepth, token, r.taskName, r.taskURL, r.stateJSON, len(r.stateJSON), r.refsJSON, orEmptyList(r.lineageJSON), workflow.StatusPending, parkedNone, s.timeBudgetMs, s.lineageID, r.ordinal, s.predecessorID, s.sleepMs, s.priority, s.fairnessKey, s.fairnessWeight, s.engineID, s.flowHour,
+		s.flowID, s.stepDepth, token, r.taskName, r.taskURL, r.stateJSON, len(r.stateJSON), r.refsJSON, orEmptyList(r.lineageJSON), workflow.StatusPending, s.parked, s.timeBudgetMs, s.lineageID, r.ordinal, s.predecessorID, s.sleepMs, s.priority, s.fairnessKey, s.fairnessWeight, s.engineID, s.flowHour,
 	}
 }
 

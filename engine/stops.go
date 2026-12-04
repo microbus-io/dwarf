@@ -268,7 +268,8 @@ func (e *Engine) clearCancelWork(ctx context.Context, db *sequel.DB, rootID int)
 // StopWalk.Step is an int on every target.
 const maxStepID = math.MaxInt
 
-// stoppingStep is one step as a stopping tree's walk read it.
+// stoppingStep is one step as a stopping tree's walk read it. sleeping is a step dispatch would not reach now: due
+// later, or parked asleep, which is not dispatched however long past its time until it is unparked.
 type stoppingStep struct {
 	stepID, flowID, hour, leaseSeq int
 	status                         string
@@ -286,7 +287,7 @@ func (e *Engine) stoppingSteps(ctx context.Context, db *sequel.DB, flowID, after
 		from += " FORCE INDEX (idx_dwarf_steps_flow_id)"
 	}
 	rows, err := db.QueryContext(ctx, "SELECT step_id, flow_created_hour, status, parked, parked_child_flow_id, run_id, lease_seq,"+
-		" CASE WHEN not_before>NOW_UTC() THEN 1 ELSE 0 END, cancelling, predecessor_id FROM "+from+
+		" CASE WHEN not_before>NOW_UTC() OR parked="+strconv.Itoa(parkedAsleep)+" THEN 1 ELSE 0 END, cancelling, predecessor_id FROM "+from+
 		" WHERE flow_id=? AND step_id>? AND step_id<=? ORDER BY step_id LIMIT_OFFSET(?, 0)", flowID, after, through, limit)
 	if err != nil {
 		return nil, errors.Trace(err)
@@ -342,13 +343,15 @@ func (e *Engine) stopSteps(ctx context.Context, db *sequel.DB, shard int, steps 
 	return failed
 }
 
-// makeDue makes the pending steps of stepIDs due now, those still asleep.
+// makeDue makes the pending steps of stepIDs due now, those still asleep, and unparks them: a sleeper parked for a long
+// wait would otherwise stay out of dispatch until the wake job came to it, a lead before its old due time. A parked
+// sleeper already past its time is asleep too - the wake job may be behind or stopped - so the stop reaches it.
 func (e *Engine) makeDue(ctx context.Context, db *sequel.DB, stepIDs []int) error {
 	var failed error
 	for chunk := range slices.Chunk(stepIDs, database.MaxListIDs) {
 		ph, args := database.IDList(chunk)
-		if _, err := db.ExecContext(ctx, "UPDATE dwarf_steps SET not_before=NOW_UTC() SEEK_FROM(dwarf_steps, 1(step_id))"+
-			" WHERE step_id IN ("+ph+") AND status='"+workflow.StatusPending+"' AND not_before>NOW_UTC()", args...); err != nil {
+		if _, err := db.ExecContext(ctx, "UPDATE dwarf_steps SET not_before=NOW_UTC(), parked="+strconv.Itoa(parkedNone)+" SEEK_FROM(dwarf_steps, 1(step_id))"+
+			" WHERE step_id IN ("+ph+") AND status='"+workflow.StatusPending+"' AND (not_before>NOW_UTC() OR parked="+strconv.Itoa(parkedAsleep)+")", args...); err != nil {
 			failed = errors.Join(failed, errors.Trace(err))
 		}
 	}

@@ -123,6 +123,9 @@ const (
 	FaultRefillScanErr  = "refillScanErr"  // a shard's piston's priority-band scan errors
 	FaultRefillFetchErr = "refillFetchErr" // a shard's piston's FetchSteps fails without touching the database
 
+	// The backlog gauges:
+	FaultBacklogQueryErr = "backlogQueryErr" // a shard's backlog aggregate fails without touching the database, as one timing out against a deep backlog
+
 	// The peer registry:
 	FaultPeerReadErr = "peerReadErr" // bare and by shard: a shard's registry reading fails, so this replica goes BLIND on that shard
 	FaultPeerBeatErr = "peerBeatErr" // bare and by shard: a shard's registry beat writes nothing, so this replica stops proving its liveness THERE, while running on

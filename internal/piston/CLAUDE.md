@@ -544,10 +544,18 @@ the supply loop, which is the supply ceiling's path. Each pair is a lateral look
 (`engine/CLAUDE.md`, the fan-in hold), and `idx_dwarf_steps_selection` carries the column for it - and so, on mysql
 and sqlite, does `idx_dwarf_steps_due`, which the window states the guard to read. **Do not project a column the index
 does not carry, and on mysql and sqlite that is both indexes.** On pgx and mssql the lateral then stops being
-index-only and reads the row of every entry it walks - each one its predicate rejects included (a sleeper, a leased
-row, another replica's class), which the measurements below take as free; on mysql and sqlite the window reads the
+index-only and reads the row of every entry it walks - each one its predicate rejects included (an unparked sleeper,
+a leased row, another replica's class), which the measurements below take as free; on mysql and sqlite the window reads the
 row of every due row of the planned keys. Pinned by `TestFetchQuery_PostgresPlan` (the lateral) and
 `TestFetchQuery_RankingFetchIsIndexOnlyOnTheDueIndex` (the window, the due index forced).
+
+**On pgx and mssql the lateral walks every unparked sleeper older than its key's due work**: the seek ends at
+`(status, parked, priority, fairness_key)` and `not_before` is tested after it. So the engine parks any wait longer
+than its park lead (`parked=2`, outside the `parked=0` seek), and only a wait shorter than the lead, or a sleeper
+unparked a lead before it is due, is walked (`engine/CLAUDE.md`, "A long wait is parked"). **Do not fold `not_before`
+into the selection index's key to skip them instead**: a range there ends the index's `(created_at, step_id)` order,
+which the per-key `LIMIT` stops on (`internal/migrations/CLAUDE.md`). Pinned by
+`TestFetchQuery_AParkedSleeperIsNotWalked` (PostgreSQL: unparked, every older sleeper is walked; parked, none).
 
 **One bind per key overruns SQL Server's hard ceiling of 2,100 parameters per statement at ~2,095 keys.**
 The pair count is bounded only by the candidate cache's capacity — twice the worker count — so a

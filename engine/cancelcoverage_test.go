@@ -193,7 +193,7 @@ func TestCancelCoverage_ARunningStepPassesItOn(t *testing.T) {
 				time.Sleep(10 * time.Millisecond)
 			}
 			assert.Equal(1, treeRows(t, e, fk, true, "s.task_name='B' AND s.cancelling=0"), "B is inserted unmarked: its claim decides")
-			_, err = firstShard(e).DB().ExecContext(ctx, "UPDATE dwarf_steps SET not_before=NOW_UTC() WHERE task_name='B' AND status='pending'")
+			_, err = firstShard(e).DB().ExecContext(ctx, "UPDATE dwarf_steps SET not_before=NOW_UTC(), parked=0 WHERE task_name='B' AND status='pending'")
 			assert.Must(assert.NoError(err))
 
 			out, err := e.Await(ctx, fk)
@@ -245,7 +245,7 @@ func TestCancelCoverage_APendingStepAtOrUnderTheCutoffIsPreempted(t *testing.T) 
 		time.Sleep(10 * time.Millisecond)
 	}
 	stampCancel(t, e, fk, "no more naps")
-	_, err = firstShard(e).DB().ExecContext(ctx, "UPDATE dwarf_steps SET not_before=NOW_UTC() WHERE task_name='After' AND status='pending'")
+	_, err = firstShard(e).DB().ExecContext(ctx, "UPDATE dwarf_steps SET not_before=NOW_UTC(), parked=0 WHERE task_name='After' AND status='pending'")
 	assert.Must(assert.NoError(err))
 
 	out, err := e.Await(ctx, fk)
@@ -305,7 +305,7 @@ func TestCancelCoverage_AMarkReadWithAnOlderRootReadsTheRootAgain(t *testing.T) 
 	seams.Break(claimRead)
 	defer seams.Resume(claimRead)
 	// B stands as a covered run's row its dispatch's recovery re-pended: completed covered, its transition not taken.
-	_, err = db.ExecContext(ctx, "UPDATE dwarf_steps SET cancelling=1, advancing=1, advance_on_error=0, not_before=NOW_UTC() WHERE step_id=?", bID)
+	_, err = db.ExecContext(ctx, "UPDATE dwarf_steps SET cancelling=1, advancing=1, advance_on_error=0, not_before=NOW_UTC(), parked=0 WHERE step_id=?", bID)
 	assert.Must(assert.NoError(err))
 	assert.Must(assert.True(seams.WaitTimeout(ctx, claimRead, 10*time.Second*enginetest.TimeoutScale()), "B was never claimed"))
 	stampCancel(t, e, fk, "read again")
@@ -589,7 +589,7 @@ func TestCancelCoverage_AHandlerSpawnsAnOrdinaryChild(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	stampCancel(t, e, fk, "recover")
-	_, err = firstShard(e).DB().ExecContext(ctx, "UPDATE dwarf_steps SET not_before=NOW_UTC() WHERE task_name='A' AND status='pending'")
+	_, err = firstShard(e).DB().ExecContext(ctx, "UPDATE dwarf_steps SET not_before=NOW_UTC(), parked=0 WHERE task_name='A' AND status='pending'")
 	assert.Must(assert.NoError(err))
 
 	out, err := e.Await(ctx, fk)

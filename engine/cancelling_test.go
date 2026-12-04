@@ -94,7 +94,7 @@ func TestCancelling_AChildClosesWithItsRootsReason(t *testing.T) {
 	assert.Must(assert.NoError(err))
 	awaitRows(t, e, fk, 1, "s.task_name='X' AND s.status='pending'", "X never fell asleep")
 	stampCancel(t, e, fk, "the cancel's")
-	_, err = firstShard(e).DB().ExecContext(ctx, "UPDATE dwarf_steps SET not_before=NOW_UTC() WHERE task_name='X' AND status='pending'")
+	_, err = firstShard(e).DB().ExecContext(ctx, "UPDATE dwarf_steps SET not_before=NOW_UTC(), parked=0 WHERE task_name='X' AND status='pending'")
 	assert.Must(assert.NoError(err))
 	awaitRows(t, e, fk, 1, "s.task_name='H' AND s.status='interrupted'", "the caller's handler never waited")
 	child := childKeyOf(t, e, fk)
@@ -163,7 +163,7 @@ func TestCancelling_ALossClosingAsATerminateLandsKeepsTheCancelsReason(t *testin
 	<-y.entered
 	awaitRows(t, e, fk, 1, "s.task_name='X' AND s.status='pending'", "X never fell asleep")
 	stampCancel(t, e, fk, "the cancel's")
-	_, err = firstShard(e).DB().ExecContext(ctx, "UPDATE dwarf_steps SET not_before=NOW_UTC() WHERE task_name='X' AND status='pending'")
+	_, err = firstShard(e).DB().ExecContext(ctx, "UPDATE dwarf_steps SET not_before=NOW_UTC(), parked=0 WHERE task_name='X' AND status='pending'")
 	assert.Must(assert.NoError(err))
 	awaitRows(t, e, fk, 1, "s.task_name='X' AND s.status='"+workflow.StatusCancelled+"'", "X was never preempted")
 
@@ -289,7 +289,7 @@ func TestCancelling_AwaitReturnsARecoveredPromptOnceTheWorkEnds(t *testing.T) {
 	assert.Must(assert.NoError(err))
 	awaitRows(t, e, fk, 1, "s.task_name='A' AND s.status='pending'", "A never fell asleep")
 	stampCancel(t, e, fk, "recovered")
-	_, err = firstShard(e).DB().ExecContext(ctx, "UPDATE dwarf_steps SET not_before=NOW_UTC() WHERE task_name='A' AND status='pending'")
+	_, err = firstShard(e).DB().ExecContext(ctx, "UPDATE dwarf_steps SET not_before=NOW_UTC(), parked=0 WHERE task_name='A' AND status='pending'")
 	assert.Must(assert.NoError(err))
 	awaitRows(t, e, fk, 1, "s.task_name='H' AND s.status='interrupted'", "the handler never waited")
 

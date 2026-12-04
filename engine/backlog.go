@@ -22,6 +22,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/microbus-io/dwarf/internal/diagnostics"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/errors"
 	"github.com/microbus-io/sequel"
@@ -47,7 +48,9 @@ const backlogStaleIntervals = 3
 type shardBacklog struct {
 	pending map[string]int64 // due pending steps
 	oldestS map[string]int64 // seconds since the band's longest-due step became due
-	at      time.Time        // when the reading was taken
+	at      time.Time        // when the counts were read
+	wakeLag time.Duration    // how long the shard's parked step first to wake has waited past its wake time (readWakeLag)
+	wakeAt  time.Time        // when the wake lag was read
 }
 
 // backlogLoop refreshes the per-band backlog gauges on its own cadence, for the shards this replica leads.
@@ -77,6 +80,9 @@ func (e *Engine) backlogLoop(ctx context.Context) {
 // A band this replica has reported before and that is now empty is cached as zero rather than left out. The
 // aggregate returns no row for an empty band, and an absent series is not a zero: a chart would hold the
 // band's last count until the series went stale.
+//
+// The wake lag is read apart from the counts, under a turn and a deadline of its own (readWakeLag), and kept on its
+// own failure: the aggregate times out against a deep backlog, and the alarm must still be read then.
 func (e *Engine) refreshBacklog(ctx context.Context) {
 	_ = e.db.OnEach(ctx, func(ctx context.Context, db *sequel.DB, shard int) error {
 		if !e.leadsBacklog(shard) {
@@ -86,30 +92,37 @@ func (e *Engine) refreshBacklog(ctx context.Context) {
 			return nil
 		}
 		reading, err := e.queryBacklog(ctx, db, shard)
-		if err != nil {
-			if ctx.Err() == nil {
-				e.diags.Logger().WarnContext(ctx, "Refreshing backlog gauges", "shard", shard, "error", err)
-			}
-			return nil // keep the previous reading
+		if err != nil && ctx.Err() == nil {
+			e.diags.Logger().WarnContext(ctx, "Refreshing backlog gauges", "shard", shard, "error", err)
+		}
+		lag, lagErr := e.readWakeLag(ctx, db, shard)
+		if lagErr != nil && ctx.Err() == nil {
+			e.diags.Logger().WarnContext(ctx, "Reading the wake lag", "shard", shard, "error", lagErr)
 		}
 		e.backlogMu.Lock()
 		defer e.backlogMu.Unlock()
-		bands := e.backlogBands[shard]
-		if bands == nil {
-			bands = map[string]bool{}
-			e.backlogBands[shard] = bands
-		}
-		for priority := range reading.pending {
-			bands[priority] = true
-		}
-		for priority := range bands {
-			if _, ok := reading.pending[priority]; !ok {
-				reading.pending[priority] = 0
-				reading.oldestS[priority] = 0
+		cached := e.backlogByShard[shard] // a failed read keeps the previous reading
+		if err == nil {
+			bands := e.backlogBands[shard]
+			if bands == nil {
+				bands = map[string]bool{}
+				e.backlogBands[shard] = bands
 			}
+			for priority := range reading.pending {
+				bands[priority] = true
+			}
+			for priority := range bands {
+				if _, ok := reading.pending[priority]; !ok {
+					reading.pending[priority] = 0
+					reading.oldestS[priority] = 0
+				}
+			}
+			cached.pending, cached.oldestS, cached.at = reading.pending, reading.oldestS, time.Now()
 		}
-		reading.at = time.Now()
-		e.backlogByShard[shard] = reading
+		if lagErr == nil {
+			cached.wakeLag, cached.wakeAt = lag, time.Now()
+		}
+		e.backlogByShard[shard] = cached
 		return nil
 	})
 }
@@ -134,6 +147,9 @@ const backlogSQL = "SELECT priority, COUNT(*), DATE_DIFF_MILLIS(NOW_UTC(), MIN(n
 // rows several times a second. Do not move it into the metrics callback, which a collector may drive at
 // any rate and which every replica runs.
 func (e *Engine) queryBacklog(ctx context.Context, db *sequel.DB, shard int) (shardBacklog, error) {
+	if e.diags.Seams().Enabled() && e.diags.Seams().IsFault(diagnostics.FaultBacklogQueryErr) {
+		return shardBacklog{}, errors.New("injected fault: " + diagnostics.FaultBacklogQueryErr)
+	}
 	ctx, cancel := context.WithTimeout(ctx, backlogQueryTimeout)
 	defer cancel()
 	// The common band, not the refiller's: this aggregate costs O(backlog), and a band may only be given to a

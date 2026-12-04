@@ -77,7 +77,8 @@ CREATE TABLE IF NOT EXISTS dwarf_steps (
     INDEX idx_dwarf_steps_interrupted (interrupted_flow_id, interrupted_at),
     INDEX idx_dwarf_steps_exits (flow_id, lineage_id, branch_exit, fan_out_ordinal, step_id),
     INDEX idx_dwarf_steps_selection (status, parked, priority, fairness_key, created_at, step_id, not_before, lease_expires, fairness_weight, lineage_id),
-    INDEX idx_dwarf_steps_due (status, parked, priority, not_before, fairness_key, created_at, step_id, lease_expires, fairness_weight, lineage_id)
+    INDEX idx_dwarf_steps_due (status, parked, priority, not_before, fairness_key, created_at, step_id, lease_expires, fairness_weight, lineage_id),
+    INDEX idx_dwarf_steps_sleepers (status, parked, not_before)
 );
 
 -- DRIVER: mysql mariadb
@@ -154,6 +155,9 @@ CREATE INDEX idx_dwarf_steps_selection ON dwarf_steps (status, parked, priority,
 
 -- DRIVER: pgx
 CREATE INDEX idx_dwarf_steps_due ON dwarf_steps (parked, priority, not_before) INCLUDE (fairness_key, created_at, step_id, lease_expires, fairness_weight) WHERE status = 'pending' AND step_id <> 0;
+
+-- DRIVER: pgx
+CREATE INDEX idx_dwarf_steps_sleepers ON dwarf_steps (not_before) INCLUDE (step_id) WHERE status = 'pending' AND parked = 2;
 
 -- DRIVER: pgx
 CREATE INDEX idx_dwarf_steps_interrupted ON dwarf_steps (flow_id, updated_at, step_id) WHERE status = 'interrupted';
@@ -237,6 +241,9 @@ CREATE INDEX idx_dwarf_steps_selection ON dwarf_steps (status, parked, priority,
 CREATE INDEX idx_dwarf_steps_due ON dwarf_steps (status, parked, priority, not_before) INCLUDE (fairness_key, created_at, step_id, lease_expires, fairness_weight) WHERE status = 'pending' AND step_id <> 0;
 
 -- DRIVER: mssql
+CREATE INDEX idx_dwarf_steps_sleepers ON dwarf_steps (not_before) INCLUDE (status, parked) WHERE status = 'pending' AND parked = 2;
+
+-- DRIVER: mssql
 CREATE INDEX idx_dwarf_steps_interrupted ON dwarf_steps (flow_id, updated_at) WHERE status = 'interrupted';
 
 -- DRIVER: mssql
@@ -312,6 +319,9 @@ CREATE INDEX idx_dwarf_steps_selection ON dwarf_steps (status, parked, priority,
 
 -- DRIVER: sqlite
 CREATE INDEX idx_dwarf_steps_due ON dwarf_steps (parked, priority, not_before, fairness_key, created_at, step_id, lease_expires, fairness_weight, lineage_id) WHERE status = 'pending' AND step_id <> 0;
+
+-- DRIVER: sqlite
+CREATE INDEX idx_dwarf_steps_sleepers ON dwarf_steps (not_before) WHERE status = 'pending' AND parked = 2;
 
 -- DRIVER: sqlite
 CREATE INDEX idx_dwarf_steps_interrupted ON dwarf_steps (flow_id, updated_at, step_id) WHERE status = 'interrupted';

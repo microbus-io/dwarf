@@ -119,7 +119,7 @@ func TestPayloadVer_NewerFlowIsDeferredUnrun(t *testing.T) {
 
 	// The upgrade: a replica that reads the flow claims the step.
 	setFlowPayloadVer(t, db, flowID, payloadVer)
-	_, err = db.ExecContext(ctx, "UPDATE dwarf_steps SET not_before=NOW_UTC() WHERE step_id=?", stepID)
+	_, err = db.ExecContext(ctx, "UPDATE dwarf_steps SET not_before=NOW_UTC(), parked=0 WHERE step_id=?", stepID)
 	assert.NoError(err)
 	awaitCtx, cancel := context.WithTimeout(ctx, 15*time.Second*enginetest.TimeoutScale())
 	defer cancel()

@@ -2,7 +2,7 @@
 
 > Load when: changing how a janitor's jobs are scheduled, started, stopped or drained, how a batch takes its turn,
 > any of its jobs - fast, sweep and large-tree archiving, fast and sweep deletion and their shares, live retention,
-> the archive deletion sweep, archive retention, expiration, the recovery jobs - chunked deletion, the shared sweep
+> the archive deletion sweep, archive retention, expiration, the stops and wake jobs, the recovery jobs - chunked deletion, the shared sweep
 > machinery, or the janitors' metrics.
 > Coupled with: `engine/CLAUDE.md` §"The janitors" (their activity, the residue class, the drain order, the test seams),
 > `internal/turnstile/CLAUDE.md` (what a claim's age means), `internal/archiver/CLAUDE.md` (the day tables, the
@@ -614,6 +614,32 @@ the pace.
 
 Pinned by the engine's `TestTerminateDrain_*` (a tree waiting in every way, closed by the job; the backstop's second
 walk) and by `TestStops_*` (the turns).
+
+## Wake (`wake.go`)
+
+The job that unparks the shard's long sleepers (`JobWake`): a step waiting out a sleep or a backoff longer than the
+engine's park lead is parked asleep, out of dispatch, and comes due only through this job, which unparks it a lead
+before it is due. Why the engine parks them, and what the lead costs, are the engine's (`engine/CLAUDE.md`, "A long
+wait is parked"). **The pass is the engine's** (`WakePass`, the engine's `wakePass`): it knows the park values and
+writes the step rows. What the job owns is the residue class, the batch, the steal and the pace.
+
+- **A round is one pass of at most a batch** - the batch's rows, 4,000 - its read bounded in SQL, never one
+  statement over every due sleeper: a cohort of a million waking together would run past the batch's deadline, roll
+  back and retry the same statement every round. **A pass that woke a sleeper is progress**, so a cohort is woken a
+  batch at a time, back to back, and a shard with none due polls every second, a fast job's idle wait. A failed pass
+  is logged and fires `CheckpointJanitorFailed`.
+- **Two dispatchers of a shard divide the sleepers by the residue class**, `step_id % count = ordinal` (user), read
+  from the shard every round. **Plus every sleeper whose wake is overdue by the steal grace** - due within the lead
+  less the 30 s grace: a dispatcher that stalls keeps its class until its peers stop counting it, and every long wait
+  depends on this job, so its sleepers are woken by the other dispatcher before they are due as long as the lead is
+  the longer. The residue is not sargable: each pass walks about `count` entries of the sleeper index for every one
+  it wakes, bounded by the batch.
+- **It keeps no position**, so a resume loses nothing: every pass reads from the earliest parked sleeper due.
+- **Its alarm is not its own.** A stalled job stops every gauge it would report, so the engine reads
+  `dwarf_steps_wake_lag_seconds` on the backlog refresh instead, apart from the job (`engine/CLAUDE.md`).
+
+Pinned by `TestWake_*` (the pace, the restriction) and the engine's `TestSleepPark_*` (the statement, the batch, the
+order, the whole course of a sleep).
 
 ## Recovery (`recovery.go`)
 
