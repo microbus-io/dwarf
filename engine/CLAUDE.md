@@ -2749,8 +2749,9 @@ Defense in depth for any residual orphan is
 sibling is parked on an open grandchild, then converging to a clean closed tree with the branch error surfaced
 to the root. `fixtures/subgrapherrorwaitflow_test.go` pins the `Await(childKey)` wake: with an `Await` parked on a
 still-running child, the child's failure fires the targeted `CheckpointFlowStopped` for `(childKey, failed)` and
-the `Await` returns that failure. The checkpoint proves `signalStop` was RAISED for the child's key - it fires at
-the top of `signalStop`, before `FaultDropSignalStop` and `Board.Release` - not that the release was delivered;
+the `Await` returns that failure. The checkpoint proves `signalStop` was RAISED for the child's key - it fires after
+`signalStop` consults `FaultDropSignalStop` and before `Board.Release`, so a test waiting on it knows that consult
+has run (`TestFault_DropSignalStop`) - not that the release was delivered;
 the `Await` returning cannot prove the signal either, because the detector finds the committed stop too, and no
 time bound can tell the two apart. Delivery is pinned at unit level (`internal/latch`
 `TestRelease_WakesWithoutASweep`), and the detector-only case by
