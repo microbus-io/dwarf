@@ -684,19 +684,21 @@ func (e *Engine) await(ctx context.Context, flowKey string) (*workflow.FlowOutco
 // by reading the flow row on the latch detector's own cadence, so the wake is an accelerator for the
 // local case rather than the mechanism awaiting rests on.
 func (e *Engine) signalStop(ctx context.Context, flowKey string, status string) {
+	// diagnostics.FaultDropSignalStop simulates a lost terminal wake - a worker crash between the commit and the
+	// signal - so a test can prove Await still returns without one, via the latch detector reading the
+	// committed row. Consulted before the stop checkpoints below, so a test that waits on one knows the fault has
+	// tripped: the Await it drives can return through the detector before this runs at all.
+	dropped := e.diags.Seams().IsFault(diagnostics.FaultDropSignalStop)
 	// Test rendezvous: a flow just reached a committed stop (this runs post-commit). Fired both unscoped and
 	// scoped to this flow+status, so a test can wait for "any stop" or for one specific flow to reach one
-	// specific status. Placed before the drop-fault below so both fire even when the wake itself is dropped - a
-	// test waiting on "the flow stopped" should observe the DB-committed stop regardless of wake delivery.
+	// specific status. Fired even when the wake itself is dropped - a test waiting on "the flow stopped" should
+	// observe the DB-committed stop regardless of wake delivery.
 	// Inert in production: the Enabled gate short-circuits before the scoped name is built.
 	if e.diags.Seams().Enabled() { // Enabled gates the assembled name in production
 		e.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointFlowStopped)
 		e.diags.Seams().Checkpoint(ctx, diagnostics.Join(diagnostics.CheckpointFlowStopped, flowKey, status))
 	}
-	// diagnostics.FaultDropSignalStop simulates a lost terminal wake - a worker crash between the commit and the
-	// signal - so a test can prove Await still returns without one, via the latch detector reading the
-	// committed row.
-	if e.diags.Seams().IsFault(diagnostics.FaultDropSignalStop) {
+	if dropped {
 		return
 	}
 	// Guarded, not merely documented: a release is a promise that the flow reached a stop. A non-stopped status

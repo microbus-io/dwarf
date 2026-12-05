@@ -397,11 +397,14 @@ func TestFault_DropSignalStop(t *testing.T) {
 	assert.Must(assert.NoError(e.Startup(t.Context())))
 
 	// The terminal wake is dropped, so Await cannot rely on the signal; it must return via the latch
-	// detector reading the DB-committed stop.
+	// detector reading the DB-committed stop. The detector can return it before signalStop consults the fault, so
+	// the test waits for the stop's checkpoint, which signalStop fires after the consult.
 	e.diags.Seams().Inject(diagnostics.FaultDropSignalStop)
+	waitStop := awaitNextStop(t, e)
 	if out := enginetest.BoundedRun(t, e, "fsig/g"); assert.NotNil(out) {
 		assert.Equal(workflow.StatusCompleted, out.Status)
 	}
+	waitStop()
 	assertTripped(t, e, diagnostics.FaultDropSignalStop)
 }
 
@@ -543,11 +546,15 @@ func TestFault_RefillScanErr(t *testing.T) {
 
 	// The refiller's band scan errors once. Instead of refilling empty and idling every worker forever, it
 	// logs and shortens the next poll, so the flow is still dispatched and completes (just after a re-scan).
+	// Create's doorbell is dropped, so the entry step is dispatched only through a scan: offered directly, it
+	// completes before any scan consults the fault.
 	e.diags.Seams().Inject(diagnostics.FaultRefillScanErr)
+	e.diags.Seams().Inject(diagnostics.FaultDropDoorbell)
 	if out := enginetest.BoundedRun(t, e, "frefill/g"); assert.NotNil(out) {
 		assert.Equal(workflow.StatusCompleted, out.Status)
 	}
 	assertTripped(t, e, diagnostics.FaultRefillScanErr)
+	assertTripped(t, e, diagnostics.FaultDropDoorbell)
 }
 
 // TestFault_RefillScanErrPreservesCache pins the scan-error policy THROUGH THE ENGINE'S WIRING: the fault
