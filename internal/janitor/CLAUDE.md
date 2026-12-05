@@ -584,10 +584,13 @@ the pace.
   (`TestStops_ASmallBudgetStillWalks`).
 - **Two dispatchers of a shard divide the trees by the residue class**, `flow_id % count = ordinal`, with no steal
   grace: a dispatcher that leaves changes the class at its next reading, and the walks' writes are guarded on what they
-  read, so a class that fails open - two dispatchers on one tree - changes nothing twice.
+  read, so a class that fails open - two dispatchers on one tree - changes nothing twice. Pinned by the engine's
+  `TestStops_PeersWalkTheirOwnRoots` (each peer's round settles its own root and leaves the other's).
 - **A walk per tree, kept in memory** (`StopWalk`): the flow it is in and the last step done there. The mark is the
   durable record, so a restart or a resume loses nothing but the positions, and a lost one costs a walk from the
-  start. A walk whose root is no longer listed - closed, or another class's - is forgotten.
+  start. A walk whose root is no longer listed - closed, or another class's - is forgotten. Pinned by the engine's
+  `TestProcessKill_StopWalkRecovers` (a process killed partway through a Cancel's walk and a Terminate's; its
+  replacement walks the tree from the start and closes it).
 - **A round spends one budget of rows across the trees** - the batch's rows, 4,000 - in turn, all in one batch under
   one turn, each tree's walk going on from where the last round left it. The engine's walk counts every row it reads
   against it, a terminal step and a closed flow included (`engine/CLAUDE.md`).

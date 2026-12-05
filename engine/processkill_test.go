@@ -247,16 +247,14 @@ func readKillRuns(t *testing.T, path string) []killRun {
 	return runs
 }
 
-// killEngine is an engine on dsn outside test mode - its database is the one the test made, shared by the process it
-// kills and its replacement - with the host's tasks and a short lease margin.
-func killEngine(t *testing.T, dsn string, k *killHost) *Engine {
+// killEngine is an engine on dsn outside test mode, sharing the database the test made with the other process.
+func killEngine(t *testing.T, dsn string, host Host) *Engine {
 	t.Helper()
 	e := NewEngine()
-	k.e = e
 	for _, err := range []error{
 		e.SetLogger(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))),
 		e.SetShard(ShardSpec{Index: 1, DSN: dsn, MaxConnections: 8}),
-		e.SetHost(k.mux),
+		e.SetHost(host),
 	} {
 		if err != nil {
 			t.Fatal(err)
@@ -346,16 +344,23 @@ func killChild(t *testing.T, dsn, point, runLog string) (flowKey string) {
 	return flowKey
 }
 
-// TestProcessKill_Child is the process TestProcessKill_DurableBoundaries kills. It creates the flow, waits for its
-// branches to settle, lets the victim reach the kill point, reports READY with the flow's key, and waits to be killed.
+// TestProcessKill_Child creates a flow, drives it to the requested kill point, reports READY with its key, and waits
+// to be killed by the parent test.
 func TestProcessKill_Child(t *testing.T) {
 	point := os.Getenv("DWARF_TESTING_KILL_POINT")
 	if point == "" {
-		t.Skip("the process TestProcessKill_DurableBoundaries starts and kills")
+		t.Skip("the child process of a process-kill test")
+	}
+	for _, stop := range stopRecoveryCases {
+		if stop.killPoint == point {
+			stopWalkChild(t, stop, os.Getenv("DWARF_TESTING_KILL_DSN"))
+			return
+		}
 	}
 	ctx := context.Background()
 	k := newKillHost(true, point, os.Getenv("DWARF_TESTING_KILL_LOG"))
-	e := killEngine(t, os.Getenv("DWARF_TESTING_KILL_DSN"), k)
+	e := killEngine(t, os.Getenv("DWARF_TESTING_KILL_DSN"), k.mux)
+	k.e = e
 	e.janitorManual = true // the child recovers nothing; its replacement does
 	if err := e.Startup(ctx); err != nil {
 		t.Fatal(err)
@@ -556,7 +561,8 @@ func killAndRecover(t *testing.T, point string) {
 	// and a grace that keeps the closed tree live until the test has read it. The wedge sweep keeps its production age
 	// guard, so no park is repaired within the test's waits: a caller revived before the kill is dispatched as it is.
 	k := newKillHost(false, point, runLog)
-	e := killEngine(t, dsn, k)
+	e := killEngine(t, dsn, k.mux)
+	k.e = e
 	e.recoveryInterval = 200 * time.Millisecond
 	e.archiveGrace = time.Hour
 	assert.Must(assert.NoError(e.Startup(ctx)))

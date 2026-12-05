@@ -213,7 +213,7 @@ func awaitPastAnUnreadablePrompt(t *testing.T, dropWakes bool) {
 	assert.Must(assert.NoError(e.Terminate(ctx, fk, "stop")))
 	sh, err := e.db.Shard(shard)
 	assert.Must(assert.NoError(err))
-	_, err = sh.DB().ExecContext(ctx, "UPDATE dwarf_steps SET state='{\"broken\":' WHERE flow_id=? AND task_name='Ask'", flowID)
+	_, err = sh.DB().ExecContext(ctx, "UPDATE dwarf_steps SET state=? WHERE flow_id=? AND task_name='Ask'", []byte(`{"broken":`), flowID)
 	assert.Must(assert.NoError(err))
 
 	_, err = e.Snapshot(ctx, fk)
