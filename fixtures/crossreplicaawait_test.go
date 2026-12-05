@@ -87,7 +87,7 @@ func TestCrossReplicaAwait(t *testing.T) {
 	}
 
 	// Await on eng1. eng1 fires no local status-change notification for this flow (it never runs it), so
-	// returning here requires eng2's cross-replica NotifyStatusChange to have woken the waiter.
+	// returning here requires eng1's own detector to have read the row eng2 committed.
 	timeoutCtx, cancel := context.WithTimeout(ctx, 15*time.Second*enginetest.TimeoutScale())
 	defer cancel()
 	outcome, err := eng1.Await(timeoutCtx, flowKey)

@@ -308,7 +308,7 @@ design, and is scanned whole either way — so a freshness predicate saves nothi
 is what lets each derive a **distinct** ordinal with no coordination between them. Ages are `float64`
 because `DATE_DIFF_MILLIS` is fractional on SQLite, where scanning it into an `int64` fails outright.
 
-**A tempting refinement to reject:** because absence is now distinguishable, one could act on a clean
+**A tempting refinement to reject:** because absence is distinguishable, one could act on a clean
 departure (a `Leave` DELETE — definitive evidence) instantly instead of withholding it, regrowing pools
 faster on a rolling deploy. Do not. A truncated or swept registry then reads as the entire fleet departing
 at once, and every replica grows to the full budget simultaneously — exactly the storm the debounce exists

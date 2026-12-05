@@ -486,13 +486,13 @@ costs a write nothing. The exposed range is the inline one, up to ~2 KB. `toast_
 move the threshold down: lowering it leaves a sub-2 KB row's graph inline.
 
 **`dwarf_flows` takes the default fillfactor: a lower one keeps more writes on their page and buys nothing for
-it.** With the flow row rewritten on every step, `fillfactor=80` kept its writes on their page across the whole
-inline range (88-90% HOT at widths from ~1.1 KB to the ~2 KB TOAST threshold, against 73-75% at the default for
-widths on the cliff), and `fillfactor=90` did not. The row is now written two to four times per flow - on a linear
-workload one of those writes is an update, never HOT - and measured that way (32 vCPU PostgreSQL 16, a ~1.9 KB row,
-a fixed 906 flows/s with the archive on), 80 halved the updates leaving their page (65% -> 33%) while WAL per flow
-stayed at ~110 KB and the table grew 21%, the same live rows with more dead and free space. Do not reintroduce it
-without a workload that writes the flow row more often than that. Any column added to `dwarf_flows` moves the
+it.** The row is written two to four times per flow - on a linear workload one of those writes is an update, never
+HOT. Measured that way (32 vCPU PostgreSQL 16, a ~1.9 KB row, a fixed 906 flows/s with the archive on),
+`fillfactor=80` halved the updates leaving their page (65% -> 33%) while WAL per flow stayed at ~110 KB and the table
+grew 21%, the same live rows with more dead and free space. Only a row rewritten on every step gains from it: there
+80 kept its writes on their page across the whole inline range (88-90% HOT at widths from ~1.1 KB to the ~2 KB TOAST
+threshold, against 73-75% at the default for widths on the cliff), and `fillfactor=90` did not. Do not reintroduce it
+without a workload that writes the flow row more often than two to four times a flow. Any column added to `dwarf_flows` moves the
 row's width; check on PostgreSQL that the table does not grow far past `n_live_tup` rather than assume it.
 
 ### The lists get no live indexes of their own, and their `ORDER BY` is not a bug

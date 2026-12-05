@@ -100,5 +100,5 @@ in the entry, amortizing its graph walk across every step.
 
 `Intern` returns an error for unparseable bytes and caches nothing. The engine's `internGraph` wraps it as a
 `permanentError`, which is load-bearing: a flow whose graph cannot be read must still be stoppable, and
-`terminalFinalState` takes a permanent error as an empty final state. Every engine intern goes through that
+`failFlowTx` takes a permanent error as an empty final state. Every engine intern goes through that
 wrapper.

@@ -91,8 +91,8 @@ small ones by its 0.8 ms latency. Four things to hold onto:
   predicting from the formula. Throughput tracks commits per flush, so anything that changes `N` (backends, pool,
   RTT) moves the rate at a fixed `W`.
 - **`W` is not monotonic below ~4 KB.** 2 KB logs LESS than 1 KB: the likely cause is the ~2 KB TOAST threshold
-  (a 1 KB value stays inline and uncompressed, a 2 KB one is compressed). Unconfirmed - those runs' stored bytes
-  were not recorded; `archiveStepsBytes` in `results[].db` now does.
+  (a 1 KB value stays inline and uncompressed, a 2 KB one is compressed). Unconfirmed: a run's stored bytes, which
+  would confirm it, are `archiveStepsBytes` in `results[].db`.
 - **`W` depends on compressibility.** The incompressible default payload logs more per byte; quote which one.
 - **Which TOAST compressor is faster depends on what binds, so the rigs keep PostgreSQL's default: pglz through 18,
   lz4 from 19.** On a WAL-bound Cloud SQL shard (documents of a few KB) pglz's tighter output logs less per step and

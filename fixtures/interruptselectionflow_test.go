@@ -34,7 +34,7 @@ import (
 
 // awaitPropagatedInterrupts blocks until `want` interrupts have propagated up to the given root flow.
 //
-// handleInterrupt signalStops every flow in the surgraph chain - the root included - once per interrupting
+// handleInterrupt calls signalStop for every flow in the surgraph chain - the root included - once per interrupting
 // step, so the stop checkpoint scoped to (root key, interrupted) counts exactly the propagations that have
 // landed. A wall-clock poll cannot stand in for it here: the path from Create to two children interrupting is a
 // dozen round trips, and on SQL Server two parallel subgraph callers interrupting at once genuinely DEADLOCK

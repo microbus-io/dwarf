@@ -37,7 +37,7 @@ func TestNestedfailfanoutflow(t *testing.T) {
 
 	mux := hosts.NewMux()
 
-	// 3x3 nested forEach: taskA -> forEach(outers) -> taskO -> forEach(inners) -> taskI -> joinI -> joinO -> END
+	// 3x3 nested forEach: TaskA -> forEach(outers) -> TaskO -> forEach(inners) -> TaskI -> JoinI -> JoinO -> END
 	graph := workflow.NewGraph("Nested")
 	graph.SetURL("TaskA", "nestedfailfanoutflow.verify:428/task-a")
 	graph.SetURL("TaskO", "nestedfailfanoutflow.verify:428/task-o")

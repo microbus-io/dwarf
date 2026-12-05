@@ -81,7 +81,7 @@ func readFinalState(t *testing.T, e *Engine, flowKey string) string {
 }
 
 // assertFaultRecoveryClean is the reusable clean-world battery: after a fault test's workload has quiesced, recovery
-// must have left a structurally clean world (assertInvariants: no orphan, no terminal-flow-with-non-terminal-
+// must have left a structurally clean world (AssertInvariants: no orphan, no terminal-flow-with-non-terminal-
 // steps, cohort counters sane, tree links intact) AND must not have tripped the always-on wedge alarm
 // (dwarf_steps_unwedged==0). Recovery via the *normal* path must not count as an unwedge; a nonzero value
 // means a fault drove a step into a genuinely-wedged state that the sweep had to paper over.

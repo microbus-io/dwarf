@@ -18,7 +18,7 @@ limitations under the License.
 // white-box tests that stay in package engine AND by the black-box tests in the fixtures package. A helper
 // lands here only when it is (a) used from more than one package and (b) expressible through the engine's
 // public operations and the internal/accessors alone. A helper that needs an
-// unexported internal (driveLeaseRecovery calling recoverExpiredLeases, startSolo touching testConnCap, the
+// unexported internal (driveLeaseRecovery calling recoverExpiredLeases, a test lifting testConnCap, the
 // peer-row writers) cannot live here and stays in package engine with the white-box tests that use it.
 //
 // This package must NOT import github.com/microbus-io/dwarf/engine. The package engine white-box tests import

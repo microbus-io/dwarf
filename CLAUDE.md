@@ -335,9 +335,15 @@ The user tags and publishes a release; the agent prepares it. Work through these
 3. **The wire format.** `workflow/testdata/carrier` is unchanged, or `CarrierVersion` was raised with it
    (`workflow/CLAUDE.md`, "The carrier's wire format"). Before v1.0.0 a golden file may change at the same version,
    so the notes say that task servers and the engine roll out together.
-4. **CI on the commit to be tagged:** the five dialect jobs and govulncheck pass.
-5. **The notes,** `tmp/release/<tag>.md` and its title in `tmp/release/<tag>.title`: what the release adds and
+4. **The prose sweep.** Godoc, code comments, `README.md` and every `CLAUDE.md` hold to "Documentation conventions"
+   above, the change set's files first: host-agnostic; each at its reader's altitude, so public godoc and the README
+   name no unexported identifier, internal package, source file or internal mechanism; the design as it is, not the
+   change that made it; nothing that is not checked in. **Every identifier, column, metric, test and file a doc names
+   still exists**: a rename or removal leaves its old name in prose the compiler never reads, in the docs of packages
+   the change set did not touch as well. The sweep's fixes land before CI runs on the commit to be tagged.
+5. **CI on the commit to be tagged:** the five dialect jobs and govulncheck pass.
+6. **The notes,** `tmp/release/<tag>.md` and its title in `tmp/release/<tag>.title`: what the release adds and
    changes, the upgrade path from the previous release and whether it needs a maintenance window. They state what
    shipped, not the tests or measurements behind it.
-6. **The docs site** (`../cloudflarepages/docs.dwarf.run`) covers the change set, a new database privilege
+7. **The docs site** (`../cloudflarepages/docs.dwarf.run`) covers the change set, a new database privilege
    included, and its release-notes mirror is re-run once the release is published (that site's `CLAUDE.md`).

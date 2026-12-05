@@ -32,7 +32,7 @@ func added(elems string) Changes {
 
 // TestChanges_AdditionsApplyAndCompose pins what an addition means wherever Changes are folded: applied onto the
 // input it was recorded against it gives the value written, it survives a JSON round trip under the reserved
-// suffix, and composing writes after it follows the table in the godoc of add and setPlain.
+// suffix, and composing writes after it follows Compose's rule: a later write replaces, a later addition extends.
 func TestChanges_AdditionsApplyAndCompose(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)

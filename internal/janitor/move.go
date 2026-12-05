@@ -35,7 +35,7 @@ import (
 
 // filingDay is the archive day a round archives into, and until when, by this process's clock, it archives into it: a
 // margin before the day ends (quietMargin), so a round near midnight leaves its trees to the first round of the next
-// day. A zero stop never stops - a day too short for a margin, or Settings.NoQuietMargin - where a move after midnight
+// day. A zero stop never stops - a day too short for a margin, or SetQuietMargin(false) - where a move after midnight
 // is stamped within its day all the same. notWhole is true when tomorrow's tables are not whole, which also stops every
 // new archive.
 type filingDay struct {

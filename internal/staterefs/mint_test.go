@@ -346,8 +346,8 @@ func TestLinker_MintTiers(t *testing.T) {
 
 	t.Run("carried_ref_absent_from_merged_is_re_emitted", func(t *testing.T) {
 		assert := testarossa.For(t)
-		// The fan-in mint case: a merely-CARRIED field is not materialized into `merged` (resolveReducedRefs
-		// resolves only what its reducers fold), so its key is absent from `merged`. The inherited ref must
+		// The fan-in mint case: a merely-CARRIED field is not materialized into `merged` (the fan-in
+		// resolves only what its fold reads), so its key is absent from `merged`. The inherited ref must
 		// still be re-emitted, or the carried field is silently dropped from the fan-in step onward. This is the
 		// shape a spawn that only carries the ref (an anchoring step precedes the fan-out source) produces.
 		merged := mustState(map[string]any{"local": "s"}) // `pdf` deliberately absent - carried, not materialized

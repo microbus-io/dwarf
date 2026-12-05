@@ -775,7 +775,7 @@ stamped for deletion with its attempt kept. The protocol:
   `LIMIT 1` after its position in `flow_id` order, wrapping at the end, so an attempt behind any number of roots without
   one is reached, and a closed day - which stops new attempts - stops no copy already started
   (`TestStage_AStartedAttemptBehindABatchIsReached`, `TestStage_AnAttemptGoesOnWhenNoneMayStart`). **Its queries inline
-  the attempt predicate exactly as the index is partial on** (`attemptedSQL`); bound, PostgreSQL cannot use the index.
+  the attempt predicate exactly as the index is partial on** (`AttemptedSQL`); bound, PostgreSQL cannot use the index.
 - **One tree at a time**, by `flow_id`, a chunk a batch, until it publishes, fails, is found held or waits for its
   day's next day; then the next, and the position wraps at the end (`TestStage_ATreeIsFinishedBeforeTheNext`). **Do
   not interleave the trees' chunks**: each tree's time to publication then grows with the trees in flight, every one

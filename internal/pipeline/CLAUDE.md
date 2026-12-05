@@ -209,7 +209,7 @@ it costs no fetch at all.
 
 **`Reconciled` is not `Err == nil`, and a caller waiting on the partition must use it.** Two paths hold
 everything and only one of them is an error, so a waiter gated on the error would be told the partition
-reflects the plan when it does not. `internal/piston` fires `CheckpointCycleDone` on `Reconciled` for
+reflects the plan when it does not. `internal/piston` fires `CheckpointRefillCycleDone` on `Reconciled` for
 exactly this reason.
 
 ## One context, and why there is no second stop signal

@@ -40,7 +40,7 @@ import (
 )
 
 // orphanShapeCount counts flows in the "orphan" shape on a shard: running with zero non-terminal steps (all
-// steps terminal, no successor) - exactly what recoverOrphanedFlows alarms on and assertInvariants forbids.
+// steps terminal, no successor) - exactly what recoverOrphanedFlows alarms on and AssertInvariants forbids.
 func orphanShapeCount(t *testing.T, e *Engine, shard int) int {
 	return enginetest.CountRows(t, e, shard,
 		"SELECT COUNT(*) FROM dwarf_flows f WHERE f.status='"+workflow.StatusRunning+"'"+

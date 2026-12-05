@@ -267,7 +267,7 @@ type Engine struct {
 
 	// inFlightStateBytes / inFlightStateSteps are the state payload this replica is holding across host
 	// calls RIGHT NOW, and how many carriers hold it - the two halves of dwarf_state_in_flight_bytes and
-	// _steps. Maintained by processStep around the ExecuteTask call only (see holdState).
+	// _steps. Maintained by execute around the ExecuteTask call only.
 	//
 	// They measure the JSON the carrier was built FROM, not the decoded maps that actually occupy the
 	// heap - the decoded size cannot be had cheaply (re-marshalling costs a full encode per dispatch and
@@ -666,7 +666,7 @@ const maxTimeBudgetFits = uint64(time.Duration(math.MaxInt32)*time.Millisecond -
 
 // defaultLeaseMargin is what a step's lease adds to its time budget: the time the step's database work after the task
 // - its completion, its transition, a failure's final state - has before lease recovery or the orphan repair takes the
-// step back. It bounds every database call of a dispatch (leaseCtx in processStep), so it is long enough for the
+// step back. It bounds every database call of a dispatch (processStep's leaseDeadline), so it is long enough for the
 // slowest of them: a medium call before the task and another after it. It is also what a crash costs: a step whose
 // worker died is taken back at most this long after its budget ran out.
 const defaultLeaseMargin = 10 * time.Minute

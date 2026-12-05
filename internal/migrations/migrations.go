@@ -17,7 +17,7 @@ limitations under the License.
 // Package migrations holds the engine's SQL schema: the live tables' migrations, and the migrations that make and
 // alter one day's pair of archive tables.
 //
-//	err := db.Migrate(ctx, schemaSequenceName, migrations.Live())
+//	err := db.Migrate(ctx, sequenceName, migrations.Live())
 //	dayFS, err := migrations.ArchiveDay(migrations.Archive(), day)
 //	err = db.Migrate(ctx, migrations.SequenceName(day), dayFS)
 //	rows := "SELECT ... FROM " + migrations.StepsTable(day)

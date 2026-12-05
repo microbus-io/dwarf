@@ -20,8 +20,13 @@ Its jobs are fast archiving (NewFastArchiving) - closed trees moved into the arc
 as they come due - large-tree archiving (NewLargeArchiving) - trees too large for one transaction copied into the
 archive in stages, then published - and fast deletion (NewFastDeletion) - the trees stamped for deletion deleted as
 they come due. Several fast jobs of one kind share out the shard's roots (SetShare), each with a sweep of its own
-behind it (NewSweepArchiving, NewSweepDeletion). A recovery job (NewRecovery) runs a repair the engine passes it on
-the shard every interval.
+behind it (NewSweepArchiving, NewSweepDeletion). Live retention (NewLiveRetention) stamps for deletion the closed
+trees archiving never moved once their retention has passed, the archive deletion sweep (NewDeleteMarked) deletes the
+archived trees a Delete or a Purge marked, and archive retention (NewArchiveRetention) makes the days ahead and drops
+the days past the retention. A recovery job (NewRecovery) runs a repair the engine passes it on the shard every
+interval, and three more jobs run a pass the engine gives them: expiration (NewExpiration) ends the flows still open
+past the flow expiration, stops (NewStops) walks the trees of the roots asked to stop, and wake (NewWake) unparks the
+parked sleepers a lead before they are due.
 
 A Janitor serves one shard on one replica for the replica's run. It works only while it is active - while the replica
 dispatches the shard - and a paused one holds no goroutine and no connection:

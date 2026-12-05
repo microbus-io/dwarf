@@ -545,7 +545,7 @@ func TestState_CanonicalJSONRoundTripsUntouched(t *testing.T) {
 	assert.NoError(err)
 	assert.Equal(canonical, string(out), "a carried document must survive byte-identical")
 
-	// FieldJSON hands the stored bytes straight back - the accessor Mint sizes fields with.
+	// GetJSON hands the stored bytes straight back - the accessor Mint sizes fields with.
 	fj := s.GetJSON("a")
 	assert.Equal(`{"x":1,"y":[1,2,3]}`, string(fj))
 }

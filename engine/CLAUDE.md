@@ -2150,7 +2150,7 @@ absence carries the ref forward.
 - **Refs are minted only from settled predecessors** — a future "re-run a completed step in place" feature would
   invalidate every ref into it.
 
-**Fan-in resolves only what its fold reads** (`fanInRow`'s `need`, and each branch's `branchValueOf`). A field
+**Fan-in resolves only what its fold reads** (`fanInRow`'s `need`, and each branch's `branchValueFrom`). A field
 the fold takes from the spawn as a first contribution, one the spawn's addition extends, and a branch's value carried
 by a ref in its last step's state must be materialized, or the fold would see an *absent* value and silently lose
 it. A merely *carried* ref is passed through untouched, still pointing at its original anchor: materializing it at
@@ -4149,7 +4149,7 @@ The engine is OTEL-native for tracing, symmetric with metrics: `SetTracerProvide
 `tp.Tracer("github.com/microbus-io/dwarf")` (same scope as metrics; service identity lives in the provider's
 Resource, not span attributes). The host injects **only** the provider - no span code, no `trace_parent` handling.
 
-**Resolved once per Startup, before the shards open, and the same provider goes to sequel** (`initTracer` ->
+**Resolved once per Startup, before the shards open, and the same provider goes to sequel** (`initProviders` ->
 `resolveTracerProvider`). The injected provider wins, else the global; **OTel's untouched stand-in - what
 `otel.GetTracerProvider()` returns before any SDK is installed - is replaced by `noop.NewTracerProvider()`,
 wherever it came from** (the README's `SetTracerProvider(otel.GetTracerProvider())` passes it explicitly).
@@ -4531,7 +4531,7 @@ as for any marked tree. **The pass reads no index of its own: it walks the prima
   day (`archivedFlowRow`) and give the answer any closed flow gets - 409, nil, nil - a subgraph child's key still a
   400 (`TestLifecycle_AnArchivedFlowAnswersAsAClosedOne`). Every read is written once against a `flowTables` pair, run on the live tables and then,
   when the flow is not there, on the day `LocateFlow` names.
-  - **A read of several statements closes with a primary-key read of the flow's row** (`flowRowThere`). A tree moves
+  - **A read of several statements closes with a primary-key read of the flow's row** (`queryLiveOrArchive`'s `readClosing`). A tree moves
     in one transaction and each plain statement sees only what had committed when it began, so the row still there
     means every statement saw the tree on that side; the row gone discards the pass, an error included - an anchor
     read after the move is unresolvable, which is the move and not a fault. A read of one statement (`Snapshot`,

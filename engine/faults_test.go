@@ -34,9 +34,8 @@ import (
 	"github.com/microbus-io/testarossa"
 )
 
-// boundedRun is Create+Await with a ceiling, so a wedge fails the test instead of hanging.
 // linear2 registers a two-node graph A->B->END whose tasks succeed, so a fault on A's transition (which
-// inserts B) can be exercised. okTasks records how many times each node ran.
+// inserts B) can be exercised. calls records how many times each node ran.
 func linear2(mux *hosts.Mux, prefix string, calls map[string]*int) {
 	g := workflow.NewGraph("Lin")
 	g.SetURL("A", prefix+"/a")

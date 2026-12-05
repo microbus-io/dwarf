@@ -507,7 +507,7 @@ func (e *Engine) claim(ctx context.Context, d *dispatch) (done bool, err error) 
 		}
 	}
 	// The flow's frozen budget seeds the steps this dispatch creates. The fallback is pure defense;
-	// createWithGraphTx always stores a concrete value.
+	// insertFlowTx always stores a concrete value.
 	if d.row.flowTimeBudgetMs <= 0 {
 		d.row.flowTimeBudgetMs = int(e.taskTimeBudget().Milliseconds())
 	}
@@ -868,7 +868,7 @@ func (e *Engine) outcome(ctx context.Context, d *dispatch, execErr error) (done 
 			// returning the error is dropped rather than carried to the handler - execution is at-least-once,
 			// so a lease-lost re-run recomputes those changes and a half-written attempt is not a fact
 			// anything can be built on. failStep does the same (it writes status/error only), so the contract
-			// does not turn on whether the author declared a handler. Do not "restore" rawChanges here.
+			// does not turn on whether the author declared a handler. Do not carry the task's changes to the handler here.
 			// Its state is the carrier's input, rebuilt here rather than kept on the dispatch: kept, the clone would
 			// escape on every step for the few that are error-routed. The apply succeeded in load on the same values.
 			mergedInputState := d.state.Clone()
@@ -1700,7 +1700,7 @@ func (e *Engine) transition(ctx context.Context, d *dispatch) error {
 	// Mint state refs for the successors: a field big enough to be worth an anchor is omitted from their
 	// `state` and recorded in `state_refs` instead, pointing at THIS step (which holds the bytes in its
 	// `changes` if the task just wrote them, or in its `state` if it merely carried them). A field that
-	// arrived here as a ref keeps that ref. The bar scales with the fan-out width - see mintStateRefs.
+	// arrived here as a ref keeps that ref. The bar scales with the fan-out width - see staterefs' candidateFloor.
 	//
 	// The linear/static-fan-out successors all share this one snapshot, so it is minted once; a forEach
 	// branch re-mints because its state carries the injected element (below).

@@ -116,7 +116,7 @@ decided on decoded values inside the fold, which would have to report them.
   add up to the folded value's element count, so a list that would drop or repeat elements is never written. It
   cannot catch a same-count substitution: which step's elements the list names is the caller's `Fold`, so a fold
   path that misdescribes its parts (a branch's rewrite of a field read as the spawn's addition) needs its own
-  guard and test (`cohortAppendFolds`, `TestArrayRefs_BranchRewriteOfASpawnAddition`). The mint writes explicit
+  guard and test (`cohortListFolds`, `TestArrayRefs_BranchRewriteOfASpawnAddition`). The mint writes explicit
   range ends: `mintItem` places a `forEach` element in a list by entry lengths, and an open end has none.
 - **A list neither counts toward `maxAnchors` nor is inlined by it**: it names an anchor per contributing step by
   design, and a cold read of it is one chunked query, after which the cache serves the steps that follow.
@@ -283,8 +283,8 @@ a forEach branch's synthesized ordinal context (`<as>Index`/`<as>Count`) or a fi
 otherwise be ref'd against an anchor whose row does not hold it, and dangle. (The element `<as>` is not
 `inlineOnly`: it is `Mint`'s `item`, which `Mint` treats as inline-only unless it can point it into the array's
 anchor.) The two sets genuinely differ in both directions — the ordinal context is `inlineOnly` and *not* in
-`changes`; an ordinary task write is in `changes` and *not* `inlineOnly`. There is a second reason at the forEach site: the engine's
-`accumulatedChanges` map is shared across the linear mint and every branch mint, and a JSON null in a
+`changes`; an ordinary task write is in `changes` and *not* `inlineOnly`. There is a second reason at the forEach site: the dispatch's
+`changes` (`d.changes`) is shared by the linear mint and every branch mint, and a JSON null in a
 persisted `changes` column deletes a plain field when it is applied — so synthesizing nils there would leak
 across branches and overload a value that already means something else.
 

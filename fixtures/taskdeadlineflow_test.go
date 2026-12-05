@@ -32,7 +32,7 @@ import (
 )
 
 // TestTaskdeadlineflow verifies that the engine applies the step's time_budget_ms (set via
-// SetTimeBudget) as the deadline on the context handed to the TaskExecutor. Unlike timebudgetflow,
+// SetTimeBudget) as the deadline on the context handed to ExecuteTask. Unlike timebudgetflow,
 // the task here installs NO timeout of its own — it blocks purely on the engine-provided ctx.Done(),
 // the way a host's transport would enforce a per-call deadline and fail when it lapses. If the engine
 // fails to deadline the call, ctx.Done()
@@ -59,7 +59,7 @@ func TestTaskdeadlineflow(t *testing.T) {
 		// No self-installed timeout: rely solely on the engine-provided budget deadline.
 		select {
 		case <-ctx.Done():
-			// The connector surfaces a lapsed unicast deadline as a 408 RequestTimeout.
+			// A lapsed task deadline is a 408, as a host reports one.
 			deadlineObserved.Store(true)
 			return errors.New("task deadline exceeded", http.StatusRequestTimeout)
 		case <-time.After(safety):

@@ -53,7 +53,7 @@ func superflowSetup(t *testing.T, numShards int) (*engine.Engine, *hosts.Mux, *v
 
 	mux := hosts.NewMux()
 
-	// Main graph: A -> B -> forEach(items) -> C -> {onError -> ErrorHandler} -> D -> {when} -> superSubCall or E -> {goto} -> Z
+	// Main graph: A -> B -> forEach(items) -> C -> {onError -> ErrorHandler} -> D -> {when} -> SuperSubCall or E -> {goto} -> Z
 	superGraph := workflow.NewGraph("Super")
 	superGraph.SetURL("TaskA", "superflow.verify:428/task-a")
 	superGraph.SetURL("TaskB", "superflow.verify:428/task-b")
@@ -85,7 +85,7 @@ func superflowSetup(t *testing.T, numShards int) (*engine.Engine, *hosts.Mux, *v
 	subGraph.AddTransitionChain("SubTaskA", "SubTaskB", workflow.End)
 	mux.HandleGraph("superflow.verify:428/super-sub", subGraph)
 
-	// Per-task visit counters. Fan-out branches (e.g. taskC over a forEach) run concurrently across
+	// Per-task visit counters. Fan-out branches (e.g. TaskC over a forEach) run concurrently across
 	// workers and shards, so the counter must be safe for concurrent increment.
 	visits := &visitCounter{m: map[string]int{}}
 

@@ -564,7 +564,7 @@ func rewriteHistory(f *workflow.Flow) ([]loopMsg, error) {
 
 // TestArrayRefs_FanOutSourceAddition pins the fan-in's base for a field the fan-out source extended by an addition:
 // the source's changes hold only what it added, so the fan-in must resolve the source's input before applying
-// them (fanInBase), or the history before the source is lost. Over another array and over the extended field itself
+// them (valueOf), or the history before the source is lost. Over another array and over the extended field itself
 // (each branch's element an item ref into the addition).
 func TestArrayRefs_FanOutSourceAddition(t *testing.T) {
 	t.Parallel()

@@ -17,7 +17,7 @@ limitations under the License.
 // Both-order interleavings. A race with two legal outcomes is pinned in BOTH directions
 // deterministically by freezing the racing operations at checkpoints and releasing them in a chosen order -
 // where a probabilistic loop only ever samples "whichever won this time". These use the checkpoint seam's
-// setBreakpoint on one or two sites to drive each order.
+// Break on one or two sites to drive each order.
 package fixtures
 
 import (
@@ -37,8 +37,8 @@ import (
 	"github.com/microbus-io/testarossa"
 )
 
-// The checkpoint rendezvous is accessors.Seams(e).WaitTimeout; awaitFlowStatus (checkpointhelpers_test.go) is the
-// flow-status wait shared by every checkpoint-driven test.
+// The checkpoint rendezvous is accessors.Seams(e).WaitTimeout; enginetest.AwaitFlowStatus is the flow-status wait
+// shared by every checkpoint-driven test.
 
 // TestCompleteFlowVsTerminate_BothOrders pins the completeFlow-vs-Terminate race in both directions. The window:
 // the terminal step is already marked completed, and completeFlow is about to flip the flow to completed when

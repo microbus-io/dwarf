@@ -65,7 +65,7 @@ type Config struct {
 	// single shard 1 with an empty DSN and a minimal pool.
 	Shards map[int]ShardConfig
 	// TestID, when non-empty, wraps each shard via sequel.CreateTestingDatabase into an isolated, auto-dropped
-	// database keyed on (driver, baseDSN, TestID) - the resolved per-shard DSNs already distinguish the shards.
+	// database keyed on (driver, base DSN, TestID) - the resolved per-shard DSNs already distinguish the shards.
 	TestID string
 	// TestConnCap, when > 0 (and TestID != ""), caps every shard's pool at this many connections and
 	// reserves TestConnCap*numShards from a per-driver global budget for the Open->Close lifetime, so many

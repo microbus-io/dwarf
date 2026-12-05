@@ -99,7 +99,7 @@ import (
 //     (wakeSleepers); a lost lease is a backdated lease_expires and a recovery pass the driver runs itself
 //     (recover). Neither races a clock.
 //   - Every dispatch awaited. An event's checks wait for each dispatch it set going - the execution it admitted, each
-//     preemption (a dispatch of its own), each execution a Terminate's walk took back - by counting ClaimedDispatchDone.
+//     preemption (a dispatch of its own), each execution a Terminate's walk took back - by counting CheckpointClaimedDispatchDone.
 //     A sleeper the model preempts is woken for it, as the walk would; the model, not the row, says which is covered,
 //     since a successor inherits its coverage at its claim (wakeSleepersOf).
 //

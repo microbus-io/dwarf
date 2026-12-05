@@ -134,7 +134,7 @@ func (e *Engine) recomputeRefillIntervalsWith(sizing map[int]shardSizing, roles 
 	// for. EVERY term here is per-shard (the pool is this shard's), and the
 	// drain must be too: one crew pops across all N partitions, so crediting the whole of it to each one
 	// over-states the drain by exactly N and collapses the period - 1.04ms on 8 shards, against the 8.33ms the
-	// worker term exists to hold, i.e. straight back into the over-supply regime it was added to close.
+	// worker term exists to hold, i.e. straight back into the over-supply regime it exists to close.
 	dispatchers := max(1, share/2)
 	override := time.Duration(e.refillIntervalOverride.Load())
 	for idx, a := range e.allActors() {

@@ -228,7 +228,7 @@ func TestRefillInterval_DerivedFromStaticConfig(t *testing.T) {
 // recomputeRefillIntervals that decides WHOSE. Every other term is per-shard - the pool is that shard's - so
 // the crew must be too. Crediting the whole replica's crew to each shard
 // over-states the drain by exactly N and divides the period by it, which lands right back in the over-supply
-// regime the worker term was added to close: an 8-shard engine at SetWorkers(8) derives 1.04ms rather than
+// regime the worker term exists to close: an 8-shard engine at SetWorkers(8) derives 1.04ms rather than
 // 8.33ms, so eight supply loops plan+fetch+push at ~1ms against eight workers total.
 //
 // The two engines are deliberately separate deployments (newSolo), not one fleet: sharing a test database

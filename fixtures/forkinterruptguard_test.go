@@ -30,8 +30,8 @@ import (
 	"github.com/microbus-io/testarossa"
 )
 
-// TestFork_RejectsInterruptedKeptStep pins the cloneOneFlow guard: a KEPT interrupted step (one off the
-// fork's rewind path) must make Fork reject loudly rather than clone the interrupted step verbatim into a
+// TestFork_RejectsInterruptedKeptStep pins forkFramePlan's guard: a KEPT interrupted step (one off the
+// fork's chain) must make Fork reject loudly rather than copy the interrupted step verbatim into a
 // running fork and wedge it (unresumable, and - as a cohort member - unable to ever fan-in).
 //
 // A closed flow can never legitimately hold an interrupted step (interrupt keeps the root open,
