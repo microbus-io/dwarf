@@ -56,8 +56,8 @@ github.com/microbus-io/boolexp v1.3.0 h1:eJjj4uN+lVH3BLWXLJbaFPvYFE4SI5Y/YJRv9UY
 github.com/microbus-io/boolexp v1.3.0/go.mod h1:3hNRg2w67v0axnTy+BpgRufa7/vXucsblBMncq64lv4=
 github.com/microbus-io/copyrighter v1.4.0 h1:EucSuHMyUO1fb+0eVOAz9ORpygTfaQxz/LK4jumciJ4=
 github.com/microbus-io/copyrighter v1.4.0/go.mod h1:zk1Tt0nD2cI3NA1i6SHOCRgj7n02TZLyq6uHAMqLmXs=
-github.com/microbus-io/errors v1.1.0 h1:YiPr0osXDU76LFtFAj/yv8q9XNLseXgDC34vdFxJ5S4=
-github.com/microbus-io/errors v1.1.0/go.mod h1:NZTmmm+wxKQ8JFCeOMWWj+oqGylYsMKmS1YXysHZASM=
+github.com/microbus-io/errors v1.2.0 h1:mYRFZyCaFPwAx6193M3ajBdEEhe3iEz9t5njhIrGw18=
+github.com/microbus-io/errors v1.2.0/go.mod h1:NZTmmm+wxKQ8JFCeOMWWj+oqGylYsMKmS1YXysHZASM=
 github.com/microbus-io/seamster v0.5.0 h1:ByM09K8dwD/OmbHSdC6IvdQ4gpLzYAh6uHckZbgwRYI=
 github.com/microbus-io/seamster v0.5.0/go.mod h1:IlCTdnLEOqfaFXd+ctNVC7tmn2GFQquQVcUYljbzZjw=
 github.com/microbus-io/sequel v1.21.0 h1:19e01nFpQid1l7mVl4T02m1HBA8Z9HKr+OUQfKLkY4k=

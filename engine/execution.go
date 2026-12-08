@@ -52,23 +52,36 @@ func cohortLockStripe(shard, spawnStepID int) int {
 // and a subgraph child's error for its caller (subgraph_error). The stack frames are stripped - onErr rides into
 // changes -> final_state and is readable by any state-bearing reader (Snapshot's final_state, Step's
 // state/changes), and internal stack traces are code-structure disclosure - and the message passes
-// sanitizeErrorMessage. The task still gets the message, status code, trace id and properties for routing.
+// sanitizeErrorMessage. The task still gets the message, status code, fault code, hop, trace id and properties for
+// routing.
 //
 // Its writers must not fail on what the error holds. Properties are the task's own, unbounded and unchecked, so when
-// the error's JSON is one checkPayload refuses, only the message and status code are kept - a cancellation marker
-// among the properties is then lost, a smaller cost than the alternatives: a refused onErr fails the step as if the
-// task had written it, skipping the handler and losing the error, and a refused subgraph_error is a failure write
-// that cannot land, which the classifier reads as the database being down. It is a shallow copy, so the shared
-// error keeps its stack for logs and a later failStep.
+// the error's JSON is one checkPayload refuses, only the message, status code, hop and fault code are kept, the fault
+// code only if it is short and storable text - a cancellation marker among the properties is then lost, a smaller
+// cost than the alternatives: a refused onErr fails the step as if the task had written it, skipping the handler and
+// losing the error, and a refused subgraph_error is a failure write that cannot land, which the classifier reads as
+// the database being down. It is a shallow copy, so the shared error keeps its stack for logs and a later failStep.
 func (e *Engine) deliveredError(err error) *errors.TracedError {
 	delivered := *errors.Convert(err)
 	delivered.Stack = nil
 	delivered.Err = errors.New("%s", sanitizeErrorMessage(delivered.Error()))
 	if encoded, merr := json.Marshal(&delivered); merr != nil || e.checkPayload("error", encoded) != nil {
-		return &errors.TracedError{Err: delivered.Err, StatusCode: delivered.StatusCode}
+		faultCode := delivered.FaultCode
+		if len(faultCode) > maxFaultCodeBytes || sanitizeErrorMessage(faultCode) != faultCode {
+			faultCode = ""
+		}
+		return &errors.TracedError{
+			Err:        delivered.Err,
+			StatusCode: delivered.StatusCode,
+			FaultCode:  faultCode,
+			Hop:        delivered.Hop,
+		}
 	}
 	return &delivered
 }
+
+// maxFaultCodeBytes bounds the fault code that deliveredError keeps when it drops the properties.
+const maxFaultCodeBytes = 256
 
 // errLeaseLapsed is the cause of a dispatch's context once the step's lease has run out (processStep).
 var errLeaseLapsed = errors.New("step lease ran out")

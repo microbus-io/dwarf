@@ -213,6 +213,8 @@ func (r *Remote) ExecuteTask(ctx context.Context, taskURL string, flow *workflow
 	if !isHTTP(taskURL) {
 		return errors.New("task not found: %s", taskURL, http.StatusNotFound)
 	}
+	// An error in the flow's state, such as a subgraph's, is sent with the hop it has, since a hop counts replies
+	// (engine/CLAUDE.md).
 	body, err := json.Marshal(workflow.RequestCarrier(flow))
 	if err != nil {
 		return errors.Trace(err)
@@ -541,8 +543,10 @@ func asciiJSON(b []byte) string {
 // replyError is the error a reply other than a 2xx carries: its status, and the body as its message - the "error"
 // field of a JSON object, else the body's text, else the status line. A JSON object's other fields are the error's
 // properties, as the errors package encodes them, so the cancellation flow.Retry returns keeps its
-// marker across the wire. Each field is read on its own, so one of an unexpected type costs only itself; the
-// errors package's own statusCode, stack and trace are not properties, and the reply's status stands.
+// marker across the wire. Each field is read on its own, so one of an unexpected type costs only itself. The errors
+// package's own fields are not properties: the reply's status stands over statusCode, stack and trace are dropped,
+// and faultCode and hop are the error's fault code and hop. The error comes from the task server, a hop away, so its
+// hop is one more than the reply's, and 1 for a reply that carries none or a negative one.
 func replyError(resp *http.Response) error {
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
 	var fields map[string]json.RawMessage
@@ -553,6 +557,12 @@ func replyError(resp *http.Response) error {
 			switch name {
 			case "error", "statusCode", "stack", "trace":
 				continue
+			case "faultCode":
+				_ = json.Unmarshal(raw, &traced.FaultCode)
+				continue
+			case "hop":
+				_ = json.Unmarshal(raw, &traced.Hop)
+				continue
 			}
 			var v any
 			if json.Unmarshal(raw, &v) == nil {
@@ -562,13 +572,16 @@ func replyError(resp *http.Response) error {
 				traced.Properties[name] = v
 			}
 		}
+		traced.Hop = max(traced.Hop, 0) + 1
 		return traced
 	}
 	msg = strings.TrimSpace(string(body))
 	if msg == "" {
 		msg = resp.Status
 	}
-	return errors.New("%s", truncated(msg), resp.StatusCode)
+	traced := errors.Convert(errors.New("%s", truncated(msg), resp.StatusCode))
+	traced.Hop = 1
+	return traced
 }
 
 // truncated cuts a message to maxErrorMessage bytes, on a character boundary.

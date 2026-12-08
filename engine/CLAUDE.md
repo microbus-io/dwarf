@@ -728,9 +728,13 @@ decodes it (`subgraphErrorOf`) for `flow.Subgraph` to return. That is what carri
 boundary - a cancelled child reaches its caller as an error `IsCancelled` recognizes, so a caller that returns it
 resolves `cancelled` - and it keeps a real child error's status code and properties, which a bare message lost. The
 column is a JSON column, `{}` for no error (`subgraphErrorOf` maps it to none); its writer, inside the child's
-terminating transaction, keeps only the message and status code when the properties would make the JSON
-unstorable (JSON `checkPayload` refuses), since a failure write that cannot
-land is read by the classifier as the database being down.
+terminating transaction, keeps only the message, status code, hop and fault code when the properties would make the
+JSON unstorable (JSON `checkPayload` refuses), since a failure write that cannot land is read by the classifier as the
+database being down. The fault code is kept then only if it is at most `maxFaultCodeBytes` of storable text: it came
+from the task, like the properties, and the fallback must fit whatever the error held. The stored error keeps the hop
+it had, and a host that sends it to the caller's task in the flow state does not count one either: a hop counts the
+replies that carried an error back to a caller, and the caller's task did not call the child, so it never checks the
+hop of the error `flow.Subgraph` returns.
 
 **Never pass a stored or operator-supplied string as `errors.New`'s pattern.** It counts every `%` as a format
 verb consuming a trailing argument, so `errors.New(msg, errors.StatusCode)`-style calls silently lose the status
