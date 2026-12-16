@@ -88,7 +88,7 @@ func TestCrew_NewValidates(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
 
-	noop := func(context.Context, int, int, func()) error { return nil }
+	noop := func(context.Context, *Job) error { return nil }
 	_, err := New(nil, newGate(t, 4), noop)
 	assert.Error(err, "cache is required")
 	_, err = New(&candidates.Cache{}, nil, noop)
@@ -106,10 +106,10 @@ func TestCrew_ProcessesEveryCandidate(t *testing.T) {
 
 	var mu sync.Mutex
 	seen := map[int]int{}
-	crew, err := New(c, newGate(t, 8), func(_ context.Context, shard, stepID int, release func()) error {
-		release()
+	crew, err := New(c, newGate(t, 8), func(_ context.Context, j *Job) error {
+		j.Release()
 		mu.Lock()
-		seen[stepID]++
+		seen[j.StepID]++
 		mu.Unlock()
 		return nil
 	})
@@ -156,7 +156,7 @@ func TestCrew_SaturationDoesNotGrowThePool(t *testing.T) {
 	var busy atomic.Int32
 	// Two permits for two residents, so the crew starts fully committed with none to spare.
 	set, gate := newGateSet(t, 2)
-	crew, err := New(c, gate, func(_ context.Context, shard, stepID int, release func()) error {
+	crew, err := New(c, gate, func(_ context.Context, j *Job) error {
 		busy.Add(1)
 		<-hold // busy, and deliberately still HOLDING the permit: this is what saturation looks like
 		return nil
@@ -198,8 +198,8 @@ func TestCrew_GrowsWhenNobodyIsFree(t *testing.T) {
 
 	hold := make(chan struct{})
 	var inTask atomic.Int32
-	crew, err := New(c, newGate(t, 8), func(_ context.Context, shard, stepID int, release func()) error {
-		release() // the long call holds no permit - the ExecuteTask boundary
+	crew, err := New(c, newGate(t, 8), func(_ context.Context, j *Job) error {
+		j.Release() // the long call holds no permit - the ExecuteTask boundary
 		inTask.Add(1)
 		<-hold
 		inTask.Add(-1)
@@ -236,8 +236,8 @@ func TestCrew_GrowthStopsWhenAWorkerIsParked(t *testing.T) {
 	c := newCache(t)
 
 	var handled atomic.Int32
-	crew, err := New(c, newGate(t, 32), func(_ context.Context, shard, stepID int, release func()) error {
-		release()
+	crew, err := New(c, newGate(t, 32), func(_ context.Context, j *Job) error {
+		j.Release()
 		handled.Add(1)
 		return nil
 	})
@@ -273,8 +273,8 @@ func TestCrew_LostPopContinuesRatherThanExiting(t *testing.T) {
 	set, gate := newGateSet(t, 1)
 
 	var handled atomic.Int32
-	crew, err := New(c, gate, func(_ context.Context, shard, stepID int, release func()) error {
-		release()
+	crew, err := New(c, gate, func(_ context.Context, j *Job) error {
+		j.Release()
 		handled.Add(1)
 		return nil
 	})
@@ -327,7 +327,7 @@ func TestCrew_ReleaseIsBackstopped(t *testing.T) {
 
 	set, gate := newGateSet(t, 2)
 	var handled atomic.Int32
-	crew, err := New(c, gate, func(_ context.Context, shard, stepID int, release func()) error {
+	crew, err := New(c, gate, func(_ context.Context, j *Job) error {
 		handled.Add(1)
 		return nil // never releases, and on some rounds panics instead
 	})
@@ -356,8 +356,8 @@ func TestCrew_MaxIsRespectedAndLive(t *testing.T) {
 
 	hold := make(chan struct{})
 	var inTask atomic.Int32
-	crew, err := New(c, newGate(t, 16), func(_ context.Context, shard, stepID int, release func()) error {
-		release()
+	crew, err := New(c, newGate(t, 16), func(_ context.Context, j *Job) error {
+		j.Release()
 		inTask.Add(1)
 		<-hold
 		return nil
@@ -392,8 +392,8 @@ func TestCrew_StartSpawnsNoMoreThanMax(t *testing.T) {
 	assert := testarossa.For(t)
 	c := newCache(t)
 
-	crew, err := New(c, newGate(t, 4), func(_ context.Context, _, _ int, release func()) error {
-		release()
+	crew, err := New(c, newGate(t, 4), func(_ context.Context, j *Job) error {
+		j.Release()
 		return nil
 	})
 	if !assert.NoError(err) {
@@ -417,8 +417,8 @@ func TestCrew_DrainRacesGrowthWithoutPanicking(t *testing.T) {
 	c := newCache(t)
 
 	set, gate := newGateSet(t, 64)
-	crew, err := New(c, gate, func(_ context.Context, shard, stepID int, release func()) error {
-		release()
+	crew, err := New(c, gate, func(_ context.Context, j *Job) error {
+		j.Release()
 		time.Sleep(200 * time.Microsecond)
 		return nil
 	})
@@ -461,8 +461,8 @@ func TestCrew_SpawnAfterDrainIsInert(t *testing.T) {
 	c := newCache(t)
 
 	set, gate := newGateSet(t, 4)
-	crew, err := New(c, gate, func(_ context.Context, _, _ int, release func()) error {
-		release()
+	crew, err := New(c, gate, func(_ context.Context, j *Job) error {
+		j.Release()
 		return nil
 	})
 	if !assert.NoError(err) {
@@ -489,7 +489,7 @@ func TestCrew_ClosedGateReleasesWorkers(t *testing.T) {
 	set, gate := newGateSet(t, 1)
 	entered := make(chan struct{}, 1)
 	hold := make(chan struct{})
-	crew, err := New(c, gate, func(_ context.Context, shard, stepID int, release func()) error {
+	crew, err := New(c, gate, func(_ context.Context, j *Job) error {
 		select {
 		case entered <- struct{}{}:
 		default:
@@ -529,14 +529,14 @@ func TestCrew_HandlerErrorAndPanicKeepTheWorkerAlive(t *testing.T) {
 	var buf bytes.Buffer
 	var handled atomic.Int32
 	set, gate := newGateSet(t, 4)
-	crew, err := New(c, gate, func(_ context.Context, shard, stepID int, release func()) error {
+	crew, err := New(c, gate, func(_ context.Context, j *Job) error {
 		switch n := handled.Add(1); n {
 		case 1:
 			return errors.New("boom") // returns without releasing: the backstop must cover it
 		case 2:
 			panic("panic in the handler")
 		}
-		release()
+		j.Release()
 		return nil
 	})
 	if !assert.NoError(err) {
@@ -576,8 +576,8 @@ func TestCrew_WorkArrivingWhileFullyCommittedStillGrows(t *testing.T) {
 
 	hold := make(chan struct{})
 	var inTask atomic.Int32
-	crew, err := New(c, newGate(t, 32), func(_ context.Context, shard, stepID int, release func()) error {
-		release() // the long-call shape: holds no permit while it blocks
+	crew, err := New(c, newGate(t, 32), func(_ context.Context, j *Job) error {
+		j.Release() // the long-call shape: holds no permit while it blocks
 		inTask.Add(1)
 		<-hold
 		return nil
@@ -766,8 +766,8 @@ func (b *blocker) release() {
 	}
 }
 
-func (b *blocker) process(_ context.Context, _, _ int, release func()) error {
-	release()
+func (b *blocker) process(_ context.Context, j *Job) error {
+	j.Release()
 	b.calls.Add(1)
 	ch := b.ch.Load()
 	if ch == nil {

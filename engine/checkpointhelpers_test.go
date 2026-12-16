@@ -21,7 +21,15 @@ import (
 	"maps"
 	"slices"
 	"time"
+
+	"github.com/microbus-io/dwarf/internal/candidates"
+	"github.com/microbus-io/dwarf/internal/workers"
 )
+
+// jobFor is the job a test hands processStep or a dispatch directly, outside the crew: it holds no turn to release.
+func jobFor(shard, stepID int) *workers.Job {
+	return workers.NewJob(candidates.Job{Shard: shard, StepID: stepID}, nil)
+}
 
 const (
 	// retryInterval is the cadence of driveLeaseRecovery, the one helper that still loops - it DRIVES the engine

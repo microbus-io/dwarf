@@ -33,6 +33,7 @@ import (
 	"github.com/microbus-io/dwarf/internal/graphcache"
 	"github.com/microbus-io/dwarf/internal/keys"
 	"github.com/microbus-io/dwarf/internal/staterefs"
+	"github.com/microbus-io/dwarf/internal/workers"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/errors"
 	"github.com/microbus-io/sequel"
@@ -51,8 +52,8 @@ type dispatch struct {
 	stepID          int
 	db              *sequel.DB
 	sh              *database.Shard
-	returnGateTurn  func()
-	closeEntryPhase func() // idempotent; execute closes the entry phase at the host call
+	job             *workers.Job // the crew's job: its Release hands back the turn the crew took to pick it up
+	closeEntryPhase func()       // idempotent; execute closes the entry phase at the host call
 
 	// Set by claim. row holds the claimed step's columns and its flow's (a value, so the claim scans into it
 	// without a heap allocation per column). row.leaseSeq is this dispatch's lease generation, 0 until the claim
@@ -95,6 +96,9 @@ type dispatch struct {
 	// is returned through a closure that reads it at the end. arriveInBatch leaves it returned for a batch member
 	// with no database work left.
 	pass database.Pass
+	// heldTurn is the turn the dispatch holds at the moment, nil when none: &pass from the host call on, or the
+	// entry phase's failure turn (entryTurn). failStep hands it back while it waits on the cohort stripe.
+	heldTurn *database.Pass
 
 	// Set by outcome; complete rewrites them for a Cancel-covered step it reroutes to its handler.
 	result         *workflow.RawFlow
@@ -161,19 +165,20 @@ func dropPayload(d *dispatch) {
 // duration is taken off it when the call returns (see there), so the step ranks by its time at the
 // database: ahead of work that arrived after its own began, and never ahead of everything.
 //
-// returnGateTurn hands back the turn the crew took on this worker's behalf. It is released as soon as the
+// j.Release hands back the turn the crew took on this worker's behalf. It is released as soon as the
 // claim CAS is done, because that is the only database work it was ever covering: the calls after it take
 // their own turns, and holding one turn across the whole entry phase would bound admission by phases
-// rather than by round trips. The crew wraps it in sync.OnceFunc and calls it again on the way out, so
-// every early return below is covered and a double call is a no-op.
-func (e *Engine) processStep(ctx context.Context, shardNum int, stepID int, returnGateTurn func()) (err error) {
+// rather than by round trips. The crew calls it again on the way out, so every early return below is
+// covered, and a double call is a no-op.
+func (e *Engine) processStep(ctx context.Context, j *workers.Job) (err error) {
+	shardNum, stepID := j.Shard, j.StepID
 	// The ENTRY phase runs from here to the host call. Closed through the returned closure rather than at
 	// that one line, because every early return in between - a lost claim, a closed flow, a failed load -
 	// must close it too, and a missed close leaks the count upward for the life of the process. Idempotent,
 	// so closing it explicitly at the boundary AND deferring costs nothing.
 	closeEntryPhase := e.enterDBPhase(phaseEnter)
 	defer closeEntryPhase()
-	d := &dispatch{shard: shardNum, stepID: stepID, returnGateTurn: returnGateTurn, closeEntryPhase: closeEntryPhase}
+	d := &dispatch{shard: shardNum, stepID: stepID, job: j, closeEntryPhase: closeEntryPhase}
 	// d.claimed is set once this dispatch wins its claim. The checkpoint's defer is registered before the
 	// recovery defer so it runs after it: a test waiting for a dispatch to return sees its recovery reset too.
 	if e.diags.Seams().Enabled() { // a production dispatch registers no defer for it
@@ -227,9 +232,8 @@ func (e *Engine) processStep(ctx context.Context, shardNum int, stepID int, retu
 	// wait below that is not the database (yieldTurn), so the deferred call has to see whichever pass is
 	// current at the end, not the one that existed when the defer was written.
 	defer func() { d.pass.Return() }()
-	// Publish it, so a callee that must park on something other than the database - failStep on the cohort
-	// stripe - can hand it back without it being threaded through every signature in between.
-	ctx = withHeldTurn(ctx, &d.pass)
+	// Recorded on the dispatch, so failStep, which must park on the cohort stripe holding no turn, hands it back.
+	d.heldTurn = &d.pass
 	// The EXIT phase runs from here to the end of the step. One line rather than the two-sided guard entry
 	// needs, because there is no early return between this point and the function's end.
 	closeExitPhase := e.enterDBPhase(phaseExit)
@@ -467,7 +471,7 @@ func (e *Engine) claim(ctx context.Context, d *dispatch) (done bool, err error) 
 	// The gate's turn covered the claim CAS and nothing after it. Handing it back here rather than at the
 	// host call keeps a turn worth one round trip rather than a whole phase, so the turn count means
 	// concurrent round trips: everything below takes its own turn on this job's own place in line.
-	d.returnGateTurn()
+	d.job.Release()
 	if err != nil {
 		return true, errors.Trace(err)
 	}
@@ -574,7 +578,7 @@ func (e *Engine) claim(ctx context.Context, d *dispatch) (done bool, err error) 
 // cohort resolves for a branch - and a child that closes delivers to its caller, so the tree closes from the bottom up.
 // A step whose claim read the root before the mark committed runs its task, and its later writes meet the mark.
 func (e *Engine) preemptTerminated(ctx context.Context, d *dispatch) error {
-	fctx, doneTurn := e.dbTurn(ctx, d.shard)
+	fctx, doneTurn := e.entryTurn(ctx, d)
 	defer doneTurn()
 	_, err := e.failStepRetrying(fctx, d, terminatedError(d.row.rootCancelReason), heldRunning)
 	return errors.Trace(err)
@@ -593,7 +597,7 @@ func (e *Engine) readFlowRow(ctx context.Context, d *dispatch, cols string, dest
 // failStep does not exist yet, and failStep runs a whole transaction. Without it the two failure paths would
 // disagree about whether failing a step is ordered work.
 func (e *Engine) failEntry(ctx context.Context, d *dispatch, taskErr error) error {
-	fctx, doneTurn := e.dbTurn(ctx, d.shard)
+	fctx, doneTurn := e.entryTurn(ctx, d)
 	err := e.failAndReturn(fctx, d, taskErr)
 	doneTurn()
 	return errors.Trace(err)
@@ -780,14 +784,13 @@ func (e *Engine) execute(ctx context.Context, d *dispatch) (execErr error, hostC
 	dispatchURL := dispatchURLOf(d.graph, d.row.taskName)
 	// Belt and braces on the gate's turn, which was handed back at the claim CAS: this is the last line
 	// before the worker stops competing for a connection at all, so an early return between the two that
-	// somehow skipped it is caught here. The crew wraps the release in sync.OnceFunc, so the repeat costs
-	// nothing.
-	d.returnGateTurn()
+	// somehow skipped it is caught here. Release is once-only, so the repeat costs nothing.
+	d.job.Release()
 	d.closeEntryPhase()
 	// Count what this worker holds for the duration of the host call. The window is the CALL, not this
 	// function: the carrier is live for the whole of processStep, but only here is the worker parked on
 	// something unbounded while holding no connection - which is what makes held state a memory question
-	// rather than a throughput one. Bracketed rather than deferred for the same reason returnGateTurn is
+	// rather than a throughput one. Bracketed rather than deferred for the same reason the gate's turn is
 	// not deferred; the release is safe unbracketed because CatchPanic converts a host panic into a return
 	// rather than unwinding past it, and a runtime throw takes the process with it either way.
 	heldBytes := int64(d.heldBytes)

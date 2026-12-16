@@ -43,9 +43,24 @@ func (e *Engine) dbTurn(ctx context.Context, shardNum int) (context.Context, fun
 		return ctx, func() {}
 	}
 	ctx, pass := sh.WaitTurn(ctx)
-	// The release is a CLOSURE over the variable, not a bound method value: yieldHeldTurn replaces the pass
-	// in place, and a bound pass.Return would hand back the one that existed when this returned.
-	return withHeldTurn(ctx, &pass), func() { pass.Return() }
+	return ctx, pass.Return
+}
+
+// entryTurn is dbTurn for a dispatch failing its step in the entry phase, before it holds the persist turn: the turn
+// is recorded as the one the dispatch holds (d.heldTurn), so failStep can hand it back while it waits on the cohort
+// stripe. The release is a closure over the pass, not a bound method value: yieldTurn replaces the pass in place, and
+// a bound Return would hand back the one that existed when this returned.
+func (e *Engine) entryTurn(ctx context.Context, d *dispatch) (context.Context, func()) {
+	sh, err := e.db.Shard(d.shard)
+	if err != nil {
+		return ctx, func() {}
+	}
+	ctx, pass := sh.WaitTurn(ctx)
+	d.heldTurn = &pass
+	return ctx, func() {
+		d.heldTurn = nil
+		pass.Return()
+	}
 }
 
 // deadlineShort bounds one short call on a shard's database - a fixed amount of work, a statement until its rows close
@@ -110,28 +125,18 @@ func (e *Engine) opTurn(ctx context.Context, shardNum int, op string) (context.C
 	}
 }
 
-// heldTurnKey carries the turn its holder is currently on, so a CALLEE that has to park on something other
-// than the database can hand it back without the pass being threaded through every signature between them.
-// The claim already travels this way; this is the same trick for the pass itself.
-type heldTurnKey struct{}
-
-// withHeldTurn publishes the pass this caller holds to everything it calls.
-func withHeldTurn(ctx context.Context, pass *database.Pass) context.Context {
-	return context.WithValue(ctx, heldTurnKey{}, pass)
-}
-
-// yieldHeldTurn hands back whatever turn the context says its caller is holding for the duration of fn, and
-// takes a fresh one after - yieldTurn for a callee that cannot see the pass. A context carrying no turn
-// simply runs fn, which is what makes it safe to use on a path reached both with and without one.
+// yieldHeldTurn hands back the turn the dispatch holds (d.heldTurn) for the duration of fn, and takes a fresh one
+// after - yieldTurn for a callee that does not know which turn its caller holds. A dispatch holding none simply
+// runs fn.
 //
 // It exists because the same lock is taken from both: the success path parks on the cohort stripe holding
-// a turn it can yield directly, while failStep parks on the SAME stripe from callers that hold a turn it
-// has no reference to. Left unyielded there, a cohort whose branches fail together - the exact shape that
+// a turn it can yield directly, while failStep parks on the SAME stripe from callers that hold the persist turn or the
+// entry phase's failure turn. Left unyielded there, a cohort whose branches fail together - the exact shape that
 // convoys on a stripe - parks its losers inside the turnstile, which is the occupancy the stripe exists to
 // keep out of the database's queue in the first place.
-func yieldHeldTurn(ctx context.Context, fn func()) {
-	if pass, ok := ctx.Value(heldTurnKey{}).(*database.Pass); ok && pass != nil {
-		yieldTurn(ctx, pass, fn)
+func yieldHeldTurn(ctx context.Context, d *dispatch, fn func()) {
+	if d.heldTurn != nil {
+		yieldTurn(ctx, d.heldTurn, fn)
 		return
 	}
 	fn()

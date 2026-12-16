@@ -47,10 +47,10 @@ func TestCrew_FullShardIsPassedOver(t *testing.T) {
 
 	var mu sync.Mutex
 	served := map[int]int{}
-	crew, err := New(c, s.Gate(1), func(_ context.Context, shard, stepID int, release func()) error {
-		release()
+	crew, err := New(c, s.Gate(1), func(_ context.Context, j *Job) error {
+		j.Release()
 		mu.Lock()
-		served[shard]++
+		served[j.Shard]++
 		mu.Unlock()
 		return nil
 	})
@@ -106,8 +106,8 @@ func TestCrew_EveryShardFullWaitsWhereRouted(t *testing.T) {
 		defer held.Return()
 	}
 
-	crew, err := New(c, s.Gate(1), func(_ context.Context, shard, stepID int, release func()) error {
-		release()
+	crew, err := New(c, s.Gate(1), func(_ context.Context, j *Job) error {
+		j.Release()
 		return nil
 	})
 	if !assert.NoError(err) {

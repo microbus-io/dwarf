@@ -524,9 +524,8 @@ func TestOrphanSweep_RecoversLostTransitionBesideLiveSibling(t *testing.T) {
 				assert.NoError(db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE flow_id=? AND task_name=?", flowID, task).Scan(&id))
 				return id
 			}
-			noTurn := func() {}
 
-			assert.NoError(e.processStep(ctx, shard, stepOf("Start"), noTurn))
+			assert.NoError(e.processStep(ctx, jobFor(shard, stepOf("Start"))))
 			aID, bID := stepOf("A"), stepOf("B")
 			_, err = db.ExecContext(ctx,
 				"UPDATE dwarf_steps SET status='"+workflow.StatusCompleted+"', changes=?, advancing=1, lease_seq=lease_seq+1,"+
@@ -535,7 +534,7 @@ func TestOrphanSweep_RecoversLostTransitionBesideLiveSibling(t *testing.T) {
 			assert.NoError(err)
 			var seqBefore int
 			assert.NoError(db.QueryRowContext(ctx, "SELECT lease_seq FROM dwarf_steps WHERE step_id=?", aID).Scan(&seqBefore))
-			assert.NoError(e.processStep(ctx, shard, bID, noTurn))
+			assert.NoError(e.processStep(ctx, jobFor(shard, bID)))
 			wantFlow := workflow.StatusRunning
 			if sibling == "interrupted" {
 				wantFlow = workflow.StatusInterrupted
@@ -553,15 +552,15 @@ func TestOrphanSweep_RecoversLostTransitionBesideLiveSibling(t *testing.T) {
 			assert.True(seqAfter > seqBefore, "the sweep did not rewind A under a new generation")
 
 			// A is replayed and arrives at Join; B then finishes and the flow completes with both contributions.
-			assert.NoError(e.processStep(ctx, shard, aID, noTurn))
+			assert.NoError(e.processStep(ctx, jobFor(shard, aID)))
 			if sibling == "interrupted" {
 				assert.NoError(e.Resume(ctx, fk, nil))
 			} else {
 				_, err = db.ExecContext(ctx, "UPDATE dwarf_steps SET not_before=NOW_UTC(), parked=0 WHERE step_id=?", bID)
 				assert.NoError(err)
 			}
-			assert.NoError(e.processStep(ctx, shard, bID, noTurn))
-			assert.NoError(e.processStep(ctx, shard, stepOf("Join"), noTurn))
+			assert.NoError(e.processStep(ctx, jobFor(shard, bID)))
+			assert.NoError(e.processStep(ctx, jobFor(shard, stepOf("Join"))))
 			out, err := e.Snapshot(ctx, fk)
 			if assert.NoError(err) {
 				assert.Equal(workflow.StatusCompleted, out.Status)

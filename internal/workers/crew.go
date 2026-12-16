@@ -42,6 +42,9 @@ limitations under the License.
 //
 // The cache and the gate, not ctx, are the stop signals: close them, then Drain. Every Set* is safe to
 // call from anywhere at any time; Start and Drain are the caller's lifecycle and must not overlap.
+//
+// A callback can register one call as interruptible (Job.Interruptible), and Interrupt cancels every call so
+// registered, refusing every registration after it. It stops calls in flight; it does not stop the crew.
 package workers
 
 import (
@@ -63,15 +66,15 @@ import (
 // instead, so a parked worker is always there to be woken. Pinned by
 // TestCrew_WorkArrivingWhileFullyCommittedStillGrows.
 
-// ProcessFunc handles one popped candidate. It is called on a crew goroutine, and the crew cares about
+// ProcessFunc handles one popped candidate, the job. It is called on a crew goroutine, and the crew cares about
 // nothing it does except that it eventually returns - an error is logged, a panic is caught, and either
 // way the goroutine goes back for the next candidate.
 //
-// release hands the gate's permit back. The HANDLER owns when, because only it knows the point in its own
+// j.Release hands the gate's permit back. The HANDLER owns when, because only it knows the point in its own
 // work at which the bounded resource stops being held - typically just before a long call that holds
-// nothing. It is safe to call more than once and safe never to call: the crew wraps it in sync.OnceFunc and
-// calls it unconditionally on the way out, so no early return can leak a permit.
-type ProcessFunc func(ctx context.Context, shard, stepID int, release func()) error
+// nothing. It is safe to call more than once and safe never to call: the crew calls it unconditionally on the
+// way out, so no early return can leak a permit.
+type ProcessFunc func(ctx context.Context, j *Job) error
 
 // Gate bounds how many goroutines may be working against whatever resource actually binds. The crew treats
 // it opaquely: take a permit before removing work from the cache, hand it back when the handler says so.
@@ -189,6 +192,13 @@ type Crew struct {
 
 	// logger is swapped atomically because SetLogger may be called while goroutines are running.
 	logger atomic.Pointer[slog.Logger]
+
+	// workers is every goroutine of this crew, for Interrupt to walk; workersMu guards it. Taken when a goroutine
+	// starts and exits and by Interrupt, never per job.
+	workersMu sync.Mutex
+	workers   map[*worker]struct{}
+	// interrupting is set by Interrupt, never cleared. Interruptible reads it after registering a call.
+	interrupting atomic.Bool
 }
 
 // New returns a crew over a cache, the gate that bounds its concurrency, and the callback that handles what
@@ -212,6 +222,7 @@ func New(cache *candidates.Cache, gate Gate, process ProcessFunc) (*Crew, error)
 		retireChance:    0.25,
 		now:             time.Now,
 		roll:            rand.Float64, // the global source: safe for concurrent use, unlike a *rand.Rand
+		workers:         map[*worker]struct{}{},
 	}
 	c.SetLogger(nil)
 	return c, nil
@@ -423,7 +434,11 @@ func (c *Crew) work(ctx context.Context) {
 	// most of its goroutines while still believing it held them would never grow again. Retirement is the one
 	// exit that has already accounted for itself, under spawnLock - hence the flag rather than a second Add.
 	counted := true
+	w := &worker{crew: c}
+	w.job.w = w
+	c.join(w)
 	defer func() {
+		c.leave(w)
 		c.idle.Add(-1)
 		if counted {
 			c.resident.Add(-1)
@@ -488,17 +503,21 @@ func (c *Crew) work(ctx context.Context) {
 		c.considerGrowth()
 		// The permit's lifetime crosses the callback boundary - the crew acquires, the handler releases -
 		// so every early return inside the handler, and every caught panic, is a path that would otherwise
-		// leak a permit permanently and decay admission until it stopped. OnceFunc plus an unconditional
-		// call on the way out makes that leak unreachable rather than merely unlikely.
-		once := sync.OnceFunc(release)
+		// leak a permit permanently and decay admission until it stopped. Release is once-only, and the
+		// unconditional call on the way out makes that leak unreachable rather than merely unlikely. Release
+		// needs no lock: the handler and this backstop both run on this goroutine.
+		job := &w.job
+		job.Job, job.release, job.registered = j, release, false
 		// The busy clock brackets exactly the region where this worker HOLDS A CANDIDATE - the same region
 		// idle is decremented across. It excludes the park and the wait for a permit, which are what a
 		// surplus worker is made of.
 		held := c.now()
 		err := errors.CatchPanic(func() error {
-			return c.process(gated, j.Shard, j.StepID, once)
+			return c.process(gated, job)
 		})
-		once()
+		job.Release()
+		// A handler that panicked between Interruptible and Settled leaves its call registered; it is over now.
+		job.Settled()
 		busy += c.now().Sub(held)
 		if err != nil {
 			c.logger.Load().ErrorContext(ctx, "Processing candidate",

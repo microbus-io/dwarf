@@ -87,7 +87,7 @@ func TestMySQLClaim_ReadErrorRecovery(t *testing.T) {
 			defer e.diags.Seams().Resume(held)
 			reached := e.diags.Seams().Waiter(held)
 			done := make(chan error, 1)
-			go func() { done <- e.processStep(ctx, shard, stepID, func() {}) }()
+			go func() { done <- e.processStep(ctx, jobFor(shard, stepID)) }()
 			select {
 			case <-reached:
 			case <-time.After(10 * time.Second * enginetest.TimeoutScale()):
@@ -100,7 +100,7 @@ func TestMySQLClaim_ReadErrorRecovery(t *testing.T) {
 				if _, err := db.ExecContext(ctx, "UPDATE dwarf_steps SET status='"+workflow.StatusPending+"', not_before=NOW_UTC(), lease_expires=NOW_UTC() WHERE step_id=?", stepID); err != nil {
 					t.Fatal(err)
 				}
-				replacement := &dispatch{shard: shard, stepID: stepID, returnGateTurn: func() {}}
+				replacement := &dispatch{shard: shard, stepID: stepID, job: jobFor(shard, stepID)}
 				if stopped, err := e.claim(ctx, replacement); err != nil || stopped {
 					t.Fatalf("replacement claim: stopped=%v, err=%v", stopped, err)
 				}

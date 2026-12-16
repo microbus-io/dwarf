@@ -84,13 +84,12 @@ func TestCompleteFlow_StaleWorkerIsFenced(t *testing.T) {
 		assert.NoError(db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE flow_id=? AND task_name=?", flowID, task).Scan(&id))
 		return id
 	}
-	noTurn := func() {}
 	aID := stepOf("A")
 
 	// The original dispatch of A records its completion and freezes before completing the flow.
 	e.diags.Seams().Break(diagnostics.CheckpointBeforeCompleteFlowWrite)
 	original := make(chan error, 1)
-	go func() { original <- e.processStep(ctx, shard, aID, noTurn) }()
+	go func() { original <- e.processStep(ctx, jobFor(shard, aID)) }()
 	assert.True(e.diags.Seams().WaitTimeout(ctx, diagnostics.CheckpointBeforeCompleteFlowWrite, 10*time.Second), "A never reached flow completion")
 
 	// Its lease lapses and the orphan sweep rewinds it under a new generation.
@@ -108,10 +107,10 @@ func TestCompleteFlow_StaleWorkerIsFenced(t *testing.T) {
 	// The rewound step's stored outcome is moved onto its error route, so its replay routes to H, which runs and holds.
 	_, err = db.ExecContext(ctx, "UPDATE dwarf_steps SET advance_on_error=1 WHERE step_id=?", aID)
 	assert.NoError(err)
-	assert.NoError(e.processStep(ctx, shard, aID, noTurn))
+	assert.NoError(e.processStep(ctx, jobFor(shard, aID)))
 	hID := stepOf("H")
 	handler := make(chan error, 1)
-	go func() { handler <- e.processStep(ctx, shard, hID, noTurn) }()
+	go func() { handler <- e.processStep(ctx, jobFor(shard, hID)) }()
 	select {
 	case <-hStarted:
 	case <-time.After(10 * time.Second * enginetest.TimeoutScale()):

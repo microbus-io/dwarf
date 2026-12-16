@@ -1052,22 +1052,22 @@ func (e *Engine) initRuntime() error {
 	// a sibling worker in this replica reserved the step within the last few seconds, its claim CAS may still
 	// be in flight, and the piston re-selected it because an uncommitted claim still reads `pending`, so
 	// issuing our own claim would cost a round trip to be told we lost.
-	crew, perr := workers.New(&e.cache, e.db.Gate(), func(ctx context.Context, shard, stepID int, release func()) error {
-		if !e.claims.TryClaim(shard, stepID) {
+	crew, perr := workers.New(&e.cache, e.db.Gate(), func(ctx context.Context, j *workers.Job) error {
+		if !e.claims.TryClaim(j.Shard, j.StepID) {
 			e.metricStepClaimPreempted(ctx)
 			// Release explicitly rather than leaving it to the crew's backstop: a preempted candidate does
 			// no database work at all, so holding its turn until the callback returns would bound admission
 			// on a step nobody is running.
-			release()
+			j.Release()
 			return nil
 		}
 		// Counted from before the claim to after the transition, so a demotion landing anywhere in between
 		// sees the step and keeps the pool its completion will write through.
-		if r := e.roleOn(shard); r != nil {
+		if r := e.roleOn(j.Shard); r != nil {
 			r.inFlight.Add(1)
 			defer r.inFlight.Add(-1)
 		}
-		return e.processStep(ctx, shard, stepID, release)
+		return e.processStep(ctx, j)
 	})
 	if perr != nil {
 		e.unwindRuntime()

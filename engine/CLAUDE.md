@@ -1412,9 +1412,12 @@ reading with the own row stale), `TestPeers_LiveRunsReadsTheRowsWithinTheStraggl
 - **The persist pass is `d.pass`, returned through `defer func() { d.pass.Return() }()`**, never
   `defer d.pass.Return()`: `yieldTurn` swaps it, and a bound method value would return the pass that existed when the
   defer was written.
-- **`processStep` owns `ctx`.** It moves the claim stamp after the host call (`database.Away`) and publishes the held
-  turn (`withHeldTurn`), and the recovery reads the ctx it holds at the end. A stage that moves its own `ctx`
-  (`parkSubgraph`'s `yieldTurnAway`) moves only its copy.
+- **`processStep` owns `ctx`.** It moves the claim stamp after the host call (`database.Away`), and the recovery reads
+  the ctx it holds at the end. A stage that moves its own `ctx` (`parkSubgraph`'s `yieldTurnAway`) moves only its copy.
+- **The turn the dispatch holds is recorded on it** (`d.heldTurn`): `&d.pass` from the host call on, the entry
+  phase's failure turn (`entryTurn`, taken by `failEntry` and `preemptTerminated`) before. `failStep` hands it back
+  while it waits on the cohort stripe (`yieldHeldTurn`). It is on the dispatch, not the context, because `failStep`
+  is reached only from a dispatch; an API operation's `dbTurn` publishes nothing.
 - **A dispatch lets go of the step's payload once nothing reads it** (`dropInput`, `dropPayload`), because what a
   worker holds while it waits, every worker waiting with it holds too - at a queued fan-in, as many as the hold's
   depth. Three points:

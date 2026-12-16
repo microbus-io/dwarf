@@ -102,7 +102,7 @@ func TestMySQLClaim_ReadKeepsItsOwnGeneration(t *testing.T) {
 			defer e.diags.Seams().Resume(held)
 			reached := e.diags.Seams().Waiter(held)
 			done := make(chan error, 1)
-			go func() { done <- e.processStep(ctx, shard, stepID, func() {}) }()
+			go func() { done <- e.processStep(ctx, jobFor(shard, stepID)) }()
 			select {
 			case <-reached:
 			case <-time.After(10 * time.Second * enginetest.TimeoutScale()):
@@ -114,7 +114,7 @@ func TestMySQLClaim_ReadKeepsItsOwnGeneration(t *testing.T) {
 				t.Fatal(err)
 			}
 			// The second claim takes the step at the next generation, runs it and transitions it.
-			if err := second.processStep(ctx, shard, stepID, func() {}); err != nil {
+			if err := second.processStep(ctx, jobFor(shard, stepID)); err != nil {
 				t.Fatal(err)
 			}
 			if runs.Load() != 1 {

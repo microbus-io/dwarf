@@ -26,10 +26,10 @@ happens deep inside it, after the claim CAS, the flow/graph load and state-ref r
 persist/transition/fan-in half. A crew that took `ExecuteTask` would have to own all of that — which is not
 extracting a worker crew, it is moving the engine into this package.
 
-So the callback is `func(ctx, shard, stepID, release func()) error`: *the crew decides which goroutine runs
-what and how many there are; the caller decides what processing means* — and, through `release`, **when its
-work stops holding the bounded resource**. That last half is the caller's because only it knows where its own
-off-resource call begins; the engine returns it as soon as its first database call is done.
+So the callback is `func(ctx, j *Job) error`: *the crew decides which goroutine runs what and how many there
+are; the caller decides what processing means* — and, through `j.Release`, **when its work stops holding the
+bounded resource**. That last half is the caller's because only it knows where its own off-resource call begins;
+the engine returns it as soon as its first database call is done.
 
 Two consequences visible at the seam:
 
@@ -41,6 +41,53 @@ Two consequences visible at the seam:
 - **The panic catch is the crew's.** A panic escaping a goroutine kills the process, so the loop wraps every
   callback; an error is logged and the goroutine goes back for the next candidate. A worker that exited on an
   error would silently shrink the crew.
+
+## The job: one per worker, everything the callback is handed
+
+The callback gets one `*Job`: the candidate (`candidates.Job`, embedded), the permit's `Release`, and the one call it
+may register as interruptible. All three belong to the candidate and end with the callback; the worker does not, and
+nothing outside the crew needs it, so the worker stays unexported.
+
+- **Each worker owns one `Job` and refills it for its next candidate**, so a job costs no allocation. The price is
+  the godoc's rule: a callback must not keep `j` past its return, nor use it from another goroutine.
+- **`Release` is once-only with a plain field, not `sync.OnceFunc`.** The callback and the crew's backstop both run
+  on the worker's own goroutine, so nothing races on it, and the closure `OnceFunc` allocated per candidate is gone.
+  A callback that hands `Release` to another goroutine breaks this.
+- **The job reaches the callback as an argument, not a context value.** The engine keeps it on its per-step
+  `dispatch`, so nothing is threaded further.
+
+## The interrupt: the crew owns it because it owns the population
+
+`Crew.Interrupt` cancels every call a job has registered (`Job.Interruptible`) and makes every later registration
+refuse. It is how a caller stops calls in flight without a shared cancellable parent context for every worker,
+which `engine/CLAUDE.md` ("Worker context") rules out by measurement. The crew keeps its goroutines in a set,
+joined when one starts and left when it exits, under a lock taken only there and by `Interrupt`, never per job.
+
+- **One slot per worker, and both sides take it with a `Swap`.** `Interrupt` swaps the slot to nil and calls what it
+  got; `Settled` swaps it to nil and reports whether it found it empty. Exactly one side owns the cancel, so
+  `Settled` cannot report "not interrupted" for a call whose cancel then lands. A separate interrupted flag beside the
+  slot allows exactly that interleaving. Pinned by `TestJob_SettledRacingInterruptOwnsTheCancelOnce` (fails with
+  `Settled` never reporting the interrupt).
+- **`Interruptible` stores, then reads the crew's flag; `Interrupt` sets the flag, then walks.** With every access a
+  sequentially consistent atomic, the walk finds the call or the registration finds the flag, so no call starts out
+  of the interrupt's reach - including on a worker spawned after the walk copied the set. Pinned by
+  `TestJob_InterruptibleRacingInterruptReachesEveryCall` and `TestJob_InterruptibleRefusesOnceInterrupted` (both fail
+  with the flag read removed).
+- **The cancels run outside the lock**: a cancel runs its context's `AfterFunc`s, which must not run under a lock a
+  spawning or exiting worker takes.
+- **The crew calls `Settled` after every callback**, so a handler that panics between `Interruptible` and `Settled`
+  leaves nothing registered for the worker's next job. Pinned by
+  `TestJob_APanicBetweenInterruptibleAndSettledLeavesNothingRegistered` (fails without that call).
+- **Each registration stores a cell of its own, which nothing writes again.** `Interrupt` calls what it swapped out
+  after its lock, so `Settled` can have returned "interrupted" and the worker can be registering its next call when
+  the cancel runs: a slot pointing at the caller's variable, or at a cell the worker reuses, has `Interrupt` call the
+  next call's cancel and skip the one it claimed. The cell is the one allocation a registration costs. So `Settled`
+  reports that `Interrupt` claimed the call, not that the cancel has run yet. `Interrupt` also copies the function
+  out of the cell while it collects, but that narrows the window, it does not close it. Pinned by
+  `TestJob_InterruptCallsTheCancelThatWasRegistered`: it fails on every run against a reused cell read at call time,
+  and only under `-race` against one read while collecting.
+- **`NewJob` makes a job outside any crew**, for a caller that processes a candidate itself (the engine's tests);
+  nothing can interrupt it.
 
 ## The growth trigger: keep one worker in reserve
 
@@ -96,8 +143,8 @@ worse, the tempting half can be **anti-correlated** with health, free precisely 
 out. Reading the block instead of the count sidesteps the question rather than answering it wrongly.
 
 **What the caller still owns is *when* the permit is released** — a genuine question only it can answer (the
-engine releases as soon as its first database call is done) — and the crew backstops it with `sync.OnceFunc` plus an
-unconditional call on the way out, so a leaked permit is **unreachable** rather than merely detected.
+engine releases as soon as its first database call is done) — and the crew backstops it with an unconditional
+`Release` on the way out, once-only, so a leaked permit is **unreachable** rather than merely detected.
 
 ### The standing reserve is what makes ONE edge sufficient
 

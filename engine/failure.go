@@ -163,7 +163,7 @@ func (e *Engine) failStep(ctx context.Context, d *dispatch, taskErr error, held 
 			defer e.leaveFanIn(stripe, shardNum, stepLineageID, d)
 		}
 		held := false
-		yieldHeldTurn(ctx, func() {
+		yieldHeldTurn(ctx, d, func() {
 			held = e.lockCohortStripe(stripe, d)
 		})
 		if !held {

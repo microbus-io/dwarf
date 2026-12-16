@@ -1238,9 +1238,8 @@ func TestClaim_ACoveredFanInHeldBehindARivalClaimIsLost(t *testing.T) {
 		assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE flow_id=? AND task_name=?", flowID, task).Scan(&id)))
 		return id
 	}
-	noTurn := func() {}
 	for _, task := range []string{"Src", "A", "B"} {
-		assert.Must(assert.NoError(e.processStep(ctx, shard, stepOf(task), noTurn)))
+		assert.Must(assert.NoError(e.processStep(ctx, jobFor(shard, stepOf(task)))))
 	}
 	jID := stepOf("J")
 	// J stands as a fan-in its cohort's resolution covered: marked, under its root's cancel bit.
@@ -1255,7 +1254,7 @@ func TestClaim_ACoveredFanInHeldBehindARivalClaimIsLost(t *testing.T) {
 	_, err = rival.ExecContext(ctx, "UPDATE dwarf_steps SET status='"+workflow.StatusRunning+"', lease_seq=lease_seq+1, lease_expires=DATE_ADD_MILLIS(NOW_UTC(), 600000) WHERE step_id=?", jID)
 	assert.Must(assert.NoError(err))
 	claimed := make(chan error, 1)
-	go func() { claimed <- e.processStep(ctx, shard, jID, noTurn) }()
+	go func() { claimed <- e.processStep(ctx, jobFor(shard, jID)) }()
 	// The wait is read on the rival's own connection: with no workers the pool has none to spare while the rival and
 	// the waiting claim each hold one.
 	deadline := time.Now().Add(30 * time.Second * enginetest.TimeoutScale())
