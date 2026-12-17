@@ -242,3 +242,40 @@ func TestJob_APanicBetweenInterruptibleAndSettledLeavesNothingRegistered(t *test
 	c.Close()
 	crew.Drain()
 }
+
+// TestJob_AdmitRefusesOnceTheCutoffHasBegun pins the admission point: Interrupt sets the crew's flag, then takes the
+// registered cancels, and only then calls them, so a worker that resumes in between finds its context alive. Admit
+// reads the flag: it refuses there, settling the registration, where a context check would start the call.
+func TestJob_AdmitRefusesOnceTheCutoffHasBegun(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	c, w := newBareWorker()
+	ctx, cancelCtx := context.WithCancel(context.Background())
+	defer cancelCtx()
+	entered, release := make(chan struct{}), make(chan struct{})
+	cancel := context.CancelFunc(func() {
+		close(entered)
+		<-release // Interrupt is between taking this cancel and the context ending
+		cancelCtx()
+	})
+	assert.Must(assert.True(w.job.Interruptible(cancel)))
+	assert.True(w.job.Admit(), "refused before the cutoff")
+
+	done := make(chan struct{})
+	go func() {
+		c.Interrupt()
+		close(done)
+	}()
+	<-entered
+	assert.NoError(ctx.Err(), "the context ended before the cancel ran")
+	assert.False(w.job.Admit(), "admitted a call once the cutoff had begun")
+	assert.False(w.job.registered, "a refused call stays registered")
+	close(release)
+	<-done
+
+	// A job outside a crew is never refused.
+	j := NewJob(candidates.Job{}, nil)
+	assert.True(j.Interruptible(func() {}))
+	assert.True(j.Admit())
+	j.Settled()
+}

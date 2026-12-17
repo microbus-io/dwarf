@@ -68,8 +68,8 @@ func (j *Job) Release() {
 }
 
 // Interruptible registers cancel as the way to interrupt the call the job is about to make. It reports false,
-// registering nothing, once the crew is interrupting: the caller must not start the call. After a true, end the
-// registration with Settled on every path, once the call has returned or been abandoned.
+// registering nothing, once the crew is interrupting: the caller must not start the call. After a true, ask Admit last
+// before the call, and end the registration with Settled on every path, once the call has returned or been abandoned.
 func (j *Job) Interruptible(cancel context.CancelFunc) bool {
 	w := j.w
 	// The slot gets a cell of its own that nothing writes again: Interrupt calls what it swapped out after Settled
@@ -84,6 +84,18 @@ func (j *Job) Interruptible(cancel context.CancelFunc) bool {
 		return false
 	}
 	j.registered = true
+	return true
+}
+
+// Admit reports whether the call Interruptible registered may start: false once the crew is interrupting, in which
+// case it settles the registration and the caller must not start the call. Call it last before the call. A context
+// still alive is no substitute: Interrupt takes the registered cancels before it calls them, so between the two a
+// registered call's context has not ended though the cutoff has begun.
+func (j *Job) Admit() bool {
+	if c := j.w.crew; c != nil && c.interrupting.Load() {
+		j.Settled()
+		return false
+	}
 	return true
 }
 

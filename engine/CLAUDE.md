@@ -377,8 +377,8 @@ task then returns it (onError included) or `flow.Retry`s, which is how a task ri
 **Do not fail the step at the spawn, nor route it straight to `graph.ErrorTransition`**: both skip the task, so a
 503 cannot be retried and the two kinds of subgraph failure take different paths. Pinned by
 `fixtures/subgraphspawnfailflow_test.go`.
-**The spawn's `LoadGraph` runs on the task's own context (`d.taskCtx`), within what is left of the task's budget; do
-not give it a budget of its own.** The lease is the budget plus `leaseMargin`, and the margin is the engine's, for the
+**The spawn's `LoadGraph` runs within what is left of the task's budget - the task's context with its deadline and
+without its cancellation, which the crew's interrupt fires ("Worker context"); do not give it a budget of its own.** The lease is the budget plus `leaseMargin`, and the margin is the engine's, for the
 writes after the task. Given a fresh budget after a task that ran long, the load outlives the lease: lease recovery
 takes the step back, the stale spawn's park matches no row, and the task runs again - on every recovery, for a task
 that always runs long. A load the deadline cuts short is a 408 whatever the host returned, and a budget already spent
@@ -1419,9 +1419,9 @@ reading with the own row stale), `TestPeers_LiveRunsReadsTheRowsWithinTheStraggl
 
 ### `processStep` and `dispatch` (`dispatch.go`)
 
-`processStep` is a sequence of stages - `claim`, `load`, `startTask`, `execute`, `outcome`, then one of
-`parkInterrupt`/`parkSubgraph`/`retry`/`redeliverStep`, or `complete` then `transition` - each an `Engine` method taking the run's
-`*dispatch`. A stage returning `done` ends the dispatch (a lost claim, a closed flow, a payload-version deferral, a failed step).
+`processStep` is a sequence of stages - `claim`, `load`, `startTask`, `execute`, then `handStepBack` for a call the
+crew's interrupt stopped, or `outcome` and one of `parkInterrupt`/`parkSubgraph`/`retry`/`redeliverStep`, or
+`complete` then `transition` - each an `Engine` method taking the run's `*dispatch`. A stage returning `done` ends the dispatch (a lost claim, a closed flow, a payload-version deferral, a failed step).
 
 - **`dispatch` is data only: no methods.** Its fields are grouped by the stage that sets them; a later stage reads a
   group and does not rewrite it, except where a field's comment says so and where the payload is let go (below). The claimed columns are the named field
@@ -2543,7 +2543,8 @@ returns and writes inside the margin, before its lease can expire — the common
 
 **The fence.** `dwarf_steps.lease_seq` is the lease **generation**, `lease_seq = lease_seq + 1` in the claim
 CAS (and returned via the same `RETURNING`/`OUTPUT`/serial read that loads the step). Every post-execution
-write to the *dispatched step* carries `AND lease_seq=?` with the generation the claim returned. A zombie
+write to the *dispatched step* carries `AND lease_seq=?` with the generation the claim returned - the
+interrupted call's hand-back (`handStepBack`) included. A zombie
 holds a stale generation (the current owner's claim bumped it), so its write matches **zero rows** and it
 **bails with `nil`** — the same benign lost-race as losing the claim CAS itself (which also returns `nil`).
 Returning an *error* instead would be actively wrong: it would spin `processStep`'s recovery defer (whose own
@@ -3889,7 +3890,7 @@ API alone, cannot read it, so the engine is designed to the default.
 
 **8 counters, incremented inline** at their logical event sites: `dwarf_flows_started`
 (start path), `dwarf_flows_closed` (completeFlow), `dwarf_steps_executed` (every terminal step
-disposition - completed/failed/interrupted/subgraph/retried/deferred/error_routed). A completed step is counted in
+disposition - completed/failed/interrupted/subgraph/retried/deferred/error_routed/handed_back). A completed step is counted in
 `complete`, right after its completion write, before its worker leaves for the transition; a replay is not counted,
 the task having run once. **Do not move the count into the transition**: a count past `CheckpointBeforeTransitionTx`
 is lost with a worker lost there (`TestMetrics_AStepIsCountedBeforeItsTransition`). The other counters: `dwarf_steps_recovered{reason,shard}`
@@ -4682,8 +4683,9 @@ The engine's lifetime context (`e.lifetimeCtx`) is created at Startup and cancel
 everything. The workers run on a non-cancelable copy of it, so shutdown never interrupts a step's writes; only their own
 deadlines can. The backlog refresh, the archive loop, the janitors, the latch detector, the pistons and the Sonars each
 run on a child of it that the drain cancels when it stops that goroutine (see "Shutdown ordering"). The cancellable,
-time-bounded contexts on a worker are the `ExecuteTask` call's - `executeTask` derives it from the worker's ctx with the
-step's `time_budget_ms` - and each database call's own deadline (`internal/database/CLAUDE.md`, "A database call's
+time-bounded contexts on a worker are the `ExecuteTask` call's - `startTask` derives it from the worker's ctx, its
+deadline the claim's time plus the step's `time_budget_ms`, and the crew's interrupt can cancel it (below) - and each
+database call's own deadline (`internal/database/CLAUDE.md`, "A database call's
 deadline"), each derived from the worker's ctx for that one call, so none is shared and none registers on anything
 shared.
 
@@ -4699,6 +4701,33 @@ goroutine. On a c4a-48 at 4 shards this lock was ~10% of CPU and 74% of mutex ti
 against a ~1.5M/s ceiling - inside the connection hold, since pgx watches during the query. **Do not give the
 crew a cancelable ctx (per-worker children included) to "let shutdown reach the workers"**: the drain's stop
 signals are the cache, the gate and `drainStop`, and a per-step deadline belongs on a per-step ctx.
+
+**What reaches a host call in flight is the crew's interrupt** (`workers.Crew.Interrupt`, `internal/workers/CLAUDE.md`),
+never a shared parent: `execute` registers the call's own cancel (`d.cancelTask`, which `startTask` always makes) with
+`Job.Interruptible` just before the call, and `Settled` after it says whether the interrupt took it. Only the host
+call registers - a replay and a preempted step make none - and the spawn's graph load runs on the call's deadline
+alone (`context.WithoutCancel`, re-bounded): a task that answered the interrupt with `flow.Subgraph` asked for its
+child, and a load the interrupt cancelled would resolve it as a failed spawn. What the interrupt leaves:
+- **No call made** - the registration refused, or the cutoff begun between it and the call (a worker can register, be
+  descheduled and resume after the interrupt, so `Job.Admit` reads the crew's flag last; the context alone misses the
+  moment the interrupt has taken the cancel and not yet called it): the step goes back due at once (`releaseLease`),
+  since nothing can overlap.
+- **An interrupted call that returned any error, or a `Redeliver`**: handed back (`handStepBack`) at its rerun time
+  (`rerunAfterSQL`), counting nothing - attempt, redeliveries and changes as claimed. A host reports a cancellation in
+  its own words, which the engine cannot recognise, so every error is read as one; and a host that maps a cancelled
+  call to `Redeliver` would otherwise spend a redelivery and re-pend at its backoff while the remote runs on. The
+  cost: a genuine failure landing with the interrupt runs again once instead of failing.
+- **A success, or a request the task's code armed** (Retry, Goto, Sleep, Interrupt, Subgraph): recorded as without
+  the interrupt.
+
+**The hand-back never reaches `outcome` and never returns an error**: the failure classifier must not see a
+cancellation, and `recoverStep` resets with no rerun time. A hand-back that does not land is lease recovery's. It is
+counted in `dwarf_steps_executed` as `handed_back`. Pinned by `engine/handback_test.go`: the three handed-back cases
+and a success (each fails with no hand-back, or with one due at once), the context checked after registration (fails
+with it read as a spent budget), a refused registration, a Subgraph answer that is spawned (fails with the load on the
+call's context), a Terminate's take-back winning over the hand-back, and contention on its write - retried until it
+lands, and once the retries are spent the step left running for lease recovery (fails with the error returned, which
+`recoverStep` resets due at once).
 
 **Every database call runs under its own deadline, and a deadline firing is transient by assumption: it never fails a
 step or a flow.** The call is one of a shard's three kinds - `Shard.DeadlineShort` (30 s) for a fixed amount of database

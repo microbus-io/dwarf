@@ -73,6 +73,11 @@ joined when one starts and left when it exits, under a lock taken only there and
   of the interrupt's reach - including on a worker spawned after the walk copied the set. Pinned by
   `TestJob_InterruptibleRacingInterruptReachesEveryCall` and `TestJob_InterruptibleRefusesOnceInterrupted` (both fail
   with the flag read removed).
+- **The admission point is the flag, read last before the call (`Admit`), not the call's context.** `Interrupt` takes
+  every registered cancel under its lock and calls them after it, so in between a registered call's context is alive
+  though the cutoff has begun, and a worker resuming there would start fresh work after it. The flag is set before
+  anything is taken. Pinned by `TestJob_AdmitRefusesOnceTheCutoffHasBegun` (fails with `Admit` never refusing); the
+  engine's call to it is not pinned, since an engine test cannot hold `Interrupt` between the two.
 - **The cancels run outside the lock**: a cancel runs its context's `AfterFunc`s, which must not run under a lock a
   spawning or exiting worker takes.
 - **The crew calls `Settled` after every callback**, so a handler that panics between `Interruptible` and `Settled`

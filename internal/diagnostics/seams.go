@@ -89,6 +89,7 @@ const (
 	FaultSubgraphSpawnErr        = "subgraphSpawnErr"        // by the child's workflow URL: the spawn errors before its transaction, with the caller step not yet parked
 	FaultSubgraphSpawnCommitLost = "subgraphSpawnCommitLost" // by the child's workflow URL: the spawn commits but reports an error, as if its acknowledgement were lost
 	FaultSpawnResolveContention  = "spawnResolveContention"  // by task, per attempt: the write delivering a failed spawn to its caller returns a lock-contention error
+	FaultHandbackContention      = "handbackContention"      // by task, per attempt: the hand-back of an interrupted call's step returns a lock-contention error
 	FaultCompleteSurgraphErr     = "completeSurgraphErr"     // per attempt: the write reviving a completed child's parked caller returns a non-contention database error
 	FaultSubgraphReviveLost      = "subgraphReviveLost"      // a child's completion commits without reviving its parked caller
 	FaultDeliverFailureErr       = "deliverFailureErr"       // bare and by the parked caller's task, for per-level control: deliverFlowFailureToParent drops the caller's re-dispatch (lost delivery)
@@ -194,6 +195,8 @@ const (
 	CheckpointBeforeCompleteFlowWrite = "beforeCompleteFlowWrite" // flow completion, just before its transaction's status-gate write
 	CheckpointBeforeRecoveryReset     = "beforeRecoveryReset"     // the post-execution recovery path, just before its fenced step-reset transaction
 	CheckpointClaimedDispatchDone     = "claimedDispatchDone"     // bare and by (shard, step id): step execution returned after winning its claim, recovery reset included
+	CheckpointTaskRegistered          = "taskRegistered"          // bare and by (shard, step id): the host call is registered as interruptible, before the context check that precedes the call
+	CheckpointBeforeHandback          = "beforeHandback"          // bare and by (shard, step id): an interrupted call's step, holding its turn, before it is handed back
 
 	// CheckpointFlowRowWrite counts, by flow id, the dwarf_flows lock grabs the transition transaction issues.
 	// It is read with Visits and never armed with Wait or Break, so a visit just increments and returns.

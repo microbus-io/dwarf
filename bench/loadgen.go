@@ -41,7 +41,7 @@ type stepResult struct {
 	Errors      int     `json:"errors"`
 	FlowsPerSec float64 `json:"flowsPerSec"`
 	// StepsPerSec comes from the dwarf_steps_executed delta, which counts step DISPOSITIONS, not step rows:
-	// completed / failed / interrupted / subgraph-park / retried / error_routed each increment it, and
+	// completed / failed / interrupted / subgraph-park / retried / error_routed / handed_back each increment it, and
 	// collectCounters collapses the status attribute, so they all sum together. No workload here retries,
 	// interrupts, or calls a subgraph, so one step row = one `completed` disposition and the two coincide - but a
 	// workload that DID retry would inflate steps/s, and a retrying step contributes once per attempt.

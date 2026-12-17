@@ -84,7 +84,11 @@ type dispatch struct {
 	// Set by startTask: the step's span, and the context the host call runs on.
 	taskCtx    context.Context
 	taskSpan   trace.Span
-	cancelTask context.CancelFunc // nil when the step has no budget
+	cancelTask context.CancelFunc // ends taskCtx: the budget's deadline, or the crew's interrupt (Job.Interruptible)
+
+	// Set by execute: whether the step goes back to pending rather than recording an outcome, and when it may run
+	// again (handStepBack).
+	handBack handBack
 
 	// Set by execute: the step is a covered subgraph caller revived after its child, run holding the cancellation.
 	held bool
@@ -209,9 +213,7 @@ func (e *Engine) processStep(ctx context.Context, j *workers.Job) (err error) {
 	}
 	e.startTask(ctx, d)
 	defer d.taskSpan.End()
-	if d.cancelTask != nil {
-		defer d.cancelTask()
-	}
+	defer d.cancelTask()
 	execErr, hostCall := e.execute(ctx, d)
 
 	// The task has now RUN. Everything below records that fact, and it holds a connection to do so, so it
@@ -244,6 +246,9 @@ func (e *Engine) processStep(ctx context.Context, j *workers.Job) (err error) {
 	// instantaneous, can miss a reservation that was saturated all window without being sampled empty.
 	e.metrics.turnWait.Record(ctx, time.Since(turnWaitStart).Seconds(), e.metrics.shardAttrOpts(shardNum).rec...)
 
+	if d.handBack != handBackNone {
+		return e.handStepBack(ctx, d)
+	}
 	if execErr == nil && !d.row.replaying && e.diags.Seams().Enabled() && e.diags.Seams().IsFault(diagnostics.Join(diagnostics.FaultExecuteTask, d.row.taskName)) {
 		execErr = errors.New("injected fault: "+diagnostics.FaultExecuteTask+" "+d.row.taskName, http.StatusInternalServerError)
 	}
@@ -773,8 +778,11 @@ func (e *Engine) startTask(ctx context.Context, d *dispatch) {
 	// the undeadlined ctx so persistence is never cut short. The budget runs from the claim, not from here: the
 	// deadline is then no later than the rerun time a take-back computes from the lease (rerunAfterSQL), whatever
 	// load took.
+	// Always cancellable: the cancel is what the crew's interrupt calls.
 	if d.row.timeBudgetMs > 0 {
 		taskCtx, d.cancelTask = context.WithDeadline(taskCtx, d.leaseFrom.Add(time.Duration(d.row.timeBudgetMs)*time.Millisecond))
+	} else {
+		taskCtx, d.cancelTask = context.WithCancel(taskCtx)
 	}
 	d.taskCtx = taskCtx
 }
@@ -821,13 +829,30 @@ func (e *Engine) execute(ctx context.Context, d *dispatch) (execErr error, hostC
 			preempted = true
 		}
 	}
-	if d.row.replaying || preempted {
-		// No host call.
-	} else if err := d.taskCtx.Err(); err != nil {
-		// The budget runs from the claim, so load can spend it all. No host call: the step takes the path of a task
-		// that ran out of its budget.
-		execErr = errors.New("task did not start within its time budget: %w", err, http.StatusRequestTimeout)
-	} else {
+	switch {
+	case d.row.replaying || preempted:
+		// No host call, so nothing to interrupt.
+	case !d.job.Interruptible(d.cancelTask):
+		// The crew is interrupting: the call is not made, and the step goes back as it was, due at once.
+		d.handBack = handBackNow
+	default:
+		e.diags.CheckpointBy(ctx, diagnostics.CheckpointTaskRegistered, d.shard, d.stepID)
+		// Checked last before the call: a worker can register, be descheduled, and resume after the interrupt. The
+		// crew's cutoff is read, not the context: the interrupt sets it before it cancels anything.
+		if !d.job.Admit() {
+			d.handBack = handBackNow
+			break
+		}
+		if err := d.taskCtx.Err(); err != nil {
+			if d.job.Settled() {
+				d.handBack = handBackNow
+			} else {
+				// The budget runs from the claim, so load can spend it all. No host call: the step takes the path of
+				// a task that ran out of its budget.
+				execErr = errors.New("task did not start within its time budget: %w", err, http.StatusRequestTimeout)
+			}
+			break
+		}
 		// A panic in the in-process host is caught here so it flows through the normal error disposition
 		// rather than wedging this leased step until lease expiry.
 		execErr = errors.CatchPanic(func() error {
@@ -838,6 +863,14 @@ func (e *Engine) execute(ctx context.Context, d *dispatch) (execErr error, hostC
 			}
 			return e.host.ExecuteTask(d.taskCtx, dispatchURL, &d.flow.Flow)
 		})
+		// An interrupted call that failed - in whatever words its host reports a cancellation - or that its host
+		// would redeliver may still be running at the remote, so the step waits out the call. A success, or a
+		// request the task's own code armed, stands as it would have.
+		if d.job.Settled() {
+			if _, _, _, redeliver := d.flow.RedeliverRequested(); execErr != nil || redeliver {
+				d.handBack = handBackRerun
+			}
+		}
 	}
 	e.inFlightStateBytes.Add(-heldBytes)
 	e.inFlightStateSteps.Add(-1)
@@ -1000,8 +1033,17 @@ func (e *Engine) parkSubgraph(ctx context.Context, d *dispatch, subgraphURL stri
 	// left of the task's budget; the lease's margin stays for the writes after it. Given a budget of its own, it
 	// outlives the lease after a task that ran long, and lease recovery runs the task again - on every recovery,
 	// for a task that always does. A budget already spent costs the host nothing.
+	//
+	// It ignores the crew's interrupt: a task that returned flow.Subgraph as the interrupt landed asked for the child,
+	// and its run stands, so only the budget's deadline reaches the load.
+	loadCtx := context.WithoutCancel(d.taskCtx)
+	if deadline, ok := d.taskCtx.Deadline(); ok {
+		var cancelLoad context.CancelFunc
+		loadCtx, cancelLoad = context.WithDeadline(loadCtx, deadline)
+		defer cancelLoad()
+	}
 	var subgraphGraph *workflow.Graph
-	lerr := d.taskCtx.Err()
+	lerr := loadCtx.Err()
 	if lerr == nil {
 		lerr = errors.CatchPanic(func() error {
 			var e2 error
@@ -1009,7 +1051,7 @@ func (e *Engine) parkSubgraph(ctx context.Context, d *dispatch, subgraphURL stri
 			// for its duration - otherwise one slow LoadGraph per worker parks the shard's turns on something that
 			// is not the database at all - and, like ExecuteTask's, its duration does not age the claim.
 			yieldTurnAway(&ctx, &d.pass, func() {
-				subgraphGraph, e2 = e.host.LoadGraph(d.taskCtx, subgraphURL)
+				subgraphGraph, e2 = e.host.LoadGraph(loadCtx, subgraphURL)
 			})
 			return e2
 		})
@@ -1019,7 +1061,7 @@ func (e *Engine) parkSubgraph(ctx context.Context, d *dispatch, subgraphURL stri
 	}
 	// Past the deadline the budget cut the load short, whatever the host made of it. A graph that loaded late is
 	// spawned, as a task's late result is taken.
-	if lerr != nil && errors.Is(d.taskCtx.Err(), context.DeadlineExceeded) {
+	if lerr != nil && errors.Is(loadCtx.Err(), context.DeadlineExceeded) {
 		lerr = errors.New("subgraph graph %s did not load within the calling task's time budget", subgraphURL, http.StatusRequestTimeout)
 	}
 	// A child that cannot be spawned is delivered to the caller as its subgraph's result, the way a failed child
@@ -1263,6 +1305,62 @@ func (e *Engine) retry(ctx context.Context, d *dispatch) error {
 		e.enqueueStepDue(ctx, d.shard, d.stepID, d.row.lineageID, d.row.flowPriority)
 	}
 	e.metricStepExecuted(ctx, "retried", d.shard)
+	return nil
+}
+
+// handBack is whether a dispatch hands its step back to pending instead of recording an outcome, and when the step
+// may run again.
+type handBack int
+
+const (
+	handBackNone  handBack = iota
+	handBackNow            // no host call was made: due at once
+	handBackRerun          // an interrupted call may still be running: due at its rerun time (rerunAfterSQL)
+)
+
+// handStepBack returns a step whose host call the crew's interrupt stopped, or kept from starting, to pending as it
+// was claimed: attempt, redeliveries and changes untouched, the run's changes dropped. A call that started waits for
+// its rerun time; one that never did is due at once. It returns nil whatever the write did, so recoverStep, which
+// resets with no rerun time, never touches the step: a hand-back that does not land leaves the step to lease
+// recovery, whose lease outlasts the call. Fenced on the claim's generation, so a step a Terminate, the stops job or a
+// take-back reached first is left as they left it.
+func (e *Engine) handStepBack(ctx context.Context, d *dispatch) error {
+	e.diags.CheckpointBy(ctx, diagnostics.CheckpointBeforeHandback, d.shard, d.stepID)
+	if d.handBack == handBackNow {
+		e.releaseLease(ctx, d.sh, d.stepID, d.row.leaseSeq)
+		return nil
+	}
+	var handed bool
+	err := retryContention(ctx, func() error {
+		if e.diags.Seams().Enabled() && e.diags.Seams().IsFault(diagnostics.Join(diagnostics.FaultHandbackContention, d.row.taskName)) {
+			return errors.New("database is locked (injected fault: " + diagnostics.FaultHandbackContention + " " + d.row.taskName + ")")
+		}
+		dbCtx, dbCancel := d.sh.DeadlineShort(ctx)
+		// The rerun time before lease_expires moves (rerunAfterSQL).
+		res, err := d.db.ExecContext(dbCtx,
+			"UPDATE dwarf_steps SET status=?, "+rerunAfterSQL+", lease_expires=NOW_UTC(), updated_at=NOW_UTC()"+
+				" WHERE step_id=? AND status='"+workflow.StatusRunning+"' AND parked=? AND lease_seq=?",
+			append(append([]any{workflow.StatusPending}, e.rerunAfterArgs()...), d.stepID, parkedNone, d.row.leaseSeq)...,
+		)
+		err = database.Deadlined(dbCtx, err)
+		dbCancel()
+		if err == nil {
+			n, _ := res.RowsAffected()
+			handed = n > 0
+		}
+		return err
+	})
+	if err != nil {
+		e.diags.Logger().WarnContext(ctx, "Handing back an interrupted step failed; lease recovery takes it",
+			"step", d.stepID, "task", d.row.taskName, "error", err)
+		return nil
+	}
+	if !handed {
+		return nil
+	}
+	e.diags.Logger().InfoContext(ctx, "Handed back an interrupted step; it runs again once its call's deadline has passed",
+		"step", d.stepID, "task", d.row.taskName)
+	e.metricStepExecuted(ctx, "handed_back", d.shard)
 	return nil
 }
 
