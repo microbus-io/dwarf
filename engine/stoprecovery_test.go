@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/microbus-io/dwarf/hosts"
+	"github.com/microbus-io/dwarf/internal/diagnostics"
 	"github.com/microbus-io/dwarf/internal/enginetest"
 	"github.com/microbus-io/dwarf/internal/janitor"
 	"github.com/microbus-io/dwarf/internal/keys"
@@ -132,11 +133,20 @@ func TestStops_PeersWalkTheirOwnRoots(t *testing.T) {
 	ctx := t.Context()
 	a := drainEngine(t, stopMux(), true)
 	b := drainEngine(t, stopMux(), true)
+	ao := 0
 	assert.Must(assert.True(enginetest.WaitUntil(t, 10*time.Second, func() bool {
-		ac, ao, aOK := firstShard(a).Residency()
-		bc, bo, bOK := firstShard(b).Residency()
-		return ac == 2 && bc == 2 && aOK && bOK && ao != bo
+		ac, aOrd, aOK := firstShard(a).Residency()
+		bc, bOrd, bOK := firstShard(b).Residency()
+		ao = aOrd
+		return ac == 2 && bc == 2 && aOK && bOK && aOrd != bOrd
 	}), "the peers never split the shard's roots"))
+	// a's class lapses 2 registry cadences after its Sonar's last reading, and a lapsed class takes every root, so a
+	// loaded run whose reads fall behind has a's round walk b's root too. So a's Sonar is stopped from publishing - a
+	// failed reading publishes nothing - and the class it published is held for a's round. Passes run one at a time,
+	// so a second one beginning after the fault means a reading begun before it has landed.
+	a.diags.Seams().InjectN(diagnostics.FaultPeerReadErr, 1<<20)
+	enginetest.AwaitVisits(t, a.diags.Seams(), 2, 30*time.Second, diagnostics.Join(diagnostics.CheckpointPeerPass, "1"))
+	firstShard(a).SetResidency(2, ao, true, time.Now().Add(time.Hour))
 
 	rootKeys := make([]string, 2)
 	for range rootKeys {
@@ -149,7 +159,6 @@ func TestStops_PeersWalkTheirOwnRoots(t *testing.T) {
 		assert.Must(assert.NoError(err))
 		assert.Must(assert.Equal(workflow.StatusInterrupted, out.Status))
 	}
-	_, ao, _ := firstShard(a).Residency()
 	aKey, bKey := rootKeys[ao], rootKeys[1-ao]
 	cancel, terminate := stopRecoveryCases[0], stopRecoveryCases[1]
 	assert.Must(assert.NoError(cancel.request(b, ctx, aKey, stopRecoveryReason)))
