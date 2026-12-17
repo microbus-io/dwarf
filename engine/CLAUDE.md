@@ -3838,8 +3838,9 @@ can raise the limit (`OTEL_GO_X_CARDINALITY_LIMIT`, `sdkmetric.WithCardinalityLi
 API alone, cannot read it, so the engine is designed to the default.
 - **The bound is the product of an instrument's attributes**, so a new attribute, or a new value of one, is checked
   against the product, not alone: `dwarf_flows_closed` is 4 statuses x shards x 6 priority labels, and
-  `dwarf_janitor_batch_seconds` up to 18 job names x 2 parts x shards. A replica that dispatches every shard reaches
-  the limit on the second at 56 shards, and on the first at 84.
+  `dwarf_janitor_batch_seconds` up to 19 job names (18 while flow expiration is off) x 2 parts x shards. A replica
+  that dispatches every shard reaches the limit on the second at 53 shards (56 with expiration off), and on the first
+  at 84.
 - **A counter or histogram never releases a set** under cumulative export (the Prometheus reader's): its count is
   every set the replica has recorded since it started, so a shard it dispatched once stays. An observable gauge reports
   only what its last callback observed.
