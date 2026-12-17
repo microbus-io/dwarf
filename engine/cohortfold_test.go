@@ -222,7 +222,7 @@ func TestFanIn_BranchValuesCarriedByRefs(t *testing.T) {
 	defer e.Shutdown(ctx)
 	mux := hosts.NewMux()
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	g := workflow.NewGraph("CarriedValues")
 	for _, n := range []string{"Seed", "Write", "Carry", "Join"} {

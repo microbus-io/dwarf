@@ -142,7 +142,7 @@ func TestInterruptSnapshotMatchesResume(t *testing.T) {
 	// Several workers so B's gate-block doesn't starve A on a single worker.
 	assert.NoError(eng.SetWorkers(4))
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	flowKey, err := eng.Create(ctx, "snapresume.verify:428/g", nil, nil)
 	assert.NoError(err)
@@ -228,7 +228,7 @@ func TestInterruptSnapshotFollowsTheRecordedInterrupt(t *testing.T) {
 	defer eng.Shutdown(ctx)
 	assert.NoError(eng.SetWorkers(4))
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	flowKey, err := eng.Create(ctx, "snaprecord.verify:428/g", nil, nil)
 	if !assert.NoError(err) {
@@ -241,7 +241,7 @@ func TestInterruptSnapshotFollowsTheRecordedInterrupt(t *testing.T) {
 	shard, _, flowID, _, err := keys.ParseFlowKey(flowKey)
 	assert.NoError(err)
 	sh, err := accessors.DB(eng).Shard(shard)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	_, err = db.ExecContext(ctx,
 		"UPDATE dwarf_steps SET updated_at=DATE_ADD_MILLIS(NOW_UTC(), -60000) WHERE flow_id=? AND task_name='B'", flowID)
@@ -326,7 +326,7 @@ func TestInterruptParallelSubgraphResume(t *testing.T) {
 	defer eng.Shutdown(ctx)
 	assert.NoError(eng.SetWorkers(4))
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	flowKey, err := eng.Create(ctx, "psub.verify:428/parent", nil, nil)
 	assert.NoError(err)

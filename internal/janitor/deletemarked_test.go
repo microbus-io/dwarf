@@ -102,9 +102,9 @@ func TestDeleteMarked_SmallTreesGoTogether(t *testing.T) {
 	ctx := t.Context()
 	r := newRig(t, 30)
 	today, err := r.archive.Today(ctx)
-	assert.Must(assert.NoError(err))
-	assert.Must(assert.NoError(makeArchiveDay(t, r, today-1)))
-	assert.Must(assert.NoError(r.archive.Refresh(ctx)))
+	assert.MustNoError(err)
+	assert.MustNoError(makeArchiveDay(t, r, today-1))
+	assert.MustNoError(r.archive.Refresh(ctx))
 	day := today - 1 // filed before their creation day: the directory names their flows
 	roots := seedTrees(t, r.db, 4, callShape)
 	var flows [][]int
@@ -141,9 +141,9 @@ func TestDeleteMarked_ALargeTreeInChunksOneAtATime(t *testing.T) {
 	r.meter = sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)).Meter("test")
 	r.settings.batchRows = 4
 	today, err := r.archive.Today(ctx)
-	assert.Must(assert.NoError(err))
-	assert.Must(assert.NoError(makeArchiveDay(t, r, today-1)))
-	assert.Must(assert.NoError(r.archive.Refresh(ctx)))
+	assert.MustNoError(err)
+	assert.MustNoError(makeArchiveDay(t, r, today-1))
+	assert.MustNoError(r.archive.Refresh(ctx))
 	day := today - 1                        // filed before their creation day: the directory names their flows
 	first := seedWideTree(t, r.db, 2, 6, 3) // 27 rows
 	second := seedWideTree(t, r.db, 2, 6, 3)
@@ -170,7 +170,7 @@ func TestDeleteMarked_ALargeTreeInChunksOneAtATime(t *testing.T) {
 		assert.True(before-rows(firstFlows) <= 4, "a chunk took %d rows of a batch of 4", before-rows(firstFlows))
 		if rounds == 0 {
 			var rm metricdata.ResourceMetrics
-			assert.Must(assert.NoError(reader.Collect(ctx, &rm)))
+			assert.MustNoError(reader.Collect(ctx, &rm))
 			_, ok := gaugeOf(rm, "dwarf_archive_deletions_pending", map[string]string{"shard": "1"})
 			assert.False(ok, "no reading before a sweep completes")
 		}
@@ -191,7 +191,7 @@ func TestDeleteMarked_AFailingLargeTreeDoesNotHoldBackTheRest(t *testing.T) {
 	r := newRig(t, 30)
 	r.settings.batchRows = 4
 	today, err := r.archive.Today(ctx)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	big := seedWideTree(t, r.db, 2, 6, 3)
 	small := seedTrees(t, r.db, 1, callShape)[0]
 	bigFlows := archiveTree(t, r, big, today)
@@ -228,9 +228,9 @@ func TestDeleteMarked_TheOldestRetainedDayIsSwept(t *testing.T) {
 	ctx := t.Context()
 	r := newRig(t, 2)
 	today, err := r.archive.Today(ctx)
-	assert.Must(assert.NoError(err))
-	assert.Must(assert.NoError(makeArchiveDay(t, r, today-2)))
-	assert.Must(assert.NoError(r.archive.Refresh(ctx)))
+	assert.MustNoError(err)
+	assert.MustNoError(makeArchiveDay(t, r, today-2))
+	assert.MustNoError(r.archive.Refresh(ctx))
 	root := seedTrees(t, r.db, 1, callShape)[0]
 	flows := archiveTree(t, r, root, today-2)
 	if now, _ := r.archive.Today(ctx); now != today {
@@ -252,7 +252,7 @@ func TestDeleteMarked_AFailingTreeIsPendingAndTheRestGo(t *testing.T) {
 	reader := sdkmetric.NewManualReader()
 	r.meter = sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)).Meter("test")
 	today, err := r.archive.Today(ctx)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	roots := seedTrees(t, r.db, 3, callShape)
 	var flows [][]int
 	for _, root := range roots {
@@ -271,7 +271,7 @@ func TestDeleteMarked_AFailingTreeIsPendingAndTheRestGo(t *testing.T) {
 	}
 	pending := func() (float64, bool) {
 		var rm metricdata.ResourceMetrics
-		assert.Must(assert.NoError(reader.Collect(ctx, &rm)))
+		assert.MustNoError(reader.Collect(ctx, &rm))
 		return gaugeOf(rm, "dwarf_archive_deletions_pending", map[string]string{"shard": "1"})
 	}
 	n, ok := pending()
@@ -296,7 +296,7 @@ func TestDeleteMarked_FailuresShowBeforeTheSweepCompletes(t *testing.T) {
 	reader := sdkmetric.NewManualReader()
 	r.meter = sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)).Meter("test")
 	today, err := r.archive.Today(ctx)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	roots := seedTrees(t, r.db, sweepFailureLimit+2, callShape)
 	for _, root := range roots {
 		archiveTree(t, r, root, today)
@@ -311,7 +311,7 @@ func TestDeleteMarked_FailuresShowBeforeTheSweepCompletes(t *testing.T) {
 	assert.False(r.roundOf(ctx, JobArchiveDeletionSweep), "a round of failures makes no progress")
 	assert.True(r.deleteMarked().w.sweeping, "the sweep is under way")
 	var rm metricdata.ResourceMetrics
-	assert.Must(assert.NoError(reader.Collect(ctx, &rm)))
+	assert.MustNoError(reader.Collect(ctx, &rm))
 	n, ok := gaugeOf(rm, "dwarf_archive_deletions_pending", map[string]string{"shard": "1"})
 	assert.True(ok && n == sweepFailureLimit, "pending as they fail: %v %v", n, ok)
 
@@ -332,7 +332,7 @@ func TestDeleteMarked_AHeldTreeIsPending(t *testing.T) {
 	ctx := t.Context()
 	r := newRig(t, 30)
 	today, err := r.archive.Today(ctx)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	root := seedTrees(t, r.db, 1, callShape)[0]
 	flows := archiveTree(t, r, root, today)
 	if now, _ := r.archive.Today(ctx); now != today {
@@ -358,9 +358,9 @@ func TestDeleteMarked_ADroppedDayIsNoErrorAndAnUnreadableOneLogged(t *testing.T)
 	ctx := t.Context()
 	r := newRig(t, 30)
 	today, err := r.archive.Today(ctx)
-	assert.Must(assert.NoError(err))
-	assert.Must(assert.NoError(makeArchiveDay(t, r, today-1)))
-	assert.Must(assert.NoError(r.archive.Refresh(ctx)))
+	assert.MustNoError(err)
+	assert.MustNoError(makeArchiveDay(t, r, today-1))
+	assert.MustNoError(r.archive.Refresh(ctx))
 	roots := seedTrees(t, r.db, 2, callShape)
 	archiveTree(t, r, roots[0], today-1)
 	flows := archiveTree(t, r, roots[1], today)
@@ -371,7 +371,7 @@ func TestDeleteMarked_ADroppedDayIsNoErrorAndAnUnreadableOneLogged(t *testing.T)
 	markArchived(t, r, today, roots[1])
 	for _, table := range []string{migrations.FlowsTable(today - 1), migrations.StepsTable(today - 1)} {
 		_, err := r.db.ExecContext(ctx, "DROP TABLE "+table) // the archive's record still holds the day
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 	}
 	r.archiveDeletionRounds(ctx)
 	f, _, _ := archivedRows(t, r, today, flows)
@@ -397,7 +397,7 @@ func TestDeleteMarked_ADayWithoutTheDeletionIndexIsSwept(t *testing.T) {
 	ctx := t.Context()
 	r := newRig(t, 30)
 	today, err := r.archive.Today(ctx)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	root := seedWideTree(t, r.db, 2, 6, 3)
 	flows := archiveTree(t, r, root, today)
 	if now, _ := r.archive.Today(ctx); now != today {
@@ -410,7 +410,7 @@ func TestDeleteMarked_ADayWithoutTheDeletionIndexIsSwept(t *testing.T) {
 		drop += " ON " + migrations.FlowsTable(today)
 	}
 	_, err = r.db.ExecContext(ctx, drop)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	r.archiveDeletionRounds(ctx)
 	f, s, named := archivedRows(t, r, today, flows)
 	assert.Zero(f+s+named, "the marked tree is deleted")

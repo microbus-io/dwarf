@@ -47,7 +47,7 @@ func TestPurge_EveryListFilterNarrows(t *testing.T) {
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
 	e.archiveGrace = 0 // a drain archives what just closed, for the Purge to find
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	tenantA, outcome, err := e.Run(ctx, "pf/g", nil, &workflow.FlowOptions{FairnessKey: "tenantA"})
 	assert.NoError(err)

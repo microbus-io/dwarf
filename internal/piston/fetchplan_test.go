@@ -118,11 +118,11 @@ func TestFetchQuery_AParkedSleeperIsNotWalked(t *testing.T) {
 			" SELECT 1, 0, 'tok0123456789ab', 'T', 'u', 'pending', 2, 60000, 3, 'k', 1,"+
 			" DATE_ADD_MILLIS(NOW_UTC(), 3600000), NOW_UTC(), DATE_ADD_MILLIS(NOW_UTC(), -3600000), 0 FROM generate_series(1, ?)",
 		sleepers)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	due := r.insertStep(t, 1, 3, "k", 1)
 
 	stmt, args, err := fetchQuery("pgx", pairsAt(3, "k"), 4, "", nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	removed := regexp.MustCompile(`Rows Removed by Filter: (\d+)`)
 	walked := func(parked int) (n int) {
 		errRollback := errors.New("rollback")

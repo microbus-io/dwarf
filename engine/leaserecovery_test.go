@@ -82,7 +82,7 @@ func TestLeaseRecovery_StepCompletedBetweenSelectAndResetIsLeftAlone(t *testing.
 	defer unblock()
 	e.SetHost(mux)
 	assert.NoError(e.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	fk, err := e.Create(ctx, "leasegap/g", nil, nil)
 	assert.NoError(err)
@@ -94,7 +94,7 @@ func TestLeaseRecovery_StepCompletedBetweenSelectAndResetIsLeftAlone(t *testing.
 	shard, _, flowID, _, err := keys.ParseFlowKey(fk)
 	assert.NoError(err)
 	sh, err := e.db.Shard(shard)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	var aStepID int
 	assert.NoError(db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE flow_id=? AND task_name='A'", flowID).Scan(&aStepID))
@@ -149,7 +149,7 @@ func TestLeaseRecovery_RecoversAStepNeitherWriteCouldRecord(t *testing.T) {
 	e.SetHost(mux)
 	e.persistBackoff = shortPersistBackoff
 	assert.NoError(e.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	e.diags.Seams().InjectN(diagnostics.Join(diagnostics.FaultPersistErr, "A"), math.MaxInt)
 	e.diags.Seams().Inject(diagnostics.Join(diagnostics.FaultFailStepErr, "A"))
 
@@ -158,7 +158,7 @@ func TestLeaseRecovery_RecoversAStepNeitherWriteCouldRecord(t *testing.T) {
 	shard, _, flowID, _, err := keys.ParseFlowKey(fk)
 	assert.NoError(err)
 	sh, err := e.db.Shard(shard)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	var aStepID int
 	assert.NoError(db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE flow_id=? AND task_name='A'", flowID).Scan(&aStepID))
@@ -213,7 +213,7 @@ func TestLeaseRecovery_ResetsPastOneBatch(t *testing.T) {
 	e.SetHost(mux)
 	e.leaseRecoveryBatch = 2 // three batches for five steps
 	assert.NoError(e.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	var fks []string
 	for range flows {
@@ -231,7 +231,7 @@ func TestLeaseRecovery_ResetsPastOneBatch(t *testing.T) {
 	shard, _, _, _, err := keys.ParseFlowKey(fks[0])
 	assert.NoError(err)
 	sh, err := e.db.Shard(shard)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	res, err := db.ExecContext(ctx, "UPDATE dwarf_steps SET lease_expires=DATE_ADD_MILLIS(NOW_UTC(), -60000) WHERE status='"+workflow.StatusRunning+"'")
 	assert.NoError(err)
@@ -338,10 +338,10 @@ func TestRecovery_CountsByReasonAndNamesTheStep(t *testing.T) {
 	e.SetHost(mux)
 	assert.NoError(e.SetLogger(slog.New(log)))
 	assert.NoError(e.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	recovered := func(key, value string) int64 {
 		var rm metricdata.ResourceMetrics
-		assert.Must(assert.NoError(reader.Collect(ctx, &rm)))
+		assert.MustNoError(reader.Collect(ctx, &rm))
 		n, _ := sumCounter(rm, "dwarf_steps_recovered", key, value)
 		return n
 	}
@@ -355,12 +355,12 @@ func TestRecovery_CountsByReasonAndNamesTheStep(t *testing.T) {
 
 	// A step whose lease lapsed while its task ran.
 	fk, err := e.Create(ctx, "recoverreason/lease", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	started(holdStarted, "Hold")
 	shard, hour, flowID, _, err := keys.ParseFlowKey(fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	sh, err := e.db.Shard(shard)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	var holdStepID int
 	assert.NoError(db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE flow_id=? AND task_name='Hold'", flowID).Scan(&holdStepID))
@@ -385,10 +385,10 @@ func TestRecovery_CountsByReasonAndNamesTheStep(t *testing.T) {
 	// A step that completed and lost its transition: the worker is held in A while the test writes the completion a
 	// dying worker would have, and moves the generation so the worker's own writes are fenced off.
 	fk2, err := e.Create(ctx, "recoverreason/strand", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	started(aStarted, "A")
 	_, _, flowID2, _, err := keys.ParseFlowKey(fk2)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	var aStepID int
 	assert.NoError(db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE flow_id=? AND task_name='A'", flowID2).Scan(&aStepID))
 	_, err = db.ExecContext(ctx,

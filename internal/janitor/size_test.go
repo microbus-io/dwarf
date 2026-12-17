@@ -74,12 +74,12 @@ func TestSize_TheSizingReadStopsAtItsLimit(t *testing.T) {
 			" VALUES (7, 'tok', 'u', 'n', '{}', 'h', 'completed', 7)",
 	} {
 		_, err := r.db.ExecContext(ctx, s)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 	}
 	_, err := r.db.ExecContext(ctx, "INSERT INTO dwarf_steps (flow_id, step_depth, step_token, task_name, task_url, status,"+
 		" time_budget_ms, flow_created_hour, state_bytes) SELECT CASE WHEN g % $1 = 0 THEN $2 ELSE 1000 + g % 997 END, 1,"+
 		" 'tok', 'T', 'seed/t', 'completed', 60000, 0, 200 FROM generate_series(1, $3) g ORDER BY g", every, flow, every*target)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 
 	stmt, args := treesSizesUpToSQL("pgx", "", []int{flow}, []int{limit})
 	n := 0
@@ -91,19 +91,19 @@ func TestSize_TheSizingReadStopsAtItsLimit(t *testing.T) {
 	execute := "EXECUTE sz(" + strings.Join(lits, ",") + ")"
 
 	conn, err := r.db.Conn(ctx)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	defer conn.Close()
 	explain := func(q sequel.Executor, s string, a ...any) string {
 		rows, err := q.QueryContext(ctx, "EXPLAIN (ANALYZE) "+s, a...)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		defer rows.Close()
 		var b strings.Builder
 		for rows.Next() {
 			var line string
-			assert.Must(assert.NoError(rows.Scan(&line)))
+			assert.MustNoError(rows.Scan(&line))
 			b.WriteString(line + "\n")
 		}
-		assert.Must(assert.NoError(rows.Err()))
+		assert.MustNoError(rows.Err())
 		return b.String()
 	}
 	readRows := regexp.MustCompile(`Index Scan using idx_dwarf_steps_flow_id[^\n]*actual time=[0-9.]+\.\.[0-9.]+ rows=([0-9.]+)`)
@@ -120,7 +120,7 @@ func TestSize_TheSizingReadStopsAtItsLimit(t *testing.T) {
 		if regime == "n_distinct 1000" {
 			for _, s := range []string{"ALTER TABLE dwarf_steps ALTER COLUMN flow_id SET (n_distinct = 1000)", "ANALYZE dwarf_steps", "ANALYZE dwarf_flows"} {
 				_, err := conn.ExecContext(ctx, s)
-				assert.Must(assert.NoError(err))
+				assert.MustNoError(err)
 			}
 		}
 		var plan string
@@ -129,13 +129,13 @@ func TestSize_TheSizingReadStopsAtItsLimit(t *testing.T) {
 
 		for _, s := range []string{"PREPARE sz AS " + numbered, "SET plan_cache_mode = force_generic_plan", execute} {
 			_, err := conn.ExecContext(ctx, s)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 		}
 		_, err = conn.ExecContext(ctx, "SET plan_cache_mode = auto")
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		assert.NoError(sizingReads(ctx, conn, func(q sequel.Executor) error { plan = explain(q, execute); return nil }))
 		bounded(regime+", cached generic", plan)
 		_, err = conn.ExecContext(ctx, "DEALLOCATE sz")
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 	}
 }

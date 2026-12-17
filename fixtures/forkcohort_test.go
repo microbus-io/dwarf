@@ -74,7 +74,7 @@ func TestForkCohort_MultiStepBranchCountsBranchesNotMembers(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	originKey, outcome, err := eng.Run(ctx, "fkc/g", map[string]any{"cells": []any{"a", "b", "c"}}, nil)
 	if !assert.NoError(err) {
@@ -164,7 +164,7 @@ func TestForkCohort_RewindMidBranchExcludesWholeBranch(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	originKey, outcome, err := eng.Run(ctx, "fkm/g",
 		map[string]any{"cells": []any{"a", "b"}, "suffix": "!"}, nil)
@@ -216,7 +216,7 @@ func TestForkCohort_RewindMidBranchExcludesWholeBranch(t *testing.T) {
 
 	// The fork keeps the other exit and links it to the new fan-in.
 	forkHistory, err := eng.History(ctx, forkKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	var joinKey string
 	joins := 0
 	for _, step := range forkHistory {
@@ -295,7 +295,7 @@ func TestForkCohort_NestedRewindExcludesTheWholeOuterBranch(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	originKey, outcome, err := eng.Run(ctx, "nfk/g", map[string]any{"cells": []any{"a", "b", "c"}}, nil)
 	if !assert.NoError(err) {
@@ -348,7 +348,7 @@ func TestForkCohort_NestedFailureInAKeptBranchStillFailsTheFork(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	originKey, outcome, err := eng.Run(ctx, "nfk/g", map[string]any{"cells": []any{"a", "b", "c"}}, nil)
 	if !assert.NoError(err) {
@@ -429,7 +429,7 @@ func TestForkCohort_SourceEdgeIntoItsOwnFanIn(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	originKey, outcome, err := eng.Run(ctx, "fkcd/g", nil, nil)
 	if !assert.NoError(err) {
@@ -468,7 +468,7 @@ func TestForkCohort_TerminatedBranchIsALoss(t *testing.T) {
 	defer e.Shutdown(ctx)
 	mux := hosts.NewMux()
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	g := bookGraph(map[string]workflow.Reducer{"collection": workflow.ReducerAppend})
 	assert.NoError(g.Validate())

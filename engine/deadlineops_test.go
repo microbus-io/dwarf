@@ -63,7 +63,7 @@ func TestDeadline_ALostCreateCommitIs504(t *testing.T) {
 	lostCommitLinear(mux, "dlcreate", nil)
 	e, _ := newLostCommitEngine(t, mux)
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 
 	e.diags.Seams().Inject(diagnostics.Join(diagnostics.FaultCreateCommitLost, "dlcreate/g"))
 	sh.SetTimeoutShort(deadlineTimeout)
@@ -74,7 +74,7 @@ func TestDeadline_ALostCreateCommitIs504(t *testing.T) {
 	sh.SetTimeoutShort(0)
 	assert.Equal(http.StatusGatewayTimeout, errors.StatusCode(err), "%v", err)
 	var flows int
-	assert.Must(assert.NoError(sh.DB().QueryRowContext(t.Context(), "SELECT COUNT(*) FROM dwarf_flows").Scan(&flows)))
+	assert.MustNoError(sh.DB().QueryRowContext(t.Context(), "SELECT COUNT(*) FROM dwarf_flows").Scan(&flows))
 	assert.Equal(1, flows, "the commit landed")
 }
 
@@ -96,7 +96,7 @@ func TestDeadline_AResumeCutShortBeforeItsTransactionIs503(t *testing.T) {
 	})
 	e, _ := newLostCommitEngine(t, mux)
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	fk := createInterruptedFlow(t, e, "dlresume/g")
 
 	sh.SetTimeoutMedium(deadlineTimeout)
@@ -107,7 +107,7 @@ func TestDeadline_AResumeCutShortBeforeItsTransactionIs503(t *testing.T) {
 	assert.Equal(http.StatusServiceUnavailable, errors.StatusCode(err), "%v", err)
 	assert.True(database.IsDeadline(err))
 	out, err := e.Snapshot(t.Context(), fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusInterrupted, out.Status, "the cut-short Resume wrote nothing")
 	assert.NoError(e.Resume(t.Context(), fk, nil))
 	assert.Equal(workflow.StatusCompleted, awaitBounded(t, e, fk).Status)
@@ -142,15 +142,15 @@ func TestDeadline_ALostResumeCommitIs504(t *testing.T) {
 	mux.HandleTask("dltwo/join", func(ctx context.Context, f *workflow.Flow) error { return nil })
 	e, _ := newLostCommitEngine(t, mux)
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	fk, err := e.Create(t.Context(), "dltwo/g", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	_, _, flowID, _, err := keys.ParseFlowKey(fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	interrupted := func() int {
 		var n int
-		assert.Must(assert.NoError(sh.DB().QueryRowContext(t.Context(),
-			"SELECT COUNT(*) FROM dwarf_steps WHERE flow_id=? AND status='"+workflow.StatusInterrupted+"'", flowID).Scan(&n)))
+		assert.MustNoError(sh.DB().QueryRowContext(t.Context(),
+			"SELECT COUNT(*) FROM dwarf_steps WHERE flow_id=? AND status='"+workflow.StatusInterrupted+"'", flowID).Scan(&n))
 		return n
 	}
 	assert.Must(assert.True(enginetest.WaitUntil(t, 10*time.Second, func() bool { return interrupted() == 2 }), "both branches never interrupted"))
@@ -174,7 +174,7 @@ func TestDeadline_ARunCutShortInItsWaitIs504(t *testing.T) {
 	lostCommitLinear(mux, "dlrun", nil)
 	e, _ := newLostCommitEngine(t, mux)
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 
 	sh.SetTimeoutMedium(time.Nanosecond) // the wait's reads; the create's are short
 	fk, out, err := e.Run(t.Context(), "dlrun/g", nil, nil)

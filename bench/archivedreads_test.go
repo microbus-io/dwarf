@@ -60,7 +60,7 @@ func TestArchivedListWindow_FitsTheArchiveLimit(t *testing.T) {
 	assert.NoError(eng.SetHost(hosts.NewMux()))
 	assert.NoError(eng.SetRetention(100))
 	assert.NoError(errors.Join(archiveOverrides(eng, slog.New(slog.DiscardHandler))...)) // the 600s day, as the rig sets it
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 	now := time.Now()
 	_, err := eng.ListClosed(ctx, workflow.Query{FromTime: now.Add(-archivedListWindow()), ToTime: now, Limit: 10})
 	assert.NoError(err)

@@ -44,7 +44,7 @@ func TestHighestID_AnIDAllocatedAfterTheReadIsAboveIt(t *testing.T) {
 	g := workflow.NewGraph("HighestID")
 	g.SetURL("Wait", "highestid/wait")
 	g.AddTransition("Wait", workflow.End)
-	assert.Must(assert.NoError(g.Validate()))
+	assert.MustNoError(g.Validate())
 	mux.HandleGraph("highestid/wf", g)
 	mux.HandleTask("highestid/wait", func(ctx context.Context, f *workflow.Flow) error {
 		_, err := f.Interrupt(nil, nil)
@@ -53,14 +53,14 @@ func TestHighestID_AnIDAllocatedAfterTheReadIsAboveIt(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(context.Background())
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(ctx)))
+	assert.MustNoError(e.Startup(ctx))
 	fk, out, err := e.Run(ctx, "highestid/wf", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Must(assert.Equal(workflow.StatusInterrupted, out.Status))
 	_, flowHour, flowID, _, err := keys.ParseFlowKey(fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 
 	const writers, afterRead = 6, 5
@@ -113,7 +113,7 @@ func TestHighestID_AnIDAllocatedAfterTheReadIsAboveIt(t *testing.T) {
 		}
 	}
 	cutoff, err := highestID(ctx, db, "dwarf_steps", "step_id")
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	read.Store(true)
 	wg.Wait()
 	close(failed)
@@ -139,28 +139,28 @@ func TestHighestID_AnOpenInsertDoesNotHoldTheRead(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(context.Background())
 	e.SetHost(hosts.NewMux())
-	assert.Must(assert.NoError(e.Startup(ctx)))
+	assert.MustNoError(e.Startup(ctx))
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	if db.DriverName() == "sqlite" {
 		t.Skip("one writer: a reader waits on it")
 	}
 
 	tx, err := db.Begin()
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	defer tx.Rollback()
 	var open int64
 	b := newTxBatch(ctx, tx)
 	queueInsertID(b, "step_id", func(v int64) { open = v },
 		"INSERT INTO dwarf_steps (flow_id, step_depth, step_token, task_name, task_url, status, time_budget_ms, flow_created_hour)"+
 			" VALUES (0, 1, ?, 'Open', 'highestid/open', '"+workflow.StatusCompleted+"', 1, 0)", keys.RandomIdentifier(16))
-	assert.Must(assert.NoError(b.flush()))
+	assert.MustNoError(b.flush())
 
 	readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	highest, err := highestID(readCtx, db, "dwarf_steps", "step_id")
-	assert.Must(assert.NoError(err, "the read must not wait on the open insert"))
+	assert.MustNoError(err, "the read must not wait on the open insert")
 	if db.DriverName() == "mssql" {
 		assert.True(highest >= int(open), "the read sees the uncommitted insert", highest, open)
 	}

@@ -97,7 +97,7 @@ func newCohortRaceRig(t *testing.T, prefix string) *cohortRaceRig {
 	r.e = NewEngineUnderTest(t.Name())
 	assert.NoError(r.e.SetWorkers(4)) // both branches must be in their tasks at once
 	r.e.SetHost(mux)
-	assert.Must(assert.NoError(r.e.Startup(t.Context())))
+	assert.MustNoError(r.e.Startup(t.Context()))
 	// Cleanups run LIFO: the gates open first, so no worker is left blocked in a task when Shutdown drains.
 	t.Cleanup(func() { r.e.Shutdown(context.Background()) })
 	t.Cleanup(func() { r.releaseX(); r.releaseY() })
@@ -108,7 +108,7 @@ func newCohortRaceRig(t *testing.T, prefix string) *cohortRaceRig {
 	r.shard, _, r.flowID, _, err = keys.ParseFlowKey(r.fk)
 	assert.NoError(err)
 	sh, err := r.e.db.Shard(r.shard)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	r.db = sh.DB()
 
 	// Both branches inside their tasks means A's transition has committed, so A is past the checkpoint a test
@@ -295,11 +295,11 @@ func TestFork_ReconnectsCompletedSiblingWithFencedArrival(t *testing.T) {
 	defer seams.Resume(diagnostics.CheckpointBeforeTransitionTx)
 	r.releaseY()
 	assert.Must(assert.True(seams.WaitTimeout(ctx, diagnostics.CheckpointBeforeTransitionTx, 10*time.Second*enginetest.TimeoutScale())))
-	assert.Must(assert.NoError(terminateTree(ctx, r.e, r.fk, "test")))
+	assert.MustNoError(terminateTree(ctx, r.e, r.fk, "test"))
 	r.releaseFenced(t, "Y")
 
 	steps, err := r.e.History(ctx, r.fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	var xKey string
 	for _, step := range steps {
 		if step.TaskName == "X" {
@@ -308,18 +308,18 @@ func TestFork_ReconnectsCompletedSiblingWithFencedArrival(t *testing.T) {
 	}
 	assert.Must(assert.NotEqual("", xKey))
 	forkKey, err := r.e.Fork(ctx, xKey, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	// Y is copied with its fenced transition and its lease expired: the orphan repair replays it, and its arrival
 	// resolves the fan-in.
 	r.e.drainJanitorKinds(ctx, janitor.JobOrphanRepair)
 	out, err := r.e.Await(ctx, forkKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusCompleted, out.Status)
 	assert.Equal(int32(1), r.jRuns.Load())
 	assert.Equal("yes", out.State.GetString("joined"), "the fan-in's output must reach the final state")
 
 	forkHistory, err := r.e.History(ctx, forkKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	var ySuccessor, joinKey string
 	for _, step := range forkHistory {
 		switch step.TaskName {
@@ -332,7 +332,7 @@ func TestFork_ReconnectsCompletedSiblingWithFencedArrival(t *testing.T) {
 	assert.Must(assert.NotEqual("", joinKey))
 	assert.Equal(joinKey, ySuccessor, "the kept sibling must link to the new fan-in")
 	_, _, forkID, _, err := keys.ParseFlowKey(forkKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(1, enginetest.CountRows(t, r.e, r.shard,
 		"SELECT COUNT(*) FROM dwarf_steps WHERE flow_id=? AND task_name='Y' AND branch_exit=1 AND successor_id=0", forkID))
 }
@@ -360,7 +360,7 @@ func TestFork_ReplaysAFencedArrivalInAnInnerCohort(t *testing.T) {
 	g.AddTransition("Rerun", "OuterJoin")
 	g.SetFanIn("InnerJoin")
 	g.SetFanIn("OuterJoin")
-	assert.Must(assert.NoError(g.Validate()))
+	assert.MustNoError(g.Validate())
 	mux.HandleGraph("innerfenced/g", g)
 	for _, name := range []string{"Outer", "Rerun", "Inner", "Fast", "InnerJoin"} {
 		mux.HandleTask("innerfenced/"+name, func(context.Context, *workflow.Flow) error { return nil })
@@ -382,14 +382,14 @@ func TestFork_ReplaysAFencedArrivalInAnInnerCohort(t *testing.T) {
 	defer e.Shutdown(context.Background())
 	defer open() // below the Shutdown, so no worker is left in Held when it drains
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.SetWorkers(5)))
-	assert.Must(assert.NoError(e.Startup(ctx)))
+	assert.MustNoError(e.SetWorkers(5))
+	assert.MustNoError(e.Startup(ctx))
 	fk, err := e.Create(ctx, "innerfenced/g", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	shard, _, flowID, _, err := keys.ParseFlowKey(fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	sh, err := e.db.Shard(shard)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	r := &cohortRaceRig{e: e, fk: fk, db: sh.DB(), shard: shard, flowID: flowID}
 
 	// Rerun has arrived at OuterJoin and Fast at InnerJoin; Held's arrival is held before its transition, then fenced by
@@ -403,12 +403,12 @@ func TestFork_ReplaysAFencedArrivalInAnInnerCohort(t *testing.T) {
 	defer seams.Resume(diagnostics.CheckpointBeforeTransitionTx)
 	open()
 	assert.Must(assert.True(seams.WaitTimeout(ctx, diagnostics.CheckpointBeforeTransitionTx, 5*time.Second*enginetest.TimeoutScale())))
-	assert.Must(assert.NoError(terminateTree(ctx, e, fk, "test")))
+	assert.MustNoError(terminateTree(ctx, e, fk, "test"))
 	r.releaseFenced(t, "Held")
 
 	var rerunKey string
 	steps, err := e.History(ctx, fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	for _, step := range steps {
 		if step.TaskName == "Rerun" {
 			rerunKey = step.StepKey
@@ -416,16 +416,16 @@ func TestFork_ReplaysAFencedArrivalInAnInnerCohort(t *testing.T) {
 	}
 	assert.Must(assert.NotEqual("", rerunKey))
 	forkKey, err := e.Fork(ctx, rerunKey, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	e.drainJanitorKinds(ctx, janitor.JobOrphanRepair)
 	out, err := e.Await(ctx, forkKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusCompleted, out.Status)
 	assert.Equal(int32(1), outerJoins.Load())
 	assert.Equal("yes", out.State.GetString("joined"), "the outer fan-in's output must reach the final state")
 
 	_, _, forkID, _, err := keys.ParseFlowKey(forkKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(1, enginetest.CountRows(t, e, shard,
 		"SELECT COUNT(*) FROM dwarf_steps WHERE flow_id=? AND task_name='InnerJoin'", forkID))
 	assert.Equal(0, enginetest.CountRows(t, e, shard,
@@ -475,23 +475,23 @@ func forkAtFencedSibling(t *testing.T, prefix string, branch func(g *workflow.Gr
 		g.SetURL(name, prefix+"/"+name)
 		mux.HandleTask(prefix+"/"+name, h)
 	}
-	assert.Must(assert.NoError(g.Validate()))
+	assert.MustNoError(g.Validate())
 	mux.HandleGraph(prefix+"/g", g)
 
 	e := NewEngineUnderTest(t.Name())
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.SetWorkers(4)))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.SetWorkers(4))
+	assert.MustNoError(e.Startup(t.Context()))
 	// Cleanups run LIFO: the gate opens first, so no worker is left in A when Shutdown drains.
 	t.Cleanup(func() { e.Shutdown(context.Background()) })
 	t.Cleanup(open)
 
 	fk, err := e.Create(ctx, prefix+"/g", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	shard, _, flowID, _, err := keys.ParseFlowKey(fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	sh, err := e.db.Shard(shard)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	r := &cohortRaceRig{e: e, fk: fk, db: sh.DB(), shard: shard, flowID: flowID}
 	assert.Must(assert.True(enginetest.WaitUntil(t, 5*time.Second, func() bool {
 		return enginetest.CountRows(t, e, shard,
@@ -502,7 +502,7 @@ func forkAtFencedSibling(t *testing.T, prefix string, branch func(g *workflow.Gr
 	defer seams.Resume(diagnostics.CheckpointBeforeTransitionTx)
 	open()
 	assert.Must(assert.True(seams.WaitTimeout(ctx, diagnostics.CheckpointBeforeTransitionTx, 5*time.Second*enginetest.TimeoutScale())))
-	assert.Must(assert.NoError(terminateTree(ctx, e, fk, "test")))
+	assert.MustNoError(terminateTree(ctx, e, fk, "test"))
 	r.releaseFenced(t, "A")
 	if beforeFork != nil {
 		beforeFork(r)
@@ -510,7 +510,7 @@ func forkAtFencedSibling(t *testing.T, prefix string, branch func(g *workflow.Gr
 
 	var rerunKey string
 	steps, err := e.History(ctx, fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	for _, step := range steps {
 		if step.TaskName == "Rerun" {
 			rerunKey = step.StepKey
@@ -518,7 +518,7 @@ func forkAtFencedSibling(t *testing.T, prefix string, branch func(g *workflow.Gr
 	}
 	assert.Must(assert.NotEqual("", rerunKey))
 	forkKey, err := e.Fork(ctx, rerunKey, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	e.drainJanitorKinds(ctx, janitor.JobOrphanRepair)
 	return e, forkKey
 }
@@ -558,13 +558,13 @@ func TestFork_ReplaysAFencedInteriorStep(t *testing.T) {
 		},
 	}, nil)
 	out, err := e.Await(t.Context(), forkKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusCompleted, out.Status)
 	assert.Equal(int32(1), bRuns.Load(), "B runs once, in the fork")
 	assert.Equal("yes", out.State.GetString("b"))
 	assert.Equal("yes", out.State.GetString("joined"))
 	steps, err := e.History(t.Context(), forkKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal("B", successorTask(steps, "A"))
 	assert.Equal("J", successorTask(steps, "B"))
 	enginetest.AssertInvariants(t, e)
@@ -593,12 +593,12 @@ func TestFork_ReplaysAFencedGoto(t *testing.T) {
 		},
 	}, nil)
 	out, err := e.Await(t.Context(), forkKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusCompleted, out.Status)
 	assert.Equal(int32(1), detourRuns.Load(), "the replay follows A's Goto")
 	assert.Equal("yes", out.State.GetString("detour"))
 	steps, err := e.History(t.Context(), forkKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal("Detour", successorTask(steps, "A"))
 	enginetest.AssertInvariants(t, e)
 }
@@ -624,7 +624,7 @@ func TestFork_ReplaysAFencedErrorRoute(t *testing.T) {
 		},
 	}, nil)
 	out, err := e.Await(t.Context(), forkKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusCompleted, out.Status)
 	assert.Equal(int32(1), handled.Load(), "the replay routes A to its handler")
 	assert.Equal("yes", out.State.GetString("handled"))
@@ -649,10 +649,10 @@ func TestFork_ACoveredRunReplaysUncovered(t *testing.T) {
 		// The shape a held caller's completion leaves when the tree closes before its cancellation is routed.
 		_, err := r.db.ExecContext(context.Background(),
 			"UPDATE dwarf_steps SET cancelling=1 WHERE flow_id=? AND task_name='A'", r.flowID)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 	})
 	out, err := e.Await(t.Context(), forkKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusCompleted, out.Status)
 	assert.Equal("yes", out.State.GetString("b"))
 	enginetest.AssertInvariants(t, e)

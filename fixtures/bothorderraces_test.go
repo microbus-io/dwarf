@@ -58,7 +58,7 @@ func TestCompleteFlowVsTerminate_BothOrders(t *testing.T) {
 		mux.HandleTask(prefix+"/a", func(ctx context.Context, f *workflow.Flow) error { return nil })
 		e := engine.NewEngineUnderTest(t.Name())
 		e.SetHost(mux)
-		assert.Must(assert.NoError(e.Startup(t.Context())))
+		assert.MustNoError(e.Startup(t.Context()))
 		return e, prefix + "/g"
 	}
 
@@ -174,14 +174,14 @@ func TestConcurrentInterrupt_FirstWriterWins(t *testing.T) {
 	// still parked on yGate would never return.
 	defer release()
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	fk, err := e.Create(ctx, "cip/parent", nil, nil)
 	assert.NoError(err)
 	shard, _, parentFlowID, _, err := keys.ParseFlowKey(fk)
 	assert.NoError(err)
 	sh, err := accessors.DB(e).Shard(shard)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 
 	callPayload := func() string {

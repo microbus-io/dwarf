@@ -78,7 +78,7 @@ func TestReducerDeleteflow(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	t.Run("a_branch_delete_of_a_reduced_field_withdraws_its_value", func(t *testing.T) {
 		assert := testarossa.For(t)

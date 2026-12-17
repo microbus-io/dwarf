@@ -37,7 +37,7 @@ func flowBudgetMs(t *testing.T, e *engine.Engine, flowKey string) int {
 	shardNum, _, flowID, _, err := keys.ParseFlowKey(flowKey)
 	assert.NoError(err)
 	sh, err := accessors.DB(e).Shard(shardNum)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	var ms int
 	err = db.QueryRowContext(context.Background(), "SELECT time_budget_ms FROM dwarf_flows WHERE flow_id=?", flowID).Scan(&ms)
@@ -52,7 +52,7 @@ func entryStepBudgetMs(t *testing.T, e *engine.Engine, flowKey string) int {
 	shardNum, _, flowID, _, err := keys.ParseFlowKey(flowKey)
 	assert.NoError(err)
 	sh, err := accessors.DB(e).Shard(shardNum)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	var ms int
 	err = db.QueryRowContext(context.Background(), "SELECT time_budget_ms FROM dwarf_steps WHERE flow_id=? ORDER BY step_id LIMIT_OFFSET(1, 0)", flowID).Scan(&ms)
@@ -78,7 +78,7 @@ func TestTimeBudget_FrozenAtCreate(t *testing.T) {
 	e := engine.NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	assert.NoError(e.SetTimeBudget(30 * time.Second))
 
 	// Explicit override: frozen on the flow row and seeded onto the entry step.
@@ -127,7 +127,7 @@ func TestTimeBudget_LeaseSizedFromRow(t *testing.T) {
 	e := engine.NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	assert.NoError(e.SetTimeBudget(1 * time.Second)) // tiny default
 
 	// Override well above the default; the lease must follow the override, not the 1s default.
@@ -139,7 +139,7 @@ func TestTimeBudget_LeaseSizedFromRow(t *testing.T) {
 	shardNum, _, flowID, _, err := keys.ParseFlowKey(fk)
 	assert.NoError(err)
 	sh, err := accessors.DB(e).Shard(shardNum)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	var leaseRemainingMs float64
 	var budgetMs int
@@ -189,7 +189,7 @@ func TestTimeBudget_InheritedBySubgraph(t *testing.T) {
 	e := engine.NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	assert.NoError(e.SetTimeBudget(30 * time.Second))
 
 	fk, outcome, err := e.Run(ctx, "timebudget/parent", nil, &workflow.FlowOptions{TimeBudget: 45 * time.Second})
@@ -200,7 +200,7 @@ func TestTimeBudget_InheritedBySubgraph(t *testing.T) {
 	shardNum, _, _, _, err := keys.ParseFlowKey(fk)
 	assert.NoError(err)
 	sh, err := accessors.DB(e).Shard(shardNum)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	var childBudgetMs int
 	err = db.QueryRowContext(ctx, "SELECT time_budget_ms FROM dwarf_flows WHERE surgraph_flow_id > 0 ORDER BY flow_id DESC LIMIT_OFFSET(1, 0)").Scan(&childBudgetMs)

@@ -105,7 +105,7 @@ func TestArchiveVisibility_AChildWithoutItsRootIsHidden(t *testing.T) {
 	rootKey, childKey, _, childStep := treeKeys(t, e)
 	_, _, childID, _, _ := keys.ParseFlowKey(childKey)
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	// The child's rows copied into today, as a staged copy writes them, and gone from the live tables; the root not.
 	dayColumns := strings.Join(columnsOf(t, db, migrations.FlowsTable(today)), ", ")
@@ -117,7 +117,7 @@ func TestArchiveVisibility_AChildWithoutItsRootIsHidden(t *testing.T) {
 		"DELETE FROM dwarf_flows WHERE flow_id=?",
 	} {
 		_, err := db.ExecContext(ctx, stmt, childID)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 	}
 	assert.Zero(closedListed(t, e), "the root is live, closed recently; the child hidden")
 	assertHidden(t, e, childKey, childStep, "a child whose root is not in its day")
@@ -148,10 +148,10 @@ func TestArchiveVisibility_AMarkedTreeIsHidden(t *testing.T) {
 	assert.NoError(err)
 
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	_, err = db.ExecContext(ctx, "UPDATE "+migrations.FlowsTable(today)+" SET unpark_after_ms=1 WHERE flow_id=?", rootID)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Zero(closedListed(t, e))
 	assertHidden(t, e, rootKey, rootStep, "a marked root")
 	assertHidden(t, e, childKey, childStep, "a child of a marked root")
@@ -161,7 +161,7 @@ func TestArchiveVisibility_AMarkedTreeIsHidden(t *testing.T) {
 	// Found through the directory - a tree archived two or more days after its creation - the answer is the same.
 	_, err = db.ExecContext(ctx, "INSERT INTO "+archiver.DirectoryTable+" (flow_id, day) SELECT flow_id, ? FROM "+
 		migrations.FlowsTable(today), today)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	for _, step := range []string{rootStep, childStep} {
 		_, err = e.Fork(ctx, step, nil)
 		assert.Equal(http.StatusNotFound, errors.StatusCode(err), "through the directory, too")
@@ -180,7 +180,7 @@ func TestArchiveVisibility_RootsListingsWalkTheRootsIndex(t *testing.T) {
 	today, err := e.archiveOn(1).Today(ctx)
 	assert.NoError(err)
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	var explain, priceOut string
 	switch db.DriverName() {

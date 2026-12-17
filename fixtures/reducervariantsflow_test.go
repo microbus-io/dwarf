@@ -41,7 +41,7 @@ func TestReducervariantsflow(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	graph := workflow.NewGraph("Reducer")
 	graph.SetURL("TaskA", "reducervariantsflow.verify:428/task-a")

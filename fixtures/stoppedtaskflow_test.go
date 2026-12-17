@@ -94,7 +94,7 @@ func TestStoppedTask_FanOutInterrupts(t *testing.T) {
 	defer eng.Shutdown(ctx)
 	assert.NoError(eng.SetWorkers(4))
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	flowKey, err := eng.Create(ctx, "stoppedtask.verify:428/fan", nil, nil)
 	assert.NoError(err)
@@ -178,10 +178,10 @@ func TestStoppedTask_TerminateKeepsWhatWasRecorded(t *testing.T) {
 	defer close(release) // declared after Shutdown, so it unwinds first
 	assert.NoError(eng.SetWorkers(4))
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	fanKey, err := eng.Create(ctx, "stoppedterm.verify:428/fan", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	awaitPropagatedInterrupts(t, eng, fanKey, 1, time.Minute)
 	close(gateB)
 	awaitPropagatedInterrupts(t, eng, fanKey, 2, time.Minute)
@@ -191,7 +191,7 @@ func TestStoppedTask_TerminateKeepsWhatWasRecorded(t *testing.T) {
 	assert.Equal("A", listedTask(t, eng, fanKey), "closed, it names the interrupt recorded when it was terminated")
 
 	runKey, err := eng.Create(ctx, "stoppedterm.verify:428/linear", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	select {
 	case <-started:
 	case <-time.After(30 * time.Second * enginetest.TimeoutScale()):
@@ -248,7 +248,7 @@ func TestStoppedTask_Linear(t *testing.T) {
 	defer releaseOnce.Do(func() { close(release) }) // declared after Shutdown, so it unwinds first
 	assert.NoError(eng.SetWorkers(4))
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	t.Run("running_records_none", func(t *testing.T) {
 		assert := testarossa.For(t)

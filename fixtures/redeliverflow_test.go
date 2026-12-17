@@ -48,7 +48,7 @@ func TestRedeliverflow(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(host)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	// stepOf returns the history record of the flow's step that ran task.
 	stepOf := func(t *testing.T, flowKey, task string) workflow.FlowStep {
@@ -94,13 +94,13 @@ func TestRedeliverflow(t *testing.T) {
 			10*time.Millisecond, 1, time.Minute))
 
 		flowKey, err := eng.Create(ctx, "redeliverflow.verify:428/approve", nil, nil)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		outcome, err := eng.Await(ctx, flowKey)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		assert.Must(assert.Equal(workflow.StatusInterrupted, outcome.Status))
-		assert.Must(assert.NoError(eng.Resume(ctx, flowKey, map[string]any{"approved": true})))
+		assert.MustNoError(eng.Resume(ctx, flowKey, map[string]any{"approved": true}))
 		outcome, err = eng.Await(ctx, flowKey)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		assert.Equal(workflow.StatusCompleted, outcome.Status, "one Resume answers the step")
 		assert.Equal(int32(1), asked.Load(), "the redelivered runs did not ask again")
 		assert.True(outcome.State.GetBool("approved"))
@@ -143,7 +143,7 @@ func TestRedeliverflow(t *testing.T) {
 			10*time.Millisecond, 1, time.Minute))
 
 		flowKey, outcome, err := eng.Run(ctx, "redeliverflow.verify:428/caller", nil, nil)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		assert.Equal(workflow.StatusCompleted, outcome.Status)
 		assert.Equal(9, outcome.State.GetInt("score"))
 		assert.Equal(int32(1), scored.Load(), "the child ran once: a redelivery keeps it")
@@ -182,7 +182,7 @@ func TestRedeliverflow(t *testing.T) {
 		}, time.Millisecond, 1, 0))
 
 		flowKey, outcome, err := eng.Run(ctx, "redeliverflow.verify:428/count-graph", nil, nil)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		assert.Equal(workflow.StatusCompleted, outcome.Status)
 		mu.Lock()
 		assert.Equal([]seen{{0, 0}, {0, 1}, {0, 2}, {1, 0}, {1, 1}}, dispatches, "a Redeliver leaves the attempt; a Retry resets the redeliveries")
@@ -216,7 +216,7 @@ func TestRedeliverflow(t *testing.T) {
 		}, 40*time.Millisecond, 2, 100*time.Millisecond))
 
 		flowKey, outcome, err := eng.Run(ctx, "redeliverflow.verify:428/wait-graph", nil, nil)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		assert.Equal(workflow.StatusFailed, outcome.Status)
 		assert.Contains(outcome.Error, "no worker")
 		wait := stepOf(t, flowKey, "Wait")
@@ -225,9 +225,9 @@ func TestRedeliverflow(t *testing.T) {
 
 		// A fork re-runs the step from the start: both counts start over.
 		forkKey, err := eng.Fork(ctx, wait.StepKey, map[string]any{"forked": true})
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		outcome, err = eng.Await(ctx, forkKey)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		assert.Equal(workflow.StatusCompleted, outcome.Status)
 		assert.Equal([2]int{0, 0}, forkedRun.Load())
 	})
@@ -253,13 +253,13 @@ func TestRedeliverflow(t *testing.T) {
 		}, time.Millisecond, 1, 0))
 
 		flowKey, err := eng.Create(ctx, "redeliverflow.verify:428/reset", nil, nil)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		outcome, err := eng.Await(ctx, flowKey)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		assert.Must(assert.Equal(workflow.StatusInterrupted, outcome.Status))
-		assert.Must(assert.NoError(eng.Resume(ctx, flowKey, nil)))
+		assert.MustNoError(eng.Resume(ctx, flowKey, nil))
 		outcome, err = eng.Await(ctx, flowKey)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		assert.Equal(workflow.StatusCompleted, outcome.Status)
 		mu.Lock()
 		assert.Equal([]int{0, 1, 2, 0, 1, 2}, seen, "the Resume set the count back to 0")
@@ -303,7 +303,7 @@ func TestRedeliverflow(t *testing.T) {
 			}, time.Millisecond, 1, 0))
 
 			_, outcome, err := eng.Run(ctx, "redeliverflow.verify:428/reset-caller-"+how, nil, nil)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			assert.Equal(workflow.StatusCompleted, outcome.Status)
 			mu.Lock()
 			assert.Equal([]int{0, 1, 2, 0, 1, 2}, seen, "the subgraph's outcome set the count back to 0")
@@ -358,12 +358,12 @@ func TestRedeliverflow(t *testing.T) {
 			})
 
 			flowKey, err := eng.Create(ctx, "redeliverflow.verify:428/loop-graph-"+mode, nil, nil)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			assert.Must(assert.True(enginetest.WaitUntil(t, time.Minute, func() bool { return runs.Load() >= 2 }), "the caller was redelivered"))
-			assert.Must(assert.NoError(eng.Cancel(ctx, flowKey, "stop")))
+			assert.MustNoError(eng.Cancel(ctx, flowKey, "stop"))
 			atCancel := runs.Load()
 			outcome, err := enginetest.BoundedAwait(t, eng, flowKey) // a caller redelivered for ever would never stop
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			if mode == "routes_the_cancellation" {
 				// The caller's onError handler receives the cancellation and carries the flow on.
 				assert.Equal(workflow.StatusCompleted, outcome.Status)
@@ -394,12 +394,12 @@ func TestRedeliverflow(t *testing.T) {
 		})
 
 		flowKey, err := eng.Create(ctx, "redeliverflow.verify:428/forged-graph", nil, nil)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		assert.Must(assert.True(enginetest.WaitUntil(t, time.Minute, func() bool { return forged.Load() >= 2 }), "the reply redelivered"))
-		assert.Must(assert.NoError(eng.Cancel(ctx, flowKey, "stop")))
+		assert.MustNoError(eng.Cancel(ctx, flowKey, "stop"))
 		atCancel := forged.Load()
 		outcome, err := enginetest.BoundedAwait(t, eng, flowKey)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		assert.Equal(workflow.StatusCancelled, outcome.Status, "the engine takes the Redeliver as the cancellation")
 		assert.True(forged.Load()-atCancel <= 2, "at most one run past the claim the Cancel caught: %d", forged.Load()-atCancel)
 		enginetest.AssertInvariants(t, eng)
@@ -431,14 +431,14 @@ func TestRedeliverflow(t *testing.T) {
 		})
 
 		flowKey, err := eng.Create(ctx, "redeliverflow.verify:428/checked-graph", nil, nil)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		assert.Must(assert.True(enginetest.WaitUntil(t, time.Minute, func() bool { return waits.Load() >= 1 }), "the caller waited"))
-		assert.Must(assert.NoError(eng.Cancel(ctx, flowKey, "stop")))
+		assert.MustNoError(eng.Cancel(ctx, flowKey, "stop"))
 		outcome, err := enginetest.BoundedAwait(t, eng, flowKey)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		assert.Equal(workflow.StatusCancelled, outcome.Status, "a held caller takes the cancellation whatever it returns")
 		steps, err := eng.History(ctx, flowKey)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		kept := false
 		for _, s := range steps {
 			kept = kept || s.Status == workflow.StatusCancelled && strings.Contains(s.Error, "Redeliver is for the host")
@@ -479,7 +479,7 @@ func TestRedeliverflow(t *testing.T) {
 			})
 
 			flowKey, outcome, err := eng.Run(ctx, "redeliverflow.verify:428/misuse-graph-"+mode, nil, nil)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			if mode == "routes_to_on_error" {
 				assert.Equal(workflow.StatusCompleted, outcome.Status)
 				assert.Equal(http.StatusBadRequest, outcome.State.GetInt("status"))
@@ -507,7 +507,7 @@ func TestRedeliverflow(t *testing.T) {
 		})
 
 		_, outcome, err := eng.Run(ctx, "redeliverflow.verify:428/both-graph", nil, nil)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		assert.Equal(workflow.StatusFailed, outcome.Status)
 		assert.Contains(outcome.Error, "competing control signals")
 	})

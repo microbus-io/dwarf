@@ -103,12 +103,12 @@ func newPeerLossRigWith(t *testing.T, trusted bool, opts *workflow.FlowOptions, 
 		r.e.peerLossPatience = 0
 		r.e.peerLossClaimAge = 0 // a step claimed a moment ago is old enough (TestPeerLoss_ARecentClaimIsLeftToItsOwner)
 	}
-	assert.Must(assert.NoError(r.e.Startup(t.Context())))
+	assert.MustNoError(r.e.Startup(t.Context()))
 
 	var err error
 	r.beforeClaim = time.Now()
 	r.flowKey, err = r.e.Create(ctx, "peerloss/g", nil, opts)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	select {
 	case <-started:
 	case <-time.After(10 * time.Second * enginetest.TimeoutScale()):
@@ -116,11 +116,11 @@ func newPeerLossRigWith(t *testing.T, trusted bool, opts *workflow.FlowOptions, 
 	}
 	var flowID int
 	r.shard, _, flowID, _, err = keys.ParseFlowKey(r.flowKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	sh, err := r.e.db.Shard(r.shard)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	r.db = sh.DB()
-	assert.Must(assert.NoError(r.db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE flow_id=? AND task_name='Work'", flowID).Scan(&r.stepID)))
+	assert.MustNoError(r.db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE flow_id=? AND task_name='Work'", flowID).Scan(&r.stepID))
 	return r
 }
 
@@ -131,8 +131,8 @@ func (r *peerLossRig) ownedByAGoneEngine(t *testing.T) (leaseSeq int) {
 	assert := testarossa.For(t)
 	ctx := context.Background()
 	_, err := r.db.ExecContext(ctx, "UPDATE dwarf_steps SET engine_id=?, run_id=? WHERE step_id=?", goneEngineID, goneEngineID, r.stepID)
-	assert.Must(assert.NoError(err))
-	assert.Must(assert.NoError(r.db.QueryRowContext(ctx, "SELECT lease_seq FROM dwarf_steps WHERE step_id=?", r.stepID).Scan(&leaseSeq)))
+	assert.MustNoError(err)
+	assert.MustNoError(r.db.QueryRowContext(ctx, "SELECT lease_seq FROM dwarf_steps WHERE step_id=?", r.stepID).Scan(&leaseSeq))
 	return leaseSeq
 }
 
@@ -146,7 +146,7 @@ func (r *peerLossRig) takenBack(t *testing.T, leaseSeq int) (status string, seq 
 	deadline := time.Now().Add(10 * time.Second * enginetest.TimeoutScale())
 	for {
 		r.e.recoverLeases(ctx)
-		assert.Must(assert.NoError(r.db.QueryRowContext(ctx, "SELECT status, lease_seq FROM dwarf_steps WHERE step_id=?", r.stepID).Scan(&status, &seq)))
+		assert.MustNoError(r.db.QueryRowContext(ctx, "SELECT status, lease_seq FROM dwarf_steps WHERE step_id=?", r.stepID).Scan(&status, &seq))
 		if seq > leaseSeq || time.Now().After(deadline) {
 			return status, seq
 		}
@@ -163,8 +163,8 @@ func (r *peerLossRig) waitsForItsRerun(t *testing.T) {
 	var status string
 	var parked int
 	var dueInMs float64
-	assert.Must(assert.NoError(r.db.QueryRowContext(context.Background(),
-		"SELECT status, parked, DATE_DIFF_MILLIS(not_before, NOW_UTC()) FROM dwarf_steps WHERE step_id=?", r.stepID).Scan(&status, &parked, &dueInMs)))
+	assert.MustNoError(r.db.QueryRowContext(context.Background(),
+		"SELECT status, parked, DATE_DIFF_MILLIS(not_before, NOW_UTC()) FROM dwarf_steps WHERE step_id=?", r.stepID).Scan(&status, &parked, &dueInMs))
 	assert.Equal(workflow.StatusPending, status)
 	want := time.Duration(r.e.timeBudgetMs.Load())*time.Millisecond + defaultRerunMargin
 	dueIn := time.Duration(dueInMs) * time.Millisecond
@@ -179,7 +179,7 @@ func (r *peerLossRig) rerunNow(t *testing.T) {
 	assert := testarossa.For(t)
 	_, err := r.db.ExecContext(context.Background(), "UPDATE dwarf_steps SET not_before=NOW_UTC(), parked=? WHERE step_id=? AND status='"+workflow.StatusPending+"'",
 		parkedNone, r.stepID)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 }
 
 // TestPeerLoss_AGoneOwnersRunningStepIsTakenBack pins lease recovery's early take-back: a running step whose lease
@@ -199,7 +199,7 @@ func TestPeerLoss_AGoneOwnersRunningStepIsTakenBack(t *testing.T) {
 	awaitCtx, cancel := context.WithTimeout(ctx, 30*time.Second*enginetest.TimeoutScale())
 	defer cancel()
 	outcome, err := r.e.Await(awaitCtx, r.flowKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusCompleted, outcome.Status, outcome.Error)
 	assert.Equal(2, outcome.State.GetInt("run"), "the second run's output")
 	assert.Equal(int32(2), r.runs.Load())
@@ -210,7 +210,7 @@ func TestPeerLoss_AGoneOwnersRunningStepIsTakenBack(t *testing.T) {
 		return enginetest.CountRows(t, r.e, r.shard, "SELECT COUNT(*) FROM dwarf_steps WHERE step_id=? AND status='"+workflow.StatusRunning+"'", r.stepID) == 0
 	}))
 	snap, err := r.e.Snapshot(ctx, r.flowKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(2, snap.State.GetInt("run"), "the fenced first run changed nothing")
 	enginetest.AssertInvariants(t, r.e)
 }
@@ -236,7 +236,7 @@ func TestPeerLoss_ATakenBackStepRunsAgainOnlyAfterItsCallsDeadline(t *testing.T)
 	awaitCtx, cancel := context.WithTimeout(ctx, 30*time.Second*enginetest.TimeoutScale())
 	defer cancel()
 	outcome, err := r.e.Await(awaitCtx, r.flowKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusCompleted, outcome.Status, outcome.Error)
 	assert.Equal(2, outcome.State.GetInt("run"), "the step taken back ran again")
 	// The database's clock rounds to the millisecond.
@@ -254,7 +254,7 @@ func TestPeerLoss_ARunningReplayTakenBackIsDueAtOnce(t *testing.T) {
 	ctx := context.Background()
 	r := newPeerLossRig(t, true)
 	_, err := r.db.ExecContext(ctx, "UPDATE dwarf_steps SET advancing=1 WHERE step_id=?", r.stepID)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	leaseSeq := r.ownedByAGoneEngine(t)
 	_, seq := r.takenBack(t, leaseSeq)
 	assert.Must(assert.True(seq > leaseSeq, "not taken back"))
@@ -263,8 +263,8 @@ func TestPeerLoss_ARunningReplayTakenBackIsDueAtOnce(t *testing.T) {
 	var status string
 	var parked, nowSeq int
 	var dueInMs float64
-	assert.Must(assert.NoError(r.db.QueryRowContext(ctx,
-		"SELECT status, parked, lease_seq, DATE_DIFF_MILLIS(not_before, NOW_UTC()) FROM dwarf_steps WHERE step_id=?", r.stepID).Scan(&status, &parked, &nowSeq, &dueInMs)))
+	assert.MustNoError(r.db.QueryRowContext(ctx,
+		"SELECT status, parked, lease_seq, DATE_DIFF_MILLIS(not_before, NOW_UTC()) FROM dwarf_steps WHERE step_id=?", r.stepID).Scan(&status, &parked, &nowSeq, &dueInMs))
 	if status == workflow.StatusPending {
 		assert.True(dueInMs <= 0, "the replay waits %vms for a rerun time", dueInMs)
 		assert.Equal(parkedNone, parked, "the replay is parked")
@@ -285,7 +285,7 @@ func TestPeerLoss_NothingIsTakenBackBeforeTheRegistryIsTrusted(t *testing.T) {
 	r.e.recoverLeases(ctx)
 	var status string
 	var seq int
-	assert.Must(assert.NoError(r.db.QueryRowContext(ctx, "SELECT status, lease_seq FROM dwarf_steps WHERE step_id=?", r.stepID).Scan(&status, &seq)))
+	assert.MustNoError(r.db.QueryRowContext(ctx, "SELECT status, lease_seq FROM dwarf_steps WHERE step_id=?", r.stepID).Scan(&status, &seq))
 	assert.Equal(workflow.StatusRunning, status, "taken back before the registry was trusted")
 	assert.Equal(leaseSeq, seq)
 	assert.Equal(int32(1), r.runs.Load())
@@ -301,9 +301,9 @@ func TestPeerLoss_ARegistryGapAfterSelectionLeavesTheLiveLeaseAlone(t *testing.T
 		"UPDATE dwarf_steps SET lease_expires=DATE_ADD_MILLIS(lease_expires, -90000), updated_at=DATE_ADD_MILLIS(NOW_UTC(), -90000) WHERE step_id=?",
 		r.stepID,
 	)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	_, err = r.db.ExecContext(ctx, "INSERT INTO dwarf_peers (engine_id, run_id, ordering_seq) VALUES (?, ?, ?)", goneEngineID, goneEngineID, goneEngineID)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 
 	seams := r.e.diags.Seams()
 	selected := diagnostics.CheckpointLeaseRecoverySelected
@@ -334,17 +334,17 @@ func TestPeerLoss_ARegistryGapAfterSelectionLeavesTheLiveLeaseAlone(t *testing.T
 	assert.Must(assert.True(seams.Wait(ctx, peerPass), "Sonar did not reach its next pass"))
 	assert.Must(assert.True(enginetest.WaitUntil(t, 5*time.Second, r.e.sonarFor(r.shard).Blind), "Sonar did not go blind"))
 	_, err = r.db.ExecContext(ctx, "UPDATE dwarf_peers SET seen_at=DATE_ADD_MILLIS(NOW_UTC(), -90000)")
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	seams.Resume(selected)
 	select {
 	case err = <-done:
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 	case <-ctx.Done():
 		t.Fatal("lease recovery did not finish")
 	}
 
 	var after int
-	assert.Must(assert.NoError(r.db.QueryRowContext(ctx, "SELECT lease_seq FROM dwarf_steps WHERE step_id=?", r.stepID).Scan(&after)))
+	assert.MustNoError(r.db.QueryRowContext(ctx, "SELECT lease_seq FROM dwarf_steps WHERE step_id=?", r.stepID).Scan(&after))
 	assert.Equal(before, after, "the sweep reset an unexpired lease after losing registry trust")
 }
 
@@ -373,15 +373,15 @@ func TestPeerLoss_AStepReclaimedAfterTheReadIsLeftAlone(t *testing.T) {
 	assert.Must(assert.True(r.e.diags.Seams().WaitTimeout(ctx, diagnostics.CheckpointLeaseRecoverySelected, 10*time.Second*enginetest.TimeoutScale()),
 		"lease recovery never read its candidates"))
 	_, err := r.db.ExecContext(ctx, "UPDATE dwarf_steps SET engine_id=?, lease_seq=lease_seq+1 WHERE step_id=?", r.e.engineID, r.stepID)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	var seq int
-	assert.Must(assert.NoError(r.db.QueryRowContext(ctx, "SELECT lease_seq FROM dwarf_steps WHERE step_id=?", r.stepID).Scan(&seq)))
+	assert.MustNoError(r.db.QueryRowContext(ctx, "SELECT lease_seq FROM dwarf_steps WHERE step_id=?", r.stepID).Scan(&seq))
 	r.e.diags.Seams().Resume(diagnostics.CheckpointLeaseRecoverySelected)
 	<-done
 
 	var status string
 	var after int
-	assert.Must(assert.NoError(r.db.QueryRowContext(ctx, "SELECT status, lease_seq FROM dwarf_steps WHERE step_id=?", r.stepID).Scan(&status, &after)))
+	assert.MustNoError(r.db.QueryRowContext(ctx, "SELECT status, lease_seq FROM dwarf_steps WHERE step_id=?", r.stepID).Scan(&status, &after))
 	assert.Equal(workflow.StatusRunning, status, "a re-claimed step was taken back")
 	assert.Equal(seq, after)
 }
@@ -408,26 +408,26 @@ func TestPeerLoss_AGoneOwnersAdvancingStepIsReplayed(t *testing.T) {
 	e.SetHost(mux)
 	e.peerLossPatience = 0
 	e.peerLossClaimAge = 0
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	// Freeze A after its completion write, before its transition.
 	e.diags.Seams().Break(diagnostics.CheckpointBeforeTransitionTx)
 	fk, err := e.Create(ctx, "peerlossadv/g", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Must(assert.True(e.diags.Seams().WaitTimeout(ctx, diagnostics.CheckpointBeforeTransitionTx, 10*time.Second*enginetest.TimeoutScale()),
 		"A never reached its transition"))
 	shard, _, flowID, _, err := keys.ParseFlowKey(fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	sh, err := e.db.Shard(shard)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	var stepID int
-	assert.Must(assert.NoError(db.QueryRowContext(ctx,
-		"SELECT step_id FROM dwarf_steps WHERE flow_id=? AND task_name='A' AND status='"+workflow.StatusCompleted+"' AND advancing=1", flowID).Scan(&stepID)))
+	assert.MustNoError(db.QueryRowContext(ctx,
+		"SELECT step_id FROM dwarf_steps WHERE flow_id=? AND task_name='A' AND status='"+workflow.StatusCompleted+"' AND advancing=1", flowID).Scan(&stepID))
 	_, err = db.ExecContext(ctx, "UPDATE dwarf_steps SET engine_id=?, run_id=? WHERE step_id=?", goneEngineID, goneEngineID, stepID)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	var before int
-	assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT lease_seq FROM dwarf_steps WHERE step_id=?", stepID).Scan(&before)))
+	assert.MustNoError(db.QueryRowContext(ctx, "SELECT lease_seq FROM dwarf_steps WHERE step_id=?", stepID).Scan(&before))
 
 	// Driven until it lands: under load the test cadence's Sonar can be blind for a pass (peerLossRig.takenBack).
 	var after int
@@ -435,7 +435,7 @@ func TestPeerLoss_AGoneOwnersAdvancingStepIsReplayed(t *testing.T) {
 		turnCtx, doneTurn := e.dbTurn(ctx, shard)
 		_ = e.recoverOrphanedFlows(turnCtx, db, shard)
 		doneTurn()
-		assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT lease_seq FROM dwarf_steps WHERE step_id=?", stepID).Scan(&after)))
+		assert.MustNoError(db.QueryRowContext(ctx, "SELECT lease_seq FROM dwarf_steps WHERE step_id=?", stepID).Scan(&after))
 		if after > before || time.Now().After(deadline) {
 			break
 		}
@@ -447,7 +447,7 @@ func TestPeerLoss_AGoneOwnersAdvancingStepIsReplayed(t *testing.T) {
 	awaitCtx, cancel := context.WithTimeout(ctx, 30*time.Second*enginetest.TimeoutScale())
 	defer cancel()
 	outcome, err := e.Await(awaitCtx, fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusCompleted, outcome.Status, outcome.Error)
 	assert.Equal(int32(1), runsA.Load(), "a replay runs no task")
 	assert.Equal(int32(1), runsB.Load(), "the transition committed once")
@@ -469,7 +469,7 @@ func TestPeerLoss_ExpiredAdvancingStepIsRewoundWhenThePeerReadFails(t *testing.T
 		"UPDATE dwarf_steps SET status=?, advancing=1, lease_expires=DATE_ADD_MILLIS(NOW_UTC(), -1000) WHERE step_id=?",
 		workflow.StatusCompleted, r.stepID,
 	)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	// A second advancing step still holds its lease, so the repair has a reason to read the registry.
 	budget := time.Minute
 	_, err = r.db.ExecContext(ctx,
@@ -478,7 +478,7 @@ func TestPeerLoss_ExpiredAdvancingStepIsRewoundWhenThePeerReadFails(t *testing.T
 			" FROM dwarf_steps WHERE step_id=?",
 		workflow.StatusCompleted, budget.Milliseconds(), goneEngineID, goneEngineID, (r.e.leaseMargin + budget - 90*time.Second).Milliseconds(), r.stepID,
 	)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 
 	seams := r.e.diags.Seams()
 	peerPass := diagnostics.Join(diagnostics.CheckpointPeerPass, strconv.Itoa(r.shard))
@@ -494,7 +494,7 @@ func TestPeerLoss_ExpiredAdvancingStepIsRewoundWhenThePeerReadFails(t *testing.T
 	release()
 	assert.True(seams.Trips(fault) > 0, "orphan repair did not attempt the registry read")
 	var after int
-	assert.Must(assert.NoError(r.db.QueryRowContext(ctx, "SELECT lease_seq FROM dwarf_steps WHERE step_id=?", r.stepID).Scan(&after)))
+	assert.MustNoError(r.db.QueryRowContext(ctx, "SELECT lease_seq FROM dwarf_steps WHERE step_id=?", r.stepID).Scan(&after))
 	assert.True(after > before, "the peer read failure blocked the expired step's rewind")
 }
 
@@ -510,15 +510,15 @@ func TestPeerLoss_ARestartUnderAPinnedIDReleasesItsPreviousRunsSteps(t *testing.
 	const pinned = 777777
 	// Claimed under the pinned id by the run the restart replaces, whose run id the claim stamped.
 	_, err := r.db.ExecContext(ctx, "UPDATE dwarf_steps SET engine_id=? WHERE step_id=?", pinned, r.stepID)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	var before int
-	assert.Must(assert.NoError(r.db.QueryRowContext(ctx, "SELECT lease_seq FROM dwarf_steps WHERE step_id=?", r.stepID).Scan(&before)))
+	assert.MustNoError(r.db.QueryRowContext(ctx, "SELECT lease_seq FROM dwarf_steps WHERE step_id=?", r.stepID).Scan(&before))
 
 	restarted := NewEngineUnderTest(t.Name())
 	t.Cleanup(func() { restarted.Shutdown(ctx) })
 	restarted.SetHost(r.mux)
-	assert.Must(assert.NoError(restarted.SetEngineID(pinned)))
-	assert.Must(assert.NoError(restarted.Startup(t.Context())))
+	assert.MustNoError(restarted.SetEngineID(pinned))
+	assert.MustNoError(restarted.Startup(t.Context()))
 	restarted.recoverLeases(ctx) // the janitor's first pass, which test mode runs only when driven
 	r.waitsForItsRerun(t)
 	r.rerunNow(t)
@@ -526,11 +526,11 @@ func TestPeerLoss_ARestartUnderAPinnedIDReleasesItsPreviousRunsSteps(t *testing.
 	awaitCtx, cancel := context.WithTimeout(ctx, 30*time.Second*enginetest.TimeoutScale())
 	defer cancel()
 	outcome, err := r.e.Await(awaitCtx, r.flowKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusCompleted, outcome.Status, outcome.Error)
 	assert.Equal(2, outcome.State.GetInt("run"), "the released step ran again")
 	var after int
-	assert.Must(assert.NoError(r.db.QueryRowContext(ctx, "SELECT lease_seq FROM dwarf_steps WHERE step_id=?", r.stepID).Scan(&after)))
+	assert.MustNoError(r.db.QueryRowContext(ctx, "SELECT lease_seq FROM dwarf_steps WHERE step_id=?", r.stepID).Scan(&after))
 	assert.True(after >= before+2, "the release bumps the generation, and so does the claim after it (%d, then %d)", before, after)
 	r.release()
 }
@@ -549,13 +549,13 @@ func TestPeerLoss_ARecentClaimIsLeftToItsOwner(t *testing.T) {
 	r.e.recoverLeases(ctx)
 	var status string
 	var seq int
-	assert.Must(assert.NoError(r.db.QueryRowContext(ctx, "SELECT status, lease_seq FROM dwarf_steps WHERE step_id=?", r.stepID).Scan(&status, &seq)))
+	assert.MustNoError(r.db.QueryRowContext(ctx, "SELECT status, lease_seq FROM dwarf_steps WHERE step_id=?", r.stepID).Scan(&status, &seq))
 	assert.Equal(workflow.StatusRunning, status, "a claim younger than the straggler age was taken back")
 	assert.Equal(leaseSeq, seq)
 
 	_, err := r.db.ExecContext(ctx, "UPDATE dwarf_steps SET updated_at=DATE_ADD_MILLIS(NOW_UTC(), ?) WHERE step_id=?",
 		-(peers.StragglerAge + 10*time.Second).Milliseconds(), r.stepID)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	_, seq = r.takenBack(t, leaseSeq)
 	assert.True(seq > leaseSeq, "a claim older than the straggler age was not taken back")
 }
@@ -569,14 +569,14 @@ func TestPeerLoss_ASlowPassLeavesThisRunsClaimsAlone(t *testing.T) {
 	ctx := context.Background()
 	r := newPeerLossRig(t, false)
 	var leaseSeq int
-	assert.Must(assert.NoError(r.db.QueryRowContext(ctx, "SELECT lease_seq FROM dwarf_steps WHERE step_id=?", r.stepID).Scan(&leaseSeq)))
+	assert.MustNoError(r.db.QueryRowContext(ctx, "SELECT lease_seq FROM dwarf_steps WHERE step_id=?", r.stepID).Scan(&leaseSeq))
 
 	limit := r.db.Stats().MaxOpenConnections
 	assert.Must(assert.True(limit > 0, "the shard's pool is unbounded"))
 	conns := make([]*sequel.Conn, 0, limit)
 	for range limit {
 		c, err := r.db.Conn(ctx)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		conns = append(conns, c)
 	}
 	passed := make(chan struct{})
@@ -592,14 +592,14 @@ func TestPeerLoss_ASlowPassLeavesThisRunsClaimsAlone(t *testing.T) {
 
 	var status string
 	var seq int
-	assert.Must(assert.NoError(r.db.QueryRowContext(ctx, "SELECT status, lease_seq FROM dwarf_steps WHERE step_id=?", r.stepID).Scan(&status, &seq)))
+	assert.MustNoError(r.db.QueryRowContext(ctx, "SELECT status, lease_seq FROM dwarf_steps WHERE step_id=?", r.stepID).Scan(&status, &seq))
 	assert.Equal(workflow.StatusRunning, status, "a slow pass released this run's claim as a previous run's")
 	assert.Equal(leaseSeq, seq)
 	r.release()
 	awaitCtx, cancel := context.WithTimeout(ctx, 30*time.Second*enginetest.TimeoutScale())
 	defer cancel()
 	outcome, err := r.e.Await(awaitCtx, r.flowKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusCompleted, outcome.Status, outcome.Error)
 	assert.Equal(int32(1), r.runs.Load(), "the task ran again")
 }
@@ -625,51 +625,51 @@ func TestPeerLoss_ARestartUnderAPinnedIDReplaysItsPreviousRunsAdvancingStep(t *t
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	// Freeze A after its completion write, before its transition, and give it to the pinned id.
 	e.diags.Seams().Break(diagnostics.CheckpointBeforeTransitionTx)
 	defer e.diags.Seams().Resume(diagnostics.CheckpointBeforeTransitionTx)
 	fk, err := e.Create(ctx, "peerlosspinned/g", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Must(assert.True(e.diags.Seams().WaitTimeout(ctx, diagnostics.CheckpointBeforeTransitionTx, 10*time.Second*enginetest.TimeoutScale()),
 		"A never reached its transition"))
 	shard, _, flowID, _, err := keys.ParseFlowKey(fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	sh, err := e.db.Shard(shard)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	const pinned = 777778
 	var stepID, before int
-	assert.Must(assert.NoError(db.QueryRowContext(ctx,
-		"SELECT step_id, lease_seq FROM dwarf_steps WHERE flow_id=? AND task_name='A' AND status='"+workflow.StatusCompleted+"' AND advancing=1", flowID).Scan(&stepID, &before)))
+	assert.MustNoError(db.QueryRowContext(ctx,
+		"SELECT step_id, lease_seq FROM dwarf_steps WHERE flow_id=? AND task_name='A' AND status='"+workflow.StatusCompleted+"' AND advancing=1", flowID).Scan(&stepID, &before))
 	_, err = db.ExecContext(ctx, "UPDATE dwarf_steps SET engine_id=? WHERE step_id=?", pinned, stepID)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 
 	restarted := NewEngineUnderTest(t.Name())
 	defer restarted.Shutdown(ctx)
 	restarted.SetHost(mux)
-	assert.Must(assert.NoError(restarted.SetEngineID(pinned)))
-	assert.Must(assert.NoError(restarted.Startup(t.Context())))
+	assert.MustNoError(restarted.SetEngineID(pinned))
+	assert.MustNoError(restarted.Startup(t.Context()))
 	rsh, err := restarted.db.Shard(shard)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	opened, _ := rsh.Opened()
 	assert.Must(assert.False(opened.IsZero(), "the restart did not read the shard clock"))
 
 	// A fast restart can open the shard in the same millisecond that the previous run wrote its completion.
 	stamp, stampArg := database.SQLTime(db.DriverName(), opened)
 	_, err = db.ExecContext(ctx, "UPDATE dwarf_steps SET updated_at="+stamp+" WHERE step_id=?", stampArg, stepID)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 
 	turnCtx, doneTurn := restarted.dbTurn(ctx, shard)
 	err = restarted.recoverOrphanedFlows(turnCtx, rsh.DB(), shard) // the janitor's first pass, which test mode runs only when driven
 	doneTurn()
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	var after, advancing int
 	var status string
 	var owner, run int64
-	assert.Must(assert.NoError(db.QueryRowContext(ctx,
-		"SELECT lease_seq, status, advancing, engine_id, run_id FROM dwarf_steps WHERE step_id=?", stepID).Scan(&after, &status, &advancing, &owner, &run)))
+	assert.MustNoError(db.QueryRowContext(ctx,
+		"SELECT lease_seq, status, advancing, engine_id, run_id FROM dwarf_steps WHERE step_id=?", stepID).Scan(&after, &status, &advancing, &owner, &run))
 	assert.True(after > before, "the restarted run did not rewind its previous run's step (generation %d, then %d): %s advancing=%d engine=%d run=%d, the restarted run is %d",
 		before, after, status, advancing, owner, run, restarted.runID)
 	e.diags.Seams().Resume(diagnostics.CheckpointBeforeTransitionTx)
@@ -677,7 +677,7 @@ func TestPeerLoss_ARestartUnderAPinnedIDReplaysItsPreviousRunsAdvancingStep(t *t
 	awaitCtx, cancel := context.WithTimeout(ctx, 30*time.Second*enginetest.TimeoutScale())
 	defer cancel()
 	outcome, err := e.Await(awaitCtx, fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusCompleted, outcome.Status, outcome.Error)
 	assert.Equal(int32(1), runsA.Load(), "a replay runs no task")
 	assert.Equal(int32(1), runsB.Load(), "the transition committed once")
@@ -694,18 +694,18 @@ func TestPeerLoss_APinnedRestartAsAReaderLeavesItsOldRunGone(t *testing.T) {
 	r := newPeerLossRig(t, true)
 	const pinned, oldRun = 777779, 555555
 	_, err := r.db.ExecContext(ctx, "UPDATE dwarf_steps SET engine_id=?, run_id=? WHERE step_id=?", pinned, oldRun, r.stepID)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	var leaseSeq int
-	assert.Must(assert.NoError(r.db.QueryRowContext(ctx, "SELECT lease_seq FROM dwarf_steps WHERE step_id=?", r.stepID).Scan(&leaseSeq)))
+	assert.MustNoError(r.db.QueryRowContext(ctx, "SELECT lease_seq FROM dwarf_steps WHERE step_id=?", r.stepID).Scan(&leaseSeq))
 
 	reader := NewEngineUnderTest(t.Name())
 	t.Cleanup(func() { reader.Shutdown(ctx) })
 	reader.SetHost(r.mux)
-	assert.Must(assert.NoError(reader.SetEngineID(pinned)))
-	assert.Must(assert.NoError(reader.SetWorkers(0)))
-	assert.Must(assert.NoError(reader.Startup(t.Context())))
+	assert.MustNoError(reader.SetEngineID(pinned))
+	assert.MustNoError(reader.SetWorkers(0))
+	assert.MustNoError(reader.Startup(t.Context()))
 	var rowRun int64
-	assert.Must(assert.NoError(r.db.QueryRowContext(ctx, "SELECT run_id FROM dwarf_peers WHERE engine_id=?", pinned).Scan(&rowRun)))
+	assert.MustNoError(r.db.QueryRowContext(ctx, "SELECT run_id FROM dwarf_peers WHERE engine_id=?", pinned).Scan(&rowRun))
 	assert.Must(assert.Equal(reader.runID, rowRun, "the reader's row names its new run"))
 
 	_, seq := r.takenBack(t, leaseSeq)
@@ -716,7 +716,7 @@ func TestPeerLoss_APinnedRestartAsAReaderLeavesItsOldRunGone(t *testing.T) {
 	awaitCtx, cancel := context.WithTimeout(ctx, 30*time.Second*enginetest.TimeoutScale())
 	defer cancel()
 	outcome, err := r.e.Await(awaitCtx, r.flowKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusCompleted, outcome.Status, outcome.Error)
 	assert.Equal(2, outcome.State.GetInt("run"), "the step taken back ran again")
 }

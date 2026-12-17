@@ -259,7 +259,7 @@ func TestArchiving_ARemovalOfADroppedDayIsNoError(t *testing.T) {
 	ctx := t.Context()
 	e := archiveEngine(t, hosts.NewMux(), 30)
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	today, err := e.archiveOn(1).Today(ctx)
 	assert.NoError(err)

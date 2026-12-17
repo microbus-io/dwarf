@@ -81,7 +81,7 @@ func TestSubgraphError_ReachesTheCallerWhole(t *testing.T) {
 		defer e.Shutdown(ctx)
 		e.SetHost(mux)
 		e.maxPayloadBytes = 1000
-		assert.Must(assert.NoError(e.Startup(t.Context())))
+		assert.MustNoError(e.Startup(t.Context()))
 
 		runCtx, cancel := context.WithTimeout(ctx, 30*time.Second*enginetest.TimeoutScale())
 		defer cancel()

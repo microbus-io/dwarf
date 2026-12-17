@@ -99,7 +99,7 @@ func TestCancelledfanoutflow(t *testing.T) {
 	defer letGo()
 	eng.SetHost(mux)
 	eng.SetWorkers(1)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	t.Run("terminate_mid_fan_out", func(t *testing.T) {
 		assert := testarossa.For(t)

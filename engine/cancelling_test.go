@@ -91,22 +91,22 @@ func TestCancelling_AChildClosesWithItsRootsReason(t *testing.T) {
 	e := coverageEngine(t, recoveringCallerMux(&c))
 
 	fk, err := e.Create(ctx, "reason2/root", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	awaitRows(t, e, fk, 1, "s.task_name='X' AND s.status='pending'", "X never fell asleep")
 	stampCancel(t, e, fk, "the cancel's")
 	_, err = firstShard(e).DB().ExecContext(ctx, "UPDATE dwarf_steps SET not_before=NOW_UTC(), parked=0 WHERE task_name='X' AND status='pending'")
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	awaitRows(t, e, fk, 1, "s.task_name='H' AND s.status='interrupted'", "the caller's handler never waited")
 	child := childKeyOf(t, e, fk)
 	out, err := e.Snapshot(ctx, child)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusCancelled, out.Status)
 	assert.Equal("the cancel's", out.CancelReason, "the child takes its root's reason")
 
 	assert.NoError(e.Terminate(ctx, fk, "the terminate's"))
 	enginetest.AwaitDrained(t, e, fk, workflow.StatusTerminated, time.Minute)
 	out, err = e.Snapshot(ctx, child)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal("the cancel's", out.CancelReason, "a closed child keeps the cancellation's reason")
 	assert.Zero(c.of("X"))
 }
@@ -159,12 +159,12 @@ func TestCancelling_ALossClosingAsATerminateLandsKeepsTheCancelsReason(t *testin
 	}
 
 	fk, err := e.Create(ctx, "race/root", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	<-y.entered
 	awaitRows(t, e, fk, 1, "s.task_name='X' AND s.status='pending'", "X never fell asleep")
 	stampCancel(t, e, fk, "the cancel's")
 	_, err = firstShard(e).DB().ExecContext(ctx, "UPDATE dwarf_steps SET not_before=NOW_UTC(), parked=0 WHERE task_name='X' AND status='pending'")
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	awaitRows(t, e, fk, 1, "s.task_name='X' AND s.status='"+workflow.StatusCancelled+"'", "X was never preempted")
 
 	// Y, claimed before the stamp and unmarked, completes and its arrival resolves the cohort with X's loss.
@@ -176,15 +176,15 @@ func TestCancelling_ALossClosingAsATerminateLandsKeepsTheCancelsReason(t *testin
 
 	enginetest.AwaitDrained(t, e, fk, workflow.StatusTerminated, time.Minute)
 	out, err := e.Snapshot(ctx, childKeyOf(t, e, fk))
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusCancelled, out.Status, "the child decided before the Terminate")
 	assert.Equal("the cancel's", out.CancelReason, "with the reason it read with the bits")
 	var delivered string
-	assert.Must(assert.NoError(firstShard(e).DB().QueryRowContext(ctx, "SELECT subgraph_error FROM dwarf_steps WHERE task_name='Call'").Scan(&delivered)))
+	assert.MustNoError(firstShard(e).DB().QueryRowContext(ctx, "SELECT subgraph_error FROM dwarf_steps WHERE task_name='Call'").Scan(&delivered))
 	assert.Contains(delivered, "the cancel's", "and delivers that reason to its caller")
 	assert.NotContains(delivered, "the terminate's")
 	rootOut, err := e.Snapshot(ctx, fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal("the terminate's", rootOut.TerminateReason)
 	assert.Zero(c.of("X"))
 	assert.Zero(c.of("J"))
@@ -202,7 +202,7 @@ func TestCancelling_AwaitWaitsForTheWalkOnACoveredPrompt(t *testing.T) {
 	g := workflow.NewGraph("CoveredPrompt")
 	g.SetURL("Ask", "coveredprompt/Ask")
 	g.AddTransition("Ask", workflow.End)
-	assert.Must(assert.NoError(g.Validate()))
+	assert.MustNoError(g.Validate())
 	mux.HandleGraph("coveredprompt/g", g)
 	mux.HandleTask("coveredprompt/Ask", func(ctx context.Context, f *workflow.Flow) error {
 		_, err := f.Interrupt(map[string]any{"q": "ok?"}, nil)
@@ -211,27 +211,27 @@ func TestCancelling_AwaitWaitsForTheWalkOnACoveredPrompt(t *testing.T) {
 	e := coverageEngine(t, mux)
 
 	fk, out, err := e.Run(ctx, "coveredprompt/g", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Must(assert.Equal(workflow.StatusInterrupted, out.Status))
 	stampCancel(t, e, fk, "withdrawn")
 
 	pollCtx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
 	out, err = e.Poll(pollCtx, fk)
 	cancel()
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusInterrupted, out.Status)
 	assert.True(out.Cancelling, "Cancel's work is due")
 	assert.False(out.Stopped(), "so the prompt is no stop")
 	data, err := json.Marshal(out)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	var decoded workflow.FlowOutcome
-	assert.Must(assert.NoError(json.Unmarshal(data, &decoded)))
+	assert.MustNoError(json.Unmarshal(data, &decoded))
 	assert.False(decoded.Stopped(), "nor after a JSON round trip")
 	summary, err := e.Summary(ctx, fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.True(summary.Cancelling)
 	open, err := e.ListOpen(ctx, workflow.Query{Limit: 10})
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	if assert.Len(open, 1) {
 		assert.True(open[0].Cancelling)
 	}
@@ -275,7 +275,7 @@ func TestCancelling_AwaitReturnsARecoveredPromptOnceTheWorkEnds(t *testing.T) {
 	g.AddTransition("A", workflow.End)
 	g.AddTransitionOnError("A", "H")
 	g.AddTransition("H", workflow.End)
-	assert.Must(assert.NoError(g.Validate()))
+	assert.MustNoError(g.Validate())
 	mux.HandleGraph("recoveredprompt/g", g)
 	mux.HandleTask("recoveredprompt/Nap", func(ctx context.Context, f *workflow.Flow) error { f.Sleep(time.Hour); return nil })
 	mux.HandleTask("recoveredprompt/A", noopTask)
@@ -286,20 +286,20 @@ func TestCancelling_AwaitReturnsARecoveredPromptOnceTheWorkEnds(t *testing.T) {
 	e := coverageEngine(t, mux)
 
 	fk, err := e.Create(ctx, "recoveredprompt/g", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	awaitRows(t, e, fk, 1, "s.task_name='A' AND s.status='pending'", "A never fell asleep")
 	stampCancel(t, e, fk, "recovered")
 	_, err = firstShard(e).DB().ExecContext(ctx, "UPDATE dwarf_steps SET not_before=NOW_UTC(), parked=0 WHERE task_name='A' AND status='pending'")
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	awaitRows(t, e, fk, 1, "s.task_name='H' AND s.status='interrupted'", "the handler never waited")
 
 	pollCtx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
 	out, err := e.Poll(pollCtx, fk)
 	cancel()
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.True(out.Cancelling && !out.Stopped(), "no stop while the Cancel's work is due")
 	before, _, err := e.Fingerprint(ctx, fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 
 	awaited := make(chan *workflow.FlowOutcome, 1)
 	parked := e.diags.Seams().Waiter(diagnostics.Join(diagnostics.CheckpointAwaitParked, fk)) // armed before the goroutine that trips it
@@ -324,7 +324,7 @@ func TestCancelling_AwaitReturnsARecoveredPromptOnceTheWorkEnds(t *testing.T) {
 	assert.False(out.Cancelling)
 	assert.Equal("carry on?", out.InterruptPayload.GetString("q"))
 	after, _, err := e.Fingerprint(ctx, fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.NotEqual(before, after, "the work's end changes the Fingerprint")
 }
 
@@ -356,7 +356,7 @@ func TestCancelling_TheDetectorWaitsForTheWork(t *testing.T) {
 	e := coverageEngine(t, mux)
 
 	fk, err := e.Create(ctx, "detectedcancel/root", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	enginetest.AwaitFlowStatus(t, e, fk, workflow.StatusInterrupted, time.Minute)
 	childKey := childKeyOf(t, e, fk)
 	stampCancel(t, e, fk, "detected")
@@ -368,10 +368,10 @@ func TestCancelling_TheDetectorWaitsForTheWork(t *testing.T) {
 
 	// The recent-stop scan reads a row its window holds; the keyed lookup, one older.
 	_, _, rootID, _, err := keys.ParseFlowKey(fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	for _, age := range []int{0, -3600000} {
 		_, err := firstShard(e).DB().ExecContext(ctx, "UPDATE dwarf_flows SET updated_at=DATE_ADD_MILLIS(NOW_UTC(), ?) WHERE root_flow_id=?", age, rootID)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		settled, err := e.resolveStoppedFlows(ctx, 1, []string{fk, childKey})
 		assert.NoError(err)
 		assert.Len(settled, 0, "a cancelling tree's interrupted flows are no stop (aged %dms)", age)
@@ -417,19 +417,19 @@ func TestCancelling_AForeignCancellationClosesWithTheRootsReason(t *testing.T) {
 	e := coverageEngine(t, mux)
 
 	fk, err := e.Create(ctx, "foreign/root", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	<-x.entered
 	stampCancel(t, e, fk, "the root's")
 	x.let()
 
 	out, err := e.Await(ctx, fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusCancelled, out.Status)
 	childOut, err := e.Snapshot(ctx, childKeyOf(t, e, fk))
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal("the root's", childOut.CancelReason)
 	var delivered string
-	assert.Must(assert.NoError(firstShard(e).DB().QueryRowContext(ctx, "SELECT subgraph_error FROM dwarf_steps WHERE task_name='Call'").Scan(&delivered)))
+	assert.MustNoError(firstShard(e).DB().QueryRowContext(ctx, "SELECT subgraph_error FROM dwarf_steps WHERE task_name='Call'").Scan(&delivered))
 	assert.Contains(delivered, "the root's", "the caller receives the reason the child records")
 	assert.NotContains(delivered, "someone else's")
 }

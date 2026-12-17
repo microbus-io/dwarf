@@ -46,7 +46,7 @@ func TestLostbranchflow(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	// Each workflow fans E out to L and R, which converge on J. R contributes and completes; L's handler is the
 	// case's.
@@ -114,9 +114,9 @@ func TestLostbranchflow(t *testing.T) {
 	t.Run("retried_then_failed", func(t *testing.T) {
 		assert := testarossa.For(t)
 		flowKey, err := eng.Create(ctx, "lostbranchflow.verify:428/retried/flow", nil, nil)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		outcome, err := eng.Await(ctx, flowKey)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		<-rDone
 		assert.Equal(workflow.StatusFailed, outcome.Status)
 		assert.Equal([]string{"L attempt 0", "R ran"}, outcome.State.GetStrings("trail"))
@@ -124,34 +124,34 @@ func TestLostbranchflow(t *testing.T) {
 	t.Run("covered_by_a_cancel", func(t *testing.T) {
 		assert := testarossa.For(t)
 		flowKey, err := eng.Create(ctx, "lostbranchflow.verify:428/covered/flow", nil, nil)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		<-inside
 		<-rDone // R's run is in either way: completed, or covered by the Cancel too
-		assert.Must(assert.NoError(eng.Cancel(ctx, flowKey, "stop")))
+		assert.MustNoError(eng.Cancel(ctx, flowKey, "stop"))
 		releaseOnce.Do(func() { close(release) })
 		outcome, err := eng.Await(ctx, flowKey)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		assert.Equal(workflow.StatusCancelled, outcome.Status)
 		assert.Equal([]string{"L ran", "R ran"}, outcome.State.GetStrings("trail"))
 	})
 	t.Run("interrupted_then_cancelled", func(t *testing.T) {
 		assert := testarossa.For(t)
 		flowKey, err := eng.Create(ctx, "lostbranchflow.verify:428/interrupted/flow", nil, nil)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		<-rDone
 		// R's run is stored before the Cancel lands, which would cover its completion write.
 		shard, _, flowID, _, err := keys.ParseFlowKey(flowKey)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		assert.Must(assert.True(enginetest.WaitUntil(t, 10*time.Second, func() bool {
 			return enginetest.CountRows(t, eng, shard, "SELECT COUNT(*) FROM dwarf_steps WHERE flow_id=? AND task_name='R' AND status='"+workflow.StatusCompleted+"'", flowID) == 1
 		}), "R never completed"))
 		outcome, err := eng.Await(ctx, flowKey)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		assert.Must(assert.Equal(workflow.StatusInterrupted, outcome.Status))
-		assert.Must(assert.NoError(eng.Cancel(ctx, flowKey, "stop")))
-		assert.Must(assert.NoError(eng.Resume(ctx, flowKey, nil)))
+		assert.MustNoError(eng.Cancel(ctx, flowKey, "stop"))
+		assert.MustNoError(eng.Resume(ctx, flowKey, nil))
 		outcome, err = enginetest.BoundedAwait(t, eng, flowKey)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		assert.Equal(workflow.StatusCancelled, outcome.Status)
 		assert.Equal([]string{"L asked", "R ran"}, outcome.State.GetStrings("trail"))
 	})

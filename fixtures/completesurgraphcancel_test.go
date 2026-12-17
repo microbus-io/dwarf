@@ -88,7 +88,7 @@ func TestCompleteSurgraph_vs_TerminateRoot_BothOrders(t *testing.T) {
 
 		e = engine.NewEngineUnderTest(t.Name())
 		e.SetHost(mux)
-		assert.Must(assert.NoError(e.Startup(t.Context())))
+		assert.MustNoError(e.Startup(t.Context()))
 		return e, prefix + "/parent", callResumed, callBlock
 	}
 
@@ -99,7 +99,7 @@ func TestCompleteSurgraph_vs_TerminateRoot_BothOrders(t *testing.T) {
 		shard, _, flowID, _, err := keys.ParseFlowKey(fk)
 		assert.NoError(err)
 		sh, err := accessors.DB(e).Shard(shard)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		db := sh.DB()
 		var s string
 		assert.NoError(db.QueryRowContext(context.Background(), "SELECT status FROM dwarf_steps WHERE flow_id=? AND task_name='Call'", flowID).Scan(&s))

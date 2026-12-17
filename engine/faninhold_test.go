@@ -112,7 +112,7 @@ func TestFanInHold_AQueuedFanInStopsTheCrew(t *testing.T) {
 	// derives far larger than PostgreSQL: there the cohort ran to tens of thousands of branches and did not queue the
 	// hold's depth within the deadline. A pinned pool gives every dialect the same width.
 	assert.NoError(e.SetShard(ShardSpec{Index: 1, MaxConnections: 16}))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	floor, depth, capacity := e.crew.Load().Min(), int(e.fanInHoldAt.Load()), e.cache.Capacity()
 	bound := floor + depth + capacity
@@ -120,7 +120,7 @@ func TestFanInHold_AQueuedFanInStopsTheCrew(t *testing.T) {
 	assert.Must(assert.True(int64(bound) < int64(e.crew.Load().Max()), "the crew's maximum must leave room to see it grow"))
 
 	fk, err := e.Create(ctx, "fih/g", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 
 	// Measure only once the fan-in has as many queued as the hold's depth - the state the hold is for. Before it,
 	// the crew has not had a reason to grow, and a quiet crew says nothing.

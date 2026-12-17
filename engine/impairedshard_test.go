@@ -296,7 +296,7 @@ func impairedShard(t *testing.T, mode int32) {
 	impaired.Host = proxy.addr()
 
 	e := impairEngine(t, healthy.String(), impaired.String())
-	assert.Must(assert.NoError(e.Startup(ctx)))
+	assert.MustNoError(e.Startup(ctx))
 	stopped := make(chan time.Duration, 1)
 	stop := sync.OnceFunc(func() {
 		go func() {
@@ -321,7 +321,7 @@ func impairedShard(t *testing.T, mode int32) {
 	var stranded []string
 	for range 4 {
 		fk, err := createOnShard(ctx, e, 2)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		stranded = append(stranded, fk)
 	}
 	goroutines := runtime.NumGoroutine()
@@ -408,14 +408,14 @@ func impairedShard(t *testing.T, mode int32) {
 	// a residue class there until the dispatch window lapsed, and its claimed steps wait out their leases. The test
 	// deletes the row, as that Leave would have, and lapses the leases, as the time would.
 	db, err := sequel.Open("", impaired.String())
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	_, err = db.ExecContext(ctx, "DELETE FROM dwarf_peers WHERE engine_id=?", e.engineID)
 	if err == nil {
 		_, err = db.ExecContext(ctx, "UPDATE dwarf_steps SET lease_expires=DATE_ADD_MILLIS(NOW_UTC(), -1000) WHERE status='"+
 			workflow.StatusRunning+"' AND parked=0")
 	}
 	db.Close()
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	select {
 	case err = <-started:
 	case <-time.After(timeout):
@@ -424,7 +424,7 @@ func impairedShard(t *testing.T, mode int32) {
 	if err != nil {
 		t.Logf("Startup failed: %v; a third replica takes over", err)
 		e2 = impairEngine(t, healthy.String(), impaired.String())
-		assert.Must(assert.NoError(e2.Startup(ctx)))
+		assert.MustNoError(e2.Startup(ctx))
 	}
 	defer e2.Shutdown(ctx)
 	for _, fk := range stranded {

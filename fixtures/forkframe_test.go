@@ -41,7 +41,7 @@ func failedStepKey(t *testing.T, eng *engine.Engine, flowKey, task string) strin
 	t.Helper()
 	assert := testarossa.For(t)
 	hist, err := eng.History(context.Background(), flowKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	for _, s := range hist {
 		if s.TaskName == task && s.Status == workflow.StatusFailed {
 			return s.StepKey
@@ -84,16 +84,16 @@ func TestForkFrame_AnOverrideInABranchReachesTheFanIn(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	originKey, outcome, err := eng.Run(ctx, "ffo/g", map[string]any{"cells": []any{"a", "b", "c"}}, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusFailed, outcome.Status)
 
 	forkKey, err := eng.Fork(ctx, failedStepKey(t, eng, originKey, "Cell"), map[string]any{"fixed": true, "tag": "patched"})
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	forkOutcome, err := eng.Await(ctx, forkKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusCompleted, forkOutcome.Status)
 	assert.Equal([]any{"a", "b", "c"}, stateVal(forkOutcome.State, "seen"))
 	assert.Equal("patched", stateVal(forkOutcome.State, "tag"))
@@ -141,16 +141,16 @@ func TestForkFrame_WhatTheBranchWroteBeforeTheCutReachesTheFanIn(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	originKey, outcome, err := eng.Run(ctx, "ffe/g", map[string]any{"items": []any{"a", "b", "c"}}, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusFailed, outcome.Status)
 
 	forkKey, err := eng.Fork(ctx, failedStepKey(t, eng, originKey, "Enrich"), map[string]any{"fixed": true})
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	forkOutcome, err := eng.Await(ctx, forkKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusCompleted, forkOutcome.Status)
 	assert.Equal([]any{"a", "b", "c"}, stateVal(forkOutcome.State, "cells"))
 	assert.Equal([]any{"a!", "b!", "c!"}, stateVal(forkOutcome.State, "enriched"))
@@ -209,27 +209,27 @@ func TestForkFrame_RefsStayInTheFork(t *testing.T) {
 	eng := unseededEngine(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	originKey, outcome, err := eng.Run(ctx, "ffr/g", map[string]any{"doc": doc, "cells": []any{"a", "b", "c"}}, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusFailed, outcome.Status)
 
 	forkKey, err := eng.Fork(ctx, failedStepKey(t, eng, originKey, "Enrich"), map[string]any{"fixed": true})
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	forkOutcome, err := eng.Await(ctx, forkKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusCompleted, forkOutcome.Status)
 	assert.Equal([]any{"a:a:3000:1500", "b:b:3000:1500", "c:c:3000:1500"}, stateVal(forkOutcome.State, "heads"))
 	assert.Equal(float64(3000), stateVal(forkOutcome.State, "docLen"))
 
 	_, _, forkID, _, err := keys.ParseFlowKey(forkKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	sh, err := accessors.DB(eng).Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	rows, err := db.QueryContext(ctx, "SELECT step_id, task_name, branch_exit, state, state_refs FROM dwarf_steps WHERE flow_id=?", forkID)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	type row struct {
 		id    int
 		task  string
@@ -242,14 +242,14 @@ func TestForkFrame_RefsStayInTheFork(t *testing.T) {
 	for rows.Next() {
 		var r row
 		var stateJSON, refsJSON []byte
-		assert.Must(assert.NoError(rows.Scan(&r.id, &r.task, &r.exit, &stateJSON, &refsJSON)))
+		assert.MustNoError(rows.Scan(&r.id, &r.task, &r.exit, &stateJSON, &refsJSON))
 		r.refs, err = staterefs.Parse(refsJSON)
-		assert.Must(assert.NoError(err))
-		assert.Must(assert.NoError(json.Unmarshal(stateJSON, &r.state)))
+		assert.MustNoError(err)
+		assert.MustNoError(json.Unmarshal(stateJSON, &r.state))
 		all = append(all, r)
 		inFork[r.id] = true
 	}
-	assert.Must(assert.NoError(rows.Close()))
+	assert.MustNoError(rows.Close())
 
 	var seedID int
 	for _, r := range all {
@@ -331,26 +331,26 @@ func innerFrameRun(t *testing.T, eng *engine.Engine, prefix, failCell string) st
 	})
 
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	originKey, outcome, err := eng.Run(ctx, prefix+"/g", map[string]any{"cells": []any{"a", "b", "c"}}, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Must(assert.Equal(workflow.StatusFailed, outcome.Status))
 
 	_, _, flowID, _, err := keys.ParseFlowKey(originKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	sh, err := accessors.DB(eng).Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	var cellB, joinChunkB int
-	assert.Must(assert.NoError(db.QueryRowContext(ctx,
+	assert.MustNoError(db.QueryRowContext(ctx,
 		"SELECT step_id, fan_in_step_id FROM dwarf_steps WHERE flow_id=? AND task_name='Cell' AND fan_out_ordinal=1", flowID).
-		Scan(&cellB, &joinChunkB)))
+		Scan(&cellB, &joinChunkB))
 	assert.Must(assert.NotZero(joinChunkB))
 	_, err = db.ExecContext(ctx, "DELETE FROM dwarf_steps WHERE step_id=?", joinChunkB)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	_, err = db.ExecContext(ctx, "UPDATE dwarf_steps SET fan_in_step_id=0 WHERE step_id=?", cellB)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	return originKey
 }
 
@@ -367,10 +367,10 @@ func TestForkFrame_AnInnerFrameLeadsToItsBranches(t *testing.T) {
 	originKey := innerFrameRun(t, eng, "fif", "")
 
 	forkKey, err := eng.Fork(ctx, failedStepKey(t, eng, originKey, "Chunk"), map[string]any{"fixed": true})
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	accessors.DrainJanitorKinds(eng, ctx, janitor.JobOrphanRepair)
 	out, err := eng.Await(ctx, forkKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusCompleted, out.Status)
 	assert.Equal(true, stateVal(out.State, "joined"), "JoinCell's output must reach the final state")
 	assert.Equal([]any{"a1", "a2", "b1", "b2", "c1", "c2"}, stateVal(out.State, "done"))
@@ -379,7 +379,7 @@ func TestForkFrame_AnInnerFrameLeadsToItsBranches(t *testing.T) {
 	// Fork the fork at the re-run chunk: the other cells' last steps, b's converged fan-in among them, are settled.
 	var a1 string
 	hist, err := eng.History(ctx, forkKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	for _, s := range hist {
 		if s.TaskName == "Chunk" && s.Status == workflow.StatusCompleted {
 			a1 = s.StepKey
@@ -387,9 +387,9 @@ func TestForkFrame_AnInnerFrameLeadsToItsBranches(t *testing.T) {
 	}
 	assert.Must(assert.NotEqual("", a1))
 	again, err := eng.Fork(ctx, a1, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	out, err = eng.Await(ctx, again)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusCompleted, out.Status)
 	assert.Equal(true, stateVal(out.State, "joined"))
 }
@@ -406,10 +406,10 @@ func TestForkFrame_AnInnerFrameInAFailedForkFoldsOnce(t *testing.T) {
 	originKey := innerFrameRun(t, eng, "fiff", "c")
 
 	forkKey, err := eng.Fork(ctx, failedStepKey(t, eng, originKey, "Chunk"), map[string]any{"fixed": true})
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	accessors.DrainJanitorKinds(eng, ctx, janitor.JobOrphanRepair)
 	out, err := eng.Await(ctx, forkKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusFailed, out.Status)
 	assert.Equal([]any{"a", "b"}, stateVal(out.State, "seen"))
 	enginetest.AssertInvariants(t, eng)
@@ -438,19 +438,19 @@ func TestFork_AReRaisedPromptIsTheForks(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	flowKey, err := eng.Create(ctx, "fpr/g", map[string]any{"question": "first"}, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	enginetest.AwaitFlowStatus(t, eng, flowKey, workflow.StatusInterrupted, 10*time.Second)
-	assert.Must(assert.NoError(eng.Terminate(ctx, flowKey, "stop")))
+	assert.MustNoError(eng.Terminate(ctx, flowKey, "stop"))
 	enginetest.AwaitDrained(t, eng, flowKey, workflow.StatusTerminated, 10*time.Second)
 
 	forkKey, err := eng.Fork(ctx, stepKeyByTask(t, eng, flowKey, "Ask"), map[string]any{"question": "second"})
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	enginetest.AwaitFlowStatus(t, eng, forkKey, workflow.StatusInterrupted, 10*time.Second)
 	out, err := eng.Snapshot(ctx, forkKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal("second", out.InterruptPayload.GetString("q"))
 }
 
@@ -476,7 +476,7 @@ func TestForkFrame_ACutInTheSecondOfTwoInnerFanOuts(t *testing.T) {
 	g.AddTransitionChain("X", "JoinX", "Mid")
 	g.AddTransitionForEach("Mid", "Y", "ys", "y")
 	g.AddTransitionChain("Y", "JoinY", "JoinOuter", workflow.End)
-	assert.Must(assert.NoError(g.Validate()))
+	assert.MustNoError(g.Validate())
 	mux.HandleGraph("fsf/g", g)
 	nothing := func(ctx context.Context, f *workflow.Flow) error { return nil }
 	for _, task := range []string{"Seed", "Open", "JoinX", "JoinY", "JoinOuter"} {
@@ -499,23 +499,23 @@ func TestForkFrame_ACutInTheSecondOfTwoInnerFanOuts(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	input := func(fail string) map[string]any {
 		return map[string]any{"result": []string{"0"}, "items": []string{"a", "b"}, "xs": []string{"1", "2"},
 			"ys": []string{"1", "2"}, "fail": fail}
 	}
 	_, clean, err := eng.Run(ctx, "fsf/g", input(""), nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Must(assert.Equal(workflow.StatusCompleted, clean.Status))
 
 	originKey, outcome, err := eng.Run(ctx, "fsf/g", input("b-y2"), nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusFailed, outcome.Status)
 	forkKey, err := eng.Fork(ctx, failedStepKey(t, eng, originKey, "Y"), map[string]any{"fail": ""})
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	out, err := eng.Await(ctx, forkKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusCompleted, out.Status, out.Error)
 	assert.Equal(clean.State.GetStrings("result"), out.State.GetStrings("result"))
 	enginetest.AssertInvariants(t, eng)

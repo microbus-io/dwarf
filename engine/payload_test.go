@@ -58,7 +58,7 @@ func TestPayloadSize_OversizedChangesFailTheStepOnce(t *testing.T) {
 	e.SetHost(mux)
 	e.persistBackoff = shortPersistBackoff
 	e.maxPayloadBytes = 1000
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	_, outcome, err := e.Run(ctx, "ps/changes/wf", nil, nil)
 	assert.NoError(err)
@@ -106,7 +106,7 @@ func TestPayloadSize_LineageIsChecked(t *testing.T) {
 	e.SetHost(mux)
 	e.persistBackoff = shortPersistBackoff
 	e.maxPayloadBytes = 1000
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	_, outcome, err := e.Run(ctx, "ps/lineage/wf", map[string]any{"items": []string{"x"}}, nil)
 	assert.NoError(err)
@@ -134,7 +134,7 @@ func TestPayloadSize_CreateRejectsWithoutInserting(t *testing.T) {
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
 	e.maxPayloadBytes = 1000
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	big := map[string]any{"doc": strings.Repeat("d", 2000)}
 	_, err := e.Create(ctx, "ps/create/wf", big, nil)
@@ -189,7 +189,7 @@ func TestPayloadSize_RefsCarryStateTheFinalStateCannotHold(t *testing.T) {
 	e.SetHost(mux)
 	e.persistBackoff = shortPersistBackoff
 	e.maxPayloadBytes = 3000
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	_, outcome, err := e.Run(ctx, "ps/final/wf", nil, nil)
 	assert.NoError(err)
@@ -250,7 +250,7 @@ func TestPayloadSize_CancelRerouteIsChecked(t *testing.T) {
 	e.SetHost(mux)
 	e.persistBackoff = shortPersistBackoff
 	e.maxPayloadBytes = 1000
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	fk, err := e.Create(ctx, "ps/reroute/wf", nil, nil)
 	if !assert.NoError(err) {
@@ -295,7 +295,7 @@ func TestPayloadSize_PercentInTaskName(t *testing.T) {
 	e.SetHost(mux)
 	e.persistBackoff = shortPersistBackoff
 	e.maxPayloadBytes = 1000
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	_, outcome, err := e.Run(ctx, "ps/percent/wf", nil, nil)
 	assert.NoError(err)
@@ -354,7 +354,7 @@ func TestPayloadText_CreateAndResumeRefuseUnstorableText(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	unstorable := json.RawMessage("\"a\xffb\"")
 	_, err := e.Create(ctx, "pt/door/wf", map[string]any{"ok": 1, "doc": unstorable}, nil)
@@ -369,9 +369,9 @@ func TestPayloadText_CreateAndResumeRefuseUnstorableText(t *testing.T) {
 
 	escaped := map[string]any{"nul": "a\x00b", "surrogate": json.RawMessage(`"\ud800"`)}
 	flowKey, err := e.Create(ctx, "pt/door/wf", escaped, &workflow.FlowOptions{Baggage: escaped})
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	outcome, err := e.Await(ctx, flowKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Must(assert.Equal(workflow.StatusInterrupted, outcome.Status, outcome.Error))
 	err = e.Resume(ctx, flowKey, map[string]any{"doc": unstorable})
 	assert.Equal(http.StatusBadRequest, errors.StatusCode(err), "resume: %v", err)
@@ -422,7 +422,7 @@ func TestPayloadText_UnstorableChangesFailTheStepOnce(t *testing.T) {
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
 	e.persistBackoff = shortPersistBackoff
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	for i, c := range cases {
 		_, outcome, err := e.Run(ctx, "pt/changes/"+c.name+"/wf", nil, nil)
@@ -469,21 +469,21 @@ func TestPayloadText_ContinueForkAndInterruptRefuseUnstorableText(t *testing.T) 
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
 	e.persistBackoff = shortPersistBackoff
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	flowKey, outcome, err := e.Run(ctx, "pt/later/wf", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Must(assert.Equal(workflow.StatusCompleted, outcome.Status, outcome.Error))
 	_, err = e.Continue(ctx, flowKey, map[string]any{"doc": json.RawMessage("\"a\xffb\"")})
 	assert.Equal(http.StatusBadRequest, errors.StatusCode(err), "Continue: %v", err)
 	history, err := e.History(ctx, flowKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Must(assert.True(len(history) > 0))
 	_, err = e.Fork(ctx, history[0].StepKey, map[string]any{"doc": json.RawMessage("\"a\xffb\"")})
 	assert.Equal(http.StatusBadRequest, errors.StatusCode(err), "Fork: %v", err)
 
 	_, outcome, err = e.Run(ctx, "pt/later/park", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusFailed, outcome.Status)
 	assert.Contains(outcome.Error, "interrupt payload holds invalid UTF-8")
 }
@@ -521,10 +521,10 @@ func TestPayloadText_AnErrorHoldingANULReachesItsHandler(t *testing.T) {
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
 	e.persistBackoff = shortPersistBackoff
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	_, outcome, err := e.Run(ctx, "pt/onerr/wf", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusCompleted, outcome.Status, outcome.Error)
 	if onErr := routed.Load(); assert.NotNil(onErr, "the handler did not run") {
 		assert.Equal("downstream said: bad\uFFFDbyte", (*onErr)["error"])
@@ -559,10 +559,10 @@ func TestPayloadText_AGotoTargetHoldingANULNamesNoTask(t *testing.T) {
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
 	e.persistBackoff = shortPersistBackoff
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	_, outcome, err := e.Run(ctx, "pt/goto/wf", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusFailed, outcome.Status)
 	assert.Contains(outcome.Error, "no goto transition exists")
 }

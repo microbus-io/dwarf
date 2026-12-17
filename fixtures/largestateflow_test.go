@@ -42,7 +42,7 @@ func TestLargeFinalStateflow(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	g := workflow.NewGraph("LargeState")
 	g.SetURL("Carry", "largestateflow.verify:428/carry")

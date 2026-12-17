@@ -51,7 +51,7 @@ func TestCreate_RejectsNegativeOptions(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	// Negative priority -> 400, no flow created.
 	_, err := e.Create(ctx, "fopt/g", nil, &workflow.FlowOptions{Priority: -1})
@@ -156,7 +156,7 @@ func TestCreate_RejectsAnEmptyTaskName(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	_, _, err := e.Run(ctx, "emptyname/g", nil, nil)
 	assert.Equal(http.StatusBadRequest, errors.StatusCode(err), "%v", err)
@@ -193,7 +193,7 @@ func TestSubgraph_EmptyURLFailsTheStep(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	_, out, err := e.Run(ctx, "emptysub/g", nil, nil)
 	if assert.NoError(err) {
@@ -231,7 +231,7 @@ func TestCreate_RejectsAPaddedTaskName(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	_, _, err := e.Run(ctx, "paddedname/g", map[string]any{"outer": []int{1}, "inner": []int{1}}, nil)
 	assert.Equal(http.StatusBadRequest, errors.StatusCode(err), "%v", err)
@@ -259,7 +259,7 @@ func TestCreate_RejectsAPaddedWorkflowURL(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	for _, url := range []string{" paddedurl/g", "paddedurl/g ", "paddedurl/g\t"} {
 		_, _, err := e.Run(ctx, url, nil, nil)
@@ -292,7 +292,7 @@ func TestCreate_RejectsAWorkflowURLOutsidePrintableASCII(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	for _, url := range urls {
 		_, _, err := e.Run(ctx, url, nil, nil)
@@ -322,7 +322,7 @@ func TestCreate_HoldsTheWorkflowURLToItsColumn(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	_, out, err := e.Run(ctx, fits, nil, nil)
 	if assert.NoError(err) {
@@ -356,7 +356,7 @@ func TestCreate_RejectsAGraphWithAnUnstorableName(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	_, _, err := e.Run(ctx, "unstorablename/g", nil, nil)
 	assert.Equal(http.StatusBadRequest, errors.StatusCode(err), "%v", err)
@@ -394,7 +394,7 @@ func TestSubgraph_UnstorableURLFromAWireCarrierFailsTheSpawn(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	_, out, err := e.Run(ctx, "unstorablesub/g", nil, nil)
 	if assert.NoError(err) {
@@ -433,7 +433,7 @@ func TestSubgraph_PaddedURLFromAWireCarrierFailsTheSpawn(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	_, out, err := e.Run(ctx, "paddedsub/g", nil, nil)
 	if assert.NoError(err) {

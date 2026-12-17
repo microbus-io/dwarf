@@ -58,16 +58,16 @@ func TestTerminating_TheOperationsOnAStoppingRoot(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(context.Background())
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(ctx)))
+	assert.MustNoError(e.Startup(ctx))
 
 	fk, err := e.Create(ctx, "stopping/g", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	enginetest.AwaitFlowStatus(t, e, fk, workflow.StatusInterrupted, time.Minute)
 	shard, _, flowID, _, err := keys.ParseFlowKey(fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	before, _, err := e.Fingerprint(ctx, fk)
-	assert.Must(assert.NoError(err))
-	assert.Must(assert.NoError(e.Terminate(ctx, fk, "first")))
+	assert.MustNoError(err)
+	assert.MustNoError(e.Terminate(ctx, fk, "first"))
 	after, _, err := e.Fingerprint(ctx, fk)
 	if assert.NoError(err) {
 		assert.NotEqual(before, after, "a caller polling the fingerprint learns of the mark")
@@ -135,13 +135,13 @@ func TestTerminating_ACancelReadBeforeTheMarkKeepsTheTerminateReason(t *testing.
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(context.Background())
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(ctx)))
+	assert.MustNoError(e.Startup(ctx))
 
 	fk, err := e.Create(ctx, "cancelrace/g", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	enginetest.AwaitFlowStatus(t, e, fk, workflow.StatusInterrupted, time.Minute)
 	shard, _, flowID, _, err := keys.ParseFlowKey(fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 
 	seams := e.diags.Seams()
 	seams.Break(diagnostics.CheckpointCancelBeforeWatermark)
@@ -150,7 +150,7 @@ func TestTerminating_ACancelReadBeforeTheMarkKeepsTheTerminateReason(t *testing.
 	go func() { cancelled <- e.Cancel(ctx, fk, "cancel") }()
 	assert.Must(assert.True(seams.WaitTimeout(ctx, diagnostics.CheckpointCancelBeforeWatermark, 10*time.Second*enginetest.TimeoutScale()),
 		"Cancel never read the tree"))
-	assert.Must(assert.NoError(e.Terminate(ctx, fk, "terminate")))
+	assert.MustNoError(e.Terminate(ctx, fk, "terminate"))
 	seams.Resume(diagnostics.CheckpointCancelBeforeWatermark)
 	select {
 	case err := <-cancelled:
@@ -203,18 +203,18 @@ func awaitPastAnUnreadablePrompt(t *testing.T, dropWakes bool) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(context.Background())
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(ctx)))
+	assert.MustNoError(e.Startup(ctx))
 
 	fk, err := e.Create(ctx, "unreadable/g", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	enginetest.AwaitFlowStatus(t, e, fk, workflow.StatusInterrupted, time.Minute)
 	shard, _, flowID, _, err := keys.ParseFlowKey(fk)
-	assert.Must(assert.NoError(err))
-	assert.Must(assert.NoError(e.Terminate(ctx, fk, "stop")))
+	assert.MustNoError(err)
+	assert.MustNoError(e.Terminate(ctx, fk, "stop"))
 	sh, err := e.db.Shard(shard)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	_, err = sh.DB().ExecContext(ctx, "UPDATE dwarf_steps SET state=? WHERE flow_id=? AND task_name='Ask'", []byte(`{"broken":`), flowID)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 
 	_, err = e.Snapshot(ctx, fk)
 	assert.Error(err, "Snapshot rebuilds the prompt from the leaf's state")
@@ -278,13 +278,13 @@ func TestTerminating_ACancelWhoseRootLeftIsANoOp(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(context.Background())
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(ctx)))
+	assert.MustNoError(e.Startup(ctx))
 
 	fk, err := e.Create(ctx, "cancelgone/g", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	enginetest.AwaitFlowStatus(t, e, fk, workflow.StatusInterrupted, time.Minute)
 	shard, _, flowID, _, err := keys.ParseFlowKey(fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 
 	seams := e.diags.Seams()
 	seams.Break(diagnostics.CheckpointCancelBeforeWatermark)
@@ -293,8 +293,8 @@ func TestTerminating_ACancelWhoseRootLeftIsANoOp(t *testing.T) {
 	go func() { cancelled <- e.Cancel(ctx, fk, "cancel") }()
 	assert.Must(assert.True(seams.WaitTimeout(ctx, diagnostics.CheckpointCancelBeforeWatermark, 10*time.Second*enginetest.TimeoutScale()),
 		"Cancel never read the tree"))
-	assert.Must(assert.NoError(e.Terminate(ctx, fk, "terminate")))
-	assert.Must(assert.NoError(e.Delete(ctx, fk)))
+	assert.MustNoError(e.Terminate(ctx, fk, "terminate"))
+	assert.MustNoError(e.Delete(ctx, fk))
 	enginetest.AwaitDrainedKinds(t, e, fk, workflow.StatusTerminated, time.Minute, janitor.JobStops)
 	assert.Must(assert.True(enginetest.WaitUntil(t, time.Minute, func() bool {
 		e.drainJanitors(ctx)
@@ -347,32 +347,32 @@ func TestTerminate_TakesNoStepLock(t *testing.T) {
 	defer e.Shutdown(context.Background())
 	defer close(release) // below the Shutdown defer, so it unwinds first
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(ctx)))
+	assert.MustNoError(e.Startup(ctx))
 	db := firstShard(e).DB()
 	if driver := db.DriverName(); driver != "pgx" && driver != "mysql" && driver != "mariadb" {
 		t.Skip("the writers serialize, or plain reads lock, on " + driver)
 	}
 
 	fk, err := e.Create(ctx, "nosteplock/root", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	select {
 	case <-working:
 	case <-time.After(30 * time.Second * enginetest.TimeoutScale()):
 		t.Fatal("the child's task never ran")
 	}
 	_, _, rootID, _, err := keys.ParseFlowKey(fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	var childID int
-	assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT flow_id FROM dwarf_flows WHERE root_flow_id=? AND flow_id<>?", rootID, rootID).Scan(&childID)))
+	assert.MustNoError(db.QueryRowContext(ctx, "SELECT flow_id FROM dwarf_flows WHERE root_flow_id=? AND flow_id<>?", rootID, rootID).Scan(&childID))
 
 	// Each table locked on its own: a locking read over a join locks the joined rows too, the root's among them.
 	holder, err := db.BeginTx(ctx, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	defer holder.Rollback()
 	_, err = holder.ExecContext(ctx, "SELECT step_id FROM dwarf_steps WHERE flow_id IN (?, ?) FOR UPDATE", rootID, childID)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	_, err = holder.ExecContext(ctx, "SELECT flow_id FROM dwarf_flows WHERE flow_id=? FOR UPDATE", childID)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 
 	terminated := make(chan error, 1)
 	go func() { terminated <- e.Terminate(ctx, fk, "stop") }()
@@ -417,13 +417,13 @@ func TestTerminating_TheDetectorWaitsForTheClose(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(context.Background())
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(ctx)))
+	assert.MustNoError(e.Startup(ctx))
 
 	fk, err := e.Create(ctx, "detected/root", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	enginetest.AwaitFlowStatus(t, e, fk, workflow.StatusInterrupted, time.Minute)
 	history, err := e.History(ctx, fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	childKey := ""
 	for _, step := range history {
 		if step.TaskName == "Call" {
@@ -432,9 +432,9 @@ func TestTerminating_TheDetectorWaitsForTheClose(t *testing.T) {
 	}
 	assert.Must(assert.NotEqual("", childKey))
 	shard, _, rootID, _, err := keys.ParseFlowKey(fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := firstShard(e).DB()
-	assert.Must(assert.NoError(e.Terminate(ctx, fk, "stop")))
+	assert.MustNoError(e.Terminate(ctx, fk, "stop"))
 	out, err := e.Snapshot(ctx, childKey)
 	if assert.NoError(err) {
 		assert.Equal(workflow.StatusInterrupted, out.Status)
@@ -444,7 +444,7 @@ func TestTerminating_TheDetectorWaitsForTheClose(t *testing.T) {
 	// The recent-stop scan reads a row its window holds; the keyed lookup, one older.
 	for _, age := range []int{0, -3600000} {
 		_, err := db.ExecContext(ctx, "UPDATE dwarf_flows SET updated_at=DATE_ADD_MILLIS(NOW_UTC(), ?) WHERE root_flow_id=?", age, rootID)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		settled, err := e.resolveStoppedFlows(ctx, shard, []string{fk, childKey})
 		assert.NoError(err)
 		assert.Len(settled, 0, "a terminating tree's interrupted flows are no stop (aged %dms)", age)
@@ -485,20 +485,20 @@ func TestTerminating_ARunningFlowsKeptRecord(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(context.Background())
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(ctx)))
+	assert.MustNoError(e.Startup(ctx))
 	seams := e.diags.Seams()
 	seams.Break(diagnostics.CheckpointBeforeInterruptTx)
 	defer seams.Resume(diagnostics.CheckpointBeforeInterruptTx)
 
 	fk, err := e.Create(ctx, "keptrecord/g", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Must(assert.True(seams.WaitTimeout(ctx, diagnostics.CheckpointBeforeInterruptTx, 30*time.Second*enginetest.TimeoutScale()),
 		"Second never reached its interrupt"))
 	_, _, flowID, _, err := keys.ParseFlowKey(fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := firstShard(e).DB()
 	_, err = db.ExecContext(ctx, "UPDATE dwarf_flows SET stopped_step_id=(SELECT step_id FROM dwarf_steps WHERE flow_id=? AND task_name='First') WHERE flow_id=?", flowID, flowID)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 
 	listed := func(query workflow.Query) []workflow.FlowSummary {
 		query.Search, query.Limit = fk, 10

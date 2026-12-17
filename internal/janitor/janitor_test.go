@@ -526,7 +526,7 @@ func TestJanitor_ADrainBesideTheGoroutineNeverOverlapsARound(t *testing.T) {
 func batchParts(t *testing.T, assert *testarossa.Asserter, reader *sdkmetric.ManualReader) (counts map[string]uint64, work float64) {
 	t.Helper()
 	var rm metricdata.ResourceMetrics
-	assert.Must(assert.NoError(reader.Collect(t.Context(), &rm)))
+	assert.MustNoError(reader.Collect(t.Context(), &rm))
 	counts = map[string]uint64{}
 	for _, sm := range rm.ScopeMetrics {
 		for _, m := range sm.Metrics {

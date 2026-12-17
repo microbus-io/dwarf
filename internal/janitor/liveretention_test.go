@@ -87,7 +87,7 @@ func TestLiveRetention_TheCutoffAndAHugeRetention(t *testing.T) {
 			r := newRig(t, retention)
 			roots := seedTrees(t, r.db, 2, callShape)
 			today, err := r.archive.Today(ctx)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			edge := r.archive.DayEnds(today - 2)
 			for i, id := range roots {
 				closeAt(t, r, id, edge.Add(time.Duration(i-1)*time.Millisecond))
@@ -111,7 +111,7 @@ func TestLiveRetention_CountsFromTheCloseAndTheGrace(t *testing.T) {
 	r := newRig(t, 1)
 	roots := seedTrees(t, r.db, 2, callShape)
 	today, err := r.archive.Today(ctx)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	grace := r.archive.DayLength() / 4
 	edge := r.archive.DayEnds(today - 2)              // the last day a retention of 1 drops
 	closeAt(t, r, roots[0], edge.Add(-grace-grace/2)) // filed within the expiring day
@@ -151,7 +151,7 @@ func TestLiveRetention_StampsAndTheDeletionJobsDelete(t *testing.T) {
 			}
 			collect := func() metricdata.ResourceMetrics {
 				var rm metricdata.ResourceMetrics
-				assert.Must(assert.NoError(reader.Collect(ctx, &rm)))
+				assert.MustNoError(reader.Collect(ctx, &rm))
 				return rm
 			}
 			r.retentionRounds(ctx)
@@ -235,7 +235,7 @@ func TestLiveRetention_TheStampClearsTheAttempt(t *testing.T) {
 	closeTreesAgo(t, r.db, 4*24*time.Hour, root)
 	at, arg := database.SQLTime(r.db.DriverName(), time.Now().Add(-3*24*time.Hour))
 	_, err := r.db.ExecContext(ctx, "UPDATE dwarf_flows SET archive_attempt_at="+at+" WHERE flow_id=?", arg, root)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	r.retentionRounds(ctx)
 	assert.Equal(1, stampOf(t, r, root), "stamped")
 	var attempted int
@@ -267,6 +267,6 @@ func TestLiveRetention_AHeldRootIsNeitherStampedNorCounted(t *testing.T) {
 	assert.Equal(1, stampOf(t, r, first))
 	assert.Equal(1, stampOf(t, r, free))
 	var rm metricdata.ResourceMetrics
-	assert.Must(assert.NoError(reader.Collect(ctx, &rm)))
+	assert.MustNoError(reader.Collect(ctx, &rm))
 	assert.Equal(int64(5), reapedFor(rm, ReasonArchiveFailed), "the stamped trees' flows alone")
 }

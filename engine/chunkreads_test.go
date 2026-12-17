@@ -41,10 +41,10 @@ func TestChunkedDeletion_APartlyDeletedTreeReadsAsDeleted(t *testing.T) {
 	e.reapBatchRows = 1 // a chunk a row: fast deletion passes the tree, and sweep deletion deletes it in chunks
 	e.sweepOverdue = 0  // at once
 	fk, err := e.Create(ctx, "arch/parent", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	enginetest.AwaitFlowStatus(t, e, fk, workflow.StatusCompleted, time.Minute)
 	hist, err := e.History(ctx, fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	var rootStep, childKey string
 	for _, s := range hist {
 		if rootStep == "" {
@@ -110,15 +110,15 @@ func TestChunkedDeletion_StepServesThroughTheGrace(t *testing.T) {
 	e := archiveEngine(t, treeMux(), 30)
 	e.deletionGrace = time.Hour
 	fk, err := e.Create(ctx, "arch/solo", nil, &workflow.FlowOptions{DeleteOnCompletion: true})
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	enginetest.AwaitFlowStatus(t, e, fk, workflow.StatusCompleted, time.Minute)
 	_, hour, id, _, _ := keys.ParseFlowKey(fk)
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	var stepID int
 	var token string
-	assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT step_id, step_token FROM dwarf_steps WHERE flow_id=?", id).Scan(&stepID, &token)))
+	assert.MustNoError(db.QueryRowContext(ctx, "SELECT step_id, step_token FROM dwarf_steps WHERE flow_id=?", id).Scan(&stepID, &token))
 	step, err := e.Step(ctx, keys.NewStepKey(1, hour, id, stepID, token))
 	assert.NoError(err)
 	if assert.NotNil(step) {

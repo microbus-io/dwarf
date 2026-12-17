@@ -101,7 +101,7 @@ func newRigWith(t *testing.T, d *diagnostics.Diags) *rig {
 	}))
 	t.Cleanup(set.Close)
 	sh, err := set.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	s, err := New(selfID, selfRunID, sh, d)
 	assert.NoError(err)
@@ -1079,7 +1079,7 @@ func TestPeers_RepairCorrectsAnOrderingRegistrationMissed(t *testing.T) {
 	r := newRigWith(t, seamsDiags(sm))
 	_, err := r.db.ExecContext(ctx,
 		"INSERT INTO dwarf_peers (engine_id, seen_at, ordering_seq) VALUES (?, NOW_UTC(), ?)", selfID, 300)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 
 	// This run chose 100; its registration writes nothing (the fault stands in for a failed statement).
 	r.s.SetProfile(Profile{Working: true, OrderingSeq: 100})
@@ -1105,7 +1105,7 @@ func TestPeers_RepairCorrectsAWorkingFlagRegistrationMissed(t *testing.T) {
 	r := newRigWith(t, seamsDiags(sm))
 	_, err := r.db.ExecContext(ctx,
 		"INSERT INTO dwarf_peers (engine_id, seen_at, ordering_seq, working) VALUES (?, NOW_UTC(), ?, 0)", selfID, 100)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 
 	// This run has workers; its registration writes nothing (the fault stands in for a failed statement).
 	r.s.SetProfile(Profile{Working: true, OrderingSeq: 100})
@@ -1921,33 +1921,33 @@ func TestPeers_LiveRunsReadsTheRowsWithinTheStragglerAge(t *testing.T) {
 	r.addPeer(t, 90, time.Second, time.Second)
 	r.addPeer(t, 91, r.s.straggler+time.Minute, r.s.straggler+time.Minute)
 	_, ok, err := r.s.LiveRuns(ctx)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.False(ok, "no own row: nothing to judge the others by")
 
 	assert.NoError(r.s.register(ctx))
 	live, ok, err := r.s.LiveRuns(ctx)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.True(ok)
 	assert.Equal(map[int64]bool{90: true, selfRunID: true}, live, "self and the fresh peer, not the stale one")
 
 	_, err = r.db.ExecContext(ctx, "UPDATE dwarf_peers SET run_id=? WHERE engine_id=?", 990, 90)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	live, ok, err = r.s.LiveRuns(ctx)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.True(ok)
 	assert.Equal(map[int64]bool{990: true, selfRunID: true}, live, "a peer restarted under its id: its earlier run is gone")
 
 	_, err = r.db.ExecContext(ctx, "UPDATE dwarf_peers SET run_id=? WHERE engine_id=?", selfRunID-1, selfID)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	_, ok, err = r.s.LiveRuns(ctx)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.False(ok, "own row naming an earlier run: this run's beats have not landed")
 
 	assert.NoError(r.s.register(ctx))
 	_, err = r.db.ExecContext(ctx, "UPDATE dwarf_peers SET seen_at=DATE_ADD_MILLIS(NOW_UTC(), ?) WHERE engine_id=?", -(r.s.fresh + time.Second).Milliseconds(), selfID)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	_, ok, err = r.s.LiveRuns(ctx)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.False(ok, "own row stale: its beats are not landing")
 }
 
@@ -1961,9 +1961,9 @@ func TestPeers_TheBeatNamesThisRun(t *testing.T) {
 	r := newRig(t)
 	_, err := r.db.ExecContext(ctx, "INSERT INTO dwarf_peers (engine_id, run_id, seen_at, ordering_seq) VALUES (?, ?, NOW_UTC(), ?)",
 		selfID, selfRunID-1, time.Now().UnixMilli())
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.True(r.s.publishBeat(ctx, false, false))
 	var run int64
-	assert.Must(assert.NoError(r.db.QueryRowContext(ctx, "SELECT run_id FROM dwarf_peers WHERE engine_id=?", selfID).Scan(&run)))
+	assert.MustNoError(r.db.QueryRowContext(ctx, "SELECT run_id FROM dwarf_peers WHERE engine_id=?", selfID).Scan(&run))
 	assert.Equal(int64(selfRunID), run, "the beat left the last run's id on the row")
 }

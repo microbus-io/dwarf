@@ -148,7 +148,7 @@ func TestRemote_RunsAFlowOverHTTP(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(&hosts.Remote{})
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	_, outcome, err := eng.Run(ctx, srv.URL+"/graph", nil, &workflow.FlowOptions{Baggage: map[string]any{"tenant": "acme"}})
 	if assert.NoError(err) {
@@ -210,7 +210,7 @@ func TestRemote_AStatusIsTheTasksAnswer(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(&hosts.Remote{})
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	// A 429 is the task's error: no wait, one request.
 	_, outcome, err := eng.Run(ctx, srv.URL+"/graph-limited", nil, nil)
@@ -268,17 +268,17 @@ func TestRemote_AWaitKeepsAResumedStepsAnswer(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(&hosts.Remote{Client: client})
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	flowKey, err := eng.Create(ctx, graphs.URL+"/graph", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	outcome, err := eng.Await(ctx, flowKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Must(assert.Equal(workflow.StatusInterrupted, outcome.Status))
 
 	// The task server is down when the resumed step is sent: the step waits, and keeps its answer.
 	up.Store(false)
-	assert.Must(assert.NoError(eng.Resume(ctx, flowKey, map[string]any{"approved": true})))
+	assert.MustNoError(eng.Resume(ctx, flowKey, map[string]any{"approved": true}))
 	select {
 	case <-refused:
 	case <-time.After(time.Minute):
@@ -328,12 +328,12 @@ func TestRemote_ACancelledCallerStopsRetrying(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(&hosts.Remote{})
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	flowKey, err := eng.Create(ctx, srv.URL+"/graph", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Must(assert.True(enginetest.WaitUntil(t, time.Minute, func() bool { return runs.Load() >= 2 }), "the caller retried"))
-	assert.Must(assert.NoError(eng.Cancel(ctx, flowKey, "stop")))
+	assert.MustNoError(eng.Cancel(ctx, flowKey, "stop"))
 	awaitCtx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	outcome, err := eng.Await(awaitCtx, flowKey)
@@ -374,10 +374,10 @@ func TestRemote_WaitsForATaskServerThatIsDown(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(&hosts.Remote{Client: client})
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	flowKey, err := eng.Create(ctx, graphs.URL+"/graph", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	select {
 	case <-refused:
 	case <-time.After(time.Minute):
@@ -454,7 +454,7 @@ func TestRemote_RedeliversAfterALostReply(t *testing.T) {
 	// A connection of its own for every request: on a reused connection the standard library resends a request
 	// that carries an idempotency key itself, which would hide Remote's own redelivery.
 	eng.SetHost(&hosts.Remote{Client: &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}})
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	_, outcome, err := eng.Run(ctx, srv.URL+"/graph", nil, nil)
 	if assert.NoError(err) {
@@ -492,7 +492,7 @@ func TestRemote_GivesUpPastItsHorizon(t *testing.T) {
 	defer eng.Shutdown(ctx)
 	// A 1s backoff, then 2s: the second would take the summed backoff to 3s, past the 2s horizon.
 	eng.SetHost(&hosts.Remote{Client: client, HTTPRetryHorizon: 2 * time.Second})
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	_, outcome, err := eng.Run(ctx, graphs.URL+"/graph", nil, nil)
 	if assert.NoError(err) {
@@ -527,7 +527,7 @@ func TestRemote_FailsAStepPastItsTimeBudget(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(&hosts.Remote{})
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	_, outcome, err := eng.Run(ctx, srv.URL+"/graph", nil, &workflow.FlowOptions{TimeBudget: time.Second})
 	if assert.NoError(err) {
@@ -954,9 +954,9 @@ func TestRemote_MapsReplies(t *testing.T) {
 	t.Run("baggage_header_is_ascii", func(t *testing.T) {
 		assert := testarossa.For(t)
 		baggage, err := workflow.NewState("note", "café\x7f😀")
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		err = remote.ExecuteTask(workflow.ContextWithBaggage(ctx, baggage), srv.URL+"/echo", workflow.NewFlow())
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		header, _ := baggageHeader.Load().(string)
 		for _, c := range header {
 			assert.True(c >= 0x20 && c < 0x7F, "%q is printable ASCII", c)

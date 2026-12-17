@@ -89,16 +89,16 @@ func TestRetire_ARetriedCallersChildLeavesItsTree(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(context.Background())
 	assert.NoError(e.SetHost(mux))
-	assert.Must(assert.NoError(e.Startup(ctx)))
+	assert.MustNoError(e.Startup(ctx))
 
 	rootKey, outcome, err := e.Run(ctx, "retire/parent", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusCompleted, outcome.Status)
 	assert.Must(assert.Len(mids, 2))
 	shard, _, root, _, err := keys.ParseFlowKey(rootKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	_, _, retired, _, err := keys.ParseFlowKey(mids[0])
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	count := func(query string, args ...any) int { return enginetest.CountRows(t, e, shard, query, args...) }
 
 	assert.Equal(1, count("SELECT COUNT(*) FROM dwarf_flows WHERE flow_id=? AND surgraph_flow_id=0 AND surgraph_step_id=0"+
@@ -127,7 +127,7 @@ func TestRetire_ARetriedCallersChildLeavesItsTree(t *testing.T) {
 	assert.NoError(err)
 	assert.Equal(workflow.StatusCompleted, status)
 	hist, err := e.History(ctx, rootKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	for _, step := range hist {
 		if step.TaskName == "Call" {
 			assert.Equal(mids[1], step.SubgraphKey, "the caller shows the child it kept")
@@ -148,7 +148,7 @@ func TestRetire_ARetriedCallersChildLeavesItsTree(t *testing.T) {
 	_, _, err = e.Fingerprint(ctx, mids[0])
 	assert.Equal(http.StatusNotFound, errors.StatusCode(err))
 	hist, err = e.History(ctx, rootKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(steps, historySteps(hist), "the caller's tree keeps every step")
 }
 

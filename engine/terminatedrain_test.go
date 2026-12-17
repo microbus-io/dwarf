@@ -180,7 +180,7 @@ func TestTerminateDrain_ATreeWaitingEverywhereCloses(t *testing.T) {
 	e := drainEngine(t, mux, false)
 
 	rootKey, err := e.Create(ctx, "drain/root", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	<-entered
 	// Every wait in place: the sleeper and the backoff pending and not due, both approvals interrupted.
 	deadline := time.Now().Add(time.Minute * enginetest.TimeoutScale())
@@ -195,7 +195,7 @@ func TestTerminateDrain_ATreeWaitingEverywhereCloses(t *testing.T) {
 	markTerminating(t, e, rootKey, "stop it", stopTerminate)
 	enginetest.AwaitFlowStatus(t, e, rootKey, workflow.StatusTerminated, time.Minute)
 	var holdStep int
-	assert.Must(assert.NoError(firstShard(e).DB().QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE task_name='Hold'").Scan(&holdStep)))
+	assert.MustNoError(firstShard(e).DB().QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE task_name='Hold'").Scan(&holdStep))
 	holdDone := diagnostics.Join(diagnostics.CheckpointClaimedDispatchDone, "1", strconv.Itoa(holdStep))
 	before := enginetest.CaptureOutcomes(t, e)
 	visits := e.diags.Seams().Visits(holdDone)
@@ -303,7 +303,7 @@ func TestTerminateDrain_StepsClosingAfterTheMark(t *testing.T) {
 			}
 			e := drainEngine(t, mux, true)
 			rootKey, err := e.Create(ctx, "late/root", nil, nil)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			<-entered
 			markTerminating(t, e, rootKey, "late", tc.stops)
 			releaseHold()
@@ -358,7 +358,7 @@ func TestTerminateDrain_TheBackstopWalksTheTreeAgain(t *testing.T) {
 	mux.HandleTask("idle/after", func(ctx context.Context, f *workflow.Flow) error { return nil })
 	e := drainEngine(t, mux, true)
 	rootKey, err := e.Create(ctx, "idle/root", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	deadline := time.Now().Add(time.Minute * enginetest.TimeoutScale())
 	for treeRows(t, e, rootKey, true, "s.task_name='After'") == 0 {
 		if time.Now().After(deadline) {
@@ -369,7 +369,7 @@ func TestTerminateDrain_TheBackstopWalksTheTreeAgain(t *testing.T) {
 	db := firstShard(e).DB()
 	forge := func(notBeforeMs int) {
 		_, err := db.ExecContext(ctx, "UPDATE dwarf_steps SET not_before=DATE_ADD_MILLIS(NOW_UTC(), ?), lease_expires=DATE_ADD_MILLIS(NOW_UTC(), 3600000) WHERE task_name='After'", notBeforeMs)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 	}
 	forge(0) // pending and due, which the walk leaves to dispatch
 	markTerminating(t, e, rootKey, "", stopTerminate)
@@ -438,7 +438,7 @@ func loseDeliveryUnderTheMark(t *testing.T, fault, childStatus string) {
 
 	e.diags.Seams().Inject(fault)
 	rootKey, err := e.Create(ctx, "lostdelivery/root", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	select {
 	case <-working:
 	case <-time.After(30 * time.Second * enginetest.TimeoutScale()):
@@ -451,7 +451,7 @@ func loseDeliveryUnderTheMark(t *testing.T, fault, childStatus string) {
 		letGo()
 		assert.Must(assert.True(enginetest.WaitUntil(t, time.Minute, childClosed), "the child never completed"))
 	}
-	assert.Must(assert.NoError(e.Terminate(ctx, rootKey, "stop")))
+	assert.MustNoError(e.Terminate(ctx, rootKey, "stop"))
 	assert.Must(assert.True(enginetest.WaitUntil(t, time.Minute, func() bool {
 		e.drainJanitorKinds(ctx, janitor.JobStops)
 		return childClosed()
@@ -527,9 +527,9 @@ func TestTerminateDrain_ADeleteDuringTheRootsCloseIsKept(t *testing.T) {
 	}
 
 	fk, err := e.Create(ctx, "deleteduringclose/root", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	<-hold.entered
-	assert.Must(assert.NoError(e.Terminate(ctx, fk, "stop")))
+	assert.MustNoError(e.Terminate(ctx, fk, "stop"))
 	seams := e.diags.Seams()
 	seams.Break(diagnostics.CheckpointLossRootRead)
 	defer seams.Resume(diagnostics.CheckpointLossRootRead)
@@ -542,10 +542,10 @@ func TestTerminateDrain_ADeleteDuringTheRootsCloseIsKept(t *testing.T) {
 	if !returned {
 		err = <-deleted
 	}
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	enginetest.AwaitFlowStatus(t, e, fk, workflow.StatusTerminated, time.Minute)
 	_, _, rootID, _, err := keys.ParseFlowKey(fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(1, treeRows(t, e, fk, false, "f.flow_id=? AND f.unpark_after_ms>0", rootID), "the Delete that returned nil is kept: the closed root is stamped for deletion")
 }
 
@@ -580,9 +580,9 @@ func TestTerminateDrain_ATakeBackLosesToAParkCommittedFirst(t *testing.T) {
 	seams.Break(diagnostics.CheckpointSubgraphSpawnParked)
 	defer seams.Resume(diagnostics.CheckpointSubgraphSpawnParked)
 	fk, err := e.Create(ctx, "takebackpark/root", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Must(assert.True(seams.WaitTimeout(ctx, diagnostics.CheckpointSubgraphSpawnParked, 10*time.Second*enginetest.TimeoutScale()), "the caller never parked"))
-	assert.Must(assert.NoError(e.Terminate(ctx, fk, "stop")))
+	assert.MustNoError(e.Terminate(ctx, fk, "stop"))
 	walked := make(chan error, 1)
 	go func() {
 		e.drainJanitorKinds(ctx, janitor.JobStops)
@@ -610,12 +610,12 @@ func TestTerminateDrain_ARevivedCallerTakenBackRunsNoTask(t *testing.T) {
 	root := workflow.NewGraph("TerminateRevived")
 	root.SetURL("Call", "terminaterevived/call")
 	root.AddTransition("Call", workflow.End)
-	assert.Must(assert.NoError(root.Validate()))
+	assert.MustNoError(root.Validate())
 	mux.HandleGraph("terminaterevived/root", root)
 	child := workflow.NewGraph("TerminateRevivedChild")
 	child.SetURL("X", "terminaterevived/x")
 	child.AddTransition("X", workflow.End)
-	assert.Must(assert.NoError(child.Validate()))
+	assert.MustNoError(child.Validate())
 	mux.HandleGraph("terminaterevived/child", child)
 	afterChild := newBlocking() // the caller's run after its child returned
 	defer afterChild.let()
@@ -632,14 +632,14 @@ func TestTerminateDrain_ARevivedCallerTakenBackRunsNoTask(t *testing.T) {
 	e := coverageEngine(t, mux)
 
 	fk, err := e.Create(ctx, "terminaterevived/root", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	<-afterChild.entered
-	assert.Must(assert.NoError(e.Terminate(ctx, fk, "stopped")))
+	assert.MustNoError(e.Terminate(ctx, fk, "stopped"))
 	r := listedRoot(t, e, fk)
 	finishWalk(t, e, r, beginWalk(t, e, r, 4000))
 
 	out, err := e.Await(ctx, fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusTerminated, out.Status)
 	assert.Equal(2, c.of("Call"), "the caller taken back ran its task again")
 	afterChild.let()

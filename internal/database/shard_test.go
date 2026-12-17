@@ -70,10 +70,10 @@ func TestShard_MeasuresItsServerWhenItOpens(t *testing.T) {
 		TestID:      TestID(t.Name()),
 		TestConnCap: 4,
 	})
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	defer set.Close()
 	sh, err := set.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 
 	onServer, local := sh.Opened()
 	assert.False(onServer.IsZero(), "the server's clock is read")

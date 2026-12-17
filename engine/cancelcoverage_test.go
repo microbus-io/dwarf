@@ -162,7 +162,7 @@ func TestCancelCoverage_ARunningStepPassesItOn(t *testing.T) {
 				g.AddTransitionOnError("B", "H")
 				g.AddTransition("H", workflow.End)
 			}
-			assert.Must(assert.NoError(g.Validate()))
+			assert.MustNoError(g.Validate())
 			mux.HandleGraph("inherit/g", g)
 			a := newBlocking()
 			defer a.let()
@@ -179,7 +179,7 @@ func TestCancelCoverage_ARunningStepPassesItOn(t *testing.T) {
 			e := coverageEngine(t, mux)
 
 			fk, err := e.Create(ctx, "inherit/g", nil, nil)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			<-a.entered
 			stampCancel(t, e, fk, "stop now")
 			root := listedRoot(t, e, fk)
@@ -194,10 +194,10 @@ func TestCancelCoverage_ARunningStepPassesItOn(t *testing.T) {
 			}
 			assert.Equal(1, treeRows(t, e, fk, true, "s.task_name='B' AND s.cancelling=0"), "B is inserted unmarked: its claim decides")
 			_, err = firstShard(e).DB().ExecContext(ctx, "UPDATE dwarf_steps SET not_before=NOW_UTC(), parked=0 WHERE task_name='B' AND status='pending'")
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 
 			out, err := e.Await(ctx, fk)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			assert.Zero(c.of("B"), "B inherits the cancellation and is preempted")
 			if handled {
 				assert.Equal(workflow.StatusCompleted, out.Status, "the handler recovers")
@@ -228,7 +228,7 @@ func TestCancelCoverage_APendingStepAtOrUnderTheCutoffIsPreempted(t *testing.T) 
 	g.SetURL("After", "asleep/after")
 	g.AddTransition("Nap", "After")
 	g.AddTransition("After", workflow.End)
-	assert.Must(assert.NoError(g.Validate()))
+	assert.MustNoError(g.Validate())
 	mux.HandleGraph("asleep/g", g)
 	var c counter
 	mux.HandleTask("asleep/nap", func(ctx context.Context, f *workflow.Flow) error { f.Sleep(time.Hour); return nil })
@@ -236,7 +236,7 @@ func TestCancelCoverage_APendingStepAtOrUnderTheCutoffIsPreempted(t *testing.T) 
 	e := coverageEngine(t, mux)
 
 	fk, err := e.Create(ctx, "asleep/g", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	deadline := time.Now().Add(time.Minute * enginetest.TimeoutScale())
 	for treeRows(t, e, fk, true, "s.task_name='After' AND s.status='pending'") == 0 {
 		if time.Now().After(deadline) {
@@ -246,10 +246,10 @@ func TestCancelCoverage_APendingStepAtOrUnderTheCutoffIsPreempted(t *testing.T) 
 	}
 	stampCancel(t, e, fk, "no more naps")
 	_, err = firstShard(e).DB().ExecContext(ctx, "UPDATE dwarf_steps SET not_before=NOW_UTC(), parked=0 WHERE task_name='After' AND status='pending'")
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 
 	out, err := e.Await(ctx, fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusCancelled, out.Status)
 	assert.Equal("no more naps", out.CancelReason)
 	assert.Zero(c.of("After"))
@@ -274,7 +274,7 @@ func TestCancelCoverage_AMarkReadWithAnOlderRootReadsTheRootAgain(t *testing.T) 
 	g.AddTransition("B", workflow.End)
 	g.AddTransitionOnError("B", "H")
 	g.AddTransition("H", workflow.End)
-	assert.Must(assert.NoError(g.Validate()))
+	assert.MustNoError(g.Validate())
 	mux.HandleGraph("splitread/g", g)
 	var c counter
 	mux.HandleTask("splitread/A", func(ctx context.Context, f *workflow.Flow) error { f.Sleep(time.Hour); return nil })
@@ -289,7 +289,7 @@ func TestCancelCoverage_AMarkReadWithAnOlderRootReadsTheRootAgain(t *testing.T) 
 	e := coverageEngine(t, mux)
 
 	fk, err := e.Create(ctx, "splitread/g", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	deadline := time.Now().Add(time.Minute * enginetest.TimeoutScale())
 	for treeRows(t, e, fk, true, "s.task_name='B' AND s.status='pending'") == 0 {
 		if time.Now().After(deadline) {
@@ -299,20 +299,20 @@ func TestCancelCoverage_AMarkReadWithAnOlderRootReadsTheRootAgain(t *testing.T) 
 	}
 	db := firstShard(e).DB()
 	var bID int
-	assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE task_name='B'").Scan(&bID)))
+	assert.MustNoError(db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE task_name='B'").Scan(&bID))
 	claimRead := diagnostics.Join(diagnostics.CheckpointClaimRead, strconv.Itoa(firstShard(e).Index()), strconv.Itoa(bID))
 	seams := e.diags.Seams()
 	seams.Break(claimRead)
 	defer seams.Resume(claimRead)
 	// B stands as a covered run's row its dispatch's recovery re-pended: completed covered, its transition not taken.
 	_, err = db.ExecContext(ctx, "UPDATE dwarf_steps SET cancelling=1, advancing=1, advance_on_error=0, not_before=NOW_UTC(), parked=0 WHERE step_id=?", bID)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Must(assert.True(seams.WaitTimeout(ctx, claimRead, 10*time.Second*enginetest.TimeoutScale()), "B was never claimed"))
 	stampCancel(t, e, fk, "read again")
 	seams.Resume(claimRead)
 
 	out, err := e.Await(ctx, fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusCompleted, out.Status, "B's handler recovers the flow")
 	assert.Zero(c.of("B"), "B is preempted")
 	assert.True(out.State.GetBool("cancelled"))
@@ -341,14 +341,14 @@ func TestCancelCoverage_AChildStepInheritsAndItsCallerTakesTheCancellation(t *te
 			root.AddTransitionOnError("Call", "H")
 			root.AddTransition("After", workflow.End)
 			root.AddTransition("H", workflow.End)
-			assert.Must(assert.NoError(root.Validate()))
+			assert.MustNoError(root.Validate())
 			mux.HandleGraph("childcov/root", root)
 			child := workflow.NewGraph("Child")
 			child.SetURL("X", "childcov/x")
 			child.SetURL("Y", "childcov/y")
 			child.AddTransition("X", "Y")
 			child.AddTransition("Y", workflow.End)
-			assert.Must(assert.NoError(child.Validate()))
+			assert.MustNoError(child.Validate())
 			mux.HandleGraph("childcov/child", child)
 			x := newBlocking()
 			defer x.let()
@@ -376,13 +376,13 @@ func TestCancelCoverage_AChildStepInheritsAndItsCallerTakesTheCancellation(t *te
 			e := coverageEngine(t, mux)
 
 			fk, err := e.Create(ctx, "childcov/root", nil, nil)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			<-x.entered
 			stampCancel(t, e, fk, "the child too")
 			x.let()
 
 			out, err := e.Await(ctx, fk)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			assert.Equal(workflow.StatusCompleted, out.Status, "the caller's handler recovers")
 			assert.Zero(c.of("Y"), "Y inherits the cancellation")
 			assert.Zero(c.of("After"), "the cancellation does not pass over the caller")
@@ -427,7 +427,7 @@ func TestCancelCoverage_ARootsRunningLastStepCompletesIt(t *testing.T) {
 				g.SetURL("H", "last/h")
 				g.AddTransition("H", workflow.End)
 			}
-			assert.Must(assert.NoError(g.Validate()))
+			assert.MustNoError(g.Validate())
 			mux.HandleGraph("last/g", g)
 			a := newBlocking()
 			defer a.let()
@@ -443,7 +443,7 @@ func TestCancelCoverage_ARootsRunningLastStepCompletesIt(t *testing.T) {
 			e := coverageEngine(t, mux)
 
 			fk, err := e.Create(ctx, "last/g", nil, nil)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			<-a.entered
 			stampCancel(t, e, fk, "before the end")
 			root := listedRoot(t, e, fk)
@@ -451,18 +451,18 @@ func TestCancelCoverage_ARootsRunningLastStepCompletesIt(t *testing.T) {
 			a.let()
 
 			out, err := e.Await(ctx, fk)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			assert.Equal(workflow.StatusCompleted, out.Status, "a flow already done completes")
 			assert.Zero(c.of("H"), "no cancellation is delivered")
 			assert.Equal(1, treeRows(t, e, fk, true, "s.task_name='A' AND s.cancelling=0"), "A completed as its own")
 			hist, err := e.History(ctx, fk)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			for _, s := range hist {
 				if s.TaskName != "A" {
 					continue
 				}
 				full, err := e.Step(ctx, s.StepKey)
-				assert.Must(assert.NoError(err))
+				assert.MustNoError(err)
 				var te errors.TracedError
 				_, _ = full.Changes.Get("onErr", &te)
 				if tc.realError {
@@ -499,7 +499,7 @@ func TestCancelCoverage_ACoveredSpawnStartsNoChild(t *testing.T) {
 				g := workflow.NewGraph(level.task + "Graph")
 				g.SetURL(level.task, level.url)
 				g.AddTransition(level.task, workflow.End)
-				assert.Must(assert.NoError(g.Validate()))
+				assert.MustNoError(g.Validate())
 				mux.HandleGraph(level.graph, g)
 			}
 			call := newBlocking()
@@ -525,13 +525,13 @@ func TestCancelCoverage_ACoveredSpawnStartsNoChild(t *testing.T) {
 			e := coverageEngine(t, mux)
 
 			fk, err := e.Create(ctx, levels[0].graph, nil, nil)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			<-call.entered
 			stampCancel(t, e, fk, "not started")
 			call.let()
 
 			out, err := e.Await(ctx, fk)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			assert.Equal(workflow.StatusCancelled, out.Status)
 			assert.Equal("not started", out.CancelReason)
 			assert.Zero(c.of("X"), "the subgraph's task never runs")
@@ -559,12 +559,12 @@ func TestCancelCoverage_AHandlerSpawnsAnOrdinaryChild(t *testing.T) {
 	root.AddTransition("A", workflow.End)
 	root.AddTransitionOnError("A", "H")
 	root.AddTransition("H", workflow.End)
-	assert.Must(assert.NoError(root.Validate()))
+	assert.MustNoError(root.Validate())
 	mux.HandleGraph("handlercov/root", root)
 	child := workflow.NewGraph("HandlerChild")
 	child.SetURL("X", "handlercov/x")
 	child.AddTransition("X", workflow.End)
-	assert.Must(assert.NoError(child.Validate()))
+	assert.MustNoError(child.Validate())
 	mux.HandleGraph("handlercov/child", child)
 	var c counter
 	mux.HandleTask("handlercov/Nap", func(ctx context.Context, f *workflow.Flow) error { f.Sleep(time.Hour); return nil })
@@ -580,7 +580,7 @@ func TestCancelCoverage_AHandlerSpawnsAnOrdinaryChild(t *testing.T) {
 	e := coverageEngine(t, mux)
 
 	fk, err := e.Create(ctx, "handlercov/root", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	deadline := time.Now().Add(time.Minute * enginetest.TimeoutScale())
 	for treeRows(t, e, fk, true, "s.task_name='A' AND s.status='pending'") == 0 {
 		if time.Now().After(deadline) {
@@ -590,10 +590,10 @@ func TestCancelCoverage_AHandlerSpawnsAnOrdinaryChild(t *testing.T) {
 	}
 	stampCancel(t, e, fk, "recover")
 	_, err = firstShard(e).DB().ExecContext(ctx, "UPDATE dwarf_steps SET not_before=NOW_UTC(), parked=0 WHERE task_name='A' AND status='pending'")
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 
 	out, err := e.Await(ctx, fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusCompleted, out.Status, "the handler recovers")
 	assert.Zero(c.of("A"), "A is preempted")
 	assert.Equal(2, c.of("H"), "the handler spawns, then sees its child's result")
@@ -645,20 +645,20 @@ func TestCancelCoverage_AReplayKeepsItsRunsVerdict(t *testing.T) {
 			defer e.Shutdown(context.Background())
 			_, flowID, _ := slowWorkerReplay(t, e, mux, "replaycov/g", nil, func(db *sequel.DB, flowID int) {
 				cutoff, err := highestID(t.Context(), db, "dwarf_steps", "step_id")
-				assert.Must(assert.NoError(err))
+				assert.MustNoError(err)
 				_, err = db.ExecContext(t.Context(),
 					"UPDATE dwarf_flows SET cancel_watermark=?, cancel_reason='replayed', unpark_after_ms=1, touch=1-touch,"+
 						" parked=parked|"+strconv.Itoa(stopCancel)+" WHERE flow_id=?", cutoff, flowID)
-				assert.Must(assert.NoError(err))
+				assert.MustNoError(err)
 			})
 
 			assert.Equal(1, c.of("A"), "the replay runs no task")
 			assert.Equal(1, enginetest.CountRows(t, e, 1, "SELECT COUNT(*) FROM dwarf_steps WHERE flow_id=? AND task_name='A' AND cancelling=0", flowID),
 				"the replay keeps the verdict its run recorded")
 			var final []byte
-			assert.Must(assert.NoError(firstShard(e).DB().QueryRowContext(t.Context(), "SELECT final_state FROM dwarf_flows WHERE flow_id=?", flowID).Scan(&final)))
+			assert.MustNoError(firstShard(e).DB().QueryRowContext(t.Context(), "SELECT final_state FROM dwarf_flows WHERE flow_id=?", flowID).Scan(&final))
 			state, err := workflow.NewState(final)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			assert.True(state.GetBool("cancelled"), "the handler of the preempted step receives the cancellation")
 			assert.Contains(state.GetString("caught"), "replayed")
 			if routed {
@@ -666,7 +666,7 @@ func TestCancelCoverage_AReplayKeepsItsRunsVerdict(t *testing.T) {
 				assert.Equal(1, c.of("HH"))
 				assert.Zero(c.of("B") + c.of("HB"))
 				var changes string
-				assert.Must(assert.NoError(firstShard(e).DB().QueryRowContext(t.Context(), "SELECT changes FROM dwarf_steps WHERE flow_id=? AND task_name='A'", flowID).Scan(&changes)))
+				assert.MustNoError(firstShard(e).DB().QueryRowContext(t.Context(), "SELECT changes FROM dwarf_steps WHERE flow_id=? AND task_name='A'", flowID).Scan(&changes))
 				assert.Contains(changes, "a real error", "A's real error stays on A, as its onErr")
 			} else {
 				assert.Zero(c.of("B"), "the next step is preempted")
@@ -705,7 +705,7 @@ func TestCancelCoverage_ARunningStepsErrorHandlerIsPreempted(t *testing.T) {
 					g.AddTransition("EE", workflow.End)
 				}
 			}
-			assert.Must(assert.NoError(g.Validate()))
+			assert.MustNoError(g.Validate())
 			mux.HandleGraph("errhandler/g", g)
 			a := newBlocking()
 			defer a.let()
@@ -724,7 +724,7 @@ func TestCancelCoverage_ARunningStepsErrorHandlerIsPreempted(t *testing.T) {
 			e := coverageEngine(t, mux)
 
 			fk, err := e.Create(ctx, "errhandler/g", nil, nil)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			<-a.entered
 			stampCancel(t, e, fk, "handler preempted")
 			root := listedRoot(t, e, fk)
@@ -732,7 +732,7 @@ func TestCancelCoverage_ARunningStepsErrorHandlerIsPreempted(t *testing.T) {
 			a.let()
 
 			out, err := e.Await(ctx, fk)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			assert.Zero(c.of("E"), "the error handler is the next step, and is preempted")
 			switch shape {
 			case "on_error_to_end":
@@ -746,13 +746,13 @@ func TestCancelCoverage_ARunningStepsErrorHandlerIsPreempted(t *testing.T) {
 				assert.Equal("handler preempted", out.CancelReason)
 			}
 			steps, err := e.History(ctx, fk)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			for _, st := range steps {
 				if st.TaskName != "A" {
 					continue
 				}
 				step, err := e.Step(ctx, st.StepKey)
-				assert.Must(assert.NoError(err))
+				assert.MustNoError(err)
 				var te errors.TracedError
 				ok, _ := step.Changes.Get("onErr", &te)
 				assert.True(ok && strings.Contains(te.Error(), "a's own error"), "the real error stays on A, readable through Step")
@@ -783,12 +783,12 @@ func heldCallerAtItsRoute(t *testing.T, returns string, handled bool) (e *Engine
 		root.AddTransitionOnError("Call", "H")
 		root.AddTransition("H", workflow.End)
 	}
-	assert.Must(assert.NoError(root.Validate()))
+	assert.MustNoError(root.Validate())
 	mux.HandleGraph("heldcall/root", root)
 	child := workflow.NewGraph("HeldChild")
 	child.SetURL("X", "heldcall/x")
 	child.AddTransition("X", workflow.End)
-	assert.Must(assert.NoError(child.Validate()))
+	assert.MustNoError(child.Validate())
 	mux.HandleGraph("heldcall/child", child)
 	x := newBlocking()
 	c = &counter{}
@@ -819,13 +819,13 @@ func heldCallerAtItsRoute(t *testing.T, returns string, handled bool) (e *Engine
 	t.Cleanup(func() { e.Shutdown(context.Background()) })
 	e.SetHost(mux)
 	e.setClaimsTrackerEnabled(false)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	seams := e.diags.Seams()
 	t.Cleanup(func() { seams.Resume(diagnostics.CheckpointBeforeCancelRoute) }) // before the Shutdown, which waits on it
 	t.Cleanup(x.let)
 
 	fk, err := e.Create(t.Context(), "heldcall/root", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	<-x.entered
 	stampCancel(t, e, fk, "held")
 	seams.Break(diagnostics.CheckpointBeforeCancelRoute)
@@ -853,21 +853,21 @@ func TestCancelCoverage_AHeldCallerLostBeforeItsRouteIsFinishedByTheReplay(t *te
 				e, fk, c := heldCallerAtItsRoute(t, returns, handled)
 				db := firstShard(e).DB()
 				var stalledSeq int
-				assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT lease_seq FROM dwarf_steps WHERE task_name='Call'").Scan(&stalledSeq)))
+				assert.MustNoError(db.QueryRowContext(ctx, "SELECT lease_seq FROM dwarf_steps WHERE task_name='Call'").Scan(&stalledSeq))
 				_, err := db.ExecContext(ctx, "UPDATE dwarf_steps SET lease_expires=DATE_ADD_MILLIS(NOW_UTC(), -1000) WHERE task_name='Call'")
-				assert.Must(assert.NoError(err))
-				assert.Must(assert.NoError(e.recoverOrphanedFlows(ctx, db, 1)))
+				assert.MustNoError(err)
+				assert.MustNoError(e.recoverOrphanedFlows(ctx, db, 1))
 				assert.Must(assert.Equal(1, enginetest.CountRows(t, e, 1, "SELECT COUNT(*) FROM dwarf_steps WHERE task_name='Call' AND lease_seq>?", stalledSeq),
 					"the repair takes the held caller back for its replay"))
 				// The replay passes the same checkpoint; the held worker's route is fenced by the repair's generation.
 				e.diags.Seams().Resume(diagnostics.CheckpointBeforeCancelRoute)
 
 				out, err := enginetest.BoundedAwait(t, e, fk)
-				assert.Must(assert.NoError(err))
+				assert.MustNoError(err)
 				assert.Equal(2, c.of("Call"), "the replay runs no task")
 				assert.Zero(c.of("Next"), "the caller's normal transition is never taken")
 				var status, errText, changes string
-				assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT status, error, changes FROM dwarf_steps WHERE task_name='Call'").Scan(&status, &errText, &changes)))
+				assert.MustNoError(db.QueryRowContext(ctx, "SELECT status, error, changes FROM dwarf_steps WHERE task_name='Call'").Scan(&status, &errText, &changes))
 				if handled {
 					assert.Equal(workflow.StatusCompleted, out.Status, "the handler recovers")
 					assert.Equal(1, c.of("H"))
@@ -935,7 +935,7 @@ func TestCancelCoverage_AFanInIsDecidedOverEveryExit(t *testing.T) {
 				g.AddTransitionOnError("J", "JH")
 				g.AddTransition("JH", workflow.End)
 			}
-			assert.Must(assert.NoError(g.Validate()))
+			assert.MustNoError(g.Validate())
 			mux.HandleGraph("faninexits/g", g)
 			a := newBlocking()
 			defer a.let()
@@ -956,7 +956,7 @@ func TestCancelCoverage_AFanInIsDecidedOverEveryExit(t *testing.T) {
 			e := coverageEngine(t, mux)
 
 			fk, err := e.Create(ctx, "faninexits/g", nil, nil)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			<-a.entered
 			awaitRows(t, e, fk, 1, "s.task_name='B' AND s.status='pending' AND s.not_before>NOW_UTC()", "B never fell asleep")
 			stampCancel(t, e, fk, "over every exit")
@@ -973,7 +973,7 @@ func TestCancelCoverage_AFanInIsDecidedOverEveryExit(t *testing.T) {
 			}
 
 			out, err := e.Await(ctx, fk)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			assert.Zero(c.of("B"), "B is preempted")
 			assert.Equal(1, c.of("HB"), "B's handler runs")
 			assert.Zero(c.of("J"), "the fan-in is preempted")
@@ -1010,7 +1010,7 @@ func TestCancelCoverage_ABatchedResolutionIsDecidedOverEveryExit(t *testing.T) {
 	g.AddTransitionOnError("Work", "Fix")
 	g.AddTransition("Fix", "Join")
 	g.AddTransition("Join", workflow.End)
-	assert.Must(assert.NoError(g.Validate()))
+	assert.MustNoError(g.Validate())
 	mux.HandleGraph("batchexits/g", g)
 	release := make(chan struct{})
 	var releaseOnce sync.Once
@@ -1037,7 +1037,7 @@ func TestCancelCoverage_ABatchedResolutionIsDecidedOverEveryExit(t *testing.T) {
 	defer releaseOnce.Do(func() { close(release) })
 
 	fk, err := e.Create(ctx, "batchexits/g", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Must(assert.True(enginetest.WaitUntil(t, 10*time.Second, func() bool { return working.Load() == 2 }), "the running branches never started"))
 	awaitRows(t, e, fk, 2, "s.task_name='Work' AND s.status='pending' AND s.not_before>NOW_UTC()", "the sleeping branches' Work never fell asleep")
 	stampCancel(t, e, fk, "batched")
@@ -1046,9 +1046,9 @@ func TestCancelCoverage_ABatchedResolutionIsDecidedOverEveryExit(t *testing.T) {
 	awaitRows(t, e, fk, 1, "s.task_name='Seed' AND s.cohort_arrivals=2", "the running branches never arrived")
 
 	shard, _, _, _, err := keys.ParseFlowKey(fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	var spawnID int
-	assert.Must(assert.NoError(firstShard(e).DB().QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE task_name='Seed'").Scan(&spawnID)))
+	assert.MustNoError(firstShard(e).DB().QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE task_name='Seed'").Scan(&spawnID))
 	stripe := &e.cohortLocks[cohortLockStripe(shard, spawnID)]
 	assert.Must(assert.True(stripe.lock(time.Time{})))
 	finishWalk(t, e, root, beginWalk(t, e, root, 4000))
@@ -1060,7 +1060,7 @@ func TestCancelCoverage_ABatchedResolutionIsDecidedOverEveryExit(t *testing.T) {
 	stripe.unlock()
 
 	out, err := e.Await(ctx, fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	<-b.done
 	assert.Equal([]arrivalOutcome{arrivalLanded, arrivalLanded}, b.outcomes, "the handlers land in one batch")
 	assert.Equal(workflow.StatusCancelled, out.Status)
@@ -1084,7 +1084,7 @@ func TestCancelCoverage_AChildFanInResolvedAboveTheCutoffIsDecidedOverEveryExit(
 	root := workflow.NewGraph("ChildFanInRoot")
 	root.SetURL("Call", "childfanin/call")
 	root.AddTransition("Call", workflow.End)
-	assert.Must(assert.NoError(root.Validate()))
+	assert.MustNoError(root.Validate())
 	mux.HandleGraph("childfanin/root", root)
 	child := workflow.NewGraph("ChildFanIn")
 	for _, n := range []string{"Src", "A", "B", "J"} {
@@ -1096,7 +1096,7 @@ func TestCancelCoverage_AChildFanInResolvedAboveTheCutoffIsDecidedOverEveryExit(
 	child.AddTransition("B", "J")
 	child.SetFanIn("J")
 	child.AddTransition("J", workflow.End)
-	assert.Must(assert.NoError(child.Validate()))
+	assert.MustNoError(child.Validate())
 	mux.HandleGraph("childfanin/child", child)
 	a, b := newBlocking(), newBlocking()
 	defer a.let()
@@ -1116,13 +1116,13 @@ func TestCancelCoverage_AChildFanInResolvedAboveTheCutoffIsDecidedOverEveryExit(
 	e := coverageEngine(t, mux)
 
 	fk, err := e.Create(ctx, "childfanin/root", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	<-a.entered
 	<-b.entered
 	db := firstShard(e).DB()
 	var aID, bID int
-	assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE task_name='A'").Scan(&aID)))
-	assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE task_name='B'").Scan(&bID)))
+	assert.MustNoError(db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE task_name='A'").Scan(&aID))
+	assert.MustNoError(db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE task_name='B'").Scan(&bID))
 	first, last := a, b
 	cutoff := aID
 	if bID < aID {
@@ -1134,7 +1134,7 @@ func TestCancelCoverage_AChildFanInResolvedAboveTheCutoffIsDecidedOverEveryExit(
 	last.let()
 
 	out, err := e.Await(ctx, fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Zero(c.of("J"), "the fan-in is covered by the exit at or under the cutoff")
 	assert.Equal(1, treeRows(t, e, fk, true, "s.task_name='J' AND s.cancelling=1"))
 	assert.Equal(workflow.StatusCancelled, out.Status)
@@ -1164,7 +1164,7 @@ func TestCancelCoverage_AFanInReachedOnlyThroughHandlersRuns(t *testing.T) {
 	}
 	g.SetFanIn("J")
 	g.AddTransition("J", workflow.End)
-	assert.Must(assert.NoError(g.Validate()))
+	assert.MustNoError(g.Validate())
 	mux.HandleGraph("throughhandlers/g", g)
 	var c counter
 	nap := func(ctx context.Context, f *workflow.Flow) error { f.Sleep(time.Hour); return nil }
@@ -1177,14 +1177,14 @@ func TestCancelCoverage_AFanInReachedOnlyThroughHandlersRuns(t *testing.T) {
 	e := coverageEngine(t, mux)
 
 	fk, err := e.Create(ctx, "throughhandlers/g", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	awaitRows(t, e, fk, 2, "s.task_name IN ('A2', 'B2') AND s.status='pending' AND s.not_before>NOW_UTC()", "the second steps never fell asleep")
 	stampCancel(t, e, fk, "through handlers")
 	root := listedRoot(t, e, fk)
 	finishWalk(t, e, root, beginWalk(t, e, root, 4000))
 
 	out, err := e.Await(ctx, fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Zero(c.of("A2")+c.of("B2"), "the sleeping steps are preempted")
 	assert.Equal(1, c.of("HA"))
 	assert.Equal(1, c.of("HB"))
@@ -1213,7 +1213,7 @@ func TestClaim_ACoveredFanInHeldBehindARivalClaimIsLost(t *testing.T) {
 	g.AddTransition("B", "J")
 	g.SetFanIn("J")
 	g.AddTransition("J", workflow.End)
-	assert.Must(assert.NoError(g.Validate()))
+	assert.MustNoError(g.Validate())
 	mux.HandleGraph("rivalclaim/g", g)
 	var c counter
 	for _, n := range []string{"Src", "A", "B", "J"} {
@@ -1223,36 +1223,36 @@ func TestClaim_ACoveredFanInHeldBehindARivalClaimIsLost(t *testing.T) {
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
 	assert.NoError(e.SetWorkers(0))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	if !readsLockWaits(firstShard(e).DB().DriverName()) {
 		t.Skip("no lock wait to observe on " + firstShard(e).DB().DriverName())
 	}
 
 	fk, err := e.Create(ctx, "rivalclaim/g", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	shard, _, flowID, _, err := keys.ParseFlowKey(fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := firstShard(e).DB()
 	stepOf := func(task string) int {
 		var id int
-		assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE flow_id=? AND task_name=?", flowID, task).Scan(&id)))
+		assert.MustNoError(db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE flow_id=? AND task_name=?", flowID, task).Scan(&id))
 		return id
 	}
 	for _, task := range []string{"Src", "A", "B"} {
-		assert.Must(assert.NoError(e.processStep(ctx, jobFor(shard, stepOf(task)))))
+		assert.MustNoError(e.processStep(ctx, jobFor(shard, stepOf(task))))
 	}
 	jID := stepOf("J")
 	// J stands as a fan-in its cohort's resolution covered: marked, under its root's cancel bit.
 	stampCancel(t, e, fk, "rival")
 	_, err = db.ExecContext(ctx, "UPDATE dwarf_steps SET cancelling=1 WHERE step_id=?", jID)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 
 	// The rival claims J and holds its row while this engine's claim of it waits.
 	rival, err := db.BeginTx(ctx, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	defer rival.Rollback()
 	_, err = rival.ExecContext(ctx, "UPDATE dwarf_steps SET status='"+workflow.StatusRunning+"', lease_seq=lease_seq+1, lease_expires=DATE_ADD_MILLIS(NOW_UTC(), 600000) WHERE step_id=?", jID)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	claimed := make(chan error, 1)
 	go func() { claimed <- e.processStep(ctx, jobFor(shard, jID)) }()
 	// The wait is read on the rival's own connection: with no workers the pool has none to spare while the rival and
@@ -1265,7 +1265,7 @@ func TestClaim_ACoveredFanInHeldBehindARivalClaimIsLost(t *testing.T) {
 		default:
 		}
 		n, err := lockWaits(ctx, rival)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		if n > 0 {
 			break
 		}
@@ -1274,7 +1274,7 @@ func TestClaim_ACoveredFanInHeldBehindARivalClaimIsLost(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	assert.Must(assert.NoError(rival.Commit()))
+	assert.MustNoError(rival.Commit())
 
 	select {
 	case err := <-claimed:

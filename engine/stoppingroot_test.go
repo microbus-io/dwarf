@@ -72,10 +72,10 @@ func TestStoppingRoot_IsReadableAndNotDeleted(t *testing.T) {
 	ctx := t.Context()
 	e := archiveEngine(t, stopMux(), 30)
 	rootKey, err := e.Create(ctx, "stop/parent", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	enginetest.AwaitFlowStatus(t, e, rootKey, workflow.StatusInterrupted, time.Minute)
 	hist, err := e.History(ctx, rootKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	var childKey, childStep string
 	for _, s := range hist {
 		if s.SubgraphKey != "" {
@@ -87,9 +87,9 @@ func TestStoppingRoot_IsReadableAndNotDeleted(t *testing.T) {
 	}
 	assert.Must(assert.True(childKey != "" && childStep != "", "the parent called its child"))
 	_, _, rootID, _, err := keys.ParseFlowKey(rootKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	tree := func() int {
 		return enginetest.CountRows(t, e, 1, "SELECT COUNT(*) FROM dwarf_flows WHERE root_flow_id=?", rootID)
@@ -99,7 +99,7 @@ func TestStoppingRoot_IsReadableAndNotDeleted(t *testing.T) {
 	// A stop asked of the root, its work due a minute ago: a cancel's bit. Every job but the stops job is drained - its
 	// walk would end the work it is due for - so the tree stays as it is for the reads and the deletion jobs.
 	_, err = db.ExecContext(ctx, "UPDATE dwarf_flows SET parked=2, unpark_after_ms=1, updated_at=DATE_ADD_MILLIS(NOW_UTC(), -60000) WHERE flow_id=?", rootID)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	drainAllButStops(ctx, e)
 	assert.Equal(2, tree(), "the deletion jobs left the stopping tree")
 	for _, fk := range []string{rootKey, childKey} {
@@ -121,7 +121,7 @@ func TestStoppingRoot_IsReadableAndNotDeleted(t *testing.T) {
 
 	// The bits cleared: the same unpark_after_ms is a deletion stamp, due.
 	_, err = db.ExecContext(ctx, "UPDATE dwarf_flows SET parked=0 WHERE flow_id=?", rootID)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	_, err = e.Summary(ctx, rootKey)
 	assert.Equal(http.StatusNotFound, errors.StatusCode(err), "a stamped root is hidden")
 	open, err = e.ListOpen(ctx, workflow.Query{Limit: 10, IncludeSubgraphs: true})

@@ -54,9 +54,9 @@ func TestFork_TransactionOpensWithAWrite(t *testing.T) {
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
 	e.SetTracerProvider(tp)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	if locksByReading(db.DriverName()) {
 		t.Skip("the lock is a locking read on " + db.DriverName())

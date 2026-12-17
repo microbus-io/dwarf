@@ -44,7 +44,7 @@ func TestInterruptedReads_ReadOnlyTheInterruptedSteps(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(context.Background())
 	e.SetHost(hosts.NewMux())
-	assert.Must(assert.NoError(e.Startup(ctx)))
+	assert.MustNoError(e.Startup(ctx))
 	db := firstShard(e).DB()
 	driver := db.DriverName()
 	if driver != "mysql" && driver != "mariadb" {
@@ -59,25 +59,25 @@ func TestInterruptedReads_ReadOnlyTheInterruptedSteps(t *testing.T) {
 	// The shard's other waits: 5,000 flows of one interrupted step each, no flow row needed.
 	_, err := db.ExecContext(ctx, steps+" SELECT 800000000+n, 1, 'other', 'A', 'a', '"+workflow.StatusInterrupted+"', 1000, 0, 800000000+n, NOW_UTC()"+
 		" FROM "+numbers+" WHERE n<5000")
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 
 	conn, err := db.Conn(ctx)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	defer conn.Close()
 	_, err = conn.ExecContext(ctx, "SET SESSION optimizer_switch='index_condition_pushdown=off'")
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	handlerReads := func() int {
 		rows, err := conn.QueryContext(ctx, "SHOW SESSION STATUS LIKE 'Handler_read%'")
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		defer rows.Close()
 		total := 0
 		for rows.Next() {
 			var name, value string
-			assert.Must(assert.NoError(rows.Scan(&name, &value)))
+			assert.MustNoError(rows.Scan(&name, &value))
 			n, _ := strconv.Atoi(value)
 			total += n
 		}
-		assert.Must(assert.NoError(rows.Err()))
+		assert.MustNoError(rows.Err())
 		return total
 	}
 	// read runs stmt on the connection and returns each row's first column, as an id where it is one, and the handler
@@ -85,19 +85,19 @@ func TestInterruptedReads_ReadOnlyTheInterruptedSteps(t *testing.T) {
 	read := func(stmt string, arg int) (firsts []int, calls int) {
 		before := handlerReads()
 		rows, err := conn.QueryContext(ctx, stmt, arg)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		cols, err := rows.Columns()
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		for rows.Next() {
 			dest := make([]any, len(cols))
 			for i := range dest {
 				dest[i] = new(sql.RawBytes)
 			}
-			assert.Must(assert.NoError(rows.Scan(dest...)))
+			assert.MustNoError(rows.Scan(dest...))
 			first, _ := strconv.Atoi(string(*dest[0].(*sql.RawBytes)))
 			firsts = append(firsts, first)
 		}
-		assert.Must(assert.NoError(rows.Err()))
+		assert.MustNoError(rows.Err())
 		rows.Close()
 		return firsts, handlerReads() - before
 	}
@@ -120,13 +120,13 @@ func TestInterruptedReads_ReadOnlyTheInterruptedSteps(t *testing.T) {
 			}
 			res, err := db.ExecContext(ctx, "INSERT INTO dwarf_flows (flow_token, workflow_url, workflow_name, graph, graph_hash, status, root_flow_id, time_budget_ms)"+
 				" VALUES ('rtok', 'u', 'W', ?, '', '"+workflow.StatusInterrupted+"', ?, 1000)", []byte("{}"), root)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			id64, err := res.LastInsertId()
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			id := int(id64)
 			if i == 0 {
 				_, err = db.ExecContext(ctx, "UPDATE dwarf_flows SET root_flow_id=? WHERE flow_id=?", id, id)
-				assert.Must(assert.NoError(err))
+				assert.MustNoError(err)
 			}
 			tree = append(tree, id)
 			last := width/flows - 1
@@ -134,18 +134,18 @@ func TestInterruptedReads_ReadOnlyTheInterruptedSteps(t *testing.T) {
 				" CASE WHEN n=? THEN '"+workflow.StatusInterrupted+"' ELSE '"+workflow.StatusCompleted+"' END, 1000, 0,"+
 				" CASE WHEN n=? THEN ? ELSE 0 END, CASE WHEN n=? THEN NOW_UTC() ELSE '9999-12-31 23:59:59' END"+
 				" FROM "+numbers+" WHERE n<=? ORDER BY n", id, last, last, id, last, last)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 		}
 		// A flow of width steps whose last interrupted step has been woken.
 		cleared := 700000000 + width
 		_, err = db.ExecContext(ctx, steps+" SELECT ?, 1, 'clear', 'A', 'a', '"+workflow.StatusRunning+"', 1000, 0, 0,"+
 			" '9999-12-31 23:59:59' FROM "+numbers+" WHERE n<?", cleared, width)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		var rootLeaf int
-		assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE flow_id=? AND status='"+workflow.StatusInterrupted+"'", tree[0]).Scan(&rootLeaf)))
+		assert.MustNoError(db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE flow_id=? AND status='"+workflow.StatusInterrupted+"'", tree[0]).Scan(&rootLeaf))
 		for _, table := range []string{"dwarf_steps", "dwarf_flows"} {
 			_, err = db.ExecContext(ctx, "ANALYZE TABLE "+table)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 		}
 
 		firsts, calls := read(nextInterruptedFor(driver), tree[0])
@@ -210,7 +210,7 @@ func TestInterruptedReads_TheTreesStepsWhateverTheShardHolds(t *testing.T) {
 			e := NewEngineUnderTest(t.Name())
 			defer e.Shutdown(context.Background())
 			e.SetHost(hosts.NewMux())
-			assert.Must(assert.NoError(e.Startup(ctx)))
+			assert.MustNoError(e.Startup(ctx))
 			db := firstShard(e).DB()
 			driver := db.DriverName()
 			if driver != "mysql" && driver != "mariadb" {
@@ -218,7 +218,7 @@ func TestInterruptedReads_TheTreesStepsWhateverTheShardHolds(t *testing.T) {
 			}
 			for _, stmt := range seed {
 				_, err := db.ExecContext(ctx, stmt)
-				assert.Must(assert.NoError(err))
+				assert.MustNoError(err)
 			}
 			// The tree: a root and seven children, each with one interrupted step.
 			var tree []int
@@ -229,46 +229,46 @@ func TestInterruptedReads_TheTreesStepsWhateverTheShardHolds(t *testing.T) {
 				}
 				res, err := db.ExecContext(ctx, "INSERT INTO dwarf_flows (flow_token, workflow_url, workflow_name, graph, graph_hash, status, root_flow_id, time_budget_ms)"+
 					" VALUES ('rtok', 'u', 'W', ?, '', '"+workflow.StatusInterrupted+"', ?, 1000)", []byte("{}"), root)
-				assert.Must(assert.NoError(err))
+				assert.MustNoError(err)
 				id64, err := res.LastInsertId()
-				assert.Must(assert.NoError(err))
+				assert.MustNoError(err)
 				id := int(id64)
 				if i == 0 {
 					_, err = db.ExecContext(ctx, "UPDATE dwarf_flows SET root_flow_id=? WHERE flow_id=?", id, id)
-					assert.Must(assert.NoError(err))
+					assert.MustNoError(err)
 				}
 				tree = append(tree, id)
 				_, err = db.ExecContext(ctx, steps+" VALUES (?, 1, 'tree', 'A', 'a', '"+workflow.StatusInterrupted+"', 1000, 0, ?, NOW_UTC())", id, id)
-				assert.Must(assert.NoError(err))
+				assert.MustNoError(err)
 			}
 			conn, err := db.Conn(ctx)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			defer conn.Close()
 			_, err = conn.ExecContext(ctx, "SET SESSION optimizer_switch='index_condition_pushdown=off'")
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			handlerReads := func() int {
 				rows, err := conn.QueryContext(ctx, "SHOW SESSION STATUS LIKE 'Handler_read%'")
-				assert.Must(assert.NoError(err))
+				assert.MustNoError(err)
 				defer rows.Close()
 				total := 0
 				for rows.Next() {
 					var name, value string
-					assert.Must(assert.NoError(rows.Scan(&name, &value)))
+					assert.MustNoError(rows.Scan(&name, &value))
 					n, _ := strconv.Atoi(value)
 					total += n
 				}
-				assert.Must(assert.NoError(rows.Err()))
+				assert.MustNoError(rows.Err())
 				return total
 			}
 			// read runs stmt on the connection and returns its row count and the handler calls it took.
 			read := func(stmt string) (n int, calls int) {
 				before := handlerReads()
 				rows, err := conn.QueryContext(ctx, stmt, tree[0])
-				assert.Must(assert.NoError(err))
+				assert.MustNoError(err)
 				for rows.Next() {
 					n++
 				}
-				assert.Must(assert.NoError(rows.Err()))
+				assert.MustNoError(rows.Err())
 				rows.Close()
 				return n, handlerReads() - before
 			}
@@ -276,7 +276,7 @@ func TestInterruptedReads_TheTreesStepsWhateverTheShardHolds(t *testing.T) {
 			for range 8 {
 				for _, table := range []string{"dwarf_steps", "dwarf_flows"} {
 					_, err := db.ExecContext(ctx, "ANALYZE TABLE "+table)
-					assert.Must(assert.NoError(err))
+					assert.MustNoError(err)
 				}
 				for _, r := range []struct {
 					name string

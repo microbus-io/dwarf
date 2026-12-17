@@ -60,7 +60,7 @@ func TestSubgraphDepthFlow(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(context.Background())
 	eng.SetHost(host)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	// Each level calls the graph again one level down, and passes up what the deepest level saw: its own level and
 	// the error its spawn returned.
@@ -96,7 +96,7 @@ func TestSubgraphDepthFlow(t *testing.T) {
 	deepestOf := func(t *testing.T, flowKey string) (flowKey64, stepKey64 string) {
 		assert := testarossa.For(t)
 		history, err := eng.History(ctx, flowKey)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		steps, depth := history, 0
 		for {
 			assert.Must(assert.Len(steps, 1))
@@ -111,7 +111,7 @@ func TestSubgraphDepthFlow(t *testing.T) {
 	}
 
 	rootKey, outcome, err := eng.Run(ctx, depthPrefix+"/nest", map[string]any{"level": 0}, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusCompleted, outcome.Status)
 	assert.Equal(64, outcome.State.GetInt("deepest"))
 	assert.Equal(http.StatusLoopDetected, outcome.State.GetInt("code"))
@@ -138,9 +138,9 @@ func TestSubgraphDepthFlow(t *testing.T) {
 		// at depth 0, it would nest 64 levels further.
 		_, stepKey := deepestOf(t, rootKey)
 		forkKey, err := eng.Fork(ctx, stepKey, nil)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		outcome, err := eng.Await(ctx, forkKey)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		assert.Equal(workflow.StatusCompleted, outcome.Status)
 		assert.Equal(64, outcome.State.GetInt("deepest"))
 		assert.Equal(http.StatusLoopDetected, outcome.State.GetInt("code"))

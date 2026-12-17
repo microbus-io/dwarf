@@ -117,10 +117,10 @@ func TestDropPayload_AQueuedArrivalHoldsNoPayload(t *testing.T) {
 	})
 	mux.HandleTask("dp/join", func(ctx context.Context, f *workflow.Flow) error { return nil })
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	fk, err := e.Create(ctx, "dp/g", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 
 	deadline := time.Now().Add(time.Minute)
 	for {

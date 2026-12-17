@@ -76,7 +76,7 @@ func TestArrayrefsflow(t *testing.T) {
 			eng := unseededEngine(t.Name())
 			defer eng.Shutdown(ctx)
 			eng.SetHost(mux)
-			assert.Must(assert.NoError(eng.Startup(t.Context())))
+			assert.MustNoError(eng.Startup(t.Context()))
 
 			prefix := "arrayrefsflow.loop" + name
 			child := workflow.NewGraph("Child")
@@ -182,7 +182,7 @@ func TestArrayrefsflow(t *testing.T) {
 		eng := unseededEngine(t.Name())
 		defer eng.Shutdown(ctx)
 		eng.SetHost(mux)
-		assert.Must(assert.NoError(eng.Startup(t.Context())))
+		assert.MustNoError(eng.Startup(t.Context()))
 
 		const prefix = "arrayrefsflow.failed"
 		g := workflow.NewGraph("FailedFanOut")
@@ -234,7 +234,7 @@ func TestArrayrefsflow(t *testing.T) {
 		eng := unseededEngine(t.Name())
 		defer eng.Shutdown(ctx)
 		eng.SetHost(mux)
-		assert.Must(assert.NoError(eng.Startup(t.Context())))
+		assert.MustNoError(eng.Startup(t.Context()))
 
 		const prefix = "arrayrefsflow.nested"
 		g := workflow.NewGraph("Nested")

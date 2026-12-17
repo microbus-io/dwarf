@@ -67,8 +67,8 @@ func TestDeleteOpenflow(t *testing.T) {
 	releaseOnce := func() { once.Do(func() { close(release) }) }
 	defer releaseOnce() // declared after the Shutdown defer, so it unwinds first and the drain is not left waiting
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(accessors.SetArchiveGrace(eng, 0))) // a drain archives what just closed, for the Purge to find
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(accessors.SetArchiveGrace(eng, 0)) // a drain archives what just closed, for the Purge to find
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	parked, outcome, err := eng.Run(ctx, "deleteopenflow.verify:428/g", map[string]any{"mode": "park"}, nil)
 	assert.NoError(err)

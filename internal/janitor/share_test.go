@@ -107,7 +107,7 @@ func TestShare_TheSharesSplitTheClosedRoots(t *testing.T) {
 	sel := func(s share, count, ordinal int, ok bool, steal time.Duration) []int {
 		where, args := closedResidency(count, ordinal, ok, s, 0, steal)
 		found, _, err := scanClosed(ctx, r.db, r.seams, 0, where, args, 512)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		return slices.Sorted(slices.Values(rootIDs(found)))
 	}
 	for _, c := range shareCases {
@@ -153,7 +153,7 @@ func TestShare_TheSharesSplitTheStampedRoots(t *testing.T) {
 	sel := func(s share, count, ordinal int, ok bool, steal time.Duration) []int {
 		where, args := stampedResidency(count, ordinal, ok, s, steal)
 		found, err := scanStamped(ctx, r.db, r.seams, where, args, 512)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		return rootIDs(found)
 	}
 	for _, c := range shareCases {
@@ -187,7 +187,7 @@ func TestShare_EachFastJobTakesItsShare(t *testing.T) {
 		r := newRig(t, 30)
 		r.setResidency(c.count, c.ordinal, c.ok)
 		today, err := r.archive.Today(ctx)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		closed := seedTrees(t, r.db, 12, soloShape)
 		stamped := seedTrees(t, r.db, 12, soloShape)
 		for _, id := range stamped {
@@ -235,7 +235,7 @@ func TestShare_EachSweepTakesWhatItsFastJobPassed(t *testing.T) {
 	r := newRig(t, 30)
 	r.settings.overdue = 0
 	today, err := r.archive.Today(ctx)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	closed := seedTrees(t, r.db, 8, soloShape)
 	stamped := seedTrees(t, r.db, 8, soloShape)
 	for _, id := range stamped {
@@ -308,7 +308,7 @@ func TestShare_EachFastArchivingJobReportsItsLag(t *testing.T) {
 		roundsOf(ctx, j, ShareName(JobFastArchiving, k))
 	}
 	var rm metricdata.ResourceMetrics
-	assert.Must(assert.NoError(reader.Collect(ctx, &rm)))
+	assert.MustNoError(reader.Collect(ctx, &rm))
 	lags := map[string]float64{}
 	for _, sm := range rm.ScopeMetrics {
 		for _, m := range sm.Metrics {
@@ -341,7 +341,7 @@ func TestShare_EachLargeArchivingJobTakesItsShare(t *testing.T) {
 	ctx := t.Context()
 	r := stageRig(t)
 	today, err := r.archive.Today(ctx)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	var roots []int
 	for range 6 {
 		roots = append(roots, seedWideTree(t, r.db, 2, 2, 2)) // three flows and nine rows, over the staging threshold of 8
@@ -398,7 +398,7 @@ func TestShare_EachLargeArchivingJobTakesItsShare(t *testing.T) {
 		assert.True(j.round(ctx, job(k)), "job %d copies a chunk", k)
 	}
 	var rm metricdata.ResourceMetrics
-	assert.Must(assert.NoError(reader.Collect(ctx, &rm)))
+	assert.MustNoError(reader.Collect(ctx, &rm))
 	oldest := map[string]float64{}
 	for _, sm := range rm.ScopeMetrics {
 		for _, m := range sm.Metrics {
@@ -445,22 +445,22 @@ func TestShare_TheScansWalkTheirIndexes(t *testing.T) {
 		" status, surgraph_flow_id, surgraph_step_id, root_flow_id, updated_at) SELECT 'tok', 'seed/tree', 'Seed', $1, '',"+
 		" 'completed', 0, 0, 0, (NOW() AT TIME ZONE 'UTC') - make_interval(secs => ($2 - g) * 0.01 + 120)"+
 		" FROM generate_series(1, $2) g", []byte("{}"), n)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	_, err = r.db.ExecContext(ctx, "UPDATE dwarf_flows SET unpark_after_ms=1 WHERE flow_id % 10 IN (0, 5)")
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	_, err = r.db.ExecContext(ctx, "ANALYZE dwarf_flows")
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	plan := func(stmt string, args []any) string {
 		rows, err := r.db.QueryContext(ctx, "EXPLAIN "+stmt, args...)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		defer rows.Close()
 		var b strings.Builder
 		for rows.Next() {
 			var line string
-			assert.Must(assert.NoError(rows.Scan(&line)))
+			assert.MustNoError(rows.Scan(&line))
 			b.WriteString(line + "\n")
 		}
-		assert.Must(assert.NoError(rows.Err()))
+		assert.MustNoError(rows.Err())
 		return b.String()
 	}
 	where, args := closedResidency(2, 0, true, share{2, 2}, time.Minute, stealGrace)

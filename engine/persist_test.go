@@ -78,7 +78,7 @@ func TestPersist_TransientWriteErrorIsAbsorbedWithoutReExecution(t *testing.T) {
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
 	e.persistBackoff = shortPersistBackoff
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	e.diags.Seams().InjectN(diagnostics.Join(diagnostics.FaultPersistErr, "A"), 1) // ONE failing attempt, then the database is fine again
 
 	_, outcome, err := e.Run(ctx, "p/transient/wf", nil, nil)
@@ -115,7 +115,7 @@ func TestPersist_CompletionWriteContentionIsAbsorbedWithoutReExecution(t *testin
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	e.diags.Seams().InjectN(diagnostics.Join(diagnostics.FaultCompletionContention, "A"), 3) // three lost deadlocks, then the write lands
 
 	runCtx, cancel := context.WithTimeout(ctx, 30*time.Second*enginetest.TimeoutScale())
@@ -161,7 +161,7 @@ func TestPersist_PermanentWriteErrorFailsTheStepInsteadOfLoopingForever(t *testi
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
 	e.persistBackoff = shortPersistBackoff
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	e.diags.Seams().InjectN(diagnostics.Join(diagnostics.FaultPersistErr, "A"), 1000) // every attempt fails: the payload, not the database
 
 	_, outcome, err := e.Run(ctx, "p/permanent/wf", nil, nil)
@@ -174,7 +174,7 @@ func TestPersist_PermanentWriteErrorFailsTheStepInsteadOfLoopingForever(t *testi
 
 	// And it is genuinely terminal - not a step left `running` for lease recovery to pick up again.
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	var status string
 	var errMsg string
@@ -229,9 +229,9 @@ func TestPersist_ProbeStatusGuard(t *testing.T) {
 		e := NewEngineUnderTest(t.Name())
 		e.SetHost(hosts.NewMux())
 		e.persistBackoff = shortPersistBackoff
-		assert.Must(assert.NoError(e.Startup(t.Context())))
+		assert.MustNoError(e.Startup(t.Context()))
 		sh, err := e.db.Shard(1)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		db := sh.DB()
 		_, err = db.ExecContext(ctx,
 			"INSERT INTO dwarf_flows (flow_token, workflow_url, workflow_name, graph, graph_hash, status, root_flow_id, time_budget_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -308,9 +308,9 @@ func TestPersist_PermanentErrorOnARetryStopsTheLadder(t *testing.T) {
 	defer e.Shutdown(ctx)
 	e.SetHost(hosts.NewMux())
 	e.persistBackoff = shortPersistBackoff
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	// A running step this worker holds under generation 5, out of the engine's own reach (see
 	// TestPersist_ProbeStatusGuard).
@@ -371,7 +371,7 @@ func TestPersist_FencedRerouteWriteAbandons(t *testing.T) {
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
 	reader := withManualReader(e)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	e.diags.Seams().Inject(diagnostics.Join(diagnostics.FaultRerouteStaleWrite, "Work"))
 
 	fk, err := e.Create(ctx, "p/fencedreroute/wf", nil, nil)
@@ -449,7 +449,7 @@ func TestPersist_CancelRerouteWriteIsPersisted(t *testing.T) {
 		e.SetHost(mux)
 		e.persistBackoff = shortPersistBackoff
 		reader := withManualReader(e)
-		assert.Must(assert.NoError(e.Startup(t.Context())))
+		assert.MustNoError(e.Startup(t.Context()))
 		e.diags.Seams().InjectN(diagnostics.Join(diagnostics.FaultRerouteWriteErr, "Work"), faults)
 
 		fk, err := e.Create(ctx, "p/reroute/wf", nil, nil)
@@ -529,7 +529,7 @@ func TestPersist_DrainReleasesTheLeaseInsteadOfSleepingItOut(t *testing.T) {
 	// A long backoff, so the worker is provably ASLEEP in the retry loop when the drain lands. If it did not
 	// select on drainStop, Shutdown would block for this long.
 	e.persistBackoff = []time.Duration{30 * time.Second}
-	assert.Must(assert.NoError(e.Startup(ctx)))
+	assert.MustNoError(e.Startup(ctx))
 	fault := diagnostics.Join(diagnostics.FaultPersistErr, "A")
 	e.diags.Seams().InjectN(fault, 1000)
 
@@ -565,7 +565,7 @@ func TestPersist_LandedWriteReportingAnErrorIsNotFailed(t *testing.T) {
 	defer e.Shutdown(ctx)
 	// The lease the sweep waits out is the claim's: budget + margin.
 	e.leaseMargin = 200 * time.Millisecond
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	e.diags.Seams().InjectN(diagnostics.Join(diagnostics.FaultPersistLandedErr, "A"), 1+len(shortPersistBackoff))
 
 	_, outcome, err := e.Run(ctx, "p/landed/wf", nil, &workflow.FlowOptions{TimeBudget: 500 * time.Millisecond})
@@ -591,7 +591,7 @@ func TestPersist_RecoveryAfterTheLadderLandsTheWrite(t *testing.T) {
 	var runs atomic.Int32
 	e, reader := countingEngine(t, "p/afterladder", &runs)
 	defer e.Shutdown(ctx)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	e.diags.Seams().InjectN(diagnostics.Join(diagnostics.FaultPersistErr, "A"), 1+len(shortPersistBackoff))
 
 	_, outcome, err := e.Run(ctx, "p/afterladder/wf", nil, nil)
@@ -619,12 +619,12 @@ func TestPersist_UnreachableAfterTheLadderIsNotClassified(t *testing.T) {
 	var runs atomic.Int32
 	e, reader := countingEngine(t, "p/unreachable", &runs)
 	defer e.Shutdown(ctx)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	e.diags.Seams().InjectN(diagnostics.FaultProbeLeaseErr, 1000)
 	e.diags.Seams().InjectN(diagnostics.Join(diagnostics.FaultPersistErr, "A"), 1000)
 
 	fk, err := e.Create(ctx, "p/unreachable/wf", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	shard, _, _, _, err := keys.ParseFlowKey(fk)
 	assert.NoError(err)
 	_, _, stepID := flowRows(t, e, fk)
@@ -655,7 +655,7 @@ func TestPersist_LostConnectionInTheBracketRunsItAgain(t *testing.T) {
 	var runs atomic.Int32
 	e, reader := countingEngine(t, "p/lostconn", &runs)
 	defer e.Shutdown(ctx)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	e.diags.Seams().InjectN(diagnostics.Join(diagnostics.FaultPersistConnErr, "A"), 1+len(shortPersistBackoff)+1)
 
 	_, outcome, err := e.Run(ctx, "p/lostconn/wf", nil, nil)
@@ -682,7 +682,7 @@ func TestPersist_ConnectionLostEveryTimeIsClassified(t *testing.T) {
 	var runs atomic.Int32
 	e, reader := countingEngine(t, "p/alwayslost", &runs)
 	defer e.Shutdown(ctx)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	e.diags.Seams().InjectN(diagnostics.Join(diagnostics.FaultPersistConnErr, "A"), 1000)
 
 	fk, outcome, err := e.Run(ctx, "p/alwayslost/wf", nil, nil)
@@ -717,9 +717,9 @@ func TestPersist_ADeadlineInTheBracketRunsItAgain(t *testing.T) {
 	defer e.Shutdown(ctx)
 	e.SetHost(hosts.NewMux())
 	e.persistBackoff = shortPersistBackoff
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	// A running step this worker holds under generation 5, so the probes find it ours.
 	_, err = db.ExecContext(ctx,
@@ -769,7 +769,7 @@ func TestPersist_ADeadlineEveryTimeIsLeftForRecovery(t *testing.T) {
 	var runs atomic.Int32
 	e, reader := countingEngine(t, "p/deadline", &runs)
 	defer e.Shutdown(ctx)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	// Cut off on the first try, every rung of the ladder and every run of the bracket.
 	e.diags.Seams().InjectN(diagnostics.Join(diagnostics.FaultPersistDeadline, "A"), 1+len(shortPersistBackoff)+persistConfirmAttempts)
 
@@ -796,9 +796,9 @@ func TestPersist_ReleaseKeepsAClosedStepClosed(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(hosts.NewMux())
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	_, err = db.ExecContext(ctx,
 		"INSERT INTO dwarf_flows (flow_token, workflow_url, workflow_name, graph, graph_hash, status, root_flow_id, time_budget_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",

@@ -38,7 +38,7 @@ func TestClosed_AScannedAttemptIsAHint(t *testing.T) {
 	setAttempt(t, r, roots[1], time.Now().Add(-time.Minute))
 	s := r.settings
 	cut, via, err := cutClosed(ctx, r.db, r.seams, candidates, true, s.batchRows, s.batchBytes, s.stageRows, s.stageBytes)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(roots[1:], cut, "the scan's unattempted root is sized, without rereading its attempt")
 	assert.Equal(routeMove, via)
 	removed, changed, err := removeClosed(ctx, r.db, r.seams, cut, via, 0, filing(t, r))
@@ -46,7 +46,7 @@ func TestClosed_AScannedAttemptIsAHint(t *testing.T) {
 	assert.False(changed, "the lock finds the new attempt and leaves the tree to its copier")
 	assert.Zero(removed.flows)
 	cut, via, err = cutClosed(ctx, r.db, r.seams, candidates, false, s.batchRows, s.batchBytes, s.stageRows, s.stageBytes)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(roots, cut, "retention zero includes attempted trees")
 	removed, changed, err = removeClosed(ctx, r.db, r.seams, cut, via, 0, nil)
 	assert.NoError(err)

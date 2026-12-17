@@ -844,23 +844,23 @@ func TestUnionFold_MatchesTheReducer(t *testing.T) {
 				return s
 			}
 			got := start()
-			assert.Must(assert.NoError(got.ApplyAll(members, reducers)))
+			assert.MustNoError(got.ApplyAll(members, reducers))
 
 			// The reducer of record, one contribution at a time, as ApplyAll folds them.
 			var acc any = []any{}
 			if c.base != "" {
 				base, err := decodeValue(ReducerUnion, json.RawMessage(c.base))
-				assert.Must(assert.NoError(err))
+				assert.MustNoError(err)
 				acc = base
 			}
 			for _, p := range c.parts {
 				inc, err := decodeValue(ReducerUnion, json.RawMessage(p))
-				assert.Must(assert.NoError(err))
+				assert.MustNoError(err)
 				acc, err = doUnion(acc, inc)
-				assert.Must(assert.NoError(err))
+				assert.MustNoError(err)
 			}
 			want, err := json.Marshal(acc)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			assert.Equal(string(want), string(got.GetJSON("f")))
 		})
 	}

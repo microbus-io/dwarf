@@ -105,20 +105,20 @@ func TestFanOutWidthflow(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(accessors.SetMaxFanOutWidth(eng, 3)))
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(accessors.SetMaxFanOutWidth(eng, 3))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	t.Run("past_the_limit_fails_the_step", func(t *testing.T) {
 		assert := testarossa.For(t)
 		flowKey, out, err := eng.Run(ctx, url+"wide", map[string]any{"width": 4}, nil)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		assert.Equal(workflow.StatusFailed, out.Status)
 		assert.Contains(out.Error, "past the limit of 3 branches")
 		steps, err := eng.History(ctx, flowKey)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		assert.Len(steps, 1, "no branch is spawned")
 		step, err := eng.Step(ctx, steps[0].StepKey)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		assert.Equal(workflow.StatusFailed, step.Status)
 		var cells []int
 		_, _ = step.Changes.Get("cells", &cells)
@@ -128,15 +128,15 @@ func TestFanOutWidthflow(t *testing.T) {
 	t.Run("the_handler_receives_it_with_the_changes", func(t *testing.T) {
 		assert := testarossa.For(t)
 		flowKey, out, err := eng.Run(ctx, url+"handled", map[string]any{"width": 4}, nil)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		assert.Equal(workflow.StatusCompleted, out.Status)
 		assert.Contains(out.State.GetString("handled"), "past the limit of 3 branches")
 		assert.Equal(http.StatusRequestEntityTooLarge, out.State.GetInt("status"))
 		assert.Equal(4, out.State.GetInt("cellsSeen"))
 		steps, err := eng.History(ctx, flowKey)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		step, err := eng.Step(ctx, steps[0].StepKey)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		assert.Equal("Seed", step.TaskName)
 		var cells []int
 		_, _ = step.Changes.Get("cells", &cells)
@@ -147,7 +147,7 @@ func TestFanOutWidthflow(t *testing.T) {
 	t.Run("at_the_limit_it_spawns", func(t *testing.T) {
 		assert := testarossa.For(t)
 		_, out, err := eng.Run(ctx, url+"handled", map[string]any{"width": 3}, nil)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		assert.Equal(workflow.StatusCompleted, out.Status)
 		assert.Equal("", out.State.GetString("handled"))
 	})
@@ -155,7 +155,7 @@ func TestFanOutWidthflow(t *testing.T) {
 	t.Run("nested_fan_outs_reach_past_it", func(t *testing.T) {
 		assert := testarossa.For(t)
 		_, out, err := eng.Run(ctx, url+"nested", nil, nil)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		assert.Equal(workflow.StatusCompleted, out.Status)
 		var done []int
 		_, _ = out.State.Get("done", &done)

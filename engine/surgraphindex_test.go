@@ -38,9 +38,9 @@ func TestSurgraphLookups_UseThePartialIndex(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(hosts.NewMux())
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	if db.DriverName() != "sqlite" {
 		t.Skip("the plan shape is SQLite's")
@@ -60,7 +60,7 @@ func TestSurgraphLookups_UseThePartialIndex(t *testing.T) {
 	}
 	for _, c := range cases {
 		rows, err := db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+c.sql, c.args...)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		var plan []string
 		for rows.Next() {
 			var id, parent, unused int

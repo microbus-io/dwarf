@@ -80,7 +80,7 @@ func TestResumeLosesToTerminate_Deterministic(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	// Create and wait for it to rest interrupted.
 	fk, err := e.Create(ctx, "rld/g", nil, nil)
@@ -94,7 +94,7 @@ func TestResumeLosesToTerminate_Deterministic(t *testing.T) {
 	shardNum, _, flowID, _, err := keys.ParseFlowKey(fk)
 	assert.NoError(err)
 	sh, err := e.db.Shard(shardNum)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 
 	// Freeze resume at the checkpoint before its transaction, then launch it. The wait returns once resume is
@@ -165,7 +165,7 @@ func TestReaperDeletesRunningDescendant(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	// Run parent to completion; the subgraph child completes too, giving a two-flow tree (root + child).
 	fk, out, err := e.Run(ctx, "rdd/parent", nil, nil)
@@ -176,7 +176,7 @@ func TestReaperDeletesRunningDescendant(t *testing.T) {
 	shardNum, _, rootID, _, err := keys.ParseFlowKey(fk)
 	assert.NoError(err)
 	sh, err := e.db.Shard(shardNum)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	assert.Equal(2, shardFlowCount(t, e, shardNum)) // root + child
 
@@ -228,7 +228,7 @@ func TestTerminateVsTransition_Deterministic(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	// Freeze A after it is marked completed, before it inserts B.
 	e.diags.Seams().Break(diagnostics.CheckpointBeforeTransitionTx)
@@ -246,7 +246,7 @@ func TestTerminateVsTransition_Deterministic(t *testing.T) {
 	shardNum, _, flowID, _, err := keys.ParseFlowKey(fk)
 	assert.NoError(err)
 	sh, err := e.db.Shard(shardNum)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	var bSteps int
 	assert.NoError(db.QueryRowContext(ctx, "SELECT COUNT(*) FROM dwarf_steps WHERE flow_id=? AND task_name='B'", flowID).Scan(&bSteps))
@@ -323,7 +323,7 @@ func TestTerminateVsSubgraphSpawn_Deterministic(t *testing.T) {
 		assert := testarossa.For(t)
 		shardNum, _, _, _, _ := keys.ParseFlowKey(fk)
 		sh, err := e.db.Shard(shardNum)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		db := sh.DB()
 		rows, err := db.QueryContext(t.Context(), "SELECT flow_id, workflow_url, status FROM dwarf_flows ORDER BY flow_id")
 		if !assert.NoError(err) {
@@ -373,7 +373,7 @@ func TestTerminateVsSubgraphSpawn_Deterministic(t *testing.T) {
 		r, done := newRig(t)
 		defer done()
 		parentGraph(t, r)
-		assert.Must(assert.NoError(r.e.Startup(ctx)))
+		assert.MustNoError(r.e.Startup(ctx))
 
 		r.e.diags.Seams().Break(diagnostics.CheckpointBeforeSubgraphSpawn)
 		fk, err := r.e.Create(ctx, "cvs/parent", nil, nil)
@@ -397,7 +397,7 @@ func TestTerminateVsSubgraphSpawn_Deterministic(t *testing.T) {
 		r, done := newRig(t)
 		defer done()
 		parentGraph(t, r)
-		assert.Must(assert.NoError(r.e.Startup(ctx)))
+		assert.MustNoError(r.e.Startup(ctx))
 
 		// The spawn's transaction parks the caller and freezes before inserting the child.
 		r.e.diags.Seams().Break(diagnostics.CheckpointSubgraphSpawnParked)
@@ -427,7 +427,7 @@ func TestTerminateVsSubgraphSpawn_Deterministic(t *testing.T) {
 		r, done := newRig(t)
 		defer done()
 		parentGraph(t, r)
-		assert.Must(assert.NoError(r.e.Startup(ctx)))
+		assert.MustNoError(r.e.Startup(ctx))
 
 		r.e.diags.Seams().Break(diagnostics.CheckpointBeforeSubgraphSpawn)
 		fk, err := r.e.Create(ctx, "cvs/parent", nil, nil)
@@ -471,7 +471,7 @@ func TestTerminateVsSubgraphSpawn_Deterministic(t *testing.T) {
 			}
 			<-gate
 		}))
-		assert.Must(assert.NoError(r.e.Startup(ctx)))
+		assert.MustNoError(r.e.Startup(ctx))
 
 		r.e.diags.Seams().Break(diagnostics.CheckpointBeforeSubgraphSpawn)
 		fk, err := r.e.Create(ctx, "cvs/parent", nil, nil)
@@ -513,7 +513,7 @@ func TestTerminateVsSubgraphSpawn_Deterministic(t *testing.T) {
 		r, done := newRig(t)
 		defer done()
 		parentGraph(t, r)
-		assert.Must(assert.NoError(r.e.Startup(ctx)))
+		assert.MustNoError(r.e.Startup(ctx))
 
 		fk, err := r.e.Create(ctx, "cvs/parent", nil, nil)
 		assert.NoError(err)
@@ -532,7 +532,7 @@ func TestTerminateVsSubgraphSpawn_Deterministic(t *testing.T) {
 		assert.True(r.e.diags.Seams().WaitTimeout(ctx, diagnostics.CheckpointTerminateAfterScan, 10*time.Second), "Terminate never finished its scan")
 		shardNum, _, parentFlowID, _, _ := keys.ParseFlowKey(fk)
 		sh, err := r.e.db.Shard(shardNum)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		db := sh.DB()
 		_, err = db.ExecContext(ctx, "DELETE FROM dwarf_steps WHERE flow_id IN (SELECT flow_id FROM dwarf_flows WHERE surgraph_flow_id=?)", parentFlowID)
 		assert.NoError(err)
@@ -564,7 +564,7 @@ func TestTerminateVsSubgraphSpawn_Deterministic(t *testing.T) {
 			}
 			<-gate
 		}))
-		assert.Must(assert.NoError(r.e.Startup(ctx)))
+		assert.MustNoError(r.e.Startup(ctx))
 
 		// A completes and freezes before the transition that creates Call.
 		r.e.diags.Seams().Break(diagnostics.CheckpointBeforeTransitionTx)
@@ -605,7 +605,7 @@ func TestTerminateVsSubgraphSpawn_Deterministic(t *testing.T) {
 		// level), and not claiming Call is legitimate.
 		shardNum, _, _, _, _ := keys.ParseFlowKey(fk)
 		sh, err := r.e.db.Shard(shardNum)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		db := sh.DB()
 		if driver := db.DriverName(); driver == "pgx" || driver == "mssql" {
 			assert.True(claimed, "Call was not claimed in time, so the race was not exercised")
@@ -637,7 +637,7 @@ func TestRedeliverRewindVsTerminate_Deterministic(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(redeliveringHost{Mux: mux, redeliver: func(string, *workflow.Flow) (time.Duration, bool) { return 0, true }})
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	e.diags.Seams().Break(diagnostics.CheckpointBeforeRedeliverRewind)
 	fk, err := e.Create(ctx, "drc/g", nil, nil)
@@ -655,7 +655,7 @@ func TestRedeliverRewindVsTerminate_Deterministic(t *testing.T) {
 	shardNum, _, flowID, _, err := keys.ParseFlowKey(fk)
 	assert.NoError(err)
 	sh, err := e.db.Shard(shardNum)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	var stepStatus string
 	var redeliveries int
 	assert.NoError(sh.DB().QueryRowContext(ctx, "SELECT status, redeliveries FROM dwarf_steps WHERE flow_id=? AND task_name='A'", flowID).Scan(&stepStatus, &redeliveries))
@@ -690,7 +690,7 @@ func TestRetryRewindVsTerminate_Deterministic(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	// Freeze A before its retry rewind.
 	e.diags.Seams().Break(diagnostics.CheckpointBeforeRetryRewind)
@@ -711,7 +711,7 @@ func TestRetryRewindVsTerminate_Deterministic(t *testing.T) {
 	shardNum, _, flowID, _, err := keys.ParseFlowKey(fk)
 	assert.NoError(err)
 	sh, err := e.db.Shard(shardNum)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	var stepStatus string
 	var attempt int

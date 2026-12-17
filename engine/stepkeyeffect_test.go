@@ -91,12 +91,12 @@ func TestStepKey_ARetryAfterALostResponseKeepsTheKey(t *testing.T) {
 	eng := NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	assert.NoError(eng.SetHost(mux))
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	runCtx, cancel := context.WithTimeout(ctx, 30*time.Second*enginetest.TimeoutScale())
 	defer cancel()
 	_, outcome, err := eng.Run(runCtx, "skretry/g", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusCompleted, outcome.Status)
 
 	attempts, effects, keys := ledger.counts()
@@ -141,7 +141,7 @@ func TestStepKey_AStaleWorkerAndItsReplacementShareTheKey(t *testing.T) {
 	eng.setClaimsTrackerEnabled(false)
 	assert.NoError(eng.SetWorkers(3))
 	assert.NoError(eng.SetHost(mux))
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	flowKey, outcome, unblock := zombieDispatch(t, eng, "skstale/g", "Charge", &calls, started, release)
 	defer unblock() // below the Shutdown defer, so it runs first

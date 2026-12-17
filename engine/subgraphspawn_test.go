@@ -55,7 +55,7 @@ func spawnFailEngine(t *testing.T, prefix string, firstRuns *atomic.Int32) *Engi
 	})
 	e := NewEngineUnderTest(t.Name())
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	return e
 }
 
@@ -93,7 +93,7 @@ func TestSpawnResolveVsTerminate_Deterministic(t *testing.T) {
 
 	e.diags.Seams().Break(diagnostics.CheckpointBeforeSpawnResolve)
 	fk, err := e.Create(ctx, "srterm/g", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.True(e.diags.Seams().WaitTimeout(ctx, diagnostics.CheckpointBeforeSpawnResolve, 10*time.Second), "engine never reached checkpoint diagnostics.CheckpointBeforeSpawnResolve")
 
 	assert.NoError(terminateTree(ctx, e, fk, "test"))
@@ -103,7 +103,7 @@ func TestSpawnResolveVsTerminate_Deterministic(t *testing.T) {
 	shardNum, _, flowID, _, err := keys.ParseFlowKey(fk)
 	assert.NoError(err)
 	sh, err := e.db.Shard(shardNum)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	var stepStatus string
 	var subgraphDone int

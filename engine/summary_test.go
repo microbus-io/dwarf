@@ -79,7 +79,7 @@ func TestSummary_ReadsEachFlowOfATreeAsTheListsDo(t *testing.T) {
 	ctx := t.Context()
 	e := archiveEngine(t, deepTreeMux(), 30)
 	rootKey, err := e.Create(ctx, "sum/root", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	enginetest.AwaitFlowStatus(t, e, rootKey, workflow.StatusInterrupted, time.Minute)
 
 	// byURL lists the tree with list and checks every flow's Summary against its row; it returns the rows by URL.
@@ -150,7 +150,7 @@ func TestSummary_NotFoundAndMalformed(t *testing.T) {
 	ctx := t.Context()
 	e := archiveEngine(t, treeMux(), 30)
 	fk, err := e.Create(ctx, "arch/parent", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	enginetest.AwaitFlowStatus(t, e, fk, workflow.StatusCompleted, time.Minute)
 	s, err := e.Summary(ctx, fk)
 	if assert.NoError(err) {

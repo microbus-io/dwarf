@@ -1157,13 +1157,13 @@ func runHistory(t *testing.T, h hHistory, cov *hCoverage) {
 	r.e.SetHost(r.mux())
 	r.e.persistBackoff = []time.Duration{time.Millisecond, time.Millisecond}
 	r.e.setClaimsTrackerEnabled(false)
-	assert.Must(assert.NoError(r.e.Startup(t.Context())))
+	assert.MustNoError(r.e.Startup(t.Context()))
 
 	var err error
 	r.flowKey, err = r.e.Create(t.Context(), "history/"+string(h.Shape), nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	r.shard, _, r.flowID, _, err = keys.ParseFlowKey(r.flowKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 
 	for i, ev := range h.Events {
 		t.Logf("%2d %s", i, ev)

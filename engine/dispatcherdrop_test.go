@@ -416,13 +416,13 @@ func dropByShutdown(t *testing.T) {
 	defer a.Shutdown(ctx)
 	assert.NoError(a.SetHost(dropMux(false, nil)))
 	release := holdLargeArchiving(a)
-	assert.Must(assert.NoError(a.Startup(ctx)))
+	assert.MustNoError(a.Startup(ctx))
 	b, bReader := dropEngine(t, t.Name(), "")
 	defer b.Shutdown(ctx)
 	assert.NoError(b.SetHost(dropMux(false, nil)))
 	assert.NoError(b.SetEngineID(dropEngineID))
 	b.diags.Seams().Break(dropHeldChunk)
-	assert.Must(assert.NoError(b.Startup(ctx)))
+	assert.MustNoError(b.Startup(ctx))
 	awaitDividing(t, a, true)
 	awaitDividing(t, b, true)
 
@@ -455,7 +455,7 @@ func dropByKill(t *testing.T) {
 	defer a.Shutdown(ctx)
 	assert.NoError(a.SetHost(dropMux(false, nil)))
 	release := holdLargeArchiving(a)
-	assert.Must(assert.NoError(a.Startup(ctx)))
+	assert.MustNoError(a.Startup(ctx))
 	streamA := startDropStream(a, dropBaseA, flows.record)
 	defer streamA.halt()
 
@@ -463,7 +463,7 @@ func dropByKill(t *testing.T) {
 	assert.Zero(failed, "the killed engine's janitor failed")
 	t.Logf("killed after archiving %d and deleting %d flows", archived, deleted)
 	data, err := os.ReadFile(keysPath)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	for line := range strings.Lines(string(data)) {
 		i, key, ok := strings.Cut(strings.TrimSuffix(line, "\n"), " ")
 		n, err := strconv.Atoi(i)
@@ -493,7 +493,7 @@ func dropAndRejoin(t *testing.T, a *Engine, aReader *sdkmetric.ManualReader, rel
 	release()
 	awaitDividing(t, a, false)
 
-	assert.Must(assert.NoError(rejoined.Startup(ctx)))
+	assert.MustNoError(rejoined.Startup(ctx))
 	awaitDividing(t, a, true)
 	awaitDividing(t, rejoined, true)
 	since := streamA.count.Load()
@@ -540,7 +540,7 @@ func dropAndRejoin(t *testing.T, a *Engine, aReader *sdkmetric.ManualReader, rel
 
 	// What the archive days hold of each tree, by root, and every flow or step held twice across them.
 	sh, err := a.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	type tree struct{ flows, steps int }
 	trees := map[int]*tree{}
@@ -554,11 +554,11 @@ func dropAndRejoin(t *testing.T, a *Engine, aReader *sdkmetric.ManualReader, rel
 	for _, day := range dropDays(t, a) {
 		scan := func(query string, each func(id, root int)) {
 			rows, err := db.QueryContext(ctx, query)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			defer rows.Close()
 			for rows.Next() {
 				var id, root int
-				assert.Must(assert.NoError(rows.Scan(&id, &root)))
+				assert.MustNoError(rows.Scan(&id, &root))
 				each(id, root)
 			}
 			assert.NoError(rows.Err())
@@ -587,7 +587,7 @@ func dropAndRejoin(t *testing.T, a *Engine, aReader *sdkmetric.ManualReader, rel
 		i := byID[key]
 		shape := dropShapeOf(i)
 		_, _, root, _, err := keys.ParseFlowKey(key)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		got := at(root)
 		out, err := a.Snapshot(ctx, key)
 		if shape.gone() {

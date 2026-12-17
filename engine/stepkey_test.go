@@ -59,7 +59,7 @@ func TestStepKey_NamesItsFlow(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(context.Background())
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(ctx)))
+	assert.MustNoError(e.Startup(ctx))
 
 	fk, err := e.Create(ctx, "stepkey/parent", nil, nil)
 	assert.NoError(err)
@@ -67,7 +67,7 @@ func TestStepKey_NamesItsFlow(t *testing.T) {
 	history, err := e.History(ctx, fk)
 	assert.NoError(err)
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 
 	var check func(h []workflow.FlowStep)

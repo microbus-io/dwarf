@@ -50,7 +50,7 @@ func TestContinueflow(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	t.Run("counter_persists_across_continue_turns", func(t *testing.T) {
 		assert := testarossa.For(t)
@@ -100,12 +100,12 @@ func TestContinue_FoldsOnlyFieldsGivenAValue(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	key, outcome, err := eng.Run(ctx, url+"/workflow", map[string]any{
 		"log": 1, "tags": []string{"a", "a"}, "scratch": "keep",
 	}, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Must(assert.Equal(workflow.StatusCompleted, outcome.Status, outcome.Error))
 
 	for _, tc := range []struct {
@@ -128,9 +128,9 @@ func TestContinue_FoldsOnlyFieldsGivenAValue(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			assert := testarossa.For(t)
 			next, err := eng.Continue(ctx, key, tc.additional)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			outcome, err := eng.Await(ctx, next)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			assert.Equal(workflow.StatusCompleted, outcome.Status, outcome.Error)
 			assert.Equal(tc.log, stateVal(outcome.State, "log"))
 			assert.Equal(tc.tags, stateVal(outcome.State, "tags"))
@@ -156,7 +156,7 @@ func TestContinueInheritsPolicy(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	// Turn 1 with a distinctive priority (4, not the engine default of 3).
 	turn1, err := eng.Create(ctx, "continuepolicy.verify:428/g", map[string]any{},
@@ -216,7 +216,7 @@ func TestContinue_BuildsOnTheNamedFlow(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	run := func(key string, err error) *workflow.FlowOutcome {
 		if !assert.NoError(err) {

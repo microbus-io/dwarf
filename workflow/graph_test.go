@@ -1484,9 +1484,9 @@ func TestGraph_ValidateRejectsAnEmptyTaskName(t *testing.T) {
 	assert.Error(g.Validate())
 
 	data, err := json.Marshal(g)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	var decoded Graph
-	assert.Must(assert.NoError(json.Unmarshal(data, &decoded)))
+	assert.MustNoError(json.Unmarshal(data, &decoded))
 	assert.Error(decoded.Validate())
 }
 
@@ -1505,9 +1505,9 @@ func TestGraph_ValidateRejectsAPaddedTaskName(t *testing.T) {
 		assert.Error(g.Validate(), "%q", name)
 
 		data, err := json.Marshal(g)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		var decoded Graph
-		assert.Must(assert.NoError(json.Unmarshal(data, &decoded)))
+		assert.MustNoError(json.Unmarshal(data, &decoded))
 		assert.Error(decoded.Validate(), "%q decoded", name)
 	}
 
@@ -1570,11 +1570,11 @@ func TestGraph_ValidatedNamesSurviveTheJSONRoundTrip(t *testing.T) {
 	g.SetURL("Pay Now", "svc/pay?x=1&y=%C3%A9")
 	g.SetURL("Ship-It", "svc/ship")
 	g.AddTransitionChain("Check", "Pay Now", "Ship-It", End)
-	assert.Must(assert.NoError(g.Validate()))
+	assert.MustNoError(g.Validate())
 	data, err := json.Marshal(g)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	var decoded Graph
-	assert.Must(assert.NoError(json.Unmarshal(data, &decoded)))
+	assert.MustNoError(json.Unmarshal(data, &decoded))
 	assert.NoError(decoded.Validate())
 	assert.Equal(g.Name(), decoded.Name())
 	assert.Equal(g.Tasks(), decoded.Tasks())
@@ -1591,9 +1591,9 @@ func TestGraph_ValidateRejectsAPaddedGraphName(t *testing.T) {
 		assert.Error(g.Validate(), "%q", name)
 
 		data, err := json.Marshal(g)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		var decoded Graph
-		assert.Must(assert.NoError(json.Unmarshal(data, &decoded)))
+		assert.MustNoError(json.Unmarshal(data, &decoded))
 		assert.Error(decoded.Validate(), "%q decoded", name)
 	}
 }

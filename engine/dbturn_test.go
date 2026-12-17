@@ -91,7 +91,7 @@ func TestRecoveryReset_TakesATurn(t *testing.T) {
 	eng := NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	// Contention through one full round of the transition's Transact retries sends the completed step to the
 	// defer's reset.

@@ -72,7 +72,7 @@ func TestFaultSite_RecoveryResetErr(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	// InjectN(8) is one full round of Transact's retries (transactMaxAttempts), so the transition gives up with a
 	// contention error; the reset fault fires once on the defer that follows.
@@ -90,7 +90,7 @@ func TestFaultSite_RecoveryResetErr(t *testing.T) {
 			orphanShapeCount(t, e, shard) == 1
 	}
 	sh, err := e.db.Shard(shard)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	// The failed reset is the last thing A's dispatch does. Once it has returned, let every shard's piston scan
 	// and push twice: nothing else may move the step, since lease recovery never touches a completed one.
@@ -263,7 +263,7 @@ func TestFaultSite_TerminateCommit(t *testing.T) {
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
 	reader := withManualReader(e)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	fk := createInterruptedFlow(t, e, "ftbcancel/g")
 	shard, _, flowID, _, err := keys.ParseFlowKey(fk)
@@ -295,7 +295,7 @@ func TestFaultSite_ResumeCommit(t *testing.T) {
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
 	reader := withManualReader(e)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	fk := createInterruptedFlow(t, e, "ftbresume/g")
 	shard, _, flowID, _, err := keys.ParseFlowKey(fk)
@@ -334,7 +334,7 @@ func TestFaultSite_ForkCommit(t *testing.T) {
 
 	// The fork step: the completed entry step A.
 	sh, err := e.db.Shard(shard)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	var aStepID, aStepHour int
 	var aStepToken string
@@ -386,7 +386,7 @@ func TestFaultSite_DeliverFailureErr(t *testing.T) {
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
 	reader := withManualReader(e)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	// The child fails, but its re-dispatch of the parked caller is lost: the caller wedges running+parkedSubgraph
 	// with a terminal (failed) child.
@@ -396,7 +396,7 @@ func TestFaultSite_DeliverFailureErr(t *testing.T) {
 	shard, _, _, _, err := keys.ParseFlowKey(fk)
 	assert.NoError(err)
 	sh, err := e.db.Shard(shard)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 
 	// Wait for the wedge to form: the child flow gone terminal (failed), the parent still running.
@@ -465,7 +465,7 @@ func TestFaultSite_DeliverFailureLost_DeepSubgraph(t *testing.T) {
 	assert.NoError(e.SetWorkers(4))
 	e.SetHost(mux)
 	reader := withManualReader(e)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	// Drop each level's FIRST failure-delivery independently (scoped by the parked caller's task name). Each
 	// caller's sweep-driven re-delivery (the second consult of its scope) succeeds, so the sweep can recover it.
@@ -476,7 +476,7 @@ func TestFaultSite_DeliverFailureLost_DeepSubgraph(t *testing.T) {
 	shard, _, rootFlowID, _, err := keys.ParseFlowKey(fk)
 	assert.NoError(err)
 	sh, err := e.db.Shard(shard)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 
 	// First wedge forms during normal execution: the leaf child fails, but its delivery to Call2 is lost, so
@@ -525,7 +525,7 @@ func TestFaultSite_ReapSelectErr(t *testing.T) {
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
 	shortenDeletion(e, time.Millisecond, time.Hour) // due immediately; the test drives reaps
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	fk, err := e.Create(ctx, "ftbreapsel/g", nil, &workflow.FlowOptions{DeleteOnCompletion: true})
 	assert.NoError(err)
@@ -570,7 +570,7 @@ func TestFaultSite_RetryRewindErr(t *testing.T) {
 	e.SetHost(mux)
 	e.persistBackoff = []time.Duration{time.Millisecond}
 	reader := withManualReader(e)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	e.diags.Seams().Inject(diagnostics.Join(diagnostics.FaultRetryRewindErr, "Work"))
 	_, out := batteryRun(t, e, "ftbretry/g")
@@ -602,7 +602,7 @@ func TestFaultSite_InterruptWriteRetried(t *testing.T) {
 	defer e.Shutdown(t.Context())
 	e.SetHost(mux)
 	e.persistBackoff = []time.Duration{time.Millisecond}
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	e.diags.Seams().Inject(diagnostics.FaultInterruptChainWrite)
 	defer e.diags.Seams().Withdraw(diagnostics.FaultInterruptChainWrite)
@@ -639,11 +639,11 @@ func TestFaultSite_InitRuntimeFailureLeavesTheFleet(t *testing.T) {
 	peer := NewEngineUnderTest(t.Name())
 	defer peer.Shutdown(ctx)
 	assert.NoError(peer.SetHost(noopHost{}))
-	assert.Must(assert.NoError(peer.Startup(ctx)))
+	assert.MustNoError(peer.Startup(ctx))
 	assert.Equal(0, enginetest.CountRows(t, peer, 1, "SELECT COUNT(*) FROM dwarf_peers WHERE engine_id=?", e.engineID),
 		"the failed replica is still registered")
 
-	assert.Must(assert.NoError(e.Startup(ctx)))
+	assert.MustNoError(e.Startup(ctx))
 	assert.True(e.started.Load())
 }
 

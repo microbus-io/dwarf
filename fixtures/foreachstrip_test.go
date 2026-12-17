@@ -46,7 +46,7 @@ func TestForEachStrip_ScopedToItsOwnCohort(t *testing.T) {
 	defer e.Shutdown(ctx)
 	mux := hosts.NewMux()
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	g := workflow.NewGraph("Collide")
 	g.SetURL("Split", "c/split")
@@ -99,7 +99,7 @@ func TestForEachStrip_NestedOuterSurvivesInnerFanIn(t *testing.T) {
 	defer e.Shutdown(ctx)
 	mux := hosts.NewMux()
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	// Split -forEach(pages, as=page)-> Page -forEach(chunks, as=chunk)-> Chunk -> JoinChunk -> JoinPage
 	g := workflow.NewGraph("Nested")
@@ -174,7 +174,7 @@ func TestForEachStrip_FailedFanOutStillStrips(t *testing.T) {
 	defer e.Shutdown(ctx)
 	mux := hosts.NewMux()
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	g := workflow.NewGraph("FailFan")
 	g.SetURL("Split", "ff/split")
@@ -226,7 +226,7 @@ func TestFailedFanOut_KeepsEveryBranchesIntermediateOutput(t *testing.T) {
 	defer e.Shutdown(ctx)
 	mux := hosts.NewMux()
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	// Two-STEP branches: Cell writes, then Enrich writes. Cell's output survives only in Enrich's `state`.
 	g := workflow.NewGraph("MultiStepBranch")
@@ -303,7 +303,7 @@ func TestForEachStrip_FailedNestedFanOutMatchesConvergence(t *testing.T) {
 		defer e.Shutdown(ctx)
 		mux := hosts.NewMux()
 		e.SetHost(mux)
-		assert.Must(assert.NoError(e.Startup(t.Context())))
+		assert.MustNoError(e.Startup(t.Context()))
 
 		g := bookGraph(map[string]workflow.Reducer{"collection": workflow.ReducerAppend})
 		assert.NoError(g.Validate())
@@ -424,7 +424,7 @@ func TestForEachStrip_FailedNestedFanOutMatchesConvergenceForEveryReducer(t *tes
 		defer e.Shutdown(ctx)
 		mux := hosts.NewMux()
 		e.SetHost(mux)
-		assert.Must(assert.NoError(e.Startup(t.Context())))
+		assert.MustNoError(e.Startup(t.Context()))
 
 		g := bookGraph(map[string]workflow.Reducer{
 			"app": workflow.ReducerAppend, "uni": workflow.ReducerUnion, "cat": workflow.ReducerConcat,
@@ -546,7 +546,7 @@ func TestForEachStrip_JSONGraphWithoutAlias(t *testing.T) {
 	defer e.Shutdown(ctx)
 	mux := hosts.NewMux()
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	built := workflow.NewGraph("NoAlias")
 	built.SetURL("S", "noalias/s")
@@ -556,17 +556,17 @@ func TestForEachStrip_JSONGraphWithoutAlias(t *testing.T) {
 	built.AddTransitionForEach("S", "W", "items", "")
 	built.AddTransitionChain("W", "J", workflow.End)
 	raw, err := json.Marshal(built)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	var doc map[string]any
-	assert.Must(assert.NoError(json.Unmarshal(raw, &doc)))
+	assert.MustNoError(json.Unmarshal(raw, &doc))
 	for _, tr := range doc["transitions"].([]any) {
 		delete(tr.(map[string]any), "as")
 	}
 	raw, err = json.Marshal(doc)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.False(strings.Contains(string(raw), `"as"`), "the host's JSON carries no alias")
 	var g workflow.Graph
-	assert.Must(assert.NoError(json.Unmarshal(raw, &g)))
+	assert.MustNoError(json.Unmarshal(raw, &g))
 	assert.NoError(g.Validate())
 	mux.HandleGraph("noalias/wf", &g)
 

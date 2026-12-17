@@ -181,7 +181,7 @@ func readAcrossTheMove(t *testing.T, e *Engine, flowKey, cp string, read func() 
 	assert := testarossa.For(t)
 	ctx := t.Context()
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	e.diags.Seams().Break(cp)
 	type result struct {
@@ -292,7 +292,7 @@ func TestArchivedReads_AwaitParkedAcrossTheMoveGetsTheOutcome(t *testing.T) {
 	e.archiveGrace = 0
 	e.latchSweepInterval = time.Hour // the test sweeps
 	assert.NoError(e.SetRetention(30))
-	assert.Must(assert.NoError(e.Startup(ctx)))
+	assert.MustNoError(e.Startup(ctx))
 
 	fk, err := e.Create(ctx, "read/block", nil, nil)
 	assert.NoError(err)
@@ -527,7 +527,7 @@ func TestArchivedReads_AnOpenArchivedFlowIsAnError(t *testing.T) {
 	e.drainJanitors(ctx)
 	tables := archivedDay(t, e, fk)
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	_, _, childID, _, err := keys.ParseFlowKey(child)
 	assert.NoError(err)
@@ -566,7 +566,7 @@ func TestArchivedReads_ADayDroppedMidReadIsNotFound(t *testing.T) {
 			assert := testarossa.For(t)
 			e := archiveEngine(t, treeMux(), 30)
 			sh, err := e.db.Shard(1)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			db := sh.DB()
 			fk, err := e.Create(ctx, "arch/parent", nil, nil)
 			assert.NoError(err)
@@ -634,7 +634,7 @@ func TestArchivedReads_ADirectoryDayDroppedIsNotFound(t *testing.T) {
 	_, _, rootID, _, err := keys.ParseFlowKey(fk)
 	assert.NoError(err)
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	// The tree out of the day its key names, and the directory pointing at a day long gone.
 	_, err = db.ExecContext(ctx, "DELETE FROM "+tables.steps+" WHERE flow_id IN (SELECT flow_id FROM "+tables.flows+" WHERE root_flow_id=?)", rootID)
@@ -670,7 +670,7 @@ func TestArchivedReads_AnArchivedTreeRemovedMidReadIsNotFound(t *testing.T) {
 	_, _, rootID, _, err := keys.ParseFlowKey(fk)
 	assert.NoError(err)
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 
 	e.diags.Seams().Break(diagnostics.CheckpointHistoryFlowRead)
@@ -725,7 +725,7 @@ func TestArchivedReads_AChildsFingerprintCoversItsSubtree(t *testing.T) {
 	enginetest.AwaitFlowStatus(t, e, fk, workflow.StatusCompleted, time.Minute)
 	child := childKey(t, e, fk)
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	// Without the grandchild's step the child's digest would count one step, as with no descendant walk at all.
 	_, _, childID, _, err := keys.ParseFlowKey(child)
@@ -875,7 +875,7 @@ func TestArchivedReads_ForkFromAnArchivedSource(t *testing.T) {
 		e.SetHost(nestedMux())
 		e.archiveGrace = 0
 		assert.NoError(e.SetRetention(30))
-		assert.Must(assert.NoError(e.Startup(ctx)))
+		assert.MustNoError(e.Startup(ctx))
 		fk, err := e.Create(ctx, "nest/root", nil, nil)
 		assert.NoError(err)
 		enginetest.AwaitFlowStatus(t, e, fk, workflow.StatusCompleted, time.Minute)
@@ -908,7 +908,7 @@ func TestArchivedReads_ForkFromAnArchivedSource(t *testing.T) {
 		e.SetHost(fanFailMux())
 		e.archiveGrace = 0
 		assert.NoError(e.SetRetention(30))
-		assert.Must(assert.NoError(e.Startup(ctx)))
+		assert.MustNoError(e.Startup(ctx))
 		fk, err := e.Create(ctx, "fan/root", nil, nil)
 		assert.NoError(err)
 		enginetest.AwaitFlowStatus(t, e, fk, workflow.StatusFailed, time.Minute)
@@ -995,7 +995,7 @@ func TestArchivedReads_ForkWhoseSourceIsArchivedMeanwhile(t *testing.T) {
 		e.drainJanitors(ctx)
 		tables := archivedDay(t, e, fk)
 		sh, err := e.db.Shard(1)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		db := sh.DB()
 		_, err = held(t, e, func() {
 			for _, table := range []string{tables.flows, tables.steps} {
@@ -1018,7 +1018,7 @@ func TestArchivedReads_ForkWhoseSourceIsArchivedMeanwhile(t *testing.T) {
 		e.drainJanitors(ctx)
 		tables := archivedDay(t, e, fk)
 		sh, err := e.db.Shard(1)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		db := sh.DB()
 		_, _, rootID, _, err := keys.ParseFlowKey(fk)
 		assert.NoError(err)
@@ -1080,7 +1080,7 @@ func TestArchivedReads_ForkReadsTheArchivedGraph(t *testing.T) {
 		e.SetHost(nestedFanMux())
 		e.archiveGrace = 0
 		assert.NoError(e.SetRetention(30))
-		assert.Must(assert.NoError(e.Startup(ctx)))
+		assert.MustNoError(e.Startup(ctx))
 		return e
 	}
 	e := start()
@@ -1100,7 +1100,7 @@ func TestArchivedReads_ForkReadsTheArchivedGraph(t *testing.T) {
 		return
 	}
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	var lineage string
 	assert.NoError(db.QueryRowContext(ctx, "SELECT lineage_changes FROM dwarf_steps WHERE step_id=?", keyID(t, joinChunk)).Scan(&lineage))
@@ -1150,7 +1150,7 @@ func TestArchivedReads_ForkHoldsTheReaperOffItsSource(t *testing.T) {
 		close(reaped)
 	}()
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	skips := db.DriverName() == "pgx" || db.DriverName() == "mysql" || db.DriverName() == "mariadb"
 	if skips {
@@ -1243,7 +1243,7 @@ func TestArchivedReads_ForkWaitingOnTheMoveForksFromTheArchive(t *testing.T) {
 		t.Fatal("the Fork never reached its clone")
 	}
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	awaitLockWaiter(t, sh.DB(), "%FOR NO KEY UPDATE%", 200*time.Millisecond, "the Fork's lock never waited on the batch's")
 	e.diags.Seams().Resume(diagnostics.CheckpointReapBatchLocked)
 	<-reaped

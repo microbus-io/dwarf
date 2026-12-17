@@ -510,11 +510,11 @@ func killAndRecover(t *testing.T, point string) {
 	flowKey := killChild(t, dsn, point, runLog)
 	killed := time.Now()
 	_, _, rootID, _, err := keys.ParseFlowKey(flowKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 
 	// The observer: a connection of the test's own, which reads the database and writes nothing.
 	observer, err := sequel.Open("", dsn)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	defer observer.Close()
 	children := func() (n int) {
 		assert.NoError(observer.QueryRowContext(ctx, "SELECT COUNT(*) FROM dwarf_flows WHERE surgraph_flow_id=?", rootID).Scan(&n))
@@ -565,7 +565,7 @@ func killAndRecover(t *testing.T, point string) {
 	k.e = e
 	e.recoveryInterval = 200 * time.Millisecond
 	e.archiveGrace = time.Hour
-	assert.Must(assert.NoError(e.Startup(ctx)))
+	assert.MustNoError(e.Startup(ctx))
 	defer e.Shutdown(ctx)
 
 	// Every branch but Asker's arrives once its lease, its sleep or its backoff has run out.
@@ -588,7 +588,7 @@ func killAndRecover(t *testing.T, point string) {
 	awaitCtx, cancel := context.WithTimeout(ctx, 30*time.Second*enginetest.TimeoutScale())
 	defer cancel()
 	out, err := e.Await(awaitCtx, flowKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusCompleted, out.Status)
 	got := out.State.GetStrings("done")
 	slices.Sort(got)

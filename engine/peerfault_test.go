@@ -79,7 +79,7 @@ func TestPeerFault_BlindHoldsThePoolsAndFailsOpen(t *testing.T) {
 	e.testConnCap = 0 // assert the real derived sizes, not the test-mode cap
 	assert.NoError(e.SetHost(noopHost{}))
 	assert.NoError(e.SetShard(ShardSpec{Index: 1, MaxConnections: 48}))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	sh, err := e.db.Shard(1)
 	if !assert.NoError(err) {
@@ -129,7 +129,7 @@ func TestPeerFault_BlindnessIsPerShard(t *testing.T) {
 	assert.NoError(e.SetHost(noopHost{}))
 	assert.NoError(e.SetShard(ShardSpec{Index: 1, MaxConnections: 48}))
 	assert.NoError(e.SetShard(ShardSpec{Index: 2, MaxConnections: 48}))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	sh1, err := e.db.Shard(1)
 	if !assert.NoError(err) {
@@ -266,7 +266,7 @@ func TestPeerFault_PlacementLeavesOutABlindShard(t *testing.T) {
 	assert.NoError(e.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))))
 	assert.NoError(e.SetShard(ShardSpec{Index: 1}))
 	assert.NoError(e.SetShard(ShardSpec{Index: 2}))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	skipped := func(shard string) int64 {
 		n, _ := sumCounter(collect(t, reader), "dwarf_placement_skipped", "shard", shard)
 		return n
@@ -326,13 +326,13 @@ func TestPeerFault_BeatFailureEvictsFromTheDispatchers(t *testing.T) {
 	defer worker.Shutdown(ctx)
 	assert.NoError(worker.SetHost(noopHost{}))
 	assert.NoError(worker.SetShard(ShardSpec{Index: 1, MaxConnections: 48}))
-	assert.Must(assert.NoError(worker.Startup(t.Context())))
+	assert.MustNoError(worker.Startup(t.Context()))
 
 	peer := NewEngineUnderTest(t.Name())
 	defer peer.Shutdown(ctx)
 	assert.NoError(peer.SetHost(noopHost{}))
 	assert.NoError(peer.SetShard(ShardSpec{Index: 1, MaxConnections: 48}))
-	assert.Must(assert.NoError(peer.Startup(ctx)))
+	assert.MustNoError(peer.Startup(ctx))
 
 	// Both dispatching: two divisors, and each holds an ordinal in the other's view.
 	awaitPartition(t, worker, 1, 2, -1)

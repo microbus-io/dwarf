@@ -84,7 +84,7 @@ func TestFault_InterruptStaleWriteRollback(t *testing.T) {
 	reader := withManualReader(e)
 	e.SetTimeBudget(200 * time.Millisecond)
 	e.leaseMargin = 100 * time.Millisecond // lease = budget+margin = 300ms, so lease recovery re-dispatches fast
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	e.diags.Seams().Inject(diagnostics.FaultInterruptStaleWrite)
 	fk, err := e.Create(ctx, "fisw/parent", nil, nil)
@@ -142,9 +142,9 @@ func TestInterruptFence_LeafResetToPendingDoesNotCommitChainInterrupt(t *testing
 		assert := testarossa.For(t)
 		e := NewEngineUnderTest(t.Name())
 		e.SetHost(hosts.NewMux())
-		assert.Must(assert.NoError(e.Startup(t.Context())))
+		assert.MustNoError(e.Startup(t.Context()))
 		sh, err := e.db.Shard(1)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		db := sh.DB()
 
 		// Parent (root) flow and its caller step, parked on the subgraph.

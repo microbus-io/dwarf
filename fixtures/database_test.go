@@ -48,11 +48,11 @@ func TestDatabase_TestModeCreatesSchema(t *testing.T) {
 	e := engine.NewEngineUnderTest(t.Name())
 	defer e.Shutdown(t.Context())
 	e.SetHost(enginetest.NoopHost{})
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	// Verify the schema was created by querying the flows table.
 	sh, err := accessors.DB(e).Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	var count int
 	err = db.QueryRowContext(context.Background(), "SELECT COUNT(*) FROM dwarf_flows").Scan(&count)
@@ -89,14 +89,14 @@ func TestSetShard(t *testing.T) {
 	e.SetHost(oneTaskHost{})
 	assert.NoError(e.SetShard(engine.ShardSpec{Index: 2}))
 	assert.NoError(e.SetShard(engine.ShardSpec{Index: 99}))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	assert.Equal(2, accessors.DB(e).NumShards())
 	assert.Equal([]int{2, 99}, accessors.DB(e).Indices())
 
 	// Both shards are migrated and usable in isolation; unregistered indices route nowhere.
 	for _, n := range []int{2, 99} {
 		sh, err := accessors.DB(e).Shard(n)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		db := sh.DB()
 		var count int
 		err = db.QueryRowContext(ctx, "SELECT COUNT(*) FROM dwarf_flows").Scan(&count)
@@ -125,14 +125,14 @@ func TestDatabase_ShardOutOfRange(t *testing.T) {
 	e := engine.NewEngineUnderTest(t.Name())
 	defer e.Shutdown(t.Context())
 	e.SetHost(enginetest.NoopHost{})
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	_, err := accessors.DB(e).Shard(0)
 	assert.Error(err)
 	_, err = accessors.DB(e).Shard(2)
 	assert.Error(err)
 	_, err = accessors.DB(e).Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 }
 
 func TestDatabase_EachShardSingleShard(t *testing.T) {
@@ -142,7 +142,7 @@ func TestDatabase_EachShardSingleShard(t *testing.T) {
 	e := engine.NewEngineUnderTest(t.Name())
 	defer e.Shutdown(t.Context())
 	e.SetHost(enginetest.NoopHost{})
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	var visited []int
 	err := accessors.DB(e).OnEach(context.Background(), func(ctx context.Context, db *sequel.DB, shard int) error {

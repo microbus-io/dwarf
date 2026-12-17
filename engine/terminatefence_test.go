@@ -53,7 +53,7 @@ func terminateBeforeTransition(t *testing.T, task func(ctx context.Context, f *w
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	e.diags.Seams().Break(diagnostics.CheckpointBeforeTransitionTx)
 	fk, err := e.Create(ctx, "tfence/g", nil, nil)
@@ -62,7 +62,7 @@ func terminateBeforeTransition(t *testing.T, task func(ctx context.Context, f *w
 	shard, _, flowID, _, err := keys.ParseFlowKey(fk)
 	assert.NoError(err)
 	sh, err := e.db.Shard(shard)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	var aStepID int
 	assert.NoError(db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE flow_id=? AND task_name='A' AND status='"+
@@ -140,7 +140,7 @@ func TestTerminate_FencesACancelRoute(t *testing.T) {
 			shard, _, flowID, _, err := keys.ParseFlowKey(fk)
 			assert.NoError(err)
 			sh, err := e.db.Shard(shard)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			db := sh.DB()
 			var callStepID int
 			assert.NoError(db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE flow_id=? AND task_name='Call'", flowID).Scan(&callStepID))

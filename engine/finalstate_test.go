@@ -65,7 +65,7 @@ func TestFinalState_AMissingSpawnIsLogged(t *testing.T) {
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
 	assert.NoError(eng.SetLogger(slog.New(logs)))
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	flowKey, outcome, err := eng.Run(ctx, "finalstate.verify:0/missing-spawn", map[string]any{"items": []string{"done", "wait"}}, nil)
 	if !assert.NoError(err) || !assert.NotNil(outcome) {
@@ -74,11 +74,11 @@ func TestFinalState_AMissingSpawnIsLogged(t *testing.T) {
 	assert.Must(assert.Equal(workflow.StatusInterrupted, outcome.Status))
 
 	shard, _, flowID, flowToken, err := keys.ParseFlowKey(flowKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	sh, err := eng.db.Shard(shard)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	res, err := sh.DB().ExecContext(ctx, "DELETE FROM dwarf_steps WHERE flow_id=? AND task_name='Split'", flowID)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	n, _ := res.RowsAffected()
 	assert.Must(assert.Equal(int64(1), n))
 

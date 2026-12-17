@@ -40,7 +40,7 @@ func TestTerminalReducerFlow(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	const base = "terminalreducerflow.verify:428/"
 	graph := func(name string, build func(g *workflow.Graph)) string {

@@ -103,9 +103,9 @@ func TestCreatedHour_EveryRowCarriesItsFlowsHour(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 
 	parkedKey, outcome, err := e.Run(ctx, "hour/parent", nil, nil)
@@ -276,7 +276,7 @@ func TestCreatedHour_WrongHourIsNotFound(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	doneKey, outcome, err := e.Run(ctx, "wronghour/done", nil, nil)
 	if !assert.NoError(err) || !assert.Equal(workflow.StatusCompleted, outcome.Status, outcome.Error) {

@@ -38,7 +38,7 @@ func TestDeletetombstoneflow(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	graph := workflow.NewGraph("DeleteTombstone")
 	graph.SetURL("TaskA", "deletetombstoneflow.verify:428/task-a")

@@ -58,7 +58,7 @@ func TestStaterefs_CarriedRefAcrossFanInWhenSpawnOnlyCarries(t *testing.T) {
 		mux := hosts.NewMux()
 		eng := unseededEngine(t.Name())
 		eng.SetHost(mux)
-		assert.Must(assert.NoError(eng.Startup(t.Context())))
+		assert.MustNoError(eng.Startup(t.Context()))
 		return eng, mux
 	}
 

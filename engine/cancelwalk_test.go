@@ -118,7 +118,7 @@ func TestCancelWalk_WakesTheCoveredWaitsAndLeavesTheExecuting(t *testing.T) {
 	g.AddTransition("Ask", "J")
 	g.AddTransition("Hold", "J")
 	g.AddTransition("J", workflow.End)
-	assert.Must(assert.NoError(g.Validate()))
+	assert.MustNoError(g.Validate())
 	mux.HandleGraph("cancelwalk/g", g)
 	hold := newBlocking()
 	defer hold.let()
@@ -135,7 +135,7 @@ func TestCancelWalk_WakesTheCoveredWaitsAndLeavesTheExecuting(t *testing.T) {
 	e := coverageEngine(t, mux)
 
 	fk, err := e.Create(ctx, "cancelwalk/g", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	<-hold.entered
 	awaitRows(t, e, fk, 1, "s.task_name='NapAfter' AND s.status='pending' AND s.not_before>NOW_UTC()", "NapAfter never fell asleep")
 	awaitRows(t, e, fk, 1, "s.task_name='Ask' AND s.status='interrupted'", "Ask never interrupted")
@@ -150,7 +150,7 @@ func TestCancelWalk_WakesTheCoveredWaitsAndLeavesTheExecuting(t *testing.T) {
 	hold.let()
 
 	out, err := e.Await(ctx, fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusCancelled, out.Status)
 	assert.Equal("walked", out.CancelReason)
 	assert.Zero(c.of("NapAfter"), "the sleeper is made due and preempted")
@@ -186,7 +186,7 @@ func TestCancelWalk_LeavesARecoveredHandlersWaitsAlone(t *testing.T) {
 			} else {
 				g.AddTransition("H", workflow.End)
 			}
-			assert.Must(assert.NoError(g.Validate()))
+			assert.MustNoError(g.Validate())
 			mux.HandleGraph("recovered/g", g)
 			var c counter
 			mux.HandleTask("recovered/Nap", func(ctx context.Context, f *workflow.Flow) error { f.Sleep(time.Hour); return nil })
@@ -203,7 +203,7 @@ func TestCancelWalk_LeavesARecoveredHandlersWaitsAlone(t *testing.T) {
 			e := coverageEngine(t, mux)
 
 			fk, err := e.Create(ctx, "recovered/g", nil, nil)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			awaitRows(t, e, fk, 1, "s.task_name='A' AND s.status='pending'", "A never fell asleep")
 			stampCancel(t, e, fk, "recover")
 			root := listedRoot(t, e, fk)
@@ -245,7 +245,7 @@ func TestCancelWalk_ARunningStepsPromptInEitherOrder(t *testing.T) {
 			g := workflow.NewGraph("RunningPrompt")
 			g.SetURL("A", "runningprompt/A")
 			g.AddTransition("A", workflow.End)
-			assert.Must(assert.NoError(g.Validate()))
+			assert.MustNoError(g.Validate())
 			mux.HandleGraph("runningprompt/g", g)
 			a := newBlocking()
 			defer a.let()
@@ -262,7 +262,7 @@ func TestCancelWalk_ARunningStepsPromptInEitherOrder(t *testing.T) {
 			e := coverageEngine(t, mux)
 
 			fk, err := e.Create(ctx, "runningprompt/g", nil, nil)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			<-a.entered
 			stampCancel(t, e, fk, "either order")
 			root := listedRoot(t, e, fk)
@@ -275,10 +275,10 @@ func TestCancelWalk_ARunningStepsPromptInEitherOrder(t *testing.T) {
 				pollCtx, cancel := context.WithTimeout(ctx, 10*time.Second*enginetest.TimeoutScale())
 				waiting, err := e.Poll(pollCtx, fk)
 				cancel()
-				assert.Must(assert.NoError(err))
+				assert.MustNoError(err)
 				assert.Equal(workflow.StatusInterrupted, waiting.Status, "the prompt waits for its human")
 				assert.False(waiting.Cancelling)
-				assert.Must(assert.NoError(e.Resume(ctx, fk, map[string]any{"answer": "yes"})))
+				assert.MustNoError(e.Resume(ctx, fk, map[string]any{"answer": "yes"}))
 			} else {
 				a.let()
 				awaitRows(t, e, fk, 1, "s.task_name='A' AND s.status='interrupted'", "A never interrupted")
@@ -286,7 +286,7 @@ func TestCancelWalk_ARunningStepsPromptInEitherOrder(t *testing.T) {
 			}
 
 			out, err := enginetest.BoundedAwait(t, e, fk)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			assert.Equal(workflow.StatusCancelled, out.Status)
 			assert.Equal("either order", out.CancelReason)
 			assert.False(resumed.Load(), "the resume data never reaches the task")
@@ -305,7 +305,7 @@ func TestCancelWalk_ATerminateAsTheWalkEndsKeepsTheRootListed(t *testing.T) {
 	g := workflow.NewGraph("CancelThenTerminate")
 	g.SetURL("A", "canterm/A")
 	g.AddTransition("A", workflow.End)
-	assert.Must(assert.NoError(g.Validate()))
+	assert.MustNoError(g.Validate())
 	mux.HandleGraph("canterm/g", g)
 	a := newBlocking()
 	defer a.let()
@@ -313,7 +313,7 @@ func TestCancelWalk_ATerminateAsTheWalkEndsKeepsTheRootListed(t *testing.T) {
 	e := coverageEngine(t, mux)
 
 	fk, err := e.Create(ctx, "canterm/g", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	<-a.entered
 	stampCancel(t, e, fk, "cancel first")
 	root := listedRoot(t, e, fk)
@@ -326,7 +326,7 @@ func TestCancelWalk_ATerminateAsTheWalkEndsKeepsTheRootListed(t *testing.T) {
 	a.let()
 	enginetest.AwaitDrained(t, e, fk, workflow.StatusTerminated, time.Minute)
 	out, err := e.Snapshot(ctx, fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal("terminate after", out.TerminateReason)
 	enginetest.AssertInvariants(t, e)
 }
@@ -342,7 +342,7 @@ func TestCancelWalk_EndsAtItsFixedEnd(t *testing.T) {
 	g := workflow.NewGraph("Growing")
 	g.SetURL("A", "growing/A")
 	g.AddTransition("A", workflow.End)
-	assert.Must(assert.NoError(g.Validate()))
+	assert.MustNoError(g.Validate())
 	mux.HandleGraph("growing/g", g)
 	a := newBlocking()
 	defer a.let()
@@ -350,20 +350,20 @@ func TestCancelWalk_EndsAtItsFixedEnd(t *testing.T) {
 	e := coverageEngine(t, mux)
 
 	fk, err := e.Create(ctx, "growing/g", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	<-a.entered
 	stampCancel(t, e, fk, "grown")
 	root := listedRoot(t, e, fk)
 	walk := beginWalk(t, e, root, 2)
 	const added = 600
 	_, flowHour, flowID, _, err := keys.ParseFlowKey(fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := firstShard(e).DB()
 	for i := range added {
 		_, err := db.ExecContext(ctx,
 			"INSERT INTO dwarf_steps (flow_id, step_depth, step_token, task_name, task_url, status, time_budget_ms, flow_created_hour)"+
 				" VALUES (?, 2, ?, 'Late', 'growing/late', '"+workflow.StatusCompleted+"', 1, ?)", flowID, keys.RandomIdentifier(16), flowHour)
-		assert.Must(assert.NoError(err, i))
+		assert.MustNoError(err, i)
 	}
 	read := finishWalk(t, e, root, walk)
 	assert.True(read < added, "the walk reads no step past its end", read)
@@ -386,7 +386,7 @@ func TestCancelWalk_AWokenLeafLeavesNoRecord(t *testing.T) {
 	g.AddTransition("Ask", workflow.End)
 	g.AddTransitionOnError("Ask", "H")
 	g.AddTransition("H", workflow.End)
-	assert.Must(assert.NoError(g.Validate()))
+	assert.MustNoError(g.Validate())
 	mux.HandleGraph("rerecord/g", g)
 	interrupt := func(q string) func(ctx context.Context, f *workflow.Flow) error {
 		return func(ctx context.Context, f *workflow.Flow) error {
@@ -399,7 +399,7 @@ func TestCancelWalk_AWokenLeafLeavesNoRecord(t *testing.T) {
 	e := coverageEngine(t, mux)
 
 	fk, out, err := e.Run(ctx, "rerecord/g", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Must(assert.Equal(workflow.StatusInterrupted, out.Status))
 	stampCancel(t, e, fk, "ask again")
 	root := listedRoot(t, e, fk)
@@ -407,10 +407,10 @@ func TestCancelWalk_AWokenLeafLeavesNoRecord(t *testing.T) {
 	awaitRows(t, e, fk, 1, "s.task_name='H' AND s.status='interrupted'", "the handler never interrupted")
 
 	summary, err := e.Summary(ctx, fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal("H", summary.StoppedTaskName, "the handler's interrupt is the one recorded")
 	snap, err := e.Snapshot(ctx, fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal("second", snap.InterruptPayload.GetString("q"), "and the prompt waiting")
 }
 
@@ -431,7 +431,7 @@ func TestCancelWalk_ReadsASharedPredecessorOnce(t *testing.T) {
 	g.AddTransitionForEach("A", "B", "items", "item")
 	g.AddTransition("B", "J")
 	g.AddTransition("J", workflow.End)
-	assert.Must(assert.NoError(g.Validate()))
+	assert.MustNoError(g.Validate())
 	mux.HandleGraph("sharedpred/g", g)
 	a := newBlocking()
 	defer a.let()
@@ -446,7 +446,7 @@ func TestCancelWalk_ReadsASharedPredecessorOnce(t *testing.T) {
 	e := coverageEngine(t, mux)
 
 	fk, err := e.Create(ctx, "sharedpred/g", map[string]any{"items": make([]int, width)}, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	<-a.entered
 	stampCancel(t, e, fk, "fanned out")
 	a.let()
@@ -457,7 +457,7 @@ func TestCancelWalk_ReadsASharedPredecessorOnce(t *testing.T) {
 	assert.Equal(2+1+width+1+1, read, "the shared predecessor is read once")
 
 	out, err := e.Await(ctx, fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusCancelled, out.Status)
 	assert.Zero(c.of("B"), "every branch inherits the cancellation")
 	assert.Zero(c.of("J"))
@@ -476,7 +476,7 @@ func TestCancelWalk_APartialWakeThroughASharedCaller(t *testing.T) {
 	root := workflow.NewGraph("SharedCallerRoot")
 	root.SetURL("Call", "sharedcaller/Call")
 	root.AddTransition("Call", workflow.End)
-	assert.Must(assert.NoError(root.Validate()))
+	assert.MustNoError(root.Validate())
 	mux.HandleGraph("sharedcaller/root", root)
 	child := workflow.NewGraph("SharedCallerChild")
 	for _, name := range []string{"Src", "Ask", "Nap", "Y", "H", "J"} {
@@ -491,7 +491,7 @@ func TestCancelWalk_APartialWakeThroughASharedCaller(t *testing.T) {
 	child.AddTransitionOnError("Y", "H")
 	child.AddTransition("H", "J")
 	child.AddTransition("J", workflow.End)
-	assert.Must(assert.NoError(child.Validate()))
+	assert.MustNoError(child.Validate())
 	mux.HandleGraph("sharedcaller/child", child)
 	var c counter
 	interrupt := func(q string) func(ctx context.Context, f *workflow.Flow) error {
@@ -516,13 +516,13 @@ func TestCancelWalk_APartialWakeThroughASharedCaller(t *testing.T) {
 	e := coverageEngine(t, mux)
 
 	fk, err := e.Create(ctx, "sharedcaller/root", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	awaitRows(t, e, fk, 1, "s.task_name='Ask' AND s.status='interrupted'", "Ask never interrupted")
 	awaitRows(t, e, fk, 1, "s.task_name='Y' AND s.status='pending' AND s.not_before>NOW_UTC()", "Y never fell asleep")
 	stampCancel(t, e, fk, "partly")
 	// Y, covered, made due as the stops job would and preempted at its claim: its handler interrupts, uncovered.
 	_, err = firstShard(e).DB().ExecContext(ctx, "UPDATE dwarf_steps SET not_before=NOW_UTC(), parked=0 WHERE task_name='Y' AND status='pending'")
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	awaitRows(t, e, fk, 1, "s.task_name='H' AND s.status='interrupted'", "the handler never interrupted")
 
 	walkRoot := listedRoot(t, e, fk)
@@ -530,13 +530,13 @@ func TestCancelWalk_APartialWakeThroughASharedCaller(t *testing.T) {
 	awaitRows(t, e, fk, 1, "s.task_name='Ask' AND s.status='"+workflow.StatusCancelled+"'", "the covered leaf was never preempted")
 
 	snap, err := e.Snapshot(ctx, fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusInterrupted, snap.Status, "the root waits on the handler")
 	assert.Equal("recovered", snap.InterruptPayload.GetString("q"), "and reports its prompt")
 	assert.NoError(e.Resume(ctx, fk, map[string]any{"a": "yes"}), "Resume reaches the handler")
 
 	out, err := e.Await(ctx, fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusCancelled, out.Status, "the covered branch's loss cancels the child, and the covered caller with it")
 	assert.Equal(1, c.of("Ask"), "the covered leaf is preempted, not run again")
 	assert.Zero(c.of("Y"))
@@ -555,7 +555,7 @@ func TestCancelWalk_KeepsAPageAndItsPredecessorsInTheBudget(t *testing.T) {
 	g := workflow.NewGraph("OwnPredecessors")
 	g.SetURL("A", "ownpred/A")
 	g.AddTransition("A", workflow.End)
-	assert.Must(assert.NoError(g.Validate()))
+	assert.MustNoError(g.Validate())
 	mux.HandleGraph("ownpred/g", g)
 	a := newBlocking()
 	defer a.let()
@@ -563,10 +563,10 @@ func TestCancelWalk_KeepsAPageAndItsPredecessorsInTheBudget(t *testing.T) {
 	e := coverageEngine(t, mux)
 
 	fk, err := e.Create(ctx, "ownpred/g", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	<-a.entered
 	_, flowHour, flowID, _, err := keys.ParseFlowKey(fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := firstShard(e).DB()
 	// Forty completed steps at or under the cutoff, each the predecessor of one asleep above it. The sleepers hold a
 	// lease running an hour, so dispatch cannot claim them once the walk makes them due: what the walk did is what the
@@ -585,7 +585,7 @@ func TestCancelWalk_KeepsAPageAndItsPredecessorsInTheBudget(t *testing.T) {
 					" VALUES (?, 2, ?, 'Pair', 'ownpred/pair', ?, 1, ?, ?, "+notBefore+", "+lease+")", flowID, keys.RandomIdentifier(16), status, flowHour, predecessor)
 			return b.flush()
 		})
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		return int(id)
 	}
 	sources := make([]int, pairs)
@@ -602,7 +602,7 @@ func TestCancelWalk_KeepsAPageAndItsPredecessorsInTheBudget(t *testing.T) {
 	const budget = 30
 	for walk.Done.IsZero() {
 		read, err := e.stopPass(1)(ctx, root, walk, budget)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		assert.True(read <= budget, "a round's walk stays within its budget", read)
 	}
 	assert.Equal(pairs, treeRows(t, e, fk, true, "s.task_name='Pair' AND s.status='pending' AND s.not_before<=NOW_UTC()"), "every inheriting sleeper is made due")
@@ -620,12 +620,12 @@ func TestCancelWalk_LeavesARevivedCallersRerunTime(t *testing.T) {
 	root := workflow.NewGraph("RevivedCaller")
 	root.SetURL("Call", "revivedcaller/call")
 	root.AddTransition("Call", workflow.End)
-	assert.Must(assert.NoError(root.Validate()))
+	assert.MustNoError(root.Validate())
 	mux.HandleGraph("revivedcaller/root", root)
 	child := workflow.NewGraph("RevivedChild")
 	child.SetURL("X", "revivedcaller/x")
 	child.AddTransition("X", workflow.End)
-	assert.Must(assert.NoError(child.Validate()))
+	assert.MustNoError(child.Validate())
 	mux.HandleGraph("revivedcaller/child", child)
 	afterChild := newBlocking() // the caller's first run after its child returned
 	defer afterChild.let()
@@ -642,13 +642,13 @@ func TestCancelWalk_LeavesARevivedCallersRerunTime(t *testing.T) {
 	e := coverageEngine(t, mux)
 
 	fk, err := e.Create(ctx, "revivedcaller/root", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	<-afterChild.entered
 	// Taken back as a gone owner's step is: pending until its rerun time, an hour off and so parked, its generation new.
 	db := firstShard(e).DB()
 	res, err := db.ExecContext(ctx, "UPDATE dwarf_steps SET status=?, lease_seq=lease_seq+1, not_before=DATE_ADD_MILLIS(NOW_UTC(), 3600000), parked=?, lease_expires=NOW_UTC()"+
 		" WHERE task_name='Call' AND subgraph_done=1 AND status='"+workflow.StatusRunning+"'", workflow.StatusPending, parkedAsleep)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	n, _ := res.RowsAffected()
 	assert.Must(assert.Equal(int64(1), n, "the revived caller was not running"))
 
@@ -661,9 +661,9 @@ func TestCancelWalk_LeavesARevivedCallersRerunTime(t *testing.T) {
 
 	afterChild.let() // the abandoned run returns, its writes fenced
 	_, err = db.ExecContext(ctx, "UPDATE dwarf_steps SET not_before=NOW_UTC(), parked=? WHERE task_name='Call' AND status=?", parkedNone, workflow.StatusPending)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	out, err := e.Await(ctx, fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusCancelled, out.Status)
 	assert.Equal("walked", out.CancelReason)
 	assert.Equal(3, c.of("Call"), "it spawns, runs after its child, and runs once more held")

@@ -81,7 +81,7 @@ func TestRetention_SetRetentionRules(t *testing.T) {
 	assert.Equal(http.StatusBadRequest, errors.StatusCode(e.SetRetention(-1)))
 	assert.NoError(e.SetRetention(0))
 	assert.NoError(e.SetRetention(30))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	assert.Equal(http.StatusConflict, errors.StatusCode(e.SetRetention(7)))
 }
 
@@ -93,7 +93,7 @@ func TestRetention_StartupMakesTodaysArchive(t *testing.T) {
 	defer e.Shutdown(t.Context())
 	e.SetHost(hosts.NewMux())
 	before := archiver.DayOf(time.Now(), archiver.DefaultDayLength)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	today, err := e.archiveOn(1).Today(t.Context())
 	assert.NoError(err)
 	if today != before {
@@ -115,7 +115,7 @@ func TestRetention_ZeroStillMakesToday(t *testing.T) {
 	e.SetHost(hosts.NewMux())
 	assert.NoError(e.SetRetention(0))
 	before := archiver.DayOf(time.Now(), archiver.DefaultDayLength)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	today, err := e.archiveOn(1).Today(t.Context())
 	assert.NoError(err)
 	if today != before {
@@ -133,7 +133,7 @@ func TestRetention_PurgeBeforeDropsTheOlderDays(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(hosts.NewMux())
-	assert.Must(assert.NoError(e.Startup(ctx)))
+	assert.MustNoError(e.Startup(ctx))
 	today, err := e.archiveOn(1).Today(ctx)
 	assert.NoError(err)
 	for day := today - 3; day < today; day++ {
@@ -160,7 +160,7 @@ func TestRetention_TheLoopDropsExpiredDays(t *testing.T) {
 	e.archiveDayOverride = shortArchiveDay
 	e.janitorManual = false // the janitor's jobs run in the background, archive retention every second at this length
 	assert.NoError(e.SetRetention(1))
-	assert.Must(assert.NoError(e.Startup(ctx)))
+	assert.MustNoError(e.Startup(ctx))
 	// The day is made after archive retention's first pass, at its janitor's resume, so a later pass must drop it.
 	enginetest.AwaitVisitCount(t, e.diags.Seams(), 1, 10*time.Second, diagnostics.CheckpointArchiveMaintained)
 	today, err := e.archiveOn(1).Today(ctx)
@@ -196,7 +196,7 @@ func TestRetention_ReadersKeepNoArchive(t *testing.T) {
 	defer e.Shutdown(ctx)
 	e.SetHost(hosts.NewMux())
 	assert.NoError(e.SetRetention(1))
-	assert.Must(assert.NoError(e.Startup(ctx)))
+	assert.MustNoError(e.Startup(ctx))
 	// The archive loop's first pass, waited out so it cannot land in the middle of the test.
 	enginetest.AwaitVisitCount(t, e.diags.Seams(), 1, 10*time.Second, diagnostics.CheckpointArchivePassDone)
 	today, err := e.archiveOn(1).Today(ctx)
@@ -225,7 +225,7 @@ func TestRetention_TheDayLengthOverride(t *testing.T) {
 		assert.Equal(http.StatusBadRequest, errors.StatusCode(accessors.SetArchiveDay(e, bad)), "%s", bad)
 	}
 	assert.NoError(accessors.SetArchiveDay(e, 10*time.Second))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	assert.Equal(10*time.Second, e.dayLength())
 	assert.Equal(http.StatusConflict, errors.StatusCode(accessors.SetArchiveDay(e, 20*time.Second)))
 }
@@ -240,7 +240,7 @@ func TestRetention_TheGraceOverride(t *testing.T) {
 	e.SetHost(hosts.NewMux())
 	assert.Equal(http.StatusBadRequest, errors.StatusCode(accessors.SetArchiveGrace(e, -time.Second)))
 	assert.NoError(accessors.SetArchiveGrace(e, 5*time.Second))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	assert.Equal(5*time.Second, e.archiveGrace)
 	assert.Equal(http.StatusConflict, errors.StatusCode(accessors.SetArchiveGrace(e, time.Second)))
 }
@@ -261,7 +261,7 @@ func TestRetention_TheStagingOverrides(t *testing.T) {
 	assert.NoError(accessors.SetStageRows(e, 131072))
 	assert.Equal(bytes, e.reapStageBytes, "setting the rows left the bytes alone")
 	assert.NoError(accessors.SetStageBytes(e, 67108864))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	assert.Equal(131072, e.reapStageRows)
 	assert.Equal(67108864, e.reapStageBytes)
 	for _, set := range []func(any, int) error{accessors.SetStageRows, accessors.SetStageBytes} {

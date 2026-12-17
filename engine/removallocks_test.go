@@ -77,9 +77,9 @@ func testRemovalLeavesTheTablesUnlocked(t *testing.T, deleting bool) {
 	assert.NoError(e.SetHost(mux))
 	e.archiveGrace, e.sweepOverdue = 0, 0
 	e.reapBatchRows = 4000 // the production batch, which the tree is larger than
-	assert.Must(assert.NoError(e.Startup(ctx)))
+	assert.MustNoError(e.Startup(ctx))
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	if db.DriverName() == "sqlite" {
 		t.Skip("SQLite's one writer holds the whole database")
@@ -94,20 +94,20 @@ func testRemovalLeavesTheTablesUnlocked(t *testing.T, deleting bool) {
 			"INSERT INTO dwarf_flows (flow_token, workflow_url, workflow_name, graph, graph_hash, status, surgraph_flow_id,"+
 				" surgraph_step_id, root_flow_id) SELECT flow_token, workflow_url, workflow_name, graph, graph_hash, status,"+
 				" surgraph_flow_id, surgraph_step_id, root_flow_id FROM dwarf_flows WHERE root_flow_id=? AND flow_id<>?", root, root)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 	}
 	for range 9 {
 		_, err := db.ExecContext(ctx,
 			"INSERT INTO dwarf_steps (flow_id, step_depth, step_token, task_name, task_url, status, time_budget_ms,"+
 				" flow_created_hour) SELECT flow_id, step_depth, step_token, task_name, task_url, status, time_budget_ms,"+
 				" flow_created_hour FROM dwarf_steps WHERE flow_id=?", root)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 	}
 	_, err = db.ExecContext(ctx,
 		"INSERT INTO dwarf_steps (flow_id, step_depth, step_token, task_name, task_url, status, time_budget_ms, flow_created_hour)"+
 			" SELECT flow_id, 1, flow_token, 'T1', 'seed/t', '"+workflow.StatusCompleted+"', 60000, created_hour FROM dwarf_flows"+
 			" WHERE root_flow_id=? AND flow_id<>? AND flow_id NOT IN (SELECT flow_id FROM dwarf_steps)", root, root)
-	assert.Must(assert.NoError(err)) // every child flow holds a step, as a subgraph child does
+	assert.MustNoError(err) // every child flow holds a step, as a subgraph child does
 	var flows, steps, hour int
 	assert.NoError(db.QueryRowContext(ctx, "SELECT COUNT(*) FROM dwarf_flows WHERE root_flow_id=?", root).Scan(&flows))
 	assert.NoError(db.QueryRowContext(ctx, "SELECT COUNT(*) FROM dwarf_steps WHERE flow_id IN"+
@@ -119,28 +119,28 @@ func testRemovalLeavesTheTablesUnlocked(t *testing.T, deleting bool) {
 	open := seedTrees(t, db, 1, treeShape{rootSteps: 0, childSteps: -1})[0]
 	_, err = db.ExecContext(ctx, "UPDATE dwarf_flows SET status='"+workflow.StatusInterrupted+"', workflow_url='seed/open'"+
 		" WHERE flow_id=?", open)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	for range 14 {
 		_, err := db.ExecContext(ctx,
 			"INSERT INTO dwarf_flows (flow_token, workflow_url, workflow_name, graph, graph_hash, status, surgraph_flow_id,"+
 				" surgraph_step_id, root_flow_id) SELECT flow_token, workflow_url, workflow_name, graph, graph_hash, status,"+
 				" surgraph_flow_id, surgraph_step_id, root_flow_id FROM dwarf_flows WHERE workflow_url='seed/open'")
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 	}
 	_, err = db.ExecContext(ctx, "UPDATE dwarf_flows SET root_flow_id=flow_id WHERE workflow_url='seed/open'")
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	_, err = db.ExecContext(ctx,
 		"INSERT INTO dwarf_steps (flow_id, step_depth, step_token, task_name, task_url, status, time_budget_ms, flow_created_hour)"+
 			" SELECT f.flow_id, d.n, f.flow_token, 'Open', 'seed/open', '"+workflow.StatusInterrupted+"', 60000, f.created_hour"+
 			" FROM dwarf_flows f CROSS JOIN (SELECT 1 AS n UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4) d"+
 			" WHERE f.workflow_url='seed/open'")
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	for _, table := range []string{"dwarf_flows", "dwarf_steps"} {
 		analyze := map[string]string{"pgx": "ANALYZE " + table, "mysql": "ANALYZE TABLE " + table,
 			"mariadb": "ANALYZE TABLE " + table, "mssql": "UPDATE STATISTICS " + table}[db.DriverName()]
 		if analyze != "" {
 			rows, err := db.QueryContext(ctx, analyze) // MySQL and MariaDB answer with a result set
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			rows.Close()
 		}
 	}
@@ -148,14 +148,14 @@ func testRemovalLeavesTheTablesUnlocked(t *testing.T, deleting bool) {
 	rootKey := keys.NewFlowKey(1, hour, root, "0123456789abcdef") // seedTrees' token
 
 	spacerKey, err := e.Create(ctx, "removallocks/spacer", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	awaitCtx, cancel := context.WithTimeout(ctx, 30*time.Second*enginetest.TimeoutScale())
 	defer cancel()
 	outcome, err := e.Await(awaitCtx, spacerKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Must(assert.Equal(workflow.StatusInterrupted, outcome.Status))
 	if deleting {
-		assert.Must(assert.NoError(e.Delete(ctx, rootKey)))
+		assert.MustNoError(e.Delete(ctx, rootKey))
 	}
 
 	seams := e.diags.Seams()

@@ -107,7 +107,7 @@ func TestSleepPark_ASleeperWaitsParkedUntilTheWakeJobUnparksIt(t *testing.T) {
 	db := firstShard(e).DB()
 
 	rootKey, err := e.Create(ctx, "park/root", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	afterAt := func(parked int) int {
 		return treeRows(t, e, rootKey, true, "s.task_name='After' AND s.status='"+workflow.StatusPending+"' AND s.parked=?", parked)
 	}
@@ -209,7 +209,7 @@ func TestSleepPark_EveryWaitPastTheLeadIsParked(t *testing.T) {
 		{"waitFan/root", "J", parkedAsleep},
 	} {
 		rootKey, err := e.Create(ctx, c.root, nil, nil)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		awaitTreeRows(t, e, rootKey, true, 1, pending, c.task, c.parked)
 	}
 	enginetest.AssertInvariants(t, e)
@@ -238,7 +238,7 @@ func TestSleepPark_TheWakeTakesABatchEarliestFirst(t *testing.T) {
 	for i := range roots {
 		var err error
 		roots[i], err = e.Create(ctx, "batch/root", nil, nil)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 	}
 	for i, key := range roots {
 		awaitTreeRows(t, e, key, true, 1, "s.task_name='After' AND s.parked=?", parkedAsleep)
@@ -285,7 +285,7 @@ func TestSleepPark_TheWakeReadsTheSleeperIndex(t *testing.T) {
 	defer e.Shutdown(ctx)
 	e.SetHost(hosts.NewMux())
 	assert.NoError(e.SetWorkers(0))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	db := firstShard(e).DB()
 	var explain, priceOutScans string
 	switch db.DriverName() {
@@ -360,7 +360,7 @@ func TestSleepPark_TheUnparkCannotUseAPartialIndex(t *testing.T) {
 	defer e.Shutdown(ctx)
 	e.SetHost(hosts.NewMux())
 	assert.NoError(e.SetWorkers(0))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	db := firstShard(e).DB()
 	if db.DriverName() != "pgx" {
 		t.Skip("the plan pinned here is Postgres's")
@@ -442,20 +442,20 @@ func TestSleepPark_AStaleWakeLeavesANewParkAlone(t *testing.T) {
 	}
 
 	rootKey, err := e.Create(ctx, "stale/root", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	asleep := "s.task_name='After' AND s.status='" + workflow.StatusPending + "' AND s.parked=?"
 	awaitTreeRows(t, e, rootKey, true, 1, asleep, parkedAsleep)
 	setNotBefore(t, e, rootKey, "After", (30 * time.Second).Milliseconds())
 	_, _, rootID, _, err := keys.ParseFlowKey(rootKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	afterID := stepIDOf(t, e, 1, rootID, "After")
 
 	holder, err := db.BeginTx(ctx, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	defer holder.Rollback()
 	_, err = holder.ExecContext(ctx, "UPDATE dwarf_steps SET not_before=DATE_ADD_MILLIS(NOW_UTC(), ?) WHERE step_id=?",
 		(3 * time.Hour).Milliseconds(), afterID)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	woken := make(chan int, 1)
 	go func() {
 		n, err := e.wakePass(1, parkLead)(ctx, "", nil, 10)
@@ -463,7 +463,7 @@ func TestSleepPark_AStaleWakeLeavesANewParkAlone(t *testing.T) {
 		woken <- n
 	}()
 	awaitLockWaiter(t, db, "UPDATE dwarf_steps SET parked=%", 0, "the wake never waited for the held sleeper")
-	assert.Must(assert.NoError(holder.Commit()))
+	assert.MustNoError(holder.Commit())
 	select {
 	case n := <-woken:
 		assert.Zero(n, "the sleeper moved past the lead while the wake waited")
@@ -503,10 +503,10 @@ func TestSleepPark_AStopReachesAnOverdueParkedSleeper(t *testing.T) {
 		{func(rootKey string) error { return e.Cancel(ctx, rootKey, "stop") }, workflow.StatusCancelled},
 	} {
 		rootKey, err := e.Create(ctx, "overdue/root", nil, nil)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		awaitTreeRows(t, e, rootKey, true, 1, asleep, parkedAsleep)
 		setNotBefore(t, e, rootKey, "After", -time.Minute.Milliseconds())
-		assert.Must(assert.NoError(c.stop(rootKey)))
+		assert.MustNoError(c.stop(rootKey))
 		enginetest.AwaitDrainedKinds(t, e, rootKey, c.status, time.Minute, janitor.JobStops)
 	}
 	assert.Zero(ran.Load(), "each stop preempts the sleeper")
@@ -536,10 +536,10 @@ func TestSleepPark_TheWakeLagIsReadWhenTheBacklogCountFails(t *testing.T) {
 	assert.NoError(e.SetHost(mux))
 	assert.NoError(e.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))))
 	e.janitorManual = true
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	rootKey, err := e.Create(ctx, "lag/root", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	awaitTreeRows(t, e, rootKey, true, 1, "s.task_name='After' AND s.status='"+workflow.StatusPending+"' AND s.parked=?", parkedAsleep)
 	setNotBefore(t, e, rootKey, "After", -time.Minute.Milliseconds())
 

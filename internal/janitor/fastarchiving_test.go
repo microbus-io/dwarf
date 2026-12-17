@@ -117,17 +117,17 @@ func TestWalk_TreeEnvelope(t *testing.T) {
 			for left := 9991; left > 0; {
 				n := min(left, 200)
 				_, err = db.ExecContext(t.Context(), "INSERT INTO dwarf_steps (flow_id,step_depth,step_token,task_name,task_url,status,time_budget_ms,flow_created_hour,state) VALUES "+strings.TrimSuffix(strings.Repeat(row+",", n), ","))
-				assert.Must(assert.NoError(err))
+				assert.MustNoError(err)
 				left -= n
 			}
 			var day *filingDay
 			if retention > 0 {
 				day = &filingDay{}
-				assert.Must(assert.NoError(refreshDay(t.Context(), r.archive, true, day)))
+				assert.MustNoError(refreshDay(t.Context(), r.archive, true, day))
 			}
 			start := time.Now()
 			cut, _, err := cutClosed(t.Context(), db, r.seams, closedCandidates(t, r, root), retention > 0, r.settings.batchRows, r.settings.batchBytes, r.settings.stageRows, r.settings.stageBytes)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			sized := time.Since(start)
 			start = time.Now()
 			due, dueArgs := closedDueSQL(0)
@@ -198,7 +198,7 @@ func TestWalk_EveryFlowAndStepIsARow(t *testing.T) {
 	assert.Equal(roots, cut)
 
 	day := &filingDay{}
-	assert.Must(assert.NoError(refreshDay(ctx, r.archive, true, day)))
+	assert.MustNoError(refreshDay(ctx, r.archive, true, day))
 	due, dueArgs := closedDueSQL(0)
 	moved, err := move(ctx, db, r.seams, cut, due, dueArgs, day)
 	assert.NoError(err)
@@ -405,10 +405,10 @@ func TestSize_TreesAreSizedInRowsAndBytes(t *testing.T) {
 	root := seedWideTree(t, r.db, 2, 3, 4) // a root of 2 steps, 3 children of 4: 4 flows, 14 steps
 	setStepBytes(t, r, root, 100, 1000)
 	got, err := treesSizesUpTo(ctx, r.db, "", []int{root}, []int{1000})
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(size{rows: 18, bytes: 14*100 + 4*1000, flows: 4}, got[0])
 	got, err = treesSizesUpTo(ctx, r.db, "", []int{root}, []int{5})
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.True(got[0].rows >= 5, "read to its limit: %d rows", got[0].rows)
 }
 
@@ -430,7 +430,7 @@ func TestSize_SmallTreesMoveTogether(t *testing.T) {
 			reader := sdkmetric.NewManualReader()
 			r.meter = sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)).Meter("test")
 			today, err := r.archive.Today(ctx)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			roots := seedTrees(t, r.db, 50, treeShape{rootSteps: 2, childSteps: 3})
 			for _, root := range roots {
 				setStepBytes(t, r, root, 500, 2000)
@@ -446,11 +446,11 @@ func TestSize_SmallTreesMoveTogether(t *testing.T) {
 			var flows, stamps int
 			err = r.db.QueryRowContext(ctx, "SELECT COUNT(*), COUNT(DISTINCT archived_at) FROM "+migrations.FlowsTable(today)+
 				" WHERE root_flow_id IN ("+idsSQL(roots)+")").Scan(&flows, &stamps)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			assert.Equal(100, flows, "every flow of every tree")
 			assert.Equal(1, stamps, "one transaction: one archive time")
 			var rm metricdata.ResourceMetrics
-			assert.Must(assert.NoError(reader.Collect(ctx, &rm)))
+			assert.MustNoError(reader.Collect(ctx, &rm))
 			assert.Equal(int64(100), counterSum(rm, "dwarf_flows_archived"))
 		})
 	}
@@ -524,7 +524,7 @@ func TestFast_AHeldRootIsNotWaitedForWhenStamped(t *testing.T) {
 			return err
 		})
 	}()
-	assert.Must(assert.NoError(<-locked))
+	assert.MustNoError(<-locked)
 	bounded, cancel := context.WithTimeout(ctx, 10*time.Second*timeoutScale)
 	defer cancel()
 	r.pass(bounded)
@@ -547,7 +547,7 @@ func TestFast_ALostMoveResponse(t *testing.T) {
 	ctx := t.Context()
 	r := newRig(t, 30)
 	today, err := r.archive.Today(ctx)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	root := seedTrees(t, r.db, 1, callShape)[0]
 	flows := treeIDs(t, r, root)
 	r.seams.InjectN(diagnostics.Join(diagnostics.FaultJanitorLostResponse, strconv.Itoa(root)), 1)

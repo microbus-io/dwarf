@@ -117,7 +117,7 @@ func TestIngress_ShutdownEndsACallInFlight(t *testing.T) {
 	defer e.Shutdown(ctx)
 	defer host.Release() // below the Shutdown defer, so it unwinds first: a held LoadGraph would hold the drain
 	e.SetHost(host)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	created := make(chan error, 1)
 	go func() {
@@ -155,7 +155,7 @@ func TestIngress_ShutdownWaitsForACallThatIgnoresItsContext(t *testing.T) {
 	defer e.Shutdown(ctx)
 	defer host.Release() // below the Shutdown defer, so it unwinds first: a held LoadGraph would hold the drain
 	e.SetHost(host)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	created := make(chan error, 1)
 	go func() {
@@ -256,8 +256,8 @@ func TestIngress_TheCallIsCountedBeforeItLeaves(t *testing.T) {
 	defer e.Shutdown(ctx)
 	defer host.Release() // below the Shutdown defer, so it unwinds first: a held LoadGraph would hold the drain
 	e.SetHost(host)
-	assert.Must(assert.NoError(e.SetMeterProvider(gatedMeterProvider{noop.NewMeterProvider(), &gate})))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.SetMeterProvider(gatedMeterProvider{noop.NewMeterProvider(), &gate}))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	created := make(chan error, 1)
 	go func() {
@@ -326,12 +326,12 @@ func TestIngress_ShutdownEndsTheWaits(t *testing.T) {
 	defer e.Shutdown(ctx)
 	e.setClaimsTrackerEnabled(false)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	awaitKey, err := e.Create(ctx, "ingress.park/sleeper", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	pollKey, err := e.Create(ctx, "ingress.park/sleeper", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 
 	type result struct {
 		flowKey string
@@ -408,11 +408,11 @@ func TestIngress_ShutdownEndsShardInfo(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(ingressSoloMux("ingress.shards"))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	// Every connection of the shard's pool held, so ShardInfo's probe waits for one until Shutdown cancels it.
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB().DB
 	var held []*sql.Conn
 	releaseConns := sync.OnceFunc(func() {
@@ -425,7 +425,7 @@ func TestIngress_ShutdownEndsShardInfo(t *testing.T) {
 	defer cancelConn()
 	for range db.Stats().MaxOpenConnections {
 		c, err := db.Conn(connCtx)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		held = append(held, c)
 	}
 
@@ -478,12 +478,12 @@ func TestIngress_ADatabaseDeadlineIs503(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(ctx)))
+	assert.MustNoError(e.Startup(ctx))
 	flowKey, _, err := e.Run(ctx, "deadline503/g", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	sh.SetTimeoutMedium(time.Nanosecond)
 	defer sh.SetTimeoutMedium(0)
 	_, err = e.Snapshot(ctx, flowKey)
@@ -506,15 +506,15 @@ func TestIngress_AnUncertainCommitIs504(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(t.Context())
 	e.SetHost(hosts.NewMux())
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	sh.SetTimeoutShort(time.Nanosecond)
 	defer sh.SetTimeoutShort(0)
 
 	commit := func(commitErr error) error {
 		ctx, release, err := e.admitIngress(t.Context(), "")
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		dbCtx, cancel := sh.DeadlineShort(ctx)
 		<-dbCtx.Done()
 		err = database.Deadlined(dbCtx, commitErr)
@@ -533,7 +533,7 @@ func TestIngress_AnUncertainCommitIs504(t *testing.T) {
 	// deadline, while a status the operation chose after the deadline passed is its own answer.
 	operation := func(opErr error, created bool) error {
 		ctx, release, err := e.admitIngress(t.Context(), "")
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		if created {
 			noteCreated(ctx)
 		}
@@ -553,7 +553,7 @@ func TestIngress_AnUncertainCommitIs504(t *testing.T) {
 
 	// A 504 the deadline established stands over a Shutdown that cancelled the call after it.
 	ctx, release, err := e.admitIngress(t.Context(), "")
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	dbCtx, cancel := sh.DeadlineShort(ctx)
 	<-dbCtx.Done()
 	err = database.Deadlined(dbCtx, errors.New("commit reply cut off"))

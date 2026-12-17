@@ -109,10 +109,10 @@ func TestSharedCallerInterrupt_EachLeafIsResumedInTurn(t *testing.T) {
 			defer eng.Shutdown(ctx)
 			assert.NoError(eng.SetWorkers(4))
 			eng.SetHost(mux)
-			assert.Must(assert.NoError(eng.Startup(t.Context())))
+			assert.MustNoError(eng.Startup(t.Context()))
 
 			flowKey, err := eng.Create(ctx, tc.entry, nil, nil)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			awaitPropagatedInterrupts(t, eng, flowKey, 1, time.Minute)
 			close(gateB)
 			awaitPropagatedInterrupts(t, eng, flowKey, 2, time.Minute)
@@ -122,13 +122,13 @@ func TestSharedCallerInterrupt_EachLeafIsResumedInTurn(t *testing.T) {
 			assert.Equal("A", stateVal(out.InterruptPayload, "branch"))
 
 			// The first Resume answers A. B still waits below the shared caller, so the root stays interrupted, on B.
-			assert.Must(assert.NoError(eng.Resume(ctx, flowKey, map[string]any{"a": "yes"})))
+			assert.MustNoError(eng.Resume(ctx, flowKey, map[string]any{"a": "yes"}))
 			out, err = eng.Snapshot(ctx, flowKey)
 			assert.NoError(err)
 			assert.Equal(workflow.StatusInterrupted, out.Status, "B still waits")
 			assert.Equal("B", stateVal(out.InterruptPayload, "branch"), "Snapshot reports the prompt still waiting")
 
-			assert.Must(assert.NoError(eng.Resume(ctx, flowKey, map[string]any{"a": "no"})))
+			assert.MustNoError(eng.Resume(ctx, flowKey, map[string]any{"a": "no"}))
 			enginetest.AwaitFlowStatus(t, eng, flowKey, workflow.StatusCompleted, time.Minute)
 			final, err := eng.Snapshot(ctx, flowKey)
 			assert.NoError(err)

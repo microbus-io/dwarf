@@ -107,7 +107,7 @@ func TestLockOrder_TreeOperationsLockAscending(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	flowKey, err := e.Create(ctx, "lockorder/root", nil, nil)
 	assert.NoError(err)
@@ -119,7 +119,7 @@ func TestLockOrder_TreeOperationsLockAscending(t *testing.T) {
 	shard, _, rootID, _, err := keys.ParseFlowKey(flowKey)
 	assert.NoError(err)
 	sh, err := e.db.Shard(shard)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	descendants, _, _, err := e.allSubgraphFlows(ctx, db, shard, rootID)
 	assert.NoError(err)

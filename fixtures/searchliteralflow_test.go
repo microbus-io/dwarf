@@ -58,8 +58,8 @@ func TestSearchLiteralflow(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(accessors.SetArchiveGrace(eng, 0))) // a drain archives what just closed, for the Purge to find
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(accessors.SetArchiveGrace(eng, 0)) // a drain archives what just closed, for the Purge to find
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	byURL := map[string]string{} // workflow_url -> flowKey
 	for _, u := range urls {

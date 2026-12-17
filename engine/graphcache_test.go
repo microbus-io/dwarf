@@ -44,7 +44,7 @@ func TestCreate_SeedsGraphCache(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	fk, err := e.Create(ctx, "seedcache/g", nil, nil)
 	assert.NoError(err)
@@ -64,7 +64,7 @@ func TestCreate_SeedsGraphCache(t *testing.T) {
 
 	// A create that rolls back caches nothing under the id it would have taken.
 	sh, err := e.db.Shard(shard)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	var maxID int
 	assert.NoError(db.QueryRowContext(ctx, "SELECT MAX(flow_id) FROM dwarf_flows").Scan(&maxID))
@@ -93,7 +93,7 @@ func TestGraphCache_FlowsShareOneParse(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	var entries []*graphcache.Entry
 	for range 2 {
@@ -108,7 +108,7 @@ func TestGraphCache_FlowsShareOneParse(t *testing.T) {
 		// The column read path (a cold flow, or completion's flowGraph) interns under the row's graph_hash, so it
 		// lands on Create's entry even where the stored bytes are spelled otherwise.
 		sh, err := e.db.Shard(shard)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		db := sh.DB()
 		var graphJSON []byte
 		var graphHash string
@@ -154,11 +154,11 @@ func TestGraphCache_DispatchMissInterns(t *testing.T) {
 	defer creator.Shutdown(ctx)
 	creator.SetHost(mux)
 	assert.NoError(creator.SetWorkers(0))
-	assert.Must(assert.NoError(creator.Startup(t.Context())))
+	assert.MustNoError(creator.Startup(t.Context()))
 	runner := NewEngineUnderTest(t.Name()) // same name, same database
 	defer runner.Shutdown(ctx)
 	runner.SetHost(mux)
-	assert.Must(assert.NoError(runner.Startup(t.Context())))
+	assert.MustNoError(runner.Startup(t.Context()))
 
 	var entries []*graphcache.Entry
 	for range 2 {
@@ -196,11 +196,11 @@ func TestGraphCache_HashHitReadsNoGraph(t *testing.T) {
 	defer creator.Shutdown(ctx)
 	creator.SetHost(mux)
 	assert.NoError(creator.SetWorkers(0))
-	assert.Must(assert.NoError(creator.Startup(t.Context())))
+	assert.MustNoError(creator.Startup(t.Context()))
 	runner := NewEngineUnderTest(t.Name()) // same name, same database
 	defer runner.Shutdown(ctx)
 	runner.SetHost(mux)
-	assert.Must(assert.NoError(runner.Startup(t.Context())))
+	assert.MustNoError(runner.Startup(t.Context()))
 	reads := runner.diags.Seams().Visits(diagnostics.CheckpointGraphRead)
 
 	// One at a time, so no two first dispatches race to parse the graph.

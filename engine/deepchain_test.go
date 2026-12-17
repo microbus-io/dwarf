@@ -44,17 +44,17 @@ func TestInterruptResume_FullDepthChain(t *testing.T) {
 	defer e.Shutdown(ctx)
 	e.SetHost(noopHost{})
 	assert.NoError(e.SetWorkers(0))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 
 	g := workflow.NewGraph("Recursive")
 	g.SetURL("Call", "deepchain/call")
 	g.AddTransition("Call", workflow.End)
-	assert.Must(assert.NoError(g.Validate()))
+	assert.MustNoError(g.Validate())
 	graphJSON, err := json.Marshal(g)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 
 	const depth, token = maxDepth + 1, "0123456789abcdef"
 	flowIDs := make([]int, 0, depth) // root first
@@ -94,17 +94,17 @@ func TestInterruptResume_FullDepthChain(t *testing.T) {
 		}
 		return tx.QueryRowContext(ctx, "SELECT created_hour FROM dwarf_flows WHERE flow_id=?", root).Scan(&hour)
 	})
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	rootID, leafFlow, leafStep := flowIDs[0], flowIDs[depth-1], stepIDs[depth-1]
 	count := func(query string, args ...any) int { return enginetest.CountRows(t, e, 1, query, args...) }
 
 	var leafHour int
-	assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT created_hour FROM dwarf_flows WHERE flow_id=?", leafFlow).Scan(&leafHour)))
+	assert.MustNoError(db.QueryRowContext(ctx, "SELECT created_hour FROM dwarf_flows WHERE flow_id=?", leafFlow).Scan(&leafHour))
 	d := &dispatch{shard: 1, db: db, sh: firstShard(e), stepID: leafStep, changesJSON: []byte(`{"asked":true}`),
 		row: claimRow{leaseSeq: 1, flowID: leafFlow, createdHour: leafHour, flowToken: token, workflowURL: "deepchain/g"}}
 	payload, err := workflow.NewState(map[string]any{"question": "go on?"})
-	assert.Must(assert.NoError(err))
-	assert.Must(assert.NoError(e.handleInterrupt(ctx, d, payload)))
+	assert.MustNoError(err)
+	assert.MustNoError(e.handleInterrupt(ctx, d, payload))
 
 	assert.Equal(depth, count("SELECT COUNT(*) FROM dwarf_flows WHERE status='"+workflow.StatusInterrupted+"'"))
 	assert.Equal(depth, count("SELECT COUNT(*) FROM dwarf_steps WHERE status='"+workflow.StatusInterrupted+"' AND parked=?", parkedNone))
@@ -113,12 +113,12 @@ func TestInterruptResume_FullDepthChain(t *testing.T) {
 	// unequal on SQLite whatever they hold.
 	withPayload := func() int {
 		rows, err := db.QueryContext(ctx, "SELECT interrupt_payload FROM dwarf_steps")
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		defer rows.Close()
 		n := 0
 		for rows.Next() {
 			var raw []byte
-			assert.Must(assert.NoError(rows.Scan(&raw)))
+			assert.MustNoError(rows.Scan(&raw))
 			var v map[string]any
 			assert.NoError(json.Unmarshal(raw, &v))
 			if len(v) > 0 {
@@ -135,7 +135,7 @@ func TestInterruptResume_FullDepthChain(t *testing.T) {
 	}
 	assert.Equal(depth, stoppedRight, "every chain flow records the step it stopped at")
 
-	assert.Must(assert.NoError(e.Resume(ctx, keys.NewFlowKey(1, hour, rootID, token), map[string]any{"answer": "yes"})))
+	assert.MustNoError(e.Resume(ctx, keys.NewFlowKey(1, hour, rootID, token), map[string]any{"answer": "yes"}))
 
 	assert.Equal(depth, count("SELECT COUNT(*) FROM dwarf_flows WHERE status='"+workflow.StatusRunning+"' AND stopped_step_id=0"))
 	assert.Equal(1, count("SELECT COUNT(*) FROM dwarf_steps WHERE step_id=? AND status='"+workflow.StatusPending+"'", leafStep))

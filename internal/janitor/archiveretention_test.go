@@ -64,8 +64,8 @@ func TestArchiveRetention_KeepsTheDays(t *testing.T) {
 	r := newRig(t, 1)
 	archive := unmadeArchive(r)
 	today, err := archive.Today(ctx)
-	assert.Must(assert.NoError(err))
-	assert.Must(assert.NoError(makeArchiveDay(t, r, today-5)))
+	assert.MustNoError(err)
+	assert.MustNoError(makeArchiveDay(t, r, today-5))
 	round, _ := retentionJanitor(t, r, archive, 1)
 	assert.True(round(ctx), "the days made and the day dropped are progress")
 	assert.False(round(ctx), "the next pass has nothing to do")
@@ -90,7 +90,7 @@ func TestArchiveRetention_AFailedPassIsCountedAndAStopIsNot(t *testing.T) {
 	round, reader := retentionJanitor(t, r, r.archive, 30)
 	failed := func() int64 {
 		var rm metricdata.ResourceMetrics
-		assert.Must(assert.NoError(reader.Collect(ctx, &rm)))
+		assert.MustNoError(reader.Collect(ctx, &rm))
 		return counterSum(rm, "dwarf_archive_maintain_failed")
 	}
 	const logged = "Janitor: maintaining the archive tables"

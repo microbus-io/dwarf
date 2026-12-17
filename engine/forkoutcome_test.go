@@ -75,17 +75,17 @@ func TestFork_CopiesOnlyTheChain(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	fk, out, err := e.Run(ctx, "keptchild/root", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusCompleted, out.Status)
 	assert.True(out.State.GetBool("caught"))
 
 	// childOutcomes snapshots the children History reports on a root's Call and CallFail steps.
 	childOutcomes := func(rootKey string) (okOut, badOut *workflow.FlowOutcome, doneKey string) {
 		steps, err := e.History(ctx, rootKey)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		for _, s := range steps {
 			switch s.TaskName {
 			case "Call":
@@ -109,20 +109,20 @@ func TestFork_CopiesOnlyTheChain(t *testing.T) {
 	assert.Contains(origBad.Error, "child diagnostic")
 
 	forkKey, err := e.Fork(ctx, doneKey, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	forked, err := e.Await(ctx, forkKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusCompleted, forked.Status)
 	assert.True(forked.State.GetBool("caught"), "Done's state carries what the source's steps before it wrote")
 
 	steps, err := e.History(ctx, forkKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	if assert.Len(steps, 1) {
 		assert.Equal("Done", steps[0].TaskName)
 		assert.Equal("", steps[0].PredecessorKey)
 	}
 	shard, _, forkID, _, err := keys.ParseFlowKey(forkKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(1, enginetest.CountRows(t, e, shard, "SELECT COUNT(*) FROM dwarf_flows WHERE root_flow_id=?", forkID))
 	// The source keeps its children.
 	origOK, origBad, _ = childOutcomes(fk)

@@ -81,17 +81,17 @@ func stopWalkChild(t *testing.T, stop stopRecoveryCase, dsn string) {
 	ctx := t.Context()
 	e := killEngine(t, dsn, stopWalkMux(t))
 	e.janitorManual = true
-	assert.Must(assert.NoError(e.Startup(ctx)))
+	assert.MustNoError(e.Startup(ctx))
 	key, err := e.Create(ctx, "stop/walk", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	awaitRows(t, e, key, 2, "(s.task_name='After' AND s.status='pending' AND s.not_before>NOW_UTC()) OR"+
 		" (s.task_name='Ask' AND s.status='interrupted')", "the two waits never settled")
-	assert.Must(assert.NoError(stop.request(e, ctx, key, stopRecoveryReason)))
+	assert.MustNoError(stop.request(e, ctx, key, stopRecoveryReason))
 	root := listedRoot(t, e, key)
 	walk := beginWalk(t, e, root, 1)
 	for range 4 { // one per step of the root
 		_, err := e.stopPass(1)(ctx, root, walk, 1)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 	}
 	assert.Must(assert.Equal(root.FlowID, walk.Flow))
 	assert.Must(assert.Equal(1, treeRows(t, e, key, true, "s.task_name='After' AND s.not_before<=NOW_UTC()")))
@@ -114,7 +114,7 @@ func TestProcessKill_StopWalkRecovers(t *testing.T) {
 			e.janitorIdle = 20 * time.Millisecond
 			e.archiveGrace = time.Hour
 			t.Cleanup(func() { e.Shutdown(context.Background()) })
-			assert.Must(assert.NoError(e.Startup(t.Context())))
+			assert.MustNoError(e.Startup(t.Context()))
 
 			assertStopOutcome(t, e, key, stop)
 			assert.Equal(2, treeRows(t, e, key, false, "f.status=? AND f.cancel_reason=?", stop.status, stopRecoveryReason))
@@ -151,18 +151,18 @@ func TestStops_PeersWalkTheirOwnRoots(t *testing.T) {
 	rootKeys := make([]string, 2)
 	for range rootKeys {
 		key, err := a.Create(ctx, "stop/child", nil, nil)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		_, _, id, _, err := keys.ParseFlowKey(key)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		rootKeys[id%2] = key // only root flows are created, with consecutive IDs
 		out, err := enginetest.BoundedAwait(t, b, key)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		assert.Must(assert.Equal(workflow.StatusInterrupted, out.Status))
 	}
 	aKey, bKey := rootKeys[ao], rootKeys[1-ao]
 	cancel, terminate := stopRecoveryCases[0], stopRecoveryCases[1]
-	assert.Must(assert.NoError(cancel.request(b, ctx, aKey, stopRecoveryReason)))
-	assert.Must(assert.NoError(terminate.request(a, ctx, bKey, stopRecoveryReason)))
+	assert.MustNoError(cancel.request(b, ctx, aKey, stopRecoveryReason))
+	assert.MustNoError(terminate.request(a, ctx, bKey, stopRecoveryReason))
 
 	a.drainJanitorKinds(ctx, janitor.JobStops)
 	assertStopOutcome(t, b, aKey, cancel)
@@ -178,7 +178,7 @@ func assertStopOutcome(t *testing.T, e *Engine, key string, stop stopRecoveryCas
 	t.Helper()
 	assert := testarossa.For(t)
 	out, err := enginetest.BoundedAwait(t, e, key)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(stop.status, out.Status)
 	if stop.status == workflow.StatusCancelled {
 		assert.Equal(stopRecoveryReason, out.CancelReason)

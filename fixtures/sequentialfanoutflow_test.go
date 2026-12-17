@@ -57,7 +57,7 @@ func TestSequentialFanOutflow(t *testing.T) {
 	g.AddTransitionChain("X", "JoinX", "Mid")
 	g.AddTransitionForEach("Mid", "Y", "ys", "y")
 	g.AddTransitionChain("Y", "JoinY", "JoinOuter", workflow.End)
-	assert.Must(assert.NoError(g.Validate()))
+	assert.MustNoError(g.Validate())
 	mux.HandleGraph(url+"wf", g)
 
 	var mu sync.Mutex
@@ -100,7 +100,7 @@ func TestSequentialFanOutflow(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	input := func(midAppends bool, fail string) map[string]any {
 		mu.Lock()

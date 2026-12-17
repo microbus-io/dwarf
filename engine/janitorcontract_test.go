@@ -70,7 +70,7 @@ func TestArchiveDeletion_DeleteAndPurgeOnlyMark(t *testing.T) {
 	ctx := t.Context()
 	e := archiveEngine(t, hosts.NewMux(), 30)
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	today, err := e.archiveOn(1).Today(ctx)
 	assert.NoError(err)
@@ -81,8 +81,8 @@ func TestArchiveDeletion_DeleteAndPurgeOnlyMark(t *testing.T) {
 	}
 	var token string
 	var hour int
-	assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT flow_token, created_hour FROM "+migrations.FlowsTable(today)+
-		" WHERE flow_id=?", roots[3]).Scan(&token, &hour)))
+	assert.MustNoError(db.QueryRowContext(ctx, "SELECT flow_token, created_hour FROM "+migrations.FlowsTable(today)+
+		" WHERE flow_id=?", roots[3]).Scan(&token, &hour))
 
 	e.purgeChunk = 2
 	e.diags.Seams().InjectN(diagnostics.FaultReapSizeErr, 10000)
@@ -126,9 +126,9 @@ func TestArchiveDeletion_TheSweepTakesTheRowBudget(t *testing.T) {
 			e.SetHost(hosts.NewMux())
 			e.archiveGrace = 0
 			assert.NoError(e.SetRetention(30))
-			assert.Must(assert.NoError(e.Startup(ctx)))
+			assert.MustNoError(e.Startup(ctx))
 			sh, err := e.db.Shard(1)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			db := sh.DB()
 			today, err := e.archiveOn(1).Today(ctx)
 			assert.NoError(err)
@@ -158,7 +158,7 @@ func TestJanitorContract_APartialPurgeCountsWhatItRemoved(t *testing.T) {
 	ctx := t.Context()
 	e, reader := meteredArchiveEngine(t, hosts.NewMux(), 30)
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	today, err := e.archiveOn(1).Today(ctx)
 	assert.NoError(err)
@@ -188,7 +188,7 @@ func TestJanitorContract_ANonDispatcherTakesNoTurn(t *testing.T) {
 	e := archiveEngine(t, hosts.NewMux(), 30)
 	// A turnstile sized to nothing admits nobody, a pass returned by a holder included.
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	size := sh.TurnLimit()
 	assert.Must(assert.True(size > 0, "the shard has turns"))
 	sh.SetTurnLimit(0)

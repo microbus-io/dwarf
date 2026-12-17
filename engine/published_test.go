@@ -176,18 +176,18 @@ func TestPublished_DeleteOfACopyAlreadyGone(t *testing.T) {
 			if gone == "dropped" {
 				at = at.Add(-10 * e.dayLength()) // a day whose tables were never made, as a dropped day
 				sh, err := e.db.Shard(1)
-				assert.Must(assert.NoError(err))
+				assert.MustNoError(err)
 				db := sh.DB()
 				stamp, arg := database.SQLTime(db.DriverName(), at)
 				_, err = db.ExecContext(ctx, "UPDATE dwarf_flows SET unpark_after_ms=1, archive_attempt_at="+stamp+" WHERE flow_id=?", arg, rootID)
-				assert.Must(assert.NoError(err))
+				assert.MustNoError(err)
 			} else {
 				day := publish(t, e, rootKey, at)
 				sh, err := e.db.Shard(1)
-				assert.Must(assert.NoError(err))
+				assert.MustNoError(err)
 				db := sh.DB()
 				_, err = db.ExecContext(ctx, "DELETE FROM "+migrations.FlowsTable(day)+" WHERE flow_id=?", rootID)
-				assert.Must(assert.NoError(err))
+				assert.MustNoError(err)
 			}
 			assert.False(attemptCleared(t, e, rootKey))
 			assert.NoError(e.Delete(ctx, rootKey))
@@ -207,11 +207,11 @@ func TestPublished_AStampClearsAnAttempt(t *testing.T) {
 	rootKey, _, _, _ := treeKeys(t, e)
 	_, _, rootID, _, _ := keys.ParseFlowKey(rootKey)
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	stamp, arg := database.SQLTime(db.DriverName(), time.Now())
 	_, err = db.ExecContext(ctx, "UPDATE dwarf_flows SET archive_attempt_at="+stamp+" WHERE flow_id=?", arg, rootID)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.NoError(e.Delete(ctx, rootKey))
 	var stamped int
 	assert.NoError(db.QueryRowContext(ctx, "SELECT unpark_after_ms FROM dwarf_flows WHERE flow_id=?", rootID).Scan(&stamped))
@@ -278,11 +278,11 @@ func TestPublished_TheRetentionCleanupLeavesAPublishedTree(t *testing.T) {
 	_, _, rootID, _, _ := keys.ParseFlowKey(rootKey)
 	day := publish(t, e, rootKey, time.Now())
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	_, err = db.ExecContext(ctx, "UPDATE dwarf_flows SET updated_at=DATE_ADD_MILLIS(NOW_UTC(), ?) WHERE root_flow_id=?",
 		-(4 * 24 * time.Hour).Milliseconds(), rootID)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 
 	e.drainJanitors(ctx)
 	flows, _ := treeCount(t, e, "dwarf_flows", "dwarf_steps", rootID)
@@ -329,14 +329,14 @@ func TestPublished_ADeleteRacingTheLiveCleanup(t *testing.T) {
 	go func() { deleted <- e.Delete(ctx, rootKey) }()
 	assert.Must(assert.True(e.diags.Seams().WaitTimeout(ctx, diagnostics.CheckpointBeforeDeleteStamp, 10*time.Second*enginetest.TimeoutScale())))
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	for _, stmt := range []string{
 		"DELETE FROM dwarf_steps WHERE flow_id IN (SELECT flow_id FROM dwarf_flows WHERE root_flow_id=?)",
 		"DELETE FROM dwarf_flows WHERE root_flow_id=?",
 	} {
 		_, err := db.ExecContext(ctx, stmt, rootID)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 	}
 	e.diags.Seams().Resume(diagnostics.CheckpointBeforeDeleteStamp)
 	assert.NoError(<-deleted)
@@ -416,7 +416,7 @@ func TestStaged_ATreeArchivedInStagesReadsAsOne(t *testing.T) {
 	e.drainJanitors(ctx)
 	_, _, rootID, _, _ := keys.ParseFlowKey(rootKey)
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	var n int
 	assert.NoError(db.QueryRowContext(ctx, "SELECT COUNT(*) FROM dwarf_flows WHERE root_flow_id=?", rootID).Scan(&n))
@@ -437,7 +437,7 @@ func TestStaged_APurgeDuringTheLiveCleanup(t *testing.T) {
 	rootKey, childKey, _, _ := treeKeys(t, e)
 	_, _, rootID, _, _ := keys.ParseFlowKey(rootKey)
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	liveFlows := func() int {
 		var n int
@@ -481,13 +481,13 @@ func TestStaged_APurgeBeforeDuringTheLiveCleanup(t *testing.T) {
 	e.archiveGrace = 0
 	e.archiveDayOverride = shortArchiveDay
 	assert.NoError(e.SetRetention(100))
-	assert.Must(assert.NoError(e.Startup(ctx)))
+	assert.MustNoError(e.Startup(ctx))
 	e.reapStageRows, e.reapBatchRows = 1, 2
 	e.sweepOverdue = 0 // the published live copy, over a batch, is sweep deletion's at once
 	rootKey, _, _, _ := treeKeys(t, e)
 	_, _, rootID, _, _ := keys.ParseFlowKey(rootKey)
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	liveFlows := func() int {
 		var n int
@@ -509,7 +509,7 @@ func TestStaged_APurgeBeforeDuringTheLiveCleanup(t *testing.T) {
 	assert.Must(assert.True(liveFlows() > 0, "the live copy still there"))
 	a := e.archiveOn(1)
 	published, err := a.Today(ctx)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Must(assert.True(listed() > 0, "published"))
 
 	// The published copy's day is at most the day it was published on: once that one is over, PurgeBefore drops it.
@@ -518,7 +518,7 @@ func TestStaged_APurgeBeforeDuringTheLiveCleanup(t *testing.T) {
 	for today == published && time.Now().Before(deadline) {
 		time.Sleep(100 * time.Millisecond)
 		today, err = a.Today(ctx)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 	}
 	assert.Must(assert.True(today > published, "the day turned"))
 	assert.NoError(e.PurgeBefore(ctx, a.DayEnds(today-1)))
@@ -543,10 +543,10 @@ func TestStaged_ListedUnderItsAttemptsTime(t *testing.T) {
 	rootKey, _, _, _ := treeKeys(t, e)
 	_, _, rootID, _, _ := keys.ParseFlowKey(rootKey)
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	today, err := e.archiveOn(1).Today(ctx)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 
 	// The attempt starts, and its chunks fail, so nothing is copied yet; then it is backdated ten minutes, as a copy
 	// that ran that long would leave it.
@@ -555,11 +555,11 @@ func TestStaged_ListedUnderItsAttemptsTime(t *testing.T) {
 	e.drainJanitors(ctx)
 	e.diags.Seams().Withdraw(chunk)
 	var attempted int
-	assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT COUNT(*) FROM dwarf_flows WHERE flow_id=? AND "+
-		janitor.AttemptedSQL(db.DriverName()), rootID).Scan(&attempted)))
+	assert.MustNoError(db.QueryRowContext(ctx, "SELECT COUNT(*) FROM dwarf_flows WHERE flow_id=? AND "+
+		janitor.AttemptedSQL(db.DriverName()), rootID).Scan(&attempted))
 	assert.Must(assert.Equal(1, attempted, "the attempt started"))
 	_, err = db.ExecContext(ctx, "UPDATE dwarf_flows SET archive_attempt_at=DATE_ADD_MILLIS(archive_attempt_at, -600000) WHERE flow_id=?", rootID)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	if day, _ := e.archiveOn(1).Today(ctx); day != today || time.Since(e.archiveOn(1).DayEnds(today-1)) < 11*time.Minute {
 		t.Skip("too near midnight for an attempt ten minutes back")
 	}
@@ -593,7 +593,7 @@ func TestStaged_TheFingerprintHoldsThroughTheLiveCleanup(t *testing.T) {
 	e.sweepOverdue = 0                      // the published live copy is sweep deletion's at once
 	rootKey, _, _, _ := treeKeys(t, e)
 	before, _, err := e.Fingerprint(ctx, rootKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 
 	e.diags.Seams().Break(diagnostics.CheckpointReapChunkDone) // the live cleanup stops after its first chunk
 	done := make(chan struct{})

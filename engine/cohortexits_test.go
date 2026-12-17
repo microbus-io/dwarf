@@ -112,28 +112,28 @@ func TestCohortExits_Measure(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.SetStateCacheSize(1)))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.SetStateCacheSize(1))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	start := time.Now()
 	awaitCtx, cancel := context.WithTimeout(ctx, 30*time.Minute)
 	defer cancel()
 	_, out, err := e.Run(awaitCtx, "exits/g", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Must(assert.Equal(workflow.StatusCompleted, out.Status))
 	total := time.Since(start)
 	joinWait := time.Duration(joinAt.Load() - lastBranch.Load())
 
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	driver := db.DriverName()
 	var flowID, spawnID int
 	var flowToken string
-	assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT flow_id, step_id FROM dwarf_steps WHERE task_name='Seed'").Scan(&flowID, &spawnID)))
-	assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT flow_token FROM dwarf_flows WHERE flow_id=?", flowID).Scan(&flowToken)))
+	assert.MustNoError(db.QueryRowContext(ctx, "SELECT flow_id, step_id FROM dwarf_steps WHERE task_name='Seed'").Scan(&flowID, &spawnID))
+	assert.MustNoError(db.QueryRowContext(ctx, "SELECT flow_token FROM dwarf_flows WHERE flow_id=?", flowID).Scan(&flowToken))
 	var steps int
-	assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT COUNT(*) FROM dwarf_steps WHERE flow_id=?", flowID).Scan(&steps)))
+	assert.MustNoError(db.QueryRowContext(ctx, "SELECT COUNT(*) FROM dwarf_steps WHERE flow_id=?", flowID).Scan(&steps))
 	t.Logf("shape=%dx%d loop=%v driver=%s steps=%d total=%v join-after-last-branch=%v",
 		width, depth, loop, driver, steps, total.Round(time.Millisecond), joinWait.Round(time.Millisecond))
 
@@ -148,10 +148,10 @@ func TestCohortExits_Measure(t *testing.T) {
 		case "pgx":
 			plan := []string{}
 			rows, err := db.QueryContext(ctx, "EXPLAIN (ANALYZE, BUFFERS) "+exitSQL, flowID, spawnID)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			for rows.Next() {
 				var line string
-				assert.Must(assert.NoError(rows.Scan(&line)))
+				assert.MustNoError(rows.Scan(&line))
 				plan = append(plan, line)
 			}
 			rows.Close()
@@ -159,11 +159,11 @@ func TestCohortExits_Measure(t *testing.T) {
 		case "sqlite":
 			plan := []string{}
 			rows, err := db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+exitSQL, flowID, spawnID)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			for rows.Next() {
 				var id, parent, unused int
 				var detail string
-				assert.Must(assert.NoError(rows.Scan(&id, &parent, &unused, &detail)))
+				assert.MustNoError(rows.Scan(&id, &parent, &unused, &detail))
 				plan = append(plan, detail)
 			}
 			rows.Close()
@@ -174,18 +174,18 @@ func TestCohortExits_Measure(t *testing.T) {
 		exits, anchors := 0, 0
 		for range rounds {
 			tx, err := db.BeginTx(ctx, nil)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			b := newTxBatch(ctx, tx)
 			var c cohortRead
 			queueCohortRead(b, flowID, spawnID, &c)
 			t0 := time.Now()
-			assert.Must(assert.NoError(b.flush()))
+			assert.MustNoError(b.flush())
 			reads = append(reads, time.Since(t0))
 			exits = len(c.exits)
 			distinct := map[int]bool{}
 			for _, x := range c.exits {
 				refs, err := staterefs.Parse(x.refsJSON)
-				assert.Must(assert.NoError(err))
+				assert.MustNoError(err)
 				if ref, ok := refs["msgs"]; ok {
 					for _, entry := range ref.List {
 						distinct[entry.Anchor] = true
@@ -199,7 +199,7 @@ func TestCohortExits_Measure(t *testing.T) {
 			t1 := time.Now()
 			_, _, _, _, err = e.fanInRow(ctx, tx, 1, flowToken, 0, spawnID, &c, "Join", g, 0)
 			folds = append(folds, time.Since(t1))
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			assert.NoError(tx.Rollback())
 		}
 		slices.Sort(reads)

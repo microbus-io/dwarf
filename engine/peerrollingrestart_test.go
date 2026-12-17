@@ -213,7 +213,7 @@ func TestPeerRollingRestart_FleetNeverExceedsTheShardBudget(t *testing.T) {
 		fleet.add(e)
 		originals = append(originals, e)
 		started = append(started, e)
-		assert.Must(assert.NoError(e.Startup(ctx)))
+		assert.MustNoError(e.Startup(ctx))
 	}
 	awaitFleetSettled(t, fleet, shard, replicas, budget)
 
@@ -253,7 +253,7 @@ func TestPeerRollingRestart_FleetNeverExceedsTheShardBudget(t *testing.T) {
 		fresh := build()
 		fleet.add(fresh)
 		started = append(started, fresh)
-		assert.Must(assert.NoError(fresh.Startup(ctx), "replacement %d failed to start", i))
+		assert.MustNoError(fresh.Startup(ctx), "replacement %d failed to start", i)
 		awaitFleetSettled(t, fleet, shard, replicas, budget)
 	}
 
@@ -308,7 +308,7 @@ func TestPeerRollingRestart_ShardsStayOnBudgetAndRebalance(t *testing.T) {
 		fleet.add(e)
 		originals = append(originals, e)
 		started = append(started, e)
-		assert.Must(assert.NoError(e.Startup(ctx)))
+		assert.MustNoError(e.Startup(ctx))
 	}
 	settle(replicas)
 
@@ -341,7 +341,7 @@ func TestPeerRollingRestart_ShardsStayOnBudgetAndRebalance(t *testing.T) {
 		fresh := build()
 		fleet.add(fresh)
 		started = append(started, fresh)
-		assert.Must(assert.NoError(fresh.Startup(ctx), "replacement %d failed to start", i))
+		assert.MustNoError(fresh.Startup(ctx), "replacement %d failed to start", i)
 		settle(replicas)
 	}
 	close(samplerStop)

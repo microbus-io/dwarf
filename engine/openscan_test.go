@@ -138,28 +138,28 @@ func TestOpenScan_Seed(t *testing.T) {
 	e := openScanEngine(t, -1)
 	defer e.Shutdown(ctx)
 	assert.NoError(e.SetHost(mux))
-	assert.Must(assert.NoError(e.Startup(ctx)))
+	assert.MustNoError(e.Startup(ctx))
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 
 	for _, w := range widths {
 		start := time.Now()
 		key, err := e.Create(ctx, openScanURL, map[string]any{"width": w}, nil)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		_, _, flowID, _, err := keys.ParseFlowKey(key)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		for {
 			time.Sleep(time.Second)
 			var arrivals int
 			err := db.QueryRowContext(ctx, "SELECT COALESCE(MAX(cohort_arrivals), 0) FROM dwarf_steps WHERE flow_id=? AND cohort_size>0", flowID).Scan(&arrivals)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			var parked, napping int
 			err = db.QueryRowContext(ctx, "SELECT COUNT(*) FROM dwarf_steps WHERE flow_id=? AND status='"+workflow.StatusRunning+"' AND parked<>0", flowID).Scan(&parked)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			err = db.QueryRowContext(ctx, "SELECT COUNT(*) FROM dwarf_steps s JOIN dwarf_flows c ON c.flow_id=s.flow_id"+
 				" WHERE c.surgraph_flow_id=? AND s.status='"+workflow.StatusPending+"'", flowID).Scan(&napping)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			if arrivals >= w-1 && parked == 1 && napping == 1 {
 				break
 			}
@@ -176,14 +176,14 @@ func TestOpenScan_Seed(t *testing.T) {
 		start := time.Now()
 		for range small {
 			_, err := e.Create(ctx, openScanSmallURL, nil, nil)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 		}
 		for {
 			time.Sleep(time.Second)
 			var asleep int
 			err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM dwarf_steps s JOIN dwarf_flows f ON f.flow_id=s.flow_id"+
 				" WHERE f.workflow_url=? AND s.task_name='D' AND s.status='"+workflow.StatusPending+"'", openScanSmallURL).Scan(&asleep)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			if asleep >= small {
 				break
 			}
@@ -214,7 +214,7 @@ func openScanTime(t *testing.T, db *sequel.DB, n int, query string, args ...any)
 	for range n {
 		start := time.Now()
 		rows, err := db.QueryContext(context.Background(), query, args...)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		for rows.Next() {
 		}
 		assert.NoError(rows.Err())
@@ -232,7 +232,7 @@ func openScanExplain(t *testing.T, db *sequel.DB, label string, query string, ar
 	}
 	assert := testarossa.For(t)
 	rows, err := db.QueryContext(context.Background(), "EXPLAIN (ANALYZE, BUFFERS) "+query, args...)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	defer rows.Close()
 	var b strings.Builder
 	for rows.Next() {
@@ -253,9 +253,9 @@ func TestOpenScan_Measure(t *testing.T) {
 	e := openScanEngine(t, 0)
 	defer e.Shutdown(ctx)
 	assert.NoError(e.SetHost(hosts.NewMux()))
-	assert.Must(assert.NoError(e.Startup(ctx)))
+	assert.MustNoError(e.Startup(ctx))
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 
 	var open int
@@ -264,7 +264,7 @@ func TestOpenScan_Measure(t *testing.T) {
 	var flows []wide
 	rows, err := db.QueryContext(ctx, "SELECT f.flow_id, COUNT(*) FROM dwarf_flows f JOIN dwarf_steps s ON s.flow_id=f.flow_id"+
 		" WHERE f.workflow_url=? AND f.status IN ('"+workflow.StatusRunning+"', '"+workflow.StatusInterrupted+"') GROUP BY f.flow_id ORDER BY COUNT(*)", openScanURL)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	for rows.Next() {
 		var w wide
 		assert.NoError(rows.Scan(&w.flowID, &w.steps))
@@ -305,10 +305,10 @@ func TestOpenScan_Measure(t *testing.T) {
 	// The newest completed branch, beside the parked one at the end of the flow: a completion whose transition was lost.
 	// Nothing dispatches it here (this engine has no workers), and it is put back as it was afterwards.
 	var stepID, seq int
-	assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT step_id, lease_seq FROM dwarf_steps WHERE flow_id=? AND status='"+workflow.StatusCompleted+"'"+
-		" AND task_name='Branch' ORDER BY step_id DESC LIMIT_OFFSET(1, 0)", widest.flowID).Scan(&stepID, &seq)))
+	assert.MustNoError(db.QueryRowContext(ctx, "SELECT step_id, lease_seq FROM dwarf_steps WHERE flow_id=? AND status='"+workflow.StatusCompleted+"'"+
+		" AND task_name='Branch' ORDER BY step_id DESC LIMIT_OFFSET(1, 0)", widest.flowID).Scan(&stepID, &seq))
 	_, err = db.ExecContext(ctx, "UPDATE dwarf_steps SET advancing=1, lease_expires=DATE_ADD_MILLIS(NOW_UTC(), -1000) WHERE step_id=?", stepID)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	defer func() {
 		_, err := db.ExecContext(ctx, "UPDATE dwarf_steps SET status='"+workflow.StatusCompleted+"', advancing=0, lease_seq=? WHERE step_id=?", seq, stepID)
 		assert.NoError(err, "the planted step must be put back")
@@ -338,7 +338,7 @@ func TestOpenScan_Loop(t *testing.T) {
 	assert := testarossa.For(t)
 	ctx := context.Background()
 	db, err := sequel.Open("", dsn)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	defer db.Close()
 	db.SetMaxOpenConns(1)
 	var passes []time.Duration
@@ -347,7 +347,7 @@ func TestOpenScan_Loop(t *testing.T) {
 		start := time.Now()
 		var open []int
 		rows, err := db.QueryContext(ctx, "SELECT flow_id FROM dwarf_flows WHERE status IN ('"+workflow.StatusRunning+"', '"+workflow.StatusInterrupted+"')")
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		for rows.Next() {
 			var id int
 			assert.NoError(rows.Scan(&id))

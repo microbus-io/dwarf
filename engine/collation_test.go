@@ -54,13 +54,13 @@ func TestQuery_FiltersMatchCaseExactly(t *testing.T) {
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
 	e.archiveGrace = 0 // a drain archives what just closed, for the archived reads
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	upper, outcome, err := e.Run(ctx, "collation/Case", nil, &workflow.FlowOptions{FairnessKey: "Acme"})
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusCompleted, outcome.Status)
 	lower, outcome, err := e.Run(ctx, "collation/case", nil, &workflow.FlowOptions{FairnessKey: "acme"})
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusCompleted, outcome.Status)
 
 	listed := func(q workflow.Query) []string {
@@ -112,27 +112,27 @@ func TestCollation_PostgresIdentityColumnsAreC(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(context.Background())
 	e.SetHost(hosts.NewMux())
-	assert.Must(assert.NoError(e.Startup(ctx)))
+	assert.MustNoError(e.Startup(ctx))
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	if db.DriverName() != "pgx" {
 		t.Skip("PostgreSQL only: the other dialects' binary collations are pinned by TestQuery_FiltersMatchCaseExactly")
 	}
 	today, err := e.archiveOn(1).Today(ctx)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	tables := []any{"dwarf_flows", "dwarf_steps", migrations.FlowsTable(today), migrations.StepsTable(today)}
 
 	rows, err := db.QueryContext(ctx,
 		"SELECT table_name, column_name, data_type, COALESCE(collation_name, '') FROM information_schema.columns"+
 			" WHERE table_schema=current_schema() AND table_name IN (?, ?, ?, ?) AND data_type IN ('character varying', 'text')",
 		tables...)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	defer rows.Close()
 	seen := map[string]int{}
 	for rows.Next() {
 		var table, column, dataType, collation string
-		assert.Must(assert.NoError(rows.Scan(&table, &column, &dataType, &collation)))
+		assert.MustNoError(rows.Scan(&table, &column, &dataType, &collation))
 		seen[table]++
 		if dataType == "text" {
 			assert.Equal("", collation, "%s.%s is free text and keeps the database's collation", table, column)

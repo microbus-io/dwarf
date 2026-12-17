@@ -191,7 +191,7 @@ func TestStops_AChangedMarkIsWalkedAgainAtOnce(t *testing.T) {
 	assert.True(j.round(ctx, j.jobs[0]), "the first walk")
 	assert.False(j.round(ctx, j.jobs[0]), "the walk waits out its backstop")
 	_, err := r.db.ExecContext(ctx, "UPDATE dwarf_flows SET parked=3 WHERE flow_id=?", root)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.True(j.round(ctx, j.jobs[0]), "a stop asked since is walked again at once")
 	if assert.Len(walks, 2) {
 		assert.Equal(3, walks[1].Parked, "the walk records the stops it began with")
@@ -218,7 +218,7 @@ func TestStops_AStopAskedMidWalkStartsItOver(t *testing.T) {
 	assert.True(j.round(ctx, j.jobs[0]))
 	assert.True(j.round(ctx, j.jobs[0]))
 	_, err := r.db.ExecContext(ctx, "UPDATE dwarf_flows SET parked=3 WHERE flow_id=?", root)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.True(j.round(ctx, j.jobs[0]))
 	if assert.Len(walks, 3) {
 		assert.Equal(1, walks[1].Step, "an unchanged walk goes on")

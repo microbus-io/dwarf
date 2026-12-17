@@ -205,7 +205,7 @@ func runCarrierWire(t *testing.T, name string, host engine.Host) (status string,
 	unreachable.reach(carrierWirePrefix+"/Ask", redeliverWhen(func(n int, f *workflow.Flow) bool { return n == 2 || n == 3 },
 		time.Millisecond, 1, 0))
 	eng.SetHost(unreachable)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	flowKey, err := eng.Create(ctx, carrierWirePrefix+"/g", nil, nil)
 	if !assert.NoError(err) {

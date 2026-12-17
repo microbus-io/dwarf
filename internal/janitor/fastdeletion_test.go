@@ -60,7 +60,7 @@ func TestDelete_AStampedTreeIsDeletedWhenItsStampIsDue(t *testing.T) {
 		}
 	}
 	var rm metricdata.ResourceMetrics
-	assert.Must(assert.NoError(reader.Collect(ctx, &rm)))
+	assert.MustNoError(reader.Collect(ctx, &rm))
 	assert.Equal(int64(4), counterSum(rm, "dwarf_flows_reaped"), "two trees of two flows")
 	day, _ := r.archive.Today(ctx)
 	flows, _ := treeCount(t, r, migrations.FlowsTable(day), migrations.StepsTable(day), roots[0])
@@ -89,7 +89,7 @@ func TestDelete_APublishedLiveCopyIsNotCountedReaped(t *testing.T) {
 		assert.Zero(flows)
 	}
 	var rm metricdata.ResourceMetrics
-	assert.Must(assert.NoError(reader.Collect(ctx, &rm)))
+	assert.MustNoError(reader.Collect(ctx, &rm))
 	assert.Equal(int64(2), counterSum(rm, "dwarf_flows_reaped"), "only the unpublished tree's two flows")
 }
 

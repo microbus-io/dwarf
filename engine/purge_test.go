@@ -140,7 +140,7 @@ func TestArchiveDeletion_ARootIsMarkedOnce(t *testing.T) {
 		t.Skip("midnight passed during the test")
 	}
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	var child int
 	assert.NoError(db.QueryRowContext(ctx, "SELECT flow_id FROM "+migrations.FlowsTable(today)+
@@ -182,7 +182,7 @@ func TestPurge_OldestArchivedFirstAndOnlyTheArchive(t *testing.T) {
 		t.Skip("midnight passed during the test")
 	}
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	directory := func() int {
 		var n int
@@ -197,7 +197,7 @@ func TestPurge_OldestArchivedFirstAndOnlyTheArchive(t *testing.T) {
 	}
 	marked := func(root int) bool {
 		sh, err := e.db.Shard(1)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		db := sh.DB()
 		var after int
 		assert.NoError(db.QueryRowContext(ctx, "SELECT unpark_after_ms FROM dwarf_flows WHERE flow_id=?", root).Scan(&after))
@@ -330,7 +330,7 @@ func TestDelete_AnArchivedTreeWaitsForAForkOfIt(t *testing.T) {
 	// On PostgreSQL until the Delete waits on the Fork's lock; elsewhere long enough for a Delete that is not held
 	// off to delete the tree.
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	awaitLockWaiter(t, sh.DB(), "%SET unpark_after_ms=1%", 500*time.Millisecond, "the Delete never waited on the Fork's lock")
 	select {
 	case err := <-deleted:

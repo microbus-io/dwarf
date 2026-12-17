@@ -36,7 +36,7 @@ func TestNestedfanoutflow(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	// Outer graph: A -> {NormalB, RunInner} -> J
 	outer := workflow.NewGraph("Nested")

@@ -36,7 +36,7 @@ func TestSubgraphfanoutflow(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	// Outer graph: A -> {NormalB, RunSub, NormalD} -> E
 	outer := workflow.NewGraph("SubFanOut")
@@ -109,7 +109,7 @@ func TestSubgraphfanoutflow(t *testing.T) {
 		assert.Equal("b/sub/d", stateVal(outcome.State, "result"))
 
 		history, err := eng.History(ctx, flowKey)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		var joinKey, childTailKey string
 		for _, step := range history {
 			switch step.TaskName {
@@ -123,7 +123,7 @@ func TestSubgraphfanoutflow(t *testing.T) {
 		assert.Must(assert.NotEqual("", joinKey))
 		assert.Must(assert.NotEqual("", childTailKey))
 		detail, err := eng.Step(ctx, childTailKey)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		assert.Equal(joinKey, detail.NextKey, "the child tail follows the parent caller's indirect successor")
 	})
 }

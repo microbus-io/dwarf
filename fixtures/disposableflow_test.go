@@ -74,7 +74,7 @@ func TestDisposableflow(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	// Run a disposable flow. Its outcome is observable during the grace window - Run returns the completed
 	// outcome with the subgraph's result merged in, NOT a 404. This is how a caller learns the result.

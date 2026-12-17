@@ -11,7 +11,7 @@ require (
 	github.com/microbus-io/errors v1.2.0
 	github.com/microbus-io/seamster v0.5.0
 	github.com/microbus-io/sequel v1.21.0
-	github.com/microbus-io/testarossa v0.7.4
+	github.com/microbus-io/testarossa v0.7.5
 	go.opentelemetry.io/otel v1.47.0
 	go.opentelemetry.io/otel/metric v1.47.0
 	go.opentelemetry.io/otel/sdk v1.47.0

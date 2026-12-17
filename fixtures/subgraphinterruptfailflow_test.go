@@ -38,7 +38,7 @@ func TestSubgraphInterruptFailflow(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	// Inner child: fan out over items; "wait" interrupts, "bad" fails, others complete.
 	inner := workflow.NewGraph("Inner")

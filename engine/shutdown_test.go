@@ -95,7 +95,7 @@ func TestShutdown_AbandonsASweepInFlight(t *testing.T) {
 		assert.NoError(e.SetLogger(slog.New(log)))
 		e.janitorManual = false
 		e.recoveryInterval = 100 * time.Millisecond
-		assert.Must(assert.NoError(e.Startup(t.Context())))
+		assert.MustNoError(e.Startup(t.Context()))
 
 		fk, out, err := e.Run(ctx, "sweepstop/g", nil, nil)
 		if !assert.NoError(err) || !assert.Equal(workflow.StatusCompleted, out.Status) {

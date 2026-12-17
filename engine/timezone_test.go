@@ -39,7 +39,7 @@ func TestTimestamps_SurviveANonUTCSession(t *testing.T) {
 	defer e.Shutdown(ctx)
 	e.SetHost(hosts.NewMux())
 	assert.NoError(e.SetWorkers(0))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	sh, err := e.db.Shard(1)
 	if !assert.NoError(err) {
 		return

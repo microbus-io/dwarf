@@ -61,7 +61,7 @@ func newLostCommitEngine(t *testing.T, mux *hosts.Mux) (*Engine, sdkmetric.Reade
 	e.persistBackoff = []time.Duration{time.Millisecond, time.Millisecond}
 	e.setClaimsTrackerEnabled(false)
 	reader := withManualReader(e)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	return e, reader
 }
 
@@ -279,7 +279,7 @@ func TestLostCommit_Transition(t *testing.T) {
 
 	l := armLostReply(t, e, diagnostics.FaultAdvanceCommitLost, "A")
 	fk, err := e.Create(context.Background(), "lctransition/g", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	committed := l.committed()
 	shard, _, flowID, _, _ := keys.ParseFlowKey(fk)
 	assert.Equal(1, countSteps(t, e, fk, "B"), "the transition did not commit")
@@ -357,7 +357,7 @@ func TestLostCommit_CohortArrival(t *testing.T) {
 				l = armLostReply(t, e, diagnostics.FaultAdvanceCommitLost, "Branch") // the first arrival, element 0's: element 1 is held
 			}
 			fk, err := e.Create(ctx, "lcarrival/g", nil, nil)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			shard, _, flowID, _, _ := keys.ParseFlowKey(fk)
 			if !resolving {
 				committed = l.committed()
@@ -402,7 +402,7 @@ func TestLostCommit_FanInDirect(t *testing.T) {
 
 	l := armLostReply(t, e, diagnostics.FaultFanInDirectCommitLost, "Seed")
 	fk, err := e.Create(context.Background(), "lcfanindirect/g", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	committed := l.committed()
 	shard, _, flowID, _, _ := keys.ParseFlowKey(fk)
 	assert.Equal(1, countSteps(t, e, fk, "Join"), "the route to the fan-in did not commit")
@@ -479,7 +479,7 @@ func TestLostCommit_FlowCompletion(t *testing.T) {
 		e, reader := newLostCommitEngine(t, mux)
 
 		fk, err := e.Create(ctx, "lccomplete/g", nil, nil)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		shard, _, flowID, _, _ := keys.ParseFlowKey(fk)
 		l := armLostReply(t, e, diagnostics.FaultCompleteFlowCommitLost, strconv.Itoa(flowID))
 		hold.open()
@@ -504,7 +504,7 @@ func TestLostCommit_FlowCompletion(t *testing.T) {
 		e, reader := newLostCommitEngine(t, mux)
 
 		fk, err := e.Create(ctx, "lccompletechild/parent", nil, nil)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		childID := awaitChildFlow(t, e, fk)
 		shard, _, flowID, _, _ := keys.ParseFlowKey(fk)
 		l := armLostReply(t, e, diagnostics.FaultCompleteFlowCommitLost, strconv.Itoa(childID))
@@ -544,7 +544,7 @@ func TestLostCommit_FailStep(t *testing.T) {
 
 		l := armLostReply(t, e, diagnostics.FaultFailStepCommitLost, "A")
 		fk, err := e.Create(context.Background(), "lcfail/g", nil, nil)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		committed := l.committed()
 		l.release()
 		shard, _, flowID, _, _ := keys.ParseFlowKey(fk)
@@ -565,7 +565,7 @@ func TestLostCommit_FailStep(t *testing.T) {
 
 		l := armLostReply(t, e, diagnostics.FaultFailStepCommitLost, "X")
 		fk, err := e.Create(context.Background(), "lcfailchild/parent", nil, nil)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		committed := l.committed()
 		l.release()
 		shard, _, flowID, _, _ := keys.ParseFlowKey(fk)
@@ -594,7 +594,7 @@ func TestLostCommit_Revive(t *testing.T) {
 
 	e.diags.Seams().Inject(diagnostics.FaultSubgraphReviveLost)
 	fk, err := e.Create(ctx, "lcrevive/parent", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	shard, _, _, _, err := keys.ParseFlowKey(fk)
 	assert.NoError(err)
 	childID := awaitChildFlow(t, e, fk)
@@ -604,7 +604,7 @@ func TestLostCommit_Revive(t *testing.T) {
 	assertTripped(t, e, diagnostics.FaultSubgraphReviveLost)
 
 	sh, err := e.db.Shard(shard)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	l := armLostReply(t, e, diagnostics.FaultReviveCommitLost, strconv.Itoa(childID))
 	swept := make(chan struct{})
@@ -635,7 +635,7 @@ func TestLostCommit_DeliverError(t *testing.T) {
 
 	e.diags.Seams().Inject(diagnostics.FaultDeliverFailureErr)
 	fk, err := e.Create(ctx, "lcdelivererr/parent", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	shard, _, _, _, err := keys.ParseFlowKey(fk)
 	assert.NoError(err)
 	childID := awaitChildFlow(t, e, fk)
@@ -645,7 +645,7 @@ func TestLostCommit_DeliverError(t *testing.T) {
 	assertTripped(t, e, diagnostics.FaultDeliverFailureErr)
 
 	sh, err := e.db.Shard(shard)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	l := armLostReply(t, e, diagnostics.FaultDeliverErrorCommitLost, strconv.Itoa(childID))
 	swept := make(chan struct{})
@@ -685,10 +685,10 @@ func TestLostCommit_Create(t *testing.T) {
 
 	shard := e.db.Indices()[0]
 	sh, err := e.db.Shard(shard)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	var flowID, hour int
 	var token string
-	assert.Must(assert.NoError(sh.DB().QueryRowContext(ctx, "SELECT flow_id, created_hour, flow_token FROM dwarf_flows").Scan(&flowID, &hour, &token)))
+	assert.MustNoError(sh.DB().QueryRowContext(ctx, "SELECT flow_id, created_hour, flow_token FROM dwarf_flows").Scan(&flowID, &hour, &token))
 	out := awaitBounded(t, e, keys.NewFlowKey(shard, hour, flowID, token))
 	assert.Equal(workflow.StatusCompleted, out.Status)
 	assert.Equal(int32(1), a.Load())
@@ -758,7 +758,7 @@ func TestLostCommit_Terminate(t *testing.T) {
 	e, reader := newLostCommitEngine(t, mux)
 
 	fk, err := e.Create(ctx, "lcterminate/g", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	_, _, flowID, _, _ := keys.ParseFlowKey(fk)
 	hold.awaitEntered(t, 10*time.Second) // A's task is running, not merely claimed
 	fault := diagnostics.Join(diagnostics.FaultTerminateCommitLost, strconv.Itoa(flowID))
@@ -767,7 +767,7 @@ func TestLostCommit_Terminate(t *testing.T) {
 	assertTripped(t, e, fault)
 	assert.True(sequel.IsConnectionError(err), "a lost acknowledgement reads as a lost connection: %v", err)
 	out, err := e.Snapshot(ctx, fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.True(out.Terminating, "the mark committed")
 	committed := enginetest.CaptureOutcomes(t, e)
 	assert.NoError(e.Terminate(ctx, fk, "again"), "a retried Terminate of a terminating flow")
@@ -796,7 +796,7 @@ func TestLostCommit_Fork(t *testing.T) {
 	fk, out := batteryRun(t, e, "lcfork/g")
 	assert.Must(assert.Equal(workflow.StatusCompleted, out.Status))
 	history, err := e.History(ctx, fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	var stepB string
 	for _, s := range history {
 		if s.TaskName == "B" {
@@ -814,10 +814,10 @@ func TestLostCommit_Fork(t *testing.T) {
 	assert.True(sequel.IsConnectionError(err), "a lost acknowledgement reads as a lost connection: %v", err)
 
 	sh, err := e.db.Shard(shard)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	var forkID, hour int
 	var token string
-	assert.Must(assert.NoError(sh.DB().QueryRowContext(ctx, "SELECT flow_id, created_hour, flow_token FROM dwarf_flows WHERE forked_from_step<>0").Scan(&forkID, &hour, &token)))
+	assert.MustNoError(sh.DB().QueryRowContext(ctx, "SELECT flow_id, created_hour, flow_token FROM dwarf_flows WHERE forked_from_step<>0").Scan(&forkID, &hour, &token))
 	out = awaitBounded(t, e, keys.NewFlowKey(shard, hour, forkID, token))
 	assert.Equal(workflow.StatusCompleted, out.Status)
 	assert.Equal(int32(1), a.Load(), "the fork re-ran a step before its fork point")

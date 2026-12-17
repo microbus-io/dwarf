@@ -46,7 +46,7 @@ func TestRecoveryJobs_Defaults(t *testing.T) {
 	assert.Equal(e.parkWedgeThreshold, wedgeSweepEvery*e.recoveryInterval)
 
 	assert.NoError(e.SetHost(noopHost{}))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	ages := e.janitorOn(1).JobAges(time.Now())
 	for _, job := range []string{janitor.JobLeaseRecovery, janitor.JobOrphanRepair, janitor.JobWedgeSweep} {
 		_, ok := ages[job]
@@ -81,16 +81,16 @@ func expireRunningLease(t *testing.T, e *Engine, graphURL string, entered chan s
 	assert := testarossa.For(t)
 	ctx := context.Background()
 	fk, err := e.Create(ctx, graphURL, nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	shard, _, flowID, _, err := keys.ParseFlowKey(fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	select {
 	case <-entered:
 	case <-time.After(10 * time.Second * enginetest.TimeoutScale()):
 		t.Fatal("A was never dispatched")
 	}
 	sh, err := e.db.Shard(shard)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	_, err = sh.DB().ExecContext(ctx, "UPDATE dwarf_steps SET lease_expires=DATE_ADD_MILLIS(NOW_UTC(), -1000) WHERE flow_id=?", flowID)
 	assert.NoError(err)
 	return fk
@@ -109,7 +109,7 @@ func TestRecoveryJobs_ADrainRecoversLeases(t *testing.T) {
 	e.setClaimsTrackerEnabled(false)
 	defer close(release) // before Shutdown, which waits for the held worker
 	assert.NoError(e.SetHost(mux))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	fk := expireRunningLease(t, e, "recoverydrain/g", entered)
 
 	e.drainJanitors(ctx)
@@ -138,7 +138,7 @@ func TestRecoveryJobs_ExpiredLeaseRecoveredInTheBackground(t *testing.T) {
 	e.janitorManual = false
 	e.recoveryInterval = 2 * time.Second
 	assert.NoError(e.SetHost(mux))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	fk := expireRunningLease(t, e, "recoverybg/g", entered)
 
 	awaitCtx, cancel := context.WithTimeout(ctx, 10*time.Second*enginetest.TimeoutScale())
@@ -169,7 +169,7 @@ func TestRecoveryJobs_AHeldOrphanRepairDelaysNoLeaseReset(t *testing.T) {
 	e.diags.Seams().Break(orphanPass)
 	defer e.diags.Seams().Resume(orphanPass)
 	assert.NoError(e.SetHost(mux))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	assert.Must(assert.True(e.diags.Seams().WaitTimeout(ctx, orphanPass, 10*time.Second*enginetest.TimeoutScale()),
 		"orphan repair never ran its pass"))
 	fk := expireRunningLease(t, e, "recoveryapart/g", entered)

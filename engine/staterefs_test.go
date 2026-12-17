@@ -55,7 +55,7 @@ func stepRefsOf(t *testing.T, e *Engine, stepID int) (state workflow.State, refs
 	t.Helper()
 	assert := testarossa.For(t)
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	var stateJSON, refsJSON []byte
 	err = db.QueryRowContext(context.Background(),
@@ -73,7 +73,7 @@ func stepIDsByTask(t *testing.T, e *Engine, taskName string) []int {
 	t.Helper()
 	assert := testarossa.For(t)
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	rows, err := db.QueryContext(context.Background(),
 		"SELECT step_id FROM dwarf_steps WHERE task_name=? ORDER BY step_id", taskName)
@@ -105,10 +105,10 @@ func TestStateRefs_ResolveReadsBothColumns(t *testing.T) {
 	defer e.Shutdown(ctx)
 	mux := hosts.NewMux()
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	_, err = db.ExecContext(ctx,
 		"INSERT INTO dwarf_flows (flow_token, workflow_url, workflow_name, graph, graph_hash, status, root_flow_id, time_budget_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -183,7 +183,7 @@ func TestStateRefs_UnreadableStateFailsTheStep(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	flowKey, err := e.Create(ctx, "unreadable/g", map[string]any{"doc": "keep"}, nil)
 	assert.NoError(err)
@@ -191,7 +191,7 @@ func TestStateRefs_UnreadableStateFailsTheStep(t *testing.T) {
 	bIDs := stepIDsByTask(t, e, "B")
 	assert.Len(bIDs, 1)
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	_, err = db.ExecContext(ctx, "UPDATE dwarf_steps SET state=? WHERE step_id=?", []byte(`[1]`), bIDs[0])
 	assert.NoError(err)
@@ -230,7 +230,7 @@ func TestStateRefs_UnreadableInterruptedStateFailsSnapshot(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	flowKey, err := e.Create(ctx, "unreadablesnap/g", map[string]any{"doc": "keep"}, nil)
 	assert.NoError(err)
@@ -238,7 +238,7 @@ func TestStateRefs_UnreadableInterruptedStateFailsSnapshot(t *testing.T) {
 	bIDs := stepIDsByTask(t, e, "B")
 	assert.Len(bIDs, 1)
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	_, err = db.ExecContext(ctx, "UPDATE dwarf_steps SET state=? WHERE step_id=?", []byte(`[1]`), bIDs[0])
 	assert.NoError(err)
@@ -274,9 +274,9 @@ func TestStateRefs_UnreadableSideColumnFailsTheStep(t *testing.T) {
 	defer e.Shutdown(ctx)
 	e.setClaimsTrackerEnabled(false)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 
 	for _, column := range []string{"resume data", "baggage"} {
@@ -322,7 +322,7 @@ func TestStateRefs_ManyLargeWritersStayByRef(t *testing.T) {
 	defer e.Shutdown(ctx)
 	mux := hosts.NewMux()
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	const writers = 6
 	const field = 4000
@@ -412,10 +412,10 @@ func TestStateRefs_LargeFieldsStayByRefUntilCleanup(t *testing.T) {
 	defer e.Shutdown(context.Background())
 	e.SetHost(mux)
 	e.maxPayloadBytes = payloadLimit
-	assert.Must(assert.NoError(e.Startup(ctx)))
+	assert.MustNoError(e.Startup(ctx))
 
 	_, outcome, err := e.Run(ctx, "refs/cleanup/wf", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Must(assert.Equal(workflow.StatusCompleted, outcome.Status, outcome.Error))
 	assert.Equal(1, outcome.State.Len())
 	assert.Equal(writers, outcome.State.GetInt("cleaned"))
@@ -445,7 +445,7 @@ func TestStateRefs_CarryAcrossFanOut(t *testing.T) {
 	defer e.Shutdown(ctx)
 	mux := hosts.NewMux()
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	const doc = 20000
 	g := workflow.NewGraph("Refs")
@@ -528,7 +528,7 @@ func TestStateRefs_ReducedFieldIsResolvedAndReanchored(t *testing.T) {
 	defer e.Shutdown(ctx)
 	mux := hosts.NewMux()
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	g := workflow.NewGraph("Reduced")
 	g.SetURL("Seed", "red/seed")
@@ -594,7 +594,7 @@ func TestStateRefs_SpawnWrittenReducedFieldIsItsOwnValue(t *testing.T) {
 	defer e.Shutdown(ctx)
 	mux := hosts.NewMux()
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	g := workflow.NewGraph("SpawnWritten")
 	g.SetURL("Seed", "sc/seed")
@@ -681,9 +681,9 @@ func TestStateRefs_DispatchResolveTakesATurnOnlyToRead(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(hosts.NewMux())
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	_, err = db.ExecContext(ctx,
 		"INSERT INTO dwarf_flows (flow_token, workflow_url, workflow_name, graph, graph_hash, status, root_flow_id, time_budget_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -750,13 +750,13 @@ func TestStateRefs_UnreadableRefsFailTheStep(t *testing.T) {
 	e := unseeded(NewEngineUnderTest(t.Name()))
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	fk := createInterruptedFlow(t, e, "badrefs/g")
 	shard, _, flowID, _, err := keys.ParseFlowKey(fk)
 	assert.NoError(err)
 	sh, err := e.db.Shard(shard)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	_, err = db.ExecContext(ctx, "UPDATE dwarf_steps SET state_refs=? WHERE flow_id=?", []byte(`{"doc":{"v":9}}`), flowID)
 	assert.NoError(err)
@@ -781,7 +781,7 @@ func TestStateRefs_ExtendedFieldIsNeverRefdAtTheStep(t *testing.T) {
 	defer e.Shutdown(ctx)
 	mux := hosts.NewMux()
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	g := workflow.NewGraph("Folded")
 	for _, n := range []string{"A", "B", "C"} {
@@ -818,7 +818,7 @@ func TestStateRefs_EmptyForEachFoldsAReffedBase(t *testing.T) {
 	defer e.Shutdown(ctx)
 	mux := hosts.NewMux()
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	g := workflow.NewGraph("EmptyForEachRef")
 	for _, n := range []string{"Seed", "Src", "Work", "Join"} {
@@ -870,7 +870,7 @@ func TestStateRefs_DeletesAndNullsOfCarriedFields(t *testing.T) {
 	defer e.Shutdown(ctx)
 	mux := hosts.NewMux()
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	t.Run("branch_delete_of_a_carried_plain_field", func(t *testing.T) {
 		assert := testarossa.For(t)
@@ -946,7 +946,7 @@ func TestStateRefs_AnchorLoaderChunksPastTheParameterCeiling(t *testing.T) {
 	defer e.Shutdown(ctx)
 	mux := hosts.NewMux()
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	g := workflow.NewGraph("One")
 	g.SetURL("A", "chunked/a")
 	g.AddTransition("A", workflow.End)
@@ -964,7 +964,7 @@ func TestStateRefs_AnchorLoaderChunksPastTheParameterCeiling(t *testing.T) {
 	}
 	reads = append(reads, staterefs.Read{ID: real, State: true, Changes: true})
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	var readBytes int
 	fetched, err := anchorLoader(db, &readBytes)(ctx, reads)

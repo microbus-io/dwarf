@@ -136,41 +136,41 @@ func TestPayloadBytes_EveryWriterCountsWhatItWrites(t *testing.T) {
 		}
 		return 0, false
 	}})
-	assert.Must(assert.NoError(e.Startup(ctx)))
+	assert.MustNoError(e.Startup(ctx))
 	timeout := time.Minute
 
 	// A flow run through every step writer: a retry, an interrupt resumed, a subgraph, the completion.
 	done, err := e.Create(ctx, "bytes/parent", map[string]any{"input": "the initial state"},
 		&workflow.FlowOptions{Baggage: map[string]any{"tenant": "t1"}})
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	enginetest.AwaitFlowStatus(t, e, done, workflow.StatusInterrupted, timeout)
-	assert.Must(assert.NoError(e.Resume(ctx, done, map[string]any{"reply": "yes"})))
+	assert.MustNoError(e.Resume(ctx, done, map[string]any{"reply": "yes"}))
 	enginetest.AwaitFlowStatus(t, e, done, workflow.StatusCompleted, timeout)
 
 	// A fan-out with branches, and one with none, whose fan-in is inserted straight from the source.
 	for _, items := range [][]int{{1, 2}, {}} {
 		fanned, err := e.Create(ctx, "bytes/fanout", map[string]any{"items": items}, nil)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		enginetest.AwaitFlowStatus(t, e, fanned, workflow.StatusCompleted, timeout)
 	}
 
 	// A failure, and a Terminate of an interrupted flow.
 	failed, err := e.Create(ctx, "bytes/failing", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	enginetest.AwaitFlowStatus(t, e, failed, workflow.StatusFailed, timeout)
 	stopped, err := e.Create(ctx, "bytes/parent", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	enginetest.AwaitFlowStatus(t, e, stopped, workflow.StatusInterrupted, timeout)
-	assert.Must(assert.NoError(e.Terminate(ctx, stopped, "stopped by the test")))
+	assert.MustNoError(e.Terminate(ctx, stopped, "stopped by the test"))
 	enginetest.AwaitDrained(t, e, stopped, workflow.StatusTerminated, timeout)
 	// An interrupt left waiting, whose prompt stays on its rows: a Resume and a Terminate's wake both clear it.
 	waiting, err := e.Create(ctx, "bytes/parent", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	enginetest.AwaitFlowStatus(t, e, waiting, workflow.StatusInterrupted, timeout)
 
 	// A Fork at the child's step: the tree is cloned, the leaf reset and the caller re-parked.
 	history, err := e.History(ctx, done)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	var workKey string
 	for _, step := range history {
 		for _, sub := range step.SubHistory {
@@ -181,13 +181,13 @@ func TestPayloadBytes_EveryWriterCountsWhatItWrites(t *testing.T) {
 	}
 	assert.Must(assert.NotEqual("", workKey, "the child's step"))
 	forked, err := e.Fork(ctx, workKey, map[string]any{"n": 2})
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	enginetest.AwaitFlowStatus(t, e, forked, workflow.StatusCompleted, timeout)
 
 	// A Retry and a Redeliver, each resting pending behind an hour's backoff after its write.
 	for _, how := range []string{"retry", "redeliver"} {
 		_, err := e.Create(ctx, "bytes/waits", map[string]any{"how": how}, nil)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 	}
 	assert.Must(assert.True(enginetest.WaitUntil(t, timeout, func() bool {
 		return enginetest.CountRows(t, e, 1, "SELECT COUNT(*) FROM dwarf_steps WHERE task_name='Wait' AND status='"+
@@ -195,7 +195,7 @@ func TestPayloadBytes_EveryWriterCountsWhatItWrites(t *testing.T) {
 	}), "the retry and the redelivery rested"))
 
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	driver := db.DriverName()
 	exact := "OCTET_LENGTH(%s)"
@@ -216,7 +216,7 @@ func TestPayloadBytes_EveryWriterCountsWhatItWrites(t *testing.T) {
 			// A count of 0 is a value never written; the columns every row has written must not hold one.
 			err := db.QueryRowContext(ctx, "SELECT COUNT(*), SUM(CASE WHEN "+col+"_bytes=0 THEN 1 ELSE 0 END), "+check+
 				" FROM "+table).Scan(&rows, &unwritten, &mismatched)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			assert.True(rows > 0, "%s has rows", table)
 			assert.Zero(mismatched, "%s.%s_bytes is the stored length on %s", table, col, driver)
 			switch col {
@@ -235,7 +235,7 @@ func TestPayloadBytes_EveryWriterCountsWhatItWrites(t *testing.T) {
 	} {
 		var counted int
 		err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+c.table+" WHERE "+c.col+"_bytes>2").Scan(&counted)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		assert.True(counted > 0, "%s.%s_bytes counts a value written", c.table, c.col)
 	}
 }

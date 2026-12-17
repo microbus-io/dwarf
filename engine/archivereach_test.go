@@ -368,16 +368,16 @@ func readsWhileTreesMove(t *testing.T, day time.Duration) {
 	e.reapBatchRows = 10       // a batch holds one small tree (8 rows), so the small trees move one at a time
 	e.reapStageRows = 12       // a tree of width 16 (22 rows) is staged, in chunks of the batch
 	e.archiveDayOverride = day // 0 is a UTC day
-	assert.Must(assert.NoError(e.SetRetention(100)))
-	assert.Must(assert.NoError(e.Startup(ctx)))
+	assert.MustNoError(e.SetRetention(100))
+	assert.MustNoError(e.Startup(ctx))
 	enginetest.AwaitVisitCount(t, e.diags.Seams(), 1, 10*time.Second, diagnostics.CheckpointArchivePassDone)
 
 	start := func(tr *reachTree) {
 		var err error
 		tr.key, err = e.Create(ctx, "reach/root", map[string]any{"width": tr.width, "mode": tr.mode, "gate": tr.gate}, nil)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		_, _, tr.rootID, _, err = keys.ParseFlowKey(tr.key)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		if tr.gate != "" {
 			gates.awaitStarted(t, tr.gate)
 		}
@@ -545,7 +545,7 @@ func readsWhileTreesMove(t *testing.T, day time.Duration) {
 	// the rule rather than the whole run to a count.
 	if day > 0 {
 		sh, err := e.db.Shard(1)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		named := 0
 		for _, tr := range all {
 			if tr.doomed.Load() != 0 {
@@ -553,7 +553,7 @@ func readsWhileTreesMove(t *testing.T, day time.Duration) {
 			}
 			for _, key := range tr.flowKeys {
 				_, hour, id, _, err := keys.ParseFlowKey(key)
-				assert.Must(assert.NoError(err))
+				assert.MustNoError(err)
 				at, err := located(t, e, key)
 				if !assert.NoError(err, key) {
 					continue

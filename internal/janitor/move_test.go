@@ -457,33 +457,33 @@ func TestMove_StepsAreCopiedByName(t *testing.T) {
 		t.Skip("SQL Server drops a column with a default only with its constraint; the copy is the same statement")
 	}
 	today, err := r.archive.Today(ctx)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	for _, s := range []string{
 		"ALTER TABLE " + migrations.StepsTable(today) + " DROP COLUMN changes_bytes",
 		"ALTER TABLE " + migrations.StepsTable(today) + " ADD COLUMN changes_bytes INT NOT NULL DEFAULT 0",
 	} {
 		_, err := r.db.ExecContext(ctx, s)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 	}
 	moved := seedTrees(t, r.db, 1, callShape)[0] // 4 rows: moved whole
 	staged := seedWideTree(t, r.db, 3, 10, 3)    // 44 rows: archived in stages
 	trees := "SELECT flow_id FROM dwarf_flows WHERE root_flow_id IN (?,?)"
 	_, err = r.db.ExecContext(ctx, "UPDATE dwarf_steps SET state_bytes=step_id, changes_bytes=step_id+1000000"+
 		" WHERE flow_id IN ("+trees+")", moved, staged)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	var want int
-	assert.Must(assert.NoError(r.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM dwarf_steps WHERE flow_id IN ("+trees+")",
-		moved, staged).Scan(&want)))
+	assert.MustNoError(r.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM dwarf_steps WHERE flow_id IN ("+trees+")",
+		moved, staged).Scan(&want))
 
 	r.pass(ctx)
 	if now, _ := r.archive.Today(ctx); now != today {
 		t.Skip("midnight passed during the test")
 	}
 	var copied, right int
-	assert.Must(assert.NoError(r.db.QueryRowContext(ctx, "SELECT COUNT(*),"+
+	assert.MustNoError(r.db.QueryRowContext(ctx, "SELECT COUNT(*),"+
 		" COALESCE(SUM(CASE WHEN state_bytes=step_id AND changes_bytes=step_id+1000000 THEN 1 ELSE 0 END), 0)"+
 		" FROM "+migrations.StepsTable(today)+" WHERE flow_id IN (SELECT flow_id FROM "+migrations.FlowsTable(today)+
-		" WHERE root_flow_id IN (?,?))", moved, staged).Scan(&copied, &right)))
+		" WHERE root_flow_id IN (?,?))", moved, staged).Scan(&copied, &right))
 	assert.Equal(want, copied, "every step of both trees archived")
 	assert.Equal(copied, right, "every value in its own column")
 }
@@ -854,7 +854,7 @@ func TestMove_TheLockRechecksEveryRoot(t *testing.T) {
 	roots := seedTrees(t, db, 4, callShape)
 	ascendingCloses(t, r, roots)
 	cut, via, err := cutClosed(ctx, db, r.seams, closedCandidates(t, r, roots...), true, r.settings.batchRows, r.settings.batchBytes, r.settings.stageRows, r.settings.stageBytes)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(roots, cut, "the batch takes all four")
 	assert.Equal(routeMove, via)
 
@@ -866,7 +866,7 @@ func TestMove_TheLockRechecksEveryRoot(t *testing.T) {
 	backdate(t, r, early, -time.Hour) // closed in the future: not due by any grace
 
 	day := &filingDay{}
-	assert.Must(assert.NoError(refreshDay(ctx, r.archive, true, day)))
+	assert.MustNoError(refreshDay(ctx, r.archive, true, day))
 	due, dueArgs := closedDueSQL(0)
 	moved, err := move(ctx, db, r.seams, cut, due, dueArgs, day)
 	assert.NoError(err)

@@ -43,8 +43,8 @@ func TestPurgeSubgraphflow(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(accessors.SetArchiveGrace(eng, 0))) // a drain archives what just closed, for the Purge to find
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(accessors.SetArchiveGrace(eng, 0)) // a drain archives what just closed, for the Purge to find
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	parent := workflow.NewGraph("Parent")
 	parent.SetURL("TaskA", "purgesub.verify:428/task-a")

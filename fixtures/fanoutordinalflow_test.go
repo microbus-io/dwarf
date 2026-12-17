@@ -80,7 +80,7 @@ func TestFanOutOrdinalFlow(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	graph := workflow.NewGraph("FanOutOrdinal")
 	graph.SetURL("Split", "fanoutordinalflow.verify:828/split")
@@ -137,7 +137,7 @@ func TestFanOutOrdinalFlow_Nested(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	graph := workflow.NewGraph("NestedOrdinal")
 	graph.SetURL("Seed", "fanoutordinalflow.verify:828/n-seed")

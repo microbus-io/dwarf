@@ -75,8 +75,8 @@ func TestCrossReplica_LostTerminalWake_AwaiterPolls(t *testing.T) {
 	worker.SetHost(muxWorker)
 	assert.NoError(worker.SetWorkers(2))
 
-	assert.Must(assert.NoError(awaiter.Startup(ctx)))
-	assert.Must(assert.NoError(worker.Startup(ctx)))
+	assert.MustNoError(awaiter.Startup(ctx))
+	assert.MustNoError(worker.Startup(ctx))
 
 	// Break the worker's terminal wake for the rest of the test: every signalStop on the worker delivers
 	// nothing, so the awaiter can learn the outcome only by reading the flow row. Nothing crosses between the
@@ -134,7 +134,7 @@ func TestCrossReplica_ClaimedStepRecoveredByPeer(t *testing.T) {
 	repA.SetHost(buildMux())
 	assert.NoError(repA.SetShard(ShardSpec{Index: 1, DSN: dsn}))
 	assert.NoError(repA.SetWorkers(2))
-	assert.Must(assert.NoError(repA.Startup(ctx)))
+	assert.MustNoError(repA.Startup(ctx))
 
 	repA.diags.Seams().Inject(diagnostics.Join(diagnostics.FaultLeaseStaleWrite, "A"))
 	fk, err := repA.Create(ctx, "xrrec/g", nil, nil)
@@ -157,12 +157,12 @@ func TestCrossReplica_ClaimedStepRecoveredByPeer(t *testing.T) {
 	repB.SetHost(buildMux())
 	assert.NoError(repB.SetShard(ShardSpec{Index: 1, DSN: dsn}))
 	assert.NoError(repB.SetWorkers(2))
-	assert.Must(assert.NoError(repB.Startup(ctx)))
+	assert.MustNoError(repB.Startup(ctx))
 
 	// While A's lease is still valid, the flow is stranded `running` - B cannot recover a live lease, its own lease
 	// recovery job included - so this read is stable.
 	shB, err := repB.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	var status string
 	assert.NoError(shB.DB().QueryRowContext(ctx, "SELECT status FROM dwarf_flows").Scan(&status))
 	assert.Equal(workflow.StatusRunning, status)

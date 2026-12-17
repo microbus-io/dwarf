@@ -40,7 +40,7 @@ func TestReducerflow(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	graph := workflow.NewGraph("Reducer")
 	graph.SetURL("TaskA", "reducerflow.verify:428/task-a")
@@ -143,10 +143,10 @@ func TestReducerflow_AnExplicitWriteOfTheInheritedValueCounts(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	_, outcome, err := eng.Run(ctx, url+"/workflow", map[string]any{"total": 5}, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusCompleted, outcome.Status, outcome.Error)
 	assert.Equal(10, outcome.State.GetInt("joinedTotal"))
 }

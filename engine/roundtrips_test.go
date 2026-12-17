@@ -48,7 +48,7 @@ func TestRoundTrips_LinearStep(t *testing.T) {
 	mux := hosts.NewMux()
 	e.SetHost(mux)
 	assert.NoError(e.SetWorkers(1))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	run := func(steps int) time.Duration {
 		name := "rt/linear" + strconv.Itoa(steps)
@@ -74,7 +74,7 @@ func TestRoundTrips_LinearStep(t *testing.T) {
 
 	run(5) // warm the statement caches on the connections before timing
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	db.SimulateRTT(rtt)
 	defer db.SimulateRTT(0)
@@ -110,7 +110,7 @@ func TestRoundTrips_FanInCycle(t *testing.T) {
 	mux := hosts.NewMux()
 	e.SetHost(mux)
 	assert.NoError(e.SetWorkers(1))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	// Cycle i: Src<i> -forEach-> Work<i> -> Join<i>, and Join<i> is Src<i+1>.
 	run := func(cycles int) time.Duration {
@@ -139,7 +139,7 @@ func TestRoundTrips_FanInCycle(t *testing.T) {
 	run(3) // warm the statement caches on the connections before timing
 	run(9)
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	db.SimulateRTT(rtt)
 	defer db.SimulateRTT(0)
@@ -172,7 +172,7 @@ func TestRoundTrips_OneStepFlow(t *testing.T) {
 	mux := hosts.NewMux()
 	e.SetHost(mux)
 	assert.NoError(e.SetWorkers(1))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	g := workflow.NewGraph("One")
 	g.SetURL("S", "rt/s")
@@ -192,7 +192,7 @@ func TestRoundTrips_OneStepFlow(t *testing.T) {
 
 	run(10) // warm the statement caches on the connections before timing
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	db.SimulateRTT(rtt)
 	defer db.SimulateRTT(0)
@@ -225,7 +225,7 @@ func TestRoundTrips_ForkFrame(t *testing.T) {
 	defer e.Shutdown(ctx)
 	mux := hosts.NewMux()
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	g := workflow.NewGraph("ForkFrame")
 	g.SetURL("Seed", "rt/seed")
 	g.SetURL("Cell", "rt/cell")
@@ -233,7 +233,7 @@ func TestRoundTrips_ForkFrame(t *testing.T) {
 	g.SetFanIn("J")
 	g.AddTransitionForEach("Seed", "Cell", "cells", "cell")
 	g.AddTransitionChain("Cell", "J", workflow.End)
-	assert.Must(assert.NoError(g.Validate()))
+	assert.MustNoError(g.Validate())
 	mux.HandleGraph("rt/frame", g)
 	nothing := func(context.Context, *workflow.Flow) error { return nil }
 	mux.HandleTask("rt/seed", nothing)
@@ -245,7 +245,7 @@ func TestRoundTrips_ForkFrame(t *testing.T) {
 		return nil
 	})
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 
 	// fork runs a fan-out of width branches whose first branch fails, and times a fork at that branch with every round
@@ -256,10 +256,10 @@ func TestRoundTrips_ForkFrame(t *testing.T) {
 			cells[i] = i
 		}
 		flowKey, outcome, err := e.Run(ctx, "rt/frame", map[string]any{"cells": cells}, nil)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		assert.Must(assert.Equal(workflow.StatusFailed, outcome.Status))
 		steps, err := e.History(ctx, flowKey)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		var cellKey string
 		for _, s := range steps {
 			if s.TaskName == "Cell" && s.Status == workflow.StatusFailed {
@@ -271,9 +271,9 @@ func TestRoundTrips_ForkFrame(t *testing.T) {
 		forkKey, err := e.Fork(ctx, cellKey, map[string]any{"fixed": true})
 		elapsed := time.Since(start)
 		db.SimulateRTT(0)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		outcome, err = e.Await(ctx, forkKey)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		assert.Equal(workflow.StatusCompleted, outcome.Status)
 		return elapsed
 	}
@@ -313,9 +313,9 @@ func TestRoundTrips_Spawn(t *testing.T) {
 	defer e.Shutdown(ctx)
 	mux := hosts.NewMux()
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 
 	g := workflow.NewGraph("Spawn")
@@ -325,7 +325,7 @@ func TestRoundTrips_Spawn(t *testing.T) {
 	g.SetFanIn("J")
 	g.AddTransitionForEach("Seed", "Cell", "cells", "cell")
 	g.AddTransitionChain("Cell", "J", workflow.End)
-	assert.Must(assert.NoError(g.Validate()))
+	assert.MustNoError(g.Validate())
 	mux.HandleGraph("rt/spawn", g)
 	var delay, returned, started atomic.Int64
 	mux.HandleTask("rt/seed", func(context.Context, *workflow.Flow) error {
@@ -348,7 +348,7 @@ func TestRoundTrips_Spawn(t *testing.T) {
 		}
 		started.Store(0)
 		_, outcome, err := e.Run(ctx, "rt/spawn", map[string]any{"cells": cells}, nil)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		assert.Equal(workflow.StatusCompleted, outcome.Status)
 		return time.Duration(started.Load() - returned.Load())
 	}

@@ -73,7 +73,7 @@ func readFinalState(t *testing.T, e *Engine, flowKey string) string {
 	shard, _, flowID, _, err := keys.ParseFlowKey(flowKey)
 	assert.NoError(err)
 	sh, err := e.db.Shard(shard)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	var fs string
 	assert.NoError(db.QueryRowContext(context.Background(), "SELECT final_state FROM dwarf_flows WHERE flow_id=?", flowID).Scan(&fs))
@@ -113,7 +113,7 @@ func newFaultBatteryEngine(t *testing.T, prefix string, cfg func(*Engine)) (*Eng
 	if cfg != nil {
 		cfg(e)
 	}
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	return e, reader, calls
 }
 

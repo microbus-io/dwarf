@@ -70,23 +70,23 @@ func TestChunk_DescendantReadsWalkTheTreeIndex(t *testing.T) {
 	assert := testarossa.For(t)
 	ctx := t.Context()
 	today, err := r.archive.Today(ctx)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	archived := migrations.FlowsTable(today)
 	for _, table := range []string{"dwarf_flows", archived} {
 		_, err = r.db.ExecContext(ctx, "ALTER TABLE "+table+" SET (autovacuum_enabled=false)")
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 	}
 	_, err = r.db.ExecContext(ctx, `INSERT INTO dwarf_flows (flow_id,flow_token,workflow_url,workflow_name,graph,graph_hash,status,root_flow_id,surgraph_flow_id)
         SELECT g,'tok','url','name','{}','hash','completed',CASE WHEN g%25=0 THEN 7 ELSE g END,
         CASE WHEN g%25=0 THEN 7 ELSE 0 END FROM generate_series(1,250000) g`)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	_, err = r.db.ExecContext(ctx, "INSERT INTO "+archived+" ("+archivedFlowColumns+", archived_at) SELECT "+archivedFlowColumns+", NOW() FROM dwarf_flows")
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	for _, analyzed := range []bool{false, true} {
 		for _, table := range []string{"dwarf_flows", archived} {
 			if analyzed {
 				_, err = r.db.ExecContext(ctx, "ANALYZE "+table)
-				assert.Must(assert.NoError(err))
+				assert.MustNoError(err)
 			}
 			err = r.db.Transact(ctx, func(tx *sequel.Tx) error {
 				if err := boundReads(ctx, tx); err != nil {
@@ -119,7 +119,7 @@ func TestChunk_DescendantReadsWalkTheTreeIndex(t *testing.T) {
 				}
 				return nil
 			})
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 		}
 	}
 }
@@ -138,9 +138,9 @@ func TestClosed_TheProbeSkipsStagedDescendants(t *testing.T) {
         SELECT g,'tok','url','name','{}','hash','completed',1,CASE WHEN g=1 THEN 0 ELSE 1 END,
         NOW()-INTERVAL '1 day'+CASE WHEN g=1 THEN INTERVAL '1 second' ELSE INTERVAL '0 seconds' END,
         CASE WHEN g=1 THEN NOW()-INTERVAL '2 hours' ELSE TIMESTAMP '2000-01-01' END FROM generate_series(1,250000) g`)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	_, err = r.db.ExecContext(ctx, "ANALYZE dwarf_flows")
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	for _, s := range []share{{1, 1}, {1, 2}, {2, 2}} {
 		where, args := s.sql(0, 0, false)
 		stmt, args := closedScanSQL(r.db.DriverName(), time.Minute, where, args, 1)

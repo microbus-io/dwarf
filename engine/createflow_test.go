@@ -41,7 +41,7 @@ func TestInsertFlowTx_ConcurrentCreates(t *testing.T) {
 	mux := hosts.NewMux()
 	e.SetHost(mux)
 	assert.NoError(e.SetWorkers(0)) // the entry steps stay as created
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	g := workflow.NewGraph("Entry")
 	g.SetURL("Entry", "create/entry")
@@ -60,7 +60,7 @@ func TestInsertFlowTx_ConcurrentCreates(t *testing.T) {
 	wg.Wait()
 
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	var created, strays int
 	assert.NoError(db.QueryRowContext(ctx, "SELECT COUNT(*) FROM dwarf_flows").Scan(&created))
@@ -106,9 +106,9 @@ func TestInsertFlowTx_SelfColumnsInTheInsert(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 
 	rootKey, outcome, err := e.Run(ctx, "selfcols/parent", nil, nil)

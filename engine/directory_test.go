@@ -71,7 +71,7 @@ func TestDirectory_ShortDaysNameMovesFarFromTheHour(t *testing.T) {
 	e.archiveGrace = 0
 	e.archiveDayOverride = shortArchiveDay
 	assert.NoError(e.SetRetention(100))
-	assert.Must(assert.NoError(e.Startup(ctx)))
+	assert.MustNoError(e.Startup(ctx))
 
 	fk, err := e.Create(ctx, "arch/parent", nil, nil)
 	assert.NoError(err)
@@ -84,7 +84,7 @@ func TestDirectory_ShortDaysNameMovesFarFromTheHour(t *testing.T) {
 	day, err := located(t, e, fk)
 	assert.NoError(err)
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	var named int
 	assert.NoError(db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+archiver.DirectoryTable+" WHERE day=?", day).Scan(&named))
@@ -108,7 +108,7 @@ func TestDirectory_RetentionZeroNamesNothing(t *testing.T) {
 	enginetest.AwaitFlowStatus(t, e, fk, workflow.StatusCompleted, time.Minute)
 	e.drainJanitors(ctx)
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	var named int
 	assert.NoError(db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+archiver.DirectoryTable).Scan(&named))
@@ -129,7 +129,7 @@ func TestDirectory_AReaderRefreshesTheDaysItLocates(t *testing.T) {
 	assert.NoError(err)
 	assert.NoError(makeArchiveDay(t, e, today-3))
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	_, err = db.ExecContext(ctx, "INSERT INTO "+migrations.FlowsTable(today-3)+
 		" (flow_id, flow_token, workflow_url, workflow_name, graph, graph_hash, status, root_flow_id) VALUES (999999, 'tok', 'u', 'W', ?, 'h', 'completed', 999999)",

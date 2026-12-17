@@ -65,32 +65,32 @@ func TestDeadline_ABlockedCompletionWriteRetriesInPlace(t *testing.T) {
 	defer e.Shutdown(ctx)
 	defer unblock() // ahead of Shutdown, which waits for a worker parked in the task
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	if db.DriverName() != "pgx" {
 		t.Skip("a statement cancelled while waiting on a row lock ends on the server on PostgreSQL")
 	}
 
 	fk, err := e.Create(ctx, "deadlinewrite/g", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	_, _, flowID, _, err := keys.ParseFlowKey(fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	select {
 	case <-started:
 	case <-time.After(10 * time.Second * enginetest.TimeoutScale()):
 		t.Fatal("the task never started")
 	}
 	var stepID int
-	assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE flow_id=? AND task_name='Work'", flowID).Scan(&stepID)))
+	assert.MustNoError(db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE flow_id=? AND task_name='Work'", flowID).Scan(&stepID))
 
 	// Hold the step row, then let the task return: its completion write waits on the row past its deadline.
 	holder, err := db.BeginTx(ctx, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	defer holder.Rollback()
 	_, err = holder.ExecContext(ctx, "SELECT step_id FROM dwarf_steps WHERE step_id=? FOR UPDATE", stepID)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	sh.SetTimeoutShort(300 * time.Millisecond)
 	unblock()
 
@@ -111,7 +111,7 @@ func TestDeadline_ABlockedCompletionWriteRetriesInPlace(t *testing.T) {
 	awaitCtx, cancel := context.WithTimeout(ctx, 30*time.Second*enginetest.TimeoutScale())
 	defer cancel()
 	outcome, err := e.Await(awaitCtx, fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusCompleted, outcome.Status)
 	assert.Equal(int32(1), runs.Load(), "the task ran again")
 }
@@ -127,7 +127,7 @@ func TestDeadline_AStateRefsDeadlineSendsTheStepBack(t *testing.T) {
 	var runs atomic.Int32
 	e, _ := countingEngine(t, "dl/refs", &runs)
 	defer e.Shutdown(ctx)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	e.diags.Seams().InjectN(diagnostics.FaultStateRefsDeadline, 1)
 
 	_, outcome, err := e.Run(ctx, "dl/refs/wf", nil, nil)
@@ -183,33 +183,33 @@ func TestDeadline_ACompletionCutOffAtItsCallerLeavesTheChildOpen(t *testing.T) {
 	defer unblock() // ahead of Shutdown, which waits for a worker parked in the task
 	e.SetHost(mux)
 	e.persistBackoff = shortPersistBackoff
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	if db.DriverName() != "pgx" {
 		t.Skip("a statement cancelled while waiting on a row lock ends on the server on PostgreSQL")
 	}
 
 	fk, err := e.Create(ctx, "deadlinerevive/root", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	_, _, rootFlowID, _, err := keys.ParseFlowKey(fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	select {
 	case <-started:
 	case <-time.After(10 * time.Second * enginetest.TimeoutScale()):
 		t.Fatal("the child's task never started")
 	}
 	var callerID, childFlowID, childStepID int
-	assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE flow_id=? AND task_name='Caller'", rootFlowID).Scan(&callerID)))
-	assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT s.flow_id, s.step_id FROM dwarf_steps s JOIN dwarf_flows f ON f.flow_id=s.flow_id WHERE f.surgraph_step_id=? AND s.task_name='Work'", callerID).Scan(&childFlowID, &childStepID)))
+	assert.MustNoError(db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE flow_id=? AND task_name='Caller'", rootFlowID).Scan(&callerID))
+	assert.MustNoError(db.QueryRowContext(ctx, "SELECT s.flow_id, s.step_id FROM dwarf_steps s JOIN dwarf_flows f ON f.flow_id=s.flow_id WHERE f.surgraph_step_id=? AND s.task_name='Work'", callerID).Scan(&childFlowID, &childStepID))
 
 	// Hold the caller's row, then let the child's task return: the child's completion waits on the row.
 	holder, err := db.BeginTx(ctx, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	defer holder.Rollback()
 	_, err = holder.ExecContext(ctx, "SELECT step_id FROM dwarf_steps WHERE step_id=? FOR UPDATE", callerID)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	sh.SetTimeoutShort(300 * time.Millisecond)
 	sh.SetTimeoutMedium(300 * time.Millisecond)
 	unblock()
@@ -266,16 +266,16 @@ func TestDeadline_ALostCompletionReplyLeavesTheClosedStepClosed(t *testing.T) {
 	})
 	e, _ := newLostCommitEngine(t, mux)
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	if db.DriverName() != "pgx" {
 		t.Skip("a statement cancelled while waiting on a row lock ends on the server on PostgreSQL")
 	}
 
 	fk, err := e.Create(ctx, "lrdeadline/g", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	shard, _, flowID, _, err := keys.ParseFlowKey(fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	stepID := stepIDOf(t, e, shard, flowID, "A")
 	l := armLostReply(t, e, diagnostics.FaultCompleteFlowCommitLost, strconv.Itoa(flowID))
 	hold.open()
@@ -283,10 +283,10 @@ func TestDeadline_ALostCompletionReplyLeavesTheClosedStepClosed(t *testing.T) {
 
 	// Hold the flow row, so every retry of the completion runs past its deadline, then let the retries go.
 	holder, err := db.BeginTx(ctx, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	defer holder.Rollback()
 	_, err = holder.ExecContext(ctx, "SELECT flow_id FROM dwarf_flows WHERE flow_id=? FOR UPDATE", flowID)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	sh.SetTimeoutMedium(300 * time.Millisecond)
 	l.release()
 	awaitDispatched(t, e, shard, stepID)
@@ -338,31 +338,31 @@ func TestDeadline_AFailureWriteCutOffIsWrittenAgain(t *testing.T) {
 	defer e.Shutdown(ctx)
 	defer unblock() // ahead of Shutdown, which waits for a worker parked in the task
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	if db.DriverName() != "pgx" {
 		t.Skip("a statement cancelled while waiting on a row lock ends on the server on PostgreSQL")
 	}
 
 	fk, err := e.Create(ctx, "deadlinefail/g", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	_, _, flowID, _, err := keys.ParseFlowKey(fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	select {
 	case <-started:
 	case <-time.After(10 * time.Second * enginetest.TimeoutScale()):
 		t.Fatal("the task never started")
 	}
 	var stepID int
-	assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE flow_id=? AND task_name='Work'", flowID).Scan(&stepID)))
+	assert.MustNoError(db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE flow_id=? AND task_name='Work'", flowID).Scan(&stepID))
 
 	holder, err := db.BeginTx(ctx, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	defer holder.Rollback()
 	_, err = holder.ExecContext(ctx, "SELECT step_id FROM dwarf_steps WHERE step_id=? FOR UPDATE", stepID)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	sh.SetTimeoutMedium(time.Second) // the failure write is medium
 	unblock()
 
@@ -383,7 +383,7 @@ func TestDeadline_AFailureWriteCutOffIsWrittenAgain(t *testing.T) {
 	awaitCtx, cancel := context.WithTimeout(ctx, 30*time.Second*enginetest.TimeoutScale())
 	defer cancel()
 	outcome, err := e.Await(awaitCtx, fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusFailed, outcome.Status)
 	assert.Contains(outcome.Error, "the task's own failure")
 	assert.Equal(int32(1), runs.Load(), "the task ran again before its failure was stored")
@@ -421,18 +421,18 @@ func TestDeadline_ACallEndsWithTheLease(t *testing.T) {
 	defer unblock() // ahead of Shutdown, which waits for a worker parked in the task
 	e.SetHost(mux)
 	e.leaseMargin = time.Second
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	if db.DriverName() != "pgx" {
 		t.Skip("a statement cancelled while waiting on a row lock ends on the server on PostgreSQL")
 	}
 
 	fk, err := e.Create(ctx, "deadlinelease/g", nil, &workflow.FlowOptions{TimeBudget: time.Second})
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	_, _, flowID, _, err := keys.ParseFlowKey(fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	select {
 	case <-started:
 	case <-time.After(10 * time.Second * enginetest.TimeoutScale()):
@@ -441,10 +441,10 @@ func TestDeadline_ACallEndsWithTheLease(t *testing.T) {
 
 	// Hold the flow row, which the failure write locks first, then let the task return its error.
 	holder, err := db.BeginTx(ctx, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	defer holder.Rollback()
 	_, err = holder.ExecContext(ctx, "SELECT flow_id FROM dwarf_flows WHERE flow_id=? FOR UPDATE", flowID)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	unblock()
 
 	awaitLockWaiter(t, db, "%dwarf_flows%", 0, "the failure write never waited on the flow row")
@@ -464,7 +464,7 @@ func TestDeadline_ACallEndsWithTheLease(t *testing.T) {
 	awaitCtx, cancel := context.WithTimeout(ctx, 30*time.Second*enginetest.TimeoutScale())
 	defer cancel()
 	outcome, err := e.Await(awaitCtx, fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusFailed, outcome.Status)
 	assert.Contains(outcome.Error, "the task's own failure")
 	assert.Equal(int32(2), runs.Load(), "lease recovery runs the task again once its lease ran out")
@@ -491,20 +491,20 @@ func TestDeadline_ABudgetSpentBeforeTheCallSkipsTheHost(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(context.Background())
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(ctx)))
+	assert.MustNoError(e.Startup(ctx))
 	seams := e.diags.Seams()
 	seams.Break(diagnostics.CheckpointClaimRead)
 	defer seams.Resume(diagnostics.CheckpointClaimRead)
 
 	const budget = 200 * time.Millisecond
 	fk, err := e.Create(ctx, "spentbudget/g", nil, &workflow.FlowOptions{TimeBudget: budget})
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Must(assert.True(seams.WaitTimeout(ctx, diagnostics.CheckpointClaimRead, 10*time.Second*enginetest.TimeoutScale()), "the step was never claimed"))
 	time.Sleep(2 * budget)
 	seams.Resume(diagnostics.CheckpointClaimRead)
 
 	out, err := e.Await(ctx, fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusFailed, out.Status)
 	assert.Contains(out.Error, "did not start within its time budget")
 	assert.Zero(calls.Load(), "the host was called with the step's budget spent")

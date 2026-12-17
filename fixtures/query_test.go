@@ -54,8 +54,8 @@ func TestQuery_WorkflowName(t *testing.T) {
 	e := engine.NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(accessors.SetArchiveGrace(e, 0))) // a drain archives what just closed, for the Purge to find
-	assert.Must(assert.NoError(e.Startup(ctx)))
+	assert.MustNoError(accessors.SetArchiveGrace(e, 0)) // a drain archives what just closed, for the Purge to find
+	assert.MustNoError(e.Startup(ctx))
 
 	const alphas, betas = 3, 2
 	var keys []string
@@ -123,7 +123,7 @@ func TestQuery_StatusFilter(t *testing.T) {
 	e := engine.NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(ctx)))
+	assert.MustNoError(e.Startup(ctx))
 
 	const n = 3
 	for range n {
@@ -178,7 +178,7 @@ func TestQuery_SearchEscapesWildcards(t *testing.T) {
 	e := engine.NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(ctx)))
+	assert.MustNoError(e.Startup(ctx))
 
 	var keys []string
 	for range 3 {
@@ -233,8 +233,8 @@ func TestQuery_SearchByFlowKey(t *testing.T) {
 	e := engine.NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(accessors.SetArchiveGrace(e, 0))) // a drain archives what just closed, for the Purge to find
-	assert.Must(assert.NoError(e.Startup(ctx)))
+	assert.MustNoError(accessors.SetArchiveGrace(e, 0)) // a drain archives what just closed, for the Purge to find
+	assert.MustNoError(e.Startup(ctx))
 
 	var flowKeys []string
 	for range 3 {

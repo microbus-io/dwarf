@@ -235,7 +235,7 @@ func TestListClosed_ADayAPeerDroppedIsReadAgain(t *testing.T) {
 	root := closedRoots(t, e, 1)[0]
 	moveInto(t, e, root, today-1)
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	peer := archiver.New(db, e.dayLength(), migrations.Archive())
 	_, err = peer.DropBefore(ctx, today-1)
@@ -471,7 +471,7 @@ func TestListOpen_NewestUpdatedFirstAcrossStatuses(t *testing.T) {
 	assert.NoError(e.Terminate(ctx, closed, "closed"))
 	enginetest.AwaitDrained(t, e, closed, workflow.StatusTerminated, time.Minute)
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	// The two newest are both interrupted, the second branch: an outer limit that did not order the branches' union
 	// would keep the running flow, which comes first in it.
@@ -550,16 +550,16 @@ func TestList_SearchFindsTheFlowOfACorrelationID(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(context.Background())
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(ctx)))
+	assert.MustNoError(e.Startup(ctx))
 
 	var flowKeys []string
 	for range 2 {
 		key, _, err := e.Run(ctx, "corrsearch.verify:0/corr", nil, nil)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		flowKeys = append(flowKeys, key)
 	}
 	shard, hour, flowID, _, err := keys.ParseFlowKey(flowKeys[0])
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	found, err := enginetest.ListAll(ctx, e, workflow.Query{Shard: shard, Search: keys.CorrelationID(shard, hour, flowID) + "-"})
 	assert.NoError(err)
 	if assert.Len(found, 1) {

@@ -99,7 +99,7 @@ func TestJanitor_FollowsTheDispatchRole(t *testing.T) {
 
 	setRole(e, 1, false)
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	root := seedTrees(t, db, 1, callShape)[0] // seeded closed: this replica no longer runs flows on the shard
 	// A drain runs the jobs of an active janitor, so one the role left active would archive the root here. A round
@@ -128,7 +128,7 @@ func TestJanitor_APauseOrShutdownCancelsABatchInFlight(t *testing.T) {
 	turn := diagnostics.Join(diagnostics.CheckpointJanitorBatchTurn, janitor.JobArchiveRetention)
 	e.diags.Seams().Break(turn)
 	defer e.diags.Seams().Resume(turn)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	assert.True(e.diags.Seams().WaitTimeout(t.Context(), turn, 10*time.Second*enginetest.TimeoutScale()))
 
 	setRole(e, 1, false)
@@ -173,19 +173,19 @@ func TestJanitor_ShutdownCancelsTheJobsBeforeTheWorkersDrain(t *testing.T) {
 	e.janitorManual = false
 	e.diags.Seams().Break(diagnostics.CheckpointReapBatchLocked)
 	defer e.diags.Seams().Resume(diagnostics.CheckpointReapBatchLocked)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 
 	_, err = e.Create(t.Context(), "janitor/graph", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	<-entered
 	// A tree stamped for deletion: fast deletion locks its root and holds its transaction's connection at the
 	// breakpoint. The test takes the rest of the pool.
 	root := seedTrees(t, db, 1, callShape)[0]
 	_, err = db.ExecContext(t.Context(), "UPDATE dwarf_flows SET unpark_after_ms=1 WHERE flow_id=?", root)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Must(assert.True(e.diags.Seams().WaitTimeout(t.Context(), diagnostics.CheckpointReapBatchLocked, 10*time.Second*enginetest.TimeoutScale()),
 		"a batch holds its transaction"))
 	var conns []*sql.Conn
@@ -251,7 +251,7 @@ func TestJanitor_TheProgressGauge(t *testing.T) {
 	reader := sdkmetric.NewManualReader()
 	assert.NoError(e.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))))
 	started := time.Now()
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	ages := func() map[string]float64 {
 		out := map[string]float64{}
@@ -273,7 +273,7 @@ func TestJanitor_TheProgressGauge(t *testing.T) {
 		return out
 	}
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	driver := sh.DB().DriverName()
 	got := ages()
 	elapsed := time.Since(started).Seconds()
@@ -295,9 +295,9 @@ func TestJanitor_TheJobsOfEachKind(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(t.Context())
 	assert.NoError(e.SetHost(noopHost{}))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	want := map[string]int{
 		janitor.JobFastArchiving:  fastArchivingJobs,
 		janitor.JobSweepArchiving: fastArchivingJobs,
@@ -378,23 +378,23 @@ func TestJanitor_TheSweepStartsWhatFastArchivingLeftBehind(t *testing.T) {
 			e := archiveEngine(t, treeMux(), 30)
 			e.reapStageRows = 1 // every tree of more than one row is staged
 			sh, err := e.db.Shard(1)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			db := sh.DB()
 			if d := db.DriverName(); how == "held" && d != "pgx" && d != "mysql" && d != "mariadb" {
 				t.Skip("a held root is skipped, not waited for, on PostgreSQL, MySQL and MariaDB")
 			}
 			attempted := func(root int) bool {
 				var n int
-				assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT COUNT(*) FROM dwarf_flows WHERE flow_id=? AND "+
-					janitor.AttemptedSQL(db.DriverName()), root).Scan(&n)))
+				assert.MustNoError(db.QueryRowContext(ctx, "SELECT COUNT(*) FROM dwarf_flows WHERE flow_id=? AND "+
+					janitor.AttemptedSQL(db.DriverName()), root).Scan(&n))
 				return n == 1
 			}
 			today, err := e.archiveOn(1).Today(ctx)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			archived := func(root int) int {
 				var n int
-				assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+migrations.FlowsTable(today)+
-					" WHERE root_flow_id=?", root).Scan(&n)))
+				assert.MustNoError(db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+migrations.FlowsTable(today)+
+					" WHERE root_flow_id=?", root).Scan(&n))
 				return n
 			}
 			roots := closedRoots(t, e, 2)
@@ -414,7 +414,7 @@ func TestJanitor_TheSweepStartsWhatFastArchivingLeftBehind(t *testing.T) {
 						return err
 					})
 				}()
-				assert.Must(assert.NoError(<-locked))
+				assert.MustNoError(<-locked)
 				e.drainJanitors(ctx)
 				close(release)
 				<-finished

@@ -75,7 +75,7 @@ func TestCompleteFlow_TransientReviveErrorIsRetriedNotLost(t *testing.T) {
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
 	e.persistBackoff = shortPersistBackoff
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	// The first revive, inside the child's completion, errors; persist retries the completion.
 	e.diags.Seams().InjectN(diagnostics.FaultCompleteSurgraphErr, 1)
@@ -86,16 +86,16 @@ func TestCompleteFlow_TransientReviveErrorIsRetriedNotLost(t *testing.T) {
 	seams.Break(diagnostics.CheckpointBeforeCompleteFlowWrite)
 	defer seams.Resume(diagnostics.CheckpointBeforeCompleteFlowWrite)
 	fk, err := e.Create(ctx, "csr/parent", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Must(assert.True(seams.WaitTimeout(ctx, diagnostics.CheckpointBeforeCompleteFlowWrite, hold), "the child's completion never began"))
 	shard, _, rootFlowID, _, err := keys.ParseFlowKey(fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	sh, err := e.db.Shard(shard)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	var callerID, childFlowID int
-	assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE flow_id=? AND task_name='Call'", rootFlowID).Scan(&callerID)))
-	assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT flow_id FROM dwarf_flows WHERE surgraph_step_id=?", callerID).Scan(&childFlowID)))
+	assert.MustNoError(db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE flow_id=? AND task_name='Call'", rootFlowID).Scan(&callerID))
+	assert.MustNoError(db.QueryRowContext(ctx, "SELECT flow_id FROM dwarf_flows WHERE surgraph_step_id=?", callerID).Scan(&childFlowID))
 
 	// Hold the first attempt inside its transaction, just before the revive, while the retry's hold is armed again;
 	// then let it run into the fault. The test makes no database call while the attempt is held there: on SQLite it

@@ -246,7 +246,7 @@ func TestTelemetry_CarriesNoKeyToken(t *testing.T) {
 	assert.NoError(eng.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spans))))
 	assert.NoError(eng.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))))
 	eng.archiveGrace = 0
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	opCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -260,7 +260,7 @@ func TestTelemetry_CarriesNoKeyToken(t *testing.T) {
 
 	// The main flow, to its interrupt and on through a Resume.
 	mainKey, err := eng.Create(opCtx, "tk/main", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	seen.add(mainKey)
 	await(mainKey, workflow.StatusInterrupted)
 	_, err = eng.Snapshot(opCtx, mainKey)
@@ -270,29 +270,29 @@ func TestTelemetry_CarriesNoKeyToken(t *testing.T) {
 
 	// A failure, a Fork that fixes it, a Continue of the fork, and an error route.
 	boomKey, outcome, err := eng.Run(opCtx, "tk/boom", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	seen.add(boomKey)
 	assert.Equal(workflow.StatusFailed, outcome.Status)
 	hist, err := eng.History(opCtx, boomKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Must(assert.Len(hist, 1))
 	forkKey, err := eng.Fork(opCtx, hist[0].StepKey, map[string]any{"fixed": true})
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	seen.add(forkKey)
 	await(forkKey, workflow.StatusCompleted)
 	nextKey, err := eng.Continue(opCtx, forkKey, map[string]any{"again": true})
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	seen.add(nextKey)
 	await(nextKey, workflow.StatusCompleted)
 	handledKey, _, err := eng.Run(opCtx, "tk/handled", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	seen.add(handledKey)
 
 	// A Cancel and a Terminate landing on held tasks.
 	cancelKey, err := eng.Create(opCtx, "tk/hold", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	terminateKey, err := eng.Create(opCtx, "tk/hold", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	seen.add(cancelKey, terminateKey)
 	for range 2 {
 		select {
@@ -375,7 +375,7 @@ func TestTelemetry_CarriesNoKeyToken(t *testing.T) {
 
 	// Each sink captured the flows, so an absent token is evidence, not an empty sink.
 	shard, hour, flowID, _, err := keys.ParseFlowKey(mainKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	corr := keys.CorrelationID(shard, hour, flowID)
 	assert.Contains(sinks["logs"], corr)
 	assert.Contains(sinks["spans"], corr)

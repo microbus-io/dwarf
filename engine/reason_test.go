@@ -52,7 +52,7 @@ func TestReason_TerminateAndCancelRefuseAnUnstorableReason(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	bad := map[string]string{
 		"too_long":     strings.Repeat("r", maxReasonBytes+1),

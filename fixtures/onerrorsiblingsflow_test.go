@@ -36,7 +36,7 @@ func TestOnerrorsiblingsflow(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	graph := workflow.NewGraph("FanOutError")
 	graph.SetURL("TaskA", "onerrorsiblingsflow.verify:428/task-a")

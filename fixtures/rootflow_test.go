@@ -76,7 +76,7 @@ func TestRootFlowID_CreateAndSubgraph(t *testing.T) {
 	e := engine.NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	flowKey, out, err := e.Run(ctx, "rootid.verify:0/parent", nil, nil)
 	if !assert.NoError(err) {
@@ -94,7 +94,7 @@ func TestRootFlowID_CreateAndSubgraph(t *testing.T) {
 
 	// The subgraph child inherits the parent's root_flow_id.
 	sh, err := accessors.DB(e).Shard(shard)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	var childFlowID, childRoot int
 	err = db.QueryRowContext(ctx,
@@ -127,7 +127,7 @@ func TestRootFlowID_ForkIsItsOwnRoot(t *testing.T) {
 	e := engine.NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	flowKey, out, err := e.Run(ctx, "rootidfork.verify:0/lin", nil, nil)
 	if !assert.NoError(err) {
@@ -176,7 +176,7 @@ func TestRootFlowID_ContinueStartsFreshRoot(t *testing.T) {
 	e := engine.NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	firstKey, out, err := e.Run(ctx, "rootidcont.verify:0/turn", nil, nil)
 	if !assert.NoError(err) {

@@ -59,7 +59,7 @@ func TestUnicoderoundtripflow(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	graph := workflow.NewGraph("UnicodeRoundTrip")
 	graph.SetURL("Write", "unicoderoundtripflow.verify:428/write")

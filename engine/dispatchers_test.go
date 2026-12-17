@@ -187,7 +187,7 @@ func TestDispatchers_ShardsStaggerTheirCuts(t *testing.T) {
 		assert.NoError(e.SetEngineID(c.id))
 		assert.NoError(e.SetShard(ShardSpec{Index: 1}))
 		assert.NoError(e.SetShard(ShardSpec{Index: 3}))
-		assert.Must(assert.NoError(e.Startup(t.Context())))
+		assert.MustNoError(e.Startup(t.Context()))
 		joinFakeFleet(t, e)
 		assert.Equal(c.on1, e.dispatchesOn(1), "id %d on shard 1", c.id)
 		assert.Equal(c.on3, e.dispatchesOn(3), "id %d on shard 3", c.id)
@@ -206,7 +206,7 @@ func TestDispatchers_EveryShardSharesTheOrder(t *testing.T) {
 	for _, idx := range []int{1, 2, 3, 4} {
 		assert.NoError(e.SetShard(ShardSpec{Index: idx}))
 	}
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	defer e.Shutdown(t.Context())
 
 	var mu sync.Mutex
@@ -251,16 +251,16 @@ func TestDispatchers_PinnedRestartKeepsOneOrder(t *testing.T) {
 			assert.NoError(keeper.SetWorkers(0))
 			assert.NoError(keeper.SetShard(ShardSpec{Index: 1}))
 			assert.NoError(keeper.SetShard(ShardSpec{Index: 2}))
-			assert.Must(assert.NoError(keeper.Startup(t.Context())))
+			assert.MustNoError(keeper.Startup(t.Context()))
 			defer keeper.Shutdown(t.Context())
 			for shard, seq := range c.stored {
 				sh, err := keeper.db.Shard(shard)
-				assert.Must(assert.NoError(err))
+				assert.MustNoError(err)
 				db := sh.DB()
 				_, err = db.ExecContext(t.Context(),
 					"INSERT INTO dwarf_peers (engine_id, seen_at, ordering_seq, working, draining, rtt_us) VALUES (?, NOW_UTC(), ?, 1, 0, 0)",
 					pinned, seq)
-				assert.Must(assert.NoError(err))
+				assert.MustNoError(err)
 			}
 
 			e := NewEngineUnderTest(t.Name())
@@ -268,13 +268,13 @@ func TestDispatchers_PinnedRestartKeepsOneOrder(t *testing.T) {
 			assert.NoError(e.SetEngineID(pinned))
 			assert.NoError(e.SetShard(ShardSpec{Index: 1}))
 			assert.NoError(e.SetShard(ShardSpec{Index: 2}))
-			assert.Must(assert.NoError(e.Startup(t.Context())))
+			assert.MustNoError(e.Startup(t.Context()))
 			defer e.Shutdown(t.Context())
 
 			seqs := map[int]int64{}
 			for _, shard := range []int{1, 2} {
 				sh, err := e.db.Shard(shard)
-				assert.Must(assert.NoError(err))
+				assert.MustNoError(err)
 				db := sh.DB()
 				var seq int64
 				assert.NoError(db.QueryRowContext(t.Context(), "SELECT ordering_seq FROM dwarf_peers WHERE engine_id=?", pinned).Scan(&seq))
@@ -331,9 +331,9 @@ func TestDispatchers_ReaderReplicaHoldsTheReaderPoolAndRunsNothing(t *testing.T)
 	assert.NoError(e.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))))
 	assert.NoError(e.SetEngineID(readerID))
 	assert.NoError(e.SetShard(ShardSpec{Index: 1, MaxConnections: 24}))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	assert.True(e.dispatchesOn(1), "alone, the replica dispatches")
 
@@ -382,7 +382,7 @@ func TestDispatchers_PromotedReaderTakesADispatcherSizedCache(t *testing.T) {
 	assert.NoError(e.SetHost(hosts.NewMux()))
 	assert.NoError(e.SetEngineID(readerID))
 	assert.NoError(e.SetShard(ShardSpec{Index: 1, MaxConnections: 24}))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	solo := e.cache.Capacity()
 
 	joinFakeFleet(t, e)
@@ -431,9 +431,9 @@ func TestDispatchers_DemotedReplicaHoldsItsPoolUntilInFlightStepsFinish(t *testi
 	assert.NoError(e.SetEngineID(readerID))
 	spec := ShardSpec{Index: 1, MaxConnections: 24} // two dispatcher slots, and a budget whose 3-way share beats the reader pool
 	assert.NoError(e.SetShard(spec))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	assert.True(e.dispatchesOn(1), "alone, the replica dispatches")
 	// Held, it drains alongside a 2-slot cut, so the budget divides three ways.
@@ -520,9 +520,9 @@ func TestDispatchers_PromotionWhileHeldClearsTheHold(t *testing.T) {
 	assert.NoError(e.SetEngineID(readerID))
 	spec := ShardSpec{Index: 1, MaxConnections: 24} // two dispatcher slots, and a budget whose 3-way share beats the reader pool
 	assert.NoError(e.SetShard(spec))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	_, soloOpen := shardPool(spec.MaxConnections, 1)
 	_, heldOpen := shardPool(spec.MaxConnections, 3)
@@ -582,9 +582,9 @@ func TestDispatchers_RankedReplicaSplitsTheBudget(t *testing.T) {
 	assert.NoError(e.SetHost(noopHost{}))
 	assert.NoError(e.SetEngineID(dispatcherID))
 	assert.NoError(e.SetShard(ShardSpec{Index: 1, MaxConnections: 48}))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 
 	joinFakeFleet(t, e)
@@ -611,9 +611,9 @@ func TestDispatchers_DrainingReplicasDivideTheBudget(t *testing.T) {
 	assert.NoError(e.SetEngineID(dispatcherID))
 	spec := ShardSpec{Index: 1, MaxConnections: 48}
 	assert.NoError(e.SetShard(spec))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 
 	joinFakeFleet(t, e)
@@ -647,10 +647,10 @@ func TestDispatchers_ZeroWorkersReplicaRegistersButNeverRanks(t *testing.T) {
 	e.testConnCap = 0
 	assert.NoError(e.SetHost(noopHost{}))
 	assert.NoError(e.SetWorkers(0))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	var working int
 	var rttUs int64
@@ -674,9 +674,9 @@ func TestDispatchers_ZeroWorkersPeersDoNotDivideTheBudget(t *testing.T) {
 	e.testConnCap = 0
 	assert.NoError(e.SetHost(noopHost{}))
 	assert.NoError(e.SetShard(ShardSpec{Index: 1, MaxConnections: 48}))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 
 	for _, id := range []int64{3001, 3002, 3003} {
@@ -702,7 +702,7 @@ func TestDispatchers_DoorbellRingsOnlyForDispatchedShards(t *testing.T) {
 	defer e.Shutdown(t.Context())
 	assert.NoError(e.SetHost(noopHost{}))
 	assert.NoError(e.SetWorkers(0)) // no crew draining the cache while the test looks at it
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	e.dispatchFlag(1).Store(false)
 	e.enqueueStepDue(t.Context(), 1, 999, 0, 100)
@@ -724,7 +724,7 @@ func TestDispatchers_PlacementPrefersDispatchedShards(t *testing.T) {
 	assert.NoError(e.SetHost(noopHost{}))
 	assert.NoError(e.SetShard(ShardSpec{Index: 1, MaxConnections: 24}))
 	assert.NoError(e.SetShard(ShardSpec{Index: 2, MaxConnections: 24}))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	e.dispatchFlag(2).Store(false)
 	counts := steadyPlacements(t, e, 50)
@@ -744,7 +744,7 @@ func TestDispatchers_FleetLimitWarnsOnTheEdge(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(t.Context())
 	assert.NoError(e.SetHost(noopHost{}))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	spec := ShardSpec{Index: 1, MaxConnections: 48}
 
 	e.poolsLock.Lock()
@@ -776,7 +776,7 @@ func TestDispatchers_SweepsSkipShardsThisReplicaOnlyReads(t *testing.T) {
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
 	shortenDeletion(e, time.Millisecond, time.Hour) // due immediately; the test drives reaps
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	waitDone := awaitNextStop(t, e)
 	fk, err := e.Create(ctx, "sweep/g", nil, &workflow.FlowOptions{DeleteOnCompletion: true})
@@ -820,9 +820,9 @@ func TestDispatchers_DrainGivesUpTheSlotBeforeWaiting(t *testing.T) {
 
 	e := NewEngineUnderTest(t.Name())
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	_, err = e.Create(ctx, "drain/g", nil, nil)
 	assert.NoError(err)
@@ -872,9 +872,9 @@ func TestDispatchers_DrainStopsClaimingDispatch(t *testing.T) {
 
 	e := NewEngineUnderTest(t.Name())
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	_, err = e.Create(ctx, "drainidle/g", nil, nil)
 	assert.NoError(err)
@@ -952,9 +952,9 @@ func TestDispatchers_DrainingReplicasClassPassesToAPeer(t *testing.T) {
 	drainer, peer, creator := mk(-1), mk(-1), mk(0)
 	defer creator.Shutdown(ctx)
 	defer peer.Shutdown(ctx)
-	assert.Must(assert.NoError(drainer.Startup(t.Context())))
-	assert.Must(assert.NoError(peer.Startup(t.Context())))
-	assert.Must(assert.NoError(creator.Startup(t.Context())))
+	assert.MustNoError(drainer.Startup(t.Context()))
+	assert.MustNoError(peer.Startup(t.Context()))
+	assert.MustNoError(creator.Startup(t.Context()))
 	for _, a := range peer.allActors() {
 		a.piston.SetStealAfter(0) // the class can reach the peer only through the partition
 	}
@@ -974,7 +974,7 @@ func TestDispatchers_DrainingReplicasClassPassesToAPeer(t *testing.T) {
 	assert.NoError(err)
 	<-started
 	sh, err := creator.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	// The held task must be the drainer's, or nothing holds its drain open and the handoff is never exercised.
 	var claimer int64
@@ -1060,14 +1060,14 @@ func twoReplicaFleet(t *testing.T, dispHost, readHost Host) (disp, reader *Engin
 		return e
 	}
 	disp = mk(dispatcherID, dispHost)
-	assert.Must(assert.NoError(disp.Startup(t.Context())))
+	assert.MustNoError(disp.Startup(t.Context()))
 	sh, err := disp.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	_, err = db.ExecContext(t.Context(), "INSERT INTO dwarf_peers (engine_id, seen_at, ordering_seq) VALUES (1002, NOW_UTC(), ?)", time.Now().UnixMilli()-3600000)
 	assert.NoError(err)
 	reader = mk(readerID, readHost)
-	assert.Must(assert.NoError(reader.Startup(t.Context())))
+	assert.MustNoError(reader.Startup(t.Context()))
 	for _, e := range []*Engine{disp, reader} {
 		awaitPeerCount(t, e, 1, 3)
 		e.recomputePools()
@@ -1190,13 +1190,13 @@ func TestDispatchers_RecoverySweepSkipsShardsThisReplicaOnlyReads(t *testing.T) 
 	defer e.Shutdown(ctx)
 	defer close(release) // below the Shutdown defer, so it unwinds first and frees the drain
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	_, err := e.Create(ctx, "rsweep/g", nil, nil)
 	assert.NoError(err)
 	<-started
 
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	_, err = db.ExecContext(ctx, "UPDATE dwarf_steps SET lease_expires=DATE_ADD_MILLIS(NOW_UTC(), -1000) WHERE status='"+workflow.StatusRunning+"'")
 	assert.NoError(err)
@@ -1235,7 +1235,7 @@ func TestDispatchers_WeightsOverrideTheOwnShardPreference(t *testing.T) {
 		assert.NoError(e.SetEngineID(dispatcherID))
 		assert.NoError(e.SetShard(ShardSpec{Index: 1, Weight: c.w1}))
 		assert.NoError(e.SetShard(ShardSpec{Index: 2, Weight: c.w2}))
-		assert.Must(assert.NoError(e.Startup(t.Context())))
+		assert.MustNoError(e.Startup(t.Context()))
 		joinFakeFleet(t, e)
 		if !assert.True(e.dispatchesOn(1) && !e.dispatchesOn(2), "fixture: dispatcherID dispatches shard 1 alone") {
 			e.Shutdown(t.Context())

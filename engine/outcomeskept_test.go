@@ -57,42 +57,42 @@ func TestOutcomesKept_AStampedTreeLosesStepsAChunkAtATime(t *testing.T) {
 
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
-	assert.Must(assert.NoError(e.SetHost(mux)))
-	assert.Must(assert.NoError(e.Startup(ctx)))
+	assert.MustNoError(e.SetHost(mux))
+	assert.MustNoError(e.Startup(ctx))
 	rootKey, out, err := e.Run(ctx, "stamped/root", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Must(assert.Equal(workflow.StatusCompleted, out.Status))
 	before := enginetest.CaptureOutcomes(t, e)
 
 	// Delete stamps the tree; test mode's janitor is manual, so the rows stay until the test takes them as a first
 	// chunk would.
-	assert.Must(assert.NoError(e.Delete(ctx, rootKey)))
+	assert.MustNoError(e.Delete(ctx, rootKey))
 	shard, _, rootID, _, err := keys.ParseFlowKey(rootKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	sh, err := e.db.Shard(shard)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	var childID, childHour int
 	var childToken string
-	assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT flow_id, created_hour, flow_token FROM dwarf_flows"+
-		" WHERE root_flow_id=? AND flow_id<>?", rootID, rootID).Scan(&childID, &childHour, &childToken)))
+	assert.MustNoError(db.QueryRowContext(ctx, "SELECT flow_id, created_hour, flow_token FROM dwarf_flows"+
+		" WHERE root_flow_id=? AND flow_id<>?", rootID, rootID).Scan(&childID, &childHour, &childToken))
 	stepsOf := func(flowID int) (ids []int) {
 		rows, err := db.QueryContext(ctx, "SELECT step_id FROM dwarf_steps WHERE flow_id=? ORDER BY step_id", flowID)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		defer rows.Close()
 		for rows.Next() {
 			var id int
-			assert.Must(assert.NoError(rows.Scan(&id)))
+			assert.MustNoError(rows.Scan(&id))
 			ids = append(ids, id)
 		}
-		assert.Must(assert.NoError(rows.Err()))
+		assert.MustNoError(rows.Err())
 		return ids
 	}
 	rootSteps := stepsOf(rootID)
 	assert.Must(assert.Len(rootSteps, 2))
 	deleteRow := func(query string, id int) {
 		_, err := db.ExecContext(ctx, query, id)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 	}
 	for _, id := range stepsOf(childID) {
 		deleteRow("DELETE FROM dwarf_steps WHERE step_id=?", id)

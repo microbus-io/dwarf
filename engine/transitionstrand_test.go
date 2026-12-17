@@ -510,14 +510,14 @@ func TestOrphanSweep_RecoversLostTransitionBesideLiveSibling(t *testing.T) {
 			defer e.Shutdown(ctx)
 			e.SetHost(mux)
 			assert.NoError(e.SetWorkers(0))
-			assert.Must(assert.NoError(e.Startup(t.Context())))
+			assert.MustNoError(e.Startup(t.Context()))
 
 			fk, err := e.Create(ctx, "livesibling/g", nil, nil)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			shard, _, flowID, _, err := keys.ParseFlowKey(fk)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			sh, err := e.db.Shard(shard)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			db := sh.DB()
 			stepOf := func(task string) int {
 				var id int

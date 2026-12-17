@@ -41,7 +41,7 @@ func TestFanIn_GotoLoopBranchKeepsInteriorDAGEdges(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	graph := workflow.NewGraph("GotoLoopDAG")
 	graph.SetURL("Split", "gotoloopdag.verify:900/split")
@@ -86,7 +86,7 @@ func TestFanIn_GotoLoopBranchKeepsInteriorDAGEdges(t *testing.T) {
 
 	shard, _ := parseFlowShard(flowKey)
 	sh, err := accessors.DB(eng).Shard(shard)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	var joinStepID, spawnID, spawnJoinID int
 	assert.NoError(db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE task_name='Join'").Scan(&joinStepID))
@@ -97,7 +97,7 @@ func TestFanIn_GotoLoopBranchKeepsInteriorDAGEdges(t *testing.T) {
 	assert.Equal(2, enginetest.CountRows(t, eng, shard, "SELECT COUNT(*) FROM dwarf_steps WHERE task_name='Work' AND successor_id>0 AND successor_id<>? AND branch_exit=0", joinStepID))
 
 	history, err := eng.History(ctx, flowKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	var joinKey string
 	for _, step := range history {
 		if step.TaskName == "Join" {
@@ -110,7 +110,7 @@ func TestFanIn_GotoLoopBranchKeepsInteriorDAGEdges(t *testing.T) {
 		if step.TaskName == "Work" && step.SuccessorKey == joinKey {
 			exits++
 			detail, err := eng.Step(ctx, step.StepKey)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			assert.Equal(joinKey, detail.SuccessorKey)
 			assert.Equal(joinKey, detail.NextKey)
 		}

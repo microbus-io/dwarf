@@ -99,7 +99,7 @@ func loopRows(t *testing.T, e *Engine, flowKey string) []loopRow {
 	shard, _, flowID, _, err := keys.ParseFlowKey(flowKey)
 	assert.NoError(err)
 	sh, err := e.db.Shard(shard)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	rows, err := db.QueryContext(t.Context(), "SELECT step_id, task_name, state, state_refs FROM dwarf_steps WHERE flow_id=? ORDER BY step_id", flowID)
 	assert.NoError(err)
@@ -153,7 +153,7 @@ func TestArrayRefs_AppendLoopStoresEachElementOnce(t *testing.T) {
 	e := unseeded(NewEngineUnderTest(t.Name()))
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	fk, outcome, err := e.Run(ctx, "arrayloop/wf", nil, nil)
 	assert.NoError(err)
@@ -220,7 +220,7 @@ func TestArrayRefs_ForEachOverAList(t *testing.T) {
 	e := unseeded(NewEngineUnderTest(t.Name()))
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	fk, outcome, err := e.Run(ctx, "arrayeach/wf", nil, nil)
 	assert.NoError(err)
@@ -260,7 +260,7 @@ func TestArrayRefs_ForkAndContinueMidLoop(t *testing.T) {
 	e := unseeded(NewEngineUnderTest(t.Name()))
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	fk, outcome, err := e.Run(ctx, "arrayfork/wf", nil, nil)
 	assert.NoError(err)
@@ -286,7 +286,7 @@ func TestArrayRefs_ForkAndContinueMidLoop(t *testing.T) {
 			}
 			var flowOf int
 			sh, err := e.db.Shard(1)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			db := sh.DB()
 			assert.NoError(db.QueryRowContext(ctx, "SELECT flow_id FROM dwarf_steps WHERE step_id=?", entry.Anchor).Scan(&flowOf))
 			assert.Equal(forkedFlowID, flowOf, "a cloned list names the clone's own rows")
@@ -342,7 +342,7 @@ func TestArrayRefs_ReplaceLoopStoresOnlyWhatEachStepAdds(t *testing.T) {
 	e := unseeded(NewEngineUnderTest(t.Name()))
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	fk, err := e.Create(ctx, "replaceloop/wf", map[string]any{"pages": []string{"a", "b"}}, nil)
 	assert.NoError(err)
@@ -351,7 +351,7 @@ func TestArrayRefs_ReplaceLoopStoresOnlyWhatEachStepAdds(t *testing.T) {
 	rows := loopRows(t, e, fk)
 	changesOfStep := func(stepID int) workflow.Changes {
 		sh, err := e.db.Shard(1)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		db := sh.DB()
 		var changesJSON []byte
 		assert.NoError(db.QueryRowContext(ctx, "SELECT changes FROM dwarf_steps WHERE step_id=?", stepID).Scan(&changesJSON))
@@ -466,7 +466,7 @@ func TestRecordAdditions_ACountDecidesARewriteThatDoesNotExtend(t *testing.T) {
 		elems[i] = fmt.Sprintf(`{"n":%d,"text":"m%d"}`, i, i)
 	}
 	input, err := workflow.NewState(json.RawMessage(`{"f":[` + strings.Join(elems, ",") + `]}`))
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	for name, value := range map[string]string{
 		"truncated":   `[` + strings.Join(elems[:999], ",") + `]`,
 		"replaced":    `[` + strings.Join(elems[500:], ",") + `,` + strings.Join(elems[:500], ",") + `]`,
@@ -529,14 +529,14 @@ func TestArrayRefs_ReplaceLoopFromARespelledInput(t *testing.T) {
 	e := unseeded(NewEngineUnderTest(t.Name()))
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	fk, err := e.Create(ctx, "respelledloop/wf", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	awaitLoop(t, e, fk, steps)
 
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	for _, r := range loopRows(t, e, fk) {
 		if r.task == "L0" {
 			continue
@@ -629,7 +629,7 @@ func TestArrayRefs_FanOutSourceAddition(t *testing.T) {
 			e := unseeded(NewEngineUnderTest(t.Name()))
 			defer e.Shutdown(ctx)
 			e.SetHost(mux)
-			assert.Must(assert.NoError(e.Startup(t.Context())))
+			assert.MustNoError(e.Startup(t.Context()))
 
 			fk, err := e.Create(ctx, prefix+"/wf", map[string]any{"pages": []string{"a", "b", "c"}}, nil)
 			assert.NoError(err)
@@ -682,7 +682,7 @@ func TestArrayRefs_BranchRewriteOfASpawnAddition(t *testing.T) {
 	e := unseeded(NewEngineUnderTest(t.Name()))
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	_, out, err := e.Run(ctx, "branchrewrite/wf", map[string]any{"pages": []string{"a", "b", "c"}}, nil)
 	assert.NoError(err)
@@ -744,7 +744,7 @@ func TestArrayRefs_ListAtTrunkFanInAfterInnerCohort(t *testing.T) {
 	e := unseeded(NewEngineUnderTest(t.Name()))
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	fk, out, err := e.Run(ctx, "trunklist/wf", map[string]any{"groups": []string{"A", "B"}, "items": []string{"1", "2", "3"}}, nil)
 	assert.NoError(err)

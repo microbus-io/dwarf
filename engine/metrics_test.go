@@ -215,7 +215,7 @@ func TestMetrics_EmittedOnRun(t *testing.T) {
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
 	eng.SetMeterProvider(mp)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	_, outcome, err := eng.Run(ctx, "metricsflow.verify:428/g", nil, nil)
 	if !assert.NoError(err) {
@@ -424,7 +424,7 @@ func TestMetrics_BacklogGauges(t *testing.T) {
 	assert.NoError(e.SetHost(mux))
 	assert.NoError(e.SetMeterProvider(mp))
 	assert.NoError(e.SetWorkers(1)) // one worker, held inside the first task: the rest stay pending
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	var flowKeys []string
 	for range 4 {
 		flowKey, err := e.Create(ctx, "backloggauges/g", nil, nil)
@@ -519,7 +519,7 @@ func TestMetrics_APriorityPastFiveIsOther(t *testing.T) {
 	assert.NoError(e.SetMeterProvider(mp))
 	assert.NoError(e.SetMaxPriority(10))
 	assert.NoError(e.SetWorkers(1)) // one worker, held inside the first task: the rest stay pending
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	create := func(priority int) string {
 		flowKey, err := e.Create(ctx, "prioritylabel/g", nil, &workflow.FlowOptions{Priority: priority})
 		assert.NoError(err)
@@ -599,7 +599,7 @@ func TestMetrics_BacklogLeaderOnly(t *testing.T) {
 	defer e.Shutdown(ctx)
 	assert.NoError(e.SetHost(hosts.NewMux()))
 	assert.NoError(e.SetMeterProvider(mp))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	assert.True(e.leadsBacklog(1), "a solo dispatcher leads its shard")
 	e.refreshBacklog(ctx)
 	e.backlogMu.Lock()
@@ -650,7 +650,7 @@ func TestBacklog_ResumeStampsNotBefore(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	assert.NoError(e.SetHost(mux))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	flowKey, err := e.Create(ctx, "resumestamps/g", nil, nil)
 	if !assert.NoError(err) {
 		return
@@ -711,7 +711,7 @@ func TestMetrics_RefillInstrumented(t *testing.T) {
 	assert.NoError(e.SetHost(mux))
 	assert.NoError(e.SetMeterProvider(mp))
 	assert.NoError(e.SetWorkers(0)) // nothing dispatches: the backlog stays put
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	for range 8 {
 		_, err := e.Create(ctx, "refillmetrics/g", nil, &workflow.FlowOptions{FairnessKey: "tenant"})
@@ -789,7 +789,7 @@ func TestMetrics_ForkCountsAsStarted(t *testing.T) {
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
 	eng.SetMeterProvider(mp)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	// One flow, run to completion: started=1, ended=1.
 	flowKey, outcome, err := eng.Run(ctx, "forkmetric.verify:428/g", nil, nil)
@@ -856,7 +856,7 @@ func TestOrphanDetection_EmitsMetric(t *testing.T) {
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
 	eng.SetMeterProvider(mp)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	key, err := eng.Create(ctx, "orphanmetric.verify:428/g", nil, nil)
 	if !assert.NoError(err) {
@@ -936,7 +936,7 @@ func TestMetrics_InFlightStateGauges(t *testing.T) {
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
 	eng.SetMeterProvider(mp)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	done := make(chan *workflow.FlowOutcome, 1)
 	go func() {
@@ -1034,7 +1034,7 @@ func TestMetrics_ClosedCountsEveryTerminalStatus(t *testing.T) {
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
 	eng.SetMeterProvider(mp)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	_, outcome, err := eng.Run(ctx, "termmetrics.verify:429/failing", nil, nil)
 	if !assert.NoError(err) {
@@ -1119,7 +1119,7 @@ func TestMetrics_TerminateCountsOnlyTheFlowsItClosed(t *testing.T) {
 	defer close(release)
 	eng.SetHost(mux)
 	eng.SetMeterProvider(mp)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	fk, err := eng.Create(ctx, "tcoe/parent", nil, nil)
 	if !assert.NoError(err) {
@@ -1140,7 +1140,7 @@ func TestMetrics_TerminateCountsOnlyTheFlowsItClosed(t *testing.T) {
 	}
 	shardNum, _, rootID, _, _ := keys.ParseFlowKey(fk)
 	sh, err := eng.db.Shard(shardNum)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	_, err = db.ExecContext(ctx, "UPDATE dwarf_flows SET status=? WHERE flow_id=?", workflow.StatusCompleted, rootID)
 	assert.NoError(err)
@@ -1319,7 +1319,7 @@ func TestMetrics_ShardOperationSeconds(t *testing.T) {
 	defer eng.Shutdown(ctx)
 	eng.SetHost(slowGraphHost{Mux: mux, url: "opmetric.verify:428/g", delay: slow})
 	eng.SetMeterProvider(mp)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	flowKey, outcome, err := eng.Run(ctx, "opmetric.verify:428/g", nil, nil)
 	if !assert.NoError(err) {
@@ -1429,7 +1429,7 @@ func TestOperation_HonorsDeadlineOnAFullShard(t *testing.T) {
 	// turn at that moment would hand it on to the queued Create when it returns. With no size, every return
 	// lands below zero and nothing is granted.
 	sh, err := eng.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	size := sh.TurnLimit()
 	assert.True(size > 0, "the shard has turns")
 	sh.SetTurnLimit(0)
@@ -1559,7 +1559,7 @@ func TestMetrics_IngressOperations(t *testing.T) {
 	defer e.Shutdown(ctx)
 	e.SetHost(statusGraphHost{Mux: mux, url: deniedURL, err: errors.New("not allowed", http.StatusUnauthorized)})
 	reader := withManualReader(e)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	want := map[string]int64{}
 	calledAs := func(op, status string) { want["op="+op+",status_code="+status]++ }
@@ -1567,7 +1567,7 @@ func TestMetrics_IngressOperations(t *testing.T) {
 
 	// Every operation once, succeeding.
 	flowKey, outcome, err := e.Run(ctx, flowURL, nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusCompleted, outcome.Status)
 	called("run", 200)
 	_, err = e.Snapshot(ctx, flowKey)
@@ -1577,7 +1577,7 @@ func TestMetrics_IngressOperations(t *testing.T) {
 	assert.NoError(err)
 	called("fingerprint", 200)
 	hist, err := e.History(ctx, flowKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Must(assert.True(len(hist) > 0))
 	called("history", 200)
 	_, err = e.Step(ctx, hist[0].StepKey)
@@ -1620,10 +1620,10 @@ func TestMetrics_IngressOperations(t *testing.T) {
 	var parked []string
 	for range 3 {
 		k, err := e.Create(ctx, askURL, nil, nil)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		called("create", 200)
 		out, err := e.Await(ctx, k)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		assert.Must(assert.Equal(workflow.StatusInterrupted, out.Status))
 		called("await", 200)
 		parked = append(parked, k)
@@ -1651,7 +1651,7 @@ func TestMetrics_IngressOperations(t *testing.T) {
 	assert.Equal(http.StatusBadRequest, errors.StatusCode(err))
 	called("snapshot", 400)
 	shardNum, hour, flowID, token, err := keys.ParseFlowKey(flowKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	_, err = e.Snapshot(ctx, keys.NewFlowKey(shardNum, hour, flowID+1_000_000, token))
 	assert.Equal(http.StatusNotFound, errors.StatusCode(err))
 	called("snapshot", 404)
@@ -1663,7 +1663,7 @@ func TestMetrics_IngressOperations(t *testing.T) {
 	// The caller giving up: a deadline that passes is 408 for Await, and none for Poll, whose budget it is; a
 	// cancelled context is 499 whatever error the cancellation produced.
 	holdKey, err := e.Create(ctx, holdURL, nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	called("create", 200)
 	dctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
 	_, err = e.Await(dctx, holdKey)
@@ -1689,7 +1689,7 @@ func TestMetrics_IngressOperations(t *testing.T) {
 	assert.Equal(http.StatusServiceUnavailable, errors.StatusCode(err))
 
 	var rm metricdata.ResourceMetrics
-	assert.Must(assert.NoError(reader.Collect(ctx, &rm)))
+	assert.MustNoError(reader.Collect(ctx, &rm))
 	assert.Equal(want, ingressPoints(rm))
 }
 
@@ -1725,15 +1725,15 @@ func TestMetrics_AWidthRouteIsCountedErrorRouted(t *testing.T) {
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
 	eng.SetMeterProvider(mp)
-	assert.Must(assert.NoError(eng.setMaxFanOutWidth(3)))
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.setMaxFanOutWidth(3))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	_, outcome, err := eng.Run(ctx, "metricsroute.verify:428/wide", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusCompleted, outcome.Status)
 
 	var rm metricdata.ResourceMetrics
-	assert.Must(assert.NoError(reader.Collect(ctx, &rm)))
+	assert.MustNoError(reader.Collect(ctx, &rm))
 	routed, _ := sumCounter(rm, "dwarf_steps_executed", "status", "error_routed")
 	completed, _ := sumCounter(rm, "dwarf_steps_executed", "status", workflow.StatusCompleted)
 	assert.Equal(int64(1), routed, "Seed, routed to its handler by the width limit")
@@ -1764,24 +1764,24 @@ func TestMetrics_AStepIsCountedBeforeItsTransition(t *testing.T) {
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
 	eng.SetMeterProvider(mp)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 	seams := eng.diags.Seams()
 	seams.Break(diagnostics.CheckpointBeforeTransitionTx)
 	defer seams.Resume(diagnostics.CheckpointBeforeTransitionTx)
 
 	flowKey, err := eng.Create(ctx, "metricscounted.verify:428/g", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Must(assert.True(seams.WaitTimeout(ctx, diagnostics.CheckpointBeforeTransitionTx, 10*time.Second*enginetest.TimeoutScale())))
 	var rm metricdata.ResourceMetrics
-	assert.Must(assert.NoError(reader.Collect(ctx, &rm)))
+	assert.MustNoError(reader.Collect(ctx, &rm))
 	held, _ := sumCounter(rm, "dwarf_steps_executed", "status", workflow.StatusCompleted)
 	assert.Equal(int64(1), held, "A is counted while its worker is held before the transition")
 
 	seams.Resume(diagnostics.CheckpointBeforeTransitionTx)
 	outcome, err := eng.Await(ctx, flowKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusCompleted, outcome.Status)
-	assert.Must(assert.NoError(reader.Collect(ctx, &rm)))
+	assert.MustNoError(reader.Collect(ctx, &rm))
 	total, _ := sumCounter(rm, "dwarf_steps_executed", "status", workflow.StatusCompleted)
 	assert.Equal(int64(2), total)
 }

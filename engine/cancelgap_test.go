@@ -57,7 +57,7 @@ func TestCancelInTransitionGap(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	// Freeze A after its completion write, before the transition inserts B.
 	e.diags.Seams().Break(diagnostics.CheckpointBeforeTransitionTx)
@@ -105,7 +105,7 @@ func TestCancelInTransitionGap_WideFanOut(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	width := 150
 	if sh, err := e.db.Shard(1); err == nil && sh.DB().DriverName() == "pgx" {
@@ -172,7 +172,7 @@ func TestCancelOncePerFlow(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	fk, err := e.Create(ctx, "conce/g", nil, nil)
 	assert.NoError(err)
@@ -195,9 +195,9 @@ func TestCancelOncePerFlow(t *testing.T) {
 	assert.Equal(workflow.StatusCompleted, outcome.Status, "the second Cancel must not reach the recovered flow")
 	assert.True(outcome.State.GetBool("carriedOn"), "the step after the second Cancel runs")
 	_, _, rootID, _, err := keys.ParseFlowKey(fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	var reason string
-	assert.Must(assert.NoError(firstShard(e).DB().QueryRowContext(ctx, "SELECT cancel_reason FROM dwarf_flows WHERE flow_id=?", rootID).Scan(&reason)))
+	assert.MustNoError(firstShard(e).DB().QueryRowContext(ctx, "SELECT cancel_reason FROM dwarf_flows WHERE flow_id=?", rootID).Scan(&reason))
 	assert.Equal("first", reason, "the second Cancel leaves the recorded reason")
 }
 
@@ -239,32 +239,32 @@ func TestCancel_TakesNoStepLock(t *testing.T) {
 	defer e.Shutdown(context.Background())
 	defer letGo() // below the Shutdown defer, so it unwinds first
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(ctx)))
+	assert.MustNoError(e.Startup(ctx))
 	db := firstShard(e).DB()
 	if driver := db.DriverName(); driver != "pgx" && driver != "mysql" && driver != "mariadb" {
 		t.Skip("the writers serialize, or plain reads lock, on " + driver)
 	}
 
 	fk, err := e.Create(ctx, "cancelnosteplock/root", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	select {
 	case <-working:
 	case <-time.After(30 * time.Second * enginetest.TimeoutScale()):
 		t.Fatal("the child's task never ran")
 	}
 	_, _, rootID, _, err := keys.ParseFlowKey(fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	var childID int
-	assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT flow_id FROM dwarf_flows WHERE root_flow_id=? AND flow_id<>?", rootID, rootID).Scan(&childID)))
+	assert.MustNoError(db.QueryRowContext(ctx, "SELECT flow_id FROM dwarf_flows WHERE root_flow_id=? AND flow_id<>?", rootID, rootID).Scan(&childID))
 
 	// Each table locked on its own: a locking read over a join locks the joined rows too, the root's among them.
 	holder, err := db.BeginTx(ctx, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	defer holder.Rollback()
 	_, err = holder.ExecContext(ctx, "SELECT step_id FROM dwarf_steps WHERE flow_id IN (?, ?) FOR UPDATE", rootID, childID)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	_, err = holder.ExecContext(ctx, "SELECT flow_id FROM dwarf_flows WHERE flow_id=? FOR UPDATE", childID)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 
 	cancelled := make(chan error, 1)
 	go func() { cancelled <- e.Cancel(ctx, fk, "stop gently") }()
@@ -301,34 +301,34 @@ func TestCancel_TheCutoffCoversAStepCommittedWhileItWaited(t *testing.T) {
 	defer e.Shutdown(context.Background())
 	defer hold.let() // below the Shutdown defer, so it unwinds first
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(ctx)))
+	assert.MustNoError(e.Startup(ctx))
 	db := firstShard(e).DB()
 	if !readsLockWaits(db.DriverName()) {
 		t.Skip("no lock wait to observe on " + db.DriverName())
 	}
 
 	fk, err := e.Create(ctx, "cutoffhandoff/g", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	select {
 	case <-hold.entered:
 	case <-time.After(30 * time.Second * enginetest.TimeoutScale()):
 		t.Fatal("Hold never ran")
 	}
 	_, _, rootID, _, err := keys.ParseFlowKey(fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 
 	holder, err := db.BeginTx(ctx, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	defer holder.Rollback()
 	locked, err := lockFlowRows(ctx, holder, "flow_id=?", rootID)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Must(assert.Equal(int64(1), locked))
 	var inserted int64
 	b := newTxBatch(ctx, holder)
 	queueInsertID(b, "step_id", func(v int64) { inserted = v },
 		"INSERT INTO dwarf_steps (flow_id, step_depth, step_token, task_name, task_url, status, time_budget_ms, flow_created_hour)"+
 			" VALUES (0, 1, ?, 'Late', 'cutoffhandoff/late', '"+workflow.StatusCompleted+"', 1, 0)", keys.RandomIdentifier(16))
-	assert.Must(assert.NoError(b.flush()))
+	assert.MustNoError(b.flush())
 
 	cancelled := make(chan error, 1)
 	go func() { cancelled <- e.Cancel(ctx, fk, "after the insert") }()
@@ -340,7 +340,7 @@ func TestCancel_TheCutoffCoversAStepCommittedWhileItWaited(t *testing.T) {
 		default:
 		}
 		n, err := lockWaits(ctx, db)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		if n > 0 {
 			break
 		}
@@ -349,14 +349,14 @@ func TestCancel_TheCutoffCoversAStepCommittedWhileItWaited(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	assert.Must(assert.NoError(holder.Commit()))
+	assert.MustNoError(holder.Commit())
 	select {
 	case err := <-cancelled:
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 	case <-time.After(30 * time.Second * enginetest.TimeoutScale()):
 		t.Fatal("Cancel never returned")
 	}
 	var cutoff int64
-	assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT cancel_watermark FROM dwarf_flows WHERE flow_id=?", rootID).Scan(&cutoff)))
+	assert.MustNoError(db.QueryRowContext(ctx, "SELECT cancel_watermark FROM dwarf_flows WHERE flow_id=?", rootID).Scan(&cutoff))
 	assert.True(cutoff >= inserted, "the cutoff covers the step committed while Cancel waited", cutoff, inserted)
 }

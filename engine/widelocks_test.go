@@ -46,9 +46,9 @@ func wideLocksEngine(t *testing.T) (*Engine, *sequel.DB) {
 	e := NewEngineUnderTest(t.Name())
 	t.Cleanup(func() { e.Shutdown(context.Background()) })
 	assert.NoError(e.SetHost(mux))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	if db.DriverName() == "sqlite" {
 		t.Skip("SQLite's one writer holds the whole database")
@@ -71,47 +71,47 @@ func seedWideOpenFlow(t *testing.T, db *sequel.DB, advancing bool) (flowKey stri
 	open := seedTrees(t, db, 1, treeShape{rootSteps: 0, childSteps: -1})[0]
 	_, err := db.ExecContext(ctx, "UPDATE dwarf_flows SET status='"+workflow.StatusInterrupted+"', workflow_url='seed/open'"+
 		" WHERE flow_id=?", open)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	for range 14 {
 		_, err := db.ExecContext(ctx,
 			"INSERT INTO dwarf_flows (flow_token, workflow_url, workflow_name, graph, graph_hash, status, surgraph_flow_id,"+
 				" surgraph_step_id, root_flow_id) SELECT flow_token, workflow_url, workflow_name, graph, graph_hash, status,"+
 				" surgraph_flow_id, surgraph_step_id, root_flow_id FROM dwarf_flows WHERE workflow_url='seed/open'")
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 	}
 	_, err = db.ExecContext(ctx, "UPDATE dwarf_flows SET root_flow_id=flow_id WHERE workflow_url='seed/open'")
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	_, err = db.ExecContext(ctx,
 		"INSERT INTO dwarf_steps (flow_id, step_depth, step_token, task_name, task_url, status, time_budget_ms, flow_created_hour)"+
 			" SELECT f.flow_id, d.n, f.flow_token, 'Open', 'seed/open', '"+workflow.StatusInterrupted+"', 60000, f.created_hour"+
 			" FROM dwarf_flows f CROSS JOIN (SELECT 1 AS n UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4) d"+
 			" WHERE f.workflow_url='seed/open'")
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 
 	wide := seedTrees(t, db, 1, treeShape{rootSteps: 1, childSteps: -1})[0]
 	_, err = db.ExecContext(ctx, "UPDATE dwarf_flows SET status='"+workflow.StatusInterrupted+"' WHERE flow_id=?", wide)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	_, err = db.ExecContext(ctx, "UPDATE dwarf_steps SET status='"+workflow.StatusInterrupted+"' WHERE flow_id=?", wide)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	for range 13 {
 		_, err := db.ExecContext(ctx,
 			"INSERT INTO dwarf_steps (flow_id, step_depth, step_token, task_name, task_url, status, time_budget_ms,"+
 				" flow_created_hour) SELECT flow_id, step_depth, step_token, task_name, task_url, status, time_budget_ms,"+
 				" flow_created_hour FROM dwarf_steps WHERE flow_id=?", wide)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 	}
 	if advancing {
 		_, err = db.ExecContext(ctx, "UPDATE dwarf_flows SET status='"+workflow.StatusRunning+"' WHERE flow_id=?", wide)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		_, err = db.ExecContext(ctx, "UPDATE dwarf_steps SET status='"+workflow.StatusCompleted+"', advancing=1,"+
 			" lease_expires=DATE_ADD_MILLIS(NOW_UTC(), ?) WHERE flow_id=?", time.Hour.Milliseconds(), wide)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 	}
 	spacer := seedTrees(t, db, 1, treeShape{rootSteps: 1, childSteps: -1})[0]
 	_, err = db.ExecContext(ctx, "UPDATE dwarf_flows SET status='"+workflow.StatusInterrupted+"' WHERE flow_id=?", spacer)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	_, err = db.ExecContext(ctx, "UPDATE dwarf_steps SET status='"+workflow.StatusInterrupted+"' WHERE flow_id=?", spacer)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	var steps, hour int
 	assert.NoError(db.QueryRowContext(ctx, "SELECT COUNT(*) FROM dwarf_steps WHERE flow_id=?", wide).Scan(&steps))
 	assert.Must(assert.True(steps > 5000, "%d steps", steps))
@@ -120,7 +120,7 @@ func seedWideOpenFlow(t *testing.T, db *sequel.DB, advancing bool) (flowKey stri
 			"mariadb": "ANALYZE TABLE " + table, "mssql": "UPDATE STATISTICS " + table}[db.DriverName()]
 		if analyze != "" {
 			rows, err := db.QueryContext(ctx, analyze) // MySQL and MariaDB answer with a result set
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			rows.Close()
 		}
 	}
@@ -223,7 +223,7 @@ func TestCancel_AWideOpenFanOutWritesOnlyTheRoot(t *testing.T) {
 	_, _, wide, _, _ := keys.ParseFlowKey(wideKey)
 
 	before := stepEscalations(t, db)
-	assert.Must(assert.NoError(e.Cancel(ctx, wideKey, "wide")))
+	assert.MustNoError(e.Cancel(ctx, wideKey, "wide"))
 	assert.Equal(before, stepEscalations(t, db), "the Cancel escalated row locks on dwarf_steps to a table lock")
 	var marked int
 	assert.NoError(db.QueryRowContext(ctx, "SELECT COUNT(*) FROM dwarf_steps WHERE flow_id=? AND cancelling<>0", wide).Scan(&marked))
@@ -312,7 +312,7 @@ func TestOrphanRepair_AWideFlowRewindsWithoutEscalating(t *testing.T) {
 	wideKey := seedWideOpenFlow(t, db, true)
 	_, _, wide, _, _ := keys.ParseFlowKey(wideKey)
 	_, err := db.ExecContext(ctx, "UPDATE dwarf_steps SET lease_expires=DATE_ADD_MILLIS(NOW_UTC(), -1000) WHERE flow_id=?", wide)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 
 	before := stepEscalations(t, db)
 	assert.NoError(e.recoverOrphanedFlows(ctx, db, 1))
@@ -333,32 +333,32 @@ func TestRetry_AWideChildIsRetiredWithoutEscalating(t *testing.T) {
 	e, db := wideLocksEngine(t)
 	root := seedTrees(t, db, 1, callShape)[0]
 	var caller, child, childStep int
-	assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE flow_id=?", root).Scan(&caller)))
-	assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT flow_id FROM dwarf_flows WHERE surgraph_step_id=?", caller).Scan(&child)))
-	assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE flow_id=?", child).Scan(&childStep)))
+	assert.MustNoError(db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE flow_id=?", root).Scan(&caller))
+	assert.MustNoError(db.QueryRowContext(ctx, "SELECT flow_id FROM dwarf_flows WHERE surgraph_step_id=?", caller).Scan(&child))
+	assert.MustNoError(db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE flow_id=?", child).Scan(&childStep))
 	for range 13 {
 		_, err := db.ExecContext(ctx,
 			"INSERT INTO dwarf_steps (flow_id, step_depth, step_token, task_name, task_url, status, time_budget_ms,"+
 				" flow_created_hour) SELECT flow_id, step_depth, step_token, task_name, task_url, status, time_budget_ms,"+
 				" flow_created_hour FROM dwarf_steps WHERE flow_id=?", child)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 	}
 	_, err := db.ExecContext(ctx,
 		"INSERT INTO dwarf_flows (flow_token, workflow_url, workflow_name, graph, graph_hash, status, surgraph_flow_id,"+
 			" surgraph_step_id, root_flow_id) SELECT flow_token, workflow_url, workflow_name, graph, graph_hash, status,"+
 			" flow_id, ?, root_flow_id FROM dwarf_flows WHERE flow_id=?", childStep, child)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	for range 13 {
 		_, err := db.ExecContext(ctx,
 			"INSERT INTO dwarf_flows (flow_token, workflow_url, workflow_name, graph, graph_hash, status, surgraph_flow_id,"+
 				" surgraph_step_id, root_flow_id) SELECT flow_token, workflow_url, workflow_name, graph, graph_hash, status,"+
 				" surgraph_flow_id, surgraph_step_id, root_flow_id FROM dwarf_flows WHERE surgraph_flow_id=?", child)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 	}
 	if db.DriverName() == "mssql" {
 		for _, table := range []string{"dwarf_steps", "dwarf_flows"} {
 			_, err := db.ExecContext(ctx, "UPDATE STATISTICS "+table)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 		}
 	}
 

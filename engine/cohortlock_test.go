@@ -175,7 +175,7 @@ func TestCohortStripe_AQueueOutlastingItsLeasesIsReplayed(t *testing.T) {
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
 	e.leaseMargin = 200 * time.Millisecond
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	fk, err := e.Create(ctx, "queue/g", nil, &workflow.FlowOptions{TimeBudget: time.Second})
 	assert.NoError(err)
@@ -183,7 +183,7 @@ func TestCohortStripe_AQueueOutlastingItsLeasesIsReplayed(t *testing.T) {
 	shard, _, flowID, _, err := keys.ParseFlowKey(fk)
 	assert.NoError(err)
 	sh, err := e.db.Shard(shard)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	var spawnID int
 	assert.NoError(db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE flow_id=? AND task_name='A'", flowID).Scan(&spawnID))
@@ -205,7 +205,7 @@ func TestCohortStripe_AQueueOutlastingItsLeasesIsReplayed(t *testing.T) {
 	// The replays' claims size their leases from the rows' budgets: a long one keeps them live until the batch lands
 	// them, however slowly the test gets there, while the queued arrivals keep the lapsed leases they claimed with.
 	_, err = db.ExecContext(ctx, "UPDATE dwarf_steps SET time_budget_ms=? WHERE flow_id=? AND task_name IN ('B1', 'B2')", time.Minute.Milliseconds(), flowID)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	e.recoverOrphanedFlows(ctx, db, shard)
 	waitBatched(t, stripe, shard, spawnID, 4)
 

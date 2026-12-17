@@ -43,7 +43,7 @@ func TestDeletecascadeflow(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	var mu sync.Mutex
 	childStepKeys := map[string]string{} // task name -> step key

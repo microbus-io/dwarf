@@ -41,16 +41,16 @@ func TestWakeChain_ACallerIsNeverWokenAsALeaf(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(context.Background())
 	e.SetHost(stopMux())
-	assert.Must(assert.NoError(e.Startup(ctx)))
+	assert.MustNoError(e.Startup(ctx))
 	rootKey, err := e.Create(ctx, "stop/parent", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	enginetest.AwaitFlowStatus(t, e, rootKey, workflow.StatusInterrupted, time.Minute)
 	_, _, rootID, _, err := keys.ParseFlowKey(rootKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := firstShard(e).DB()
 	var caller, leaseSeq, child int
-	assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT step_id, lease_seq, parked_child_flow_id FROM dwarf_steps WHERE flow_id=? AND status='interrupted'", rootID).
-		Scan(&caller, &leaseSeq, &child)))
+	assert.MustNoError(db.QueryRowContext(ctx, "SELECT step_id, lease_seq, parked_child_flow_id FROM dwarf_steps WHERE flow_id=? AND status='interrupted'", rootID).
+		Scan(&caller, &leaseSeq, &child))
 	assert.Must(assert.True(child != 0, "the caller owns its park"))
 
 	err = db.Transact(ctx, func(tx *sequel.Tx) error {
@@ -73,7 +73,7 @@ func TestWakeChain_TheNextInterruptIsReadThroughItsIndex(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(context.Background())
 	e.SetHost(hosts.NewMux())
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	db := firstShard(e).DB()
 	var explain, priceOut string
 	switch db.DriverName() {

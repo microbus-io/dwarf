@@ -256,7 +256,7 @@ func TestChunk_ALateDescendantKeepsTheRoot(t *testing.T) {
 		" graph, graph_hash, status, surgraph_flow_id, surgraph_step_id, root_flow_id) VALUES (?,?,?,?,?,'"+
 		workflow.StatusCompleted+"',?,0,?)", "0123456789abcdef", "seed/late", "Late", []byte("{}"), "", root, root)
 	r.seams.Resume(diagnostics.CheckpointReapBeforeRootDelete)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	res := <-got
 	assert.NoError(res.err)
 	assert.False(res.done, "the late descendant keeps the root")
@@ -284,13 +284,13 @@ func TestChunk_ALateDescendantWithAKeptPosition(t *testing.T) {
 	stampTree(t, r.db, root)
 	var pos chunkPos
 	_, done, err := deleteChunk(ctx, r.db, r.seams, "", root, capOf(2, 0), &pos)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Must(assert.False(done))
 	assert.Must(assert.True(pos.top > 0, "the chunks have a position: %+v", pos))
 	late, err := r.db.InsertReturnID(ctx, "flow_id", "INSERT INTO dwarf_flows (flow_token, workflow_url, workflow_name,"+
 		" graph, graph_hash, status, surgraph_flow_id, surgraph_step_id, root_flow_id) VALUES (?,?,?,?,?,'"+
 		workflow.StatusCompleted+"',?,0,?)", "0123456789abcdef", "seed/late", "Late", []byte("{}"), "", root, root)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	for range 20 {
 		if _, done, err = deleteChunk(ctx, r.db, r.seams, "", root, capOf(2, 0), &pos); err != nil || done {
 			break
@@ -358,7 +358,7 @@ func TestChunk_CommittedChunksAreCountedWhenALaterOneFails(t *testing.T) {
 	defer r.seams.Withdraw(fault)
 	r.roundOf(ctx, JobSweepDeletion) // the next fails
 	var rm metricdata.ResourceMetrics
-	assert.Must(assert.NoError(reader.Collect(ctx, &rm)))
+	assert.MustNoError(reader.Collect(ctx, &rm))
 	assert.Equal(int64(1), counterSum(rm, "dwarf_flows_reaped"), "the first chunk's child, counted though the next failed")
 	f, _, _ := rowsOf(t, r, root)
 	assert.Equal(4, f, "the root and three children left")
@@ -380,11 +380,11 @@ func TestChunk_AChunkKeepsToItsBytes(t *testing.T) {
 	}
 	var pos chunkPos
 	_, done, err := deleteChunk(ctx, r.db, r.seams, "", root, capOf(4096, 7000), &pos)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.False(done)
 	assert.Equal(4, steps(), "two steps of 3,000 bytes fit 7,000")
 	_, done, err = deleteChunk(ctx, r.db, r.seams, "", root, capOf(4096, 1000), &pos)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.False(done)
 	assert.Equal(3, steps(), "one step over the budget goes alone")
 	for range 10 {
@@ -425,7 +425,7 @@ func TestChunk_AFlowRowIsChargedItsBytes(t *testing.T) {
 			var pos chunkPos
 			for range 20 {
 				_, done, err := deleteChunk(ctx, r.db, r.seams, "", root, capOf(4096, budget), &pos)
-				assert.Must(assert.NoError(err))
+				assert.MustNoError(err)
 				now := left()
 				took := size{rows: before.rows - now.rows, bytes: before.bytes - now.bytes}
 				assert.True(took.bytes <= budget || took.rows == 1, "a chunk took %d rows of %d bytes", took.rows, took.bytes)
@@ -714,7 +714,7 @@ func TestChunk_TheStepBoundaryWalksTheFlowsIndex(t *testing.T) {
 		t.Skip("the plan shapes pinned here are PostgreSQL's, SQLite's, MySQL's and MariaDB's")
 	}
 	today, err := r.archive.Today(ctx)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	for sfx, index := range map[string]string{
 		"":               "idx_dwarf_steps_flow_id",
 		daySuffix(today): "idx_" + migrations.StepsTable(today) + "_flow_id",
@@ -791,11 +791,11 @@ func TestChunk_APopulatedStepReadStopsAtItsBudget(t *testing.T) {
 	}
 	const flow, every, target = 7, 25, 10_000
 	_, err := r.db.ExecContext(ctx, "ALTER TABLE dwarf_steps SET (autovacuum_enabled = false)")
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	_, err = r.db.ExecContext(ctx, "INSERT INTO dwarf_steps (flow_id, step_depth, step_token, task_name, task_url, status,"+
 		" time_budget_ms, flow_created_hour, state_bytes) SELECT CASE WHEN g % $1 = 0 THEN $2 ELSE 1000 + g % 997 END, 1,"+
 		" 'tok', 'T', 'seed/t', 'completed', 60000, 0, 200 FROM generate_series(1, $3) g ORDER BY g", every, flow, every*target)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	plan := func(bounded bool) string {
 		var b strings.Builder
 		errRollback := errors.New("rollback")

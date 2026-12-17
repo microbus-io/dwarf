@@ -43,7 +43,7 @@ func TestSuccessorBatch_WideFanOutKeepsBranchOrder(t *testing.T) {
 	defer e.Shutdown(ctx)
 	mux := hosts.NewMux()
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	width := 150
 	if sh, err := e.db.Shard(1); err == nil {
@@ -92,7 +92,7 @@ func TestSuccessorBatch_WideFanOutKeepsBranchOrder(t *testing.T) {
 
 	// Every branch row carries its own element's ordinal, and they all hang off the one spawn.
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	seed := stepIDsByTask(t, e, "Seed")[0]
 	rows, err := db.QueryContext(ctx,
@@ -135,7 +135,7 @@ func TestSuccessorBatch_LoneSuccessorLinks(t *testing.T) {
 	defer e.Shutdown(ctx)
 	mux := hosts.NewMux()
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	const steps, flows = 6, 8
 	g := workflow.NewGraph("Chain")
@@ -168,7 +168,7 @@ func TestSuccessorBatch_LoneSuccessorLinks(t *testing.T) {
 	wg.Wait()
 
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	rows, err := db.QueryContext(ctx,
 		"SELECT s.step_id, s.flow_id, s.task_name, s.successor_id, n.flow_id, n.predecessor_id, n.task_name"+
@@ -316,7 +316,7 @@ func TestSuccessorBatch_ByteBoundedFanOutKeepsBranchOrder(t *testing.T) {
 	mux := hosts.NewMux()
 	e.SetHost(mux)
 	e.maxPayloadBytes = 110
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	const width = 9
 	g := workflow.NewGraph("ByteBounded")
@@ -353,7 +353,7 @@ func TestSuccessorBatch_ByteBoundedFanOutKeepsBranchOrder(t *testing.T) {
 	}
 
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	rows, err := db.QueryContext(ctx, "SELECT state, state_refs, fan_out_ordinal FROM dwarf_steps WHERE task_name='Work'")
 	assert.NoError(err)
@@ -386,7 +386,7 @@ func TestSuccessorBatch_SleepingFanOutDefersEveryBranch(t *testing.T) {
 	defer e.Shutdown(ctx)
 	mux := hosts.NewMux()
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	const sleep = 700 * time.Millisecond
 	g := workflow.NewGraph("SleepWide")
@@ -410,9 +410,9 @@ func TestSuccessorBatch_SleepingFanOutDefersEveryBranch(t *testing.T) {
 	assert.Equal(workflow.StatusCompleted, outcome.Status)
 
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	rows, err := sh.DB().QueryContext(ctx, "SELECT DATE_DIFF_MILLIS(not_before, created_at) FROM dwarf_steps WHERE task_name='Work'")
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	defer rows.Close()
 	count := 0
 	for rows.Next() {

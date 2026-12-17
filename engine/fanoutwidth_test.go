@@ -42,7 +42,7 @@ func TestEvaluateTransitions_AFanOutPastTheLimitIsRefused(t *testing.T) {
 	g.AddTransition("J", workflow.End)
 
 	state, err := workflow.NewState(map[string]any{"cells": make([]int, maxFanOutWidth+1)})
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	next, err := evaluateTransitions(g, "Seed", workflow.NewRawFlow(), state, maxFanOutWidth)
 	assert.Nil(next)
 	var tooWide *fanOutTooWideError
@@ -59,7 +59,7 @@ func TestEvaluateTransitions_TheLimitCountsEveryEdge(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
 	state, err := workflow.NewState(map[string]any{"cells": []int{1, 2, 3}})
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	refused := func(g *workflow.Graph) {
 		t.Helper()
 		g.AddTransition("Cell", "J")
@@ -107,7 +107,7 @@ func TestEvaluateTransitions_ARefusedArrayIsNotSplit(t *testing.T) {
 	g.SetFanIn("J")
 	g.AddTransition("J", workflow.End)
 	state, err := workflow.NewState(map[string]any{"cells": make([]int, 4*maxFanOutWidth)})
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	allocs := testing.AllocsPerRun(1, func() {
 		_, err := evaluateTransitions(g, "Seed", workflow.NewRawFlow(), state, maxFanOutWidth)
 		var tooWide *fanOutTooWideError
@@ -130,7 +130,7 @@ func TestEvaluateTransitions_TheLimitCountsEveryForEachOfTheStep(t *testing.T) {
 	g.AddTransition("J", workflow.End)
 
 	state, err := workflow.NewState(map[string]any{"as": []int{1, 2, 3}, "bs": []int{1, 2, 3}})
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	next, err := evaluateTransitions(g, "Seed", workflow.NewRawFlow(), state, 6)
 	assert.NoError(err)
 	assert.Len(next, 6)
@@ -177,18 +177,18 @@ func TestFanOutWidth_AnOnErrPastThePayloadLimitKeepsTheTasksChanges(t *testing.T
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
 	e.maxPayloadBytes = 1000
-	assert.Must(assert.NoError(e.setMaxFanOutWidth(3)))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.setMaxFanOutWidth(3))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	flowKey, out, err := e.Run(ctx, "fanoutpad.verify:428/g", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusFailed, out.Status)
 	assert.Contains(out.Error, "past the limit of 3 branches")
 	assert.False(handled.Load(), "onErr did not fit, so the handler is not reached")
 	steps, err := e.History(ctx, flowKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	step, err := e.Step(ctx, steps[0].StepKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusFailed, step.Status)
 	assert.Equal(pad, step.Changes.GetString("pad"), "the task's output is saved")
 }

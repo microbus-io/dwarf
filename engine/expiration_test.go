@@ -227,7 +227,7 @@ func TestExpiration_TerminatesTheOldOpenRoots(t *testing.T) {
 
 	// The walk keeps the open roots only: not the child, not the younger flow.
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	roots, _, reachedYoung, err := e.expiredPage(ctx, db, 0)
 	assert.NoError(err)
@@ -389,7 +389,7 @@ func TestExpiration_SetterRules(t *testing.T) {
 	assert.Equal(http.StatusBadRequest, errors.StatusCode(e.SetFlowExpiration(-time.Second)))
 	assert.NoError(e.SetFlowExpiration(0))
 	assert.NoError(e.SetFlowExpiration(time.Millisecond))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	err := e.SetFlowExpiration(time.Hour)
 	assert.Equal(http.StatusConflict, errors.StatusCode(err))
 	assert.True(err != nil && strings.Contains(err.Error(), "flow expiration"))

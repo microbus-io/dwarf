@@ -73,7 +73,7 @@ func TestLatchResolve_ReportsStoppedFlowsOnly(t *testing.T) {
 	// Two shards, so a board resolving only its own shard's keys is exercised rather than assumed.
 	assert.NoError(e.SetShard(ShardSpec{Index: 1}))
 	assert.NoError(e.SetShard(ShardSpec{Index: 2}))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	stoppedKey, _, err := e.Run(ctx, "latchresolve.verify:0/done", nil, nil)
 	if !assert.NoError(err) {
@@ -147,7 +147,7 @@ func TestLatchResolve_ChunksWithoutDroppingKeys(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	assert.NoError(e.SetHost(mux))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	stoppedKey, _, err := e.Run(ctx, "latchchunk.verify:0/done", nil, nil)
 	if !assert.NoError(err) {
@@ -203,7 +203,7 @@ func TestLatchResolve_RecentStopScanIsOnlyAnOptimization(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	assert.NoError(e.SetHost(mux))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	freshKey, _, err := e.Run(ctx, "latchrecent.verify:0/done", nil, nil)
 	if !assert.NoError(err) {
@@ -293,14 +293,14 @@ func TestLatch_StalledShardHoldsOnlyItsOwnAwaiters(t *testing.T) {
 	assert.NoError(e.SetShard(ShardSpec{Index: 1}))
 	assert.NoError(e.SetShard(ShardSpec{Index: 2}))
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(ctx)))
+	assert.MustNoError(e.Startup(ctx))
 
 	// Placement is random, so create until each shard holds a flow. The extras finish at once (shard 2's
 	// sleep, shard 1's gate only for the first).
 	var onShard [3]string
 	for i := 0; i < 200 && (onShard[1] == "" || onShard[2] == ""); i++ {
 		fk, err := e.Create(ctx, "stall/g", nil, nil)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		shard, _, _, _, _ := keys.ParseFlowKey(fk)
 		if onShard[shard] == "" {
 			onShard[shard] = fk
@@ -331,7 +331,7 @@ func TestLatch_StalledShardHoldsOnlyItsOwnAwaiters(t *testing.T) {
 	}
 
 	sh2, err := e.db.Shard(2)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	size := sh2.TurnLimit()
 	sh2.SetTurnLimit(0)
 	t.Cleanup(func() { sh2.SetTurnLimit(size) }) // before Shutdown, which runs later

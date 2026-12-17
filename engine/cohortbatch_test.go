@@ -90,17 +90,17 @@ func newBatchedCohort(t *testing.T, budget time.Duration) *batchedCohort {
 		c.e.leaseMargin = 200 * time.Millisecond
 		opts = &workflow.FlowOptions{TimeBudget: budget}
 	}
-	assert.Must(assert.NoError(c.e.Startup(t.Context())))
+	assert.MustNoError(c.e.Startup(t.Context()))
 
 	var err error
 	c.flowKey, err = c.e.Create(ctx, "batch/g", nil, opts)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.True(enginetest.WaitUntil(t, 10*time.Second, func() bool { return started.Load() == batchedWidth }), "branches never started")
 	var flowID int
 	c.shard, _, flowID, _, err = keys.ParseFlowKey(c.flowKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	sh, err := c.e.db.Shard(c.shard)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	c.db = sh.DB()
 	assert.NoError(c.db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE flow_id=? AND task_name='Seed'", flowID).Scan(&c.spawnID))
 
@@ -191,8 +191,8 @@ func TestCohortBatch_AReplayBesideItsStaleMemberLands(t *testing.T) {
 	c.e.setClaimsTrackerEnabled(false)
 	leader := c.batch().members[0].stepID
 	var stale int
-	assert.Must(assert.NoError(c.db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE lineage_id=? AND task_name='Branch'"+
-		" AND advancing=1 AND step_id<>? ORDER BY step_id LIMIT_OFFSET(1, 0)", c.spawnID, leader).Scan(&stale)))
+	assert.MustNoError(c.db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE lineage_id=? AND task_name='Branch'"+
+		" AND advancing=1 AND step_id<>? ORDER BY step_id LIMIT_OFFSET(1, 0)", c.spawnID, leader).Scan(&stale))
 	_, err := c.db.ExecContext(ctx, "UPDATE dwarf_steps SET lease_expires=DATE_ADD_MILLIS(NOW_UTC(), -1000) WHERE step_id=?", stale)
 	assert.NoError(err)
 	assert.NoError(c.e.recoverOrphanedFlows(ctx, c.db, c.shard))
@@ -324,13 +324,13 @@ func TestCohortBatch_ALapsedBatchWaitsForNoTurn(t *testing.T) {
 	ctx := context.Background()
 	c := newBatchedCohort(t, 0)
 	sh, err := c.e.db.Shard(c.shard)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	sh.SetTurnLimit(1)
 	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second*enginetest.TimeoutScale())
 	defer cancel()
 	_, hold := sh.WaitTurn(waitCtx)
 	defer hold.Return()
-	assert.Must(assert.NoError(waitCtx.Err()))
+	assert.MustNoError(waitCtx.Err())
 	free, _ := sh.Turns()
 	assert.Must(assert.Zero(free, "a turn is still free"))
 

@@ -40,7 +40,7 @@ func heldShutdown(t *testing.T, e *Engine, host *heldGraphHost) (stopped chan er
 	assert := testarossa.For(t)
 	ctx := context.Background()
 	e.SetHost(host)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	created = make(chan error, 1)
 	go func() {
@@ -160,7 +160,7 @@ func TestLifecycle_AFailedStartupCanBeRetriedAndAShutdownIsFinal(t *testing.T) {
 	e.SetHost(ingressSoloMux("lifecycle.retry"))
 	e.diags.Seams().Inject(diagnostics.FaultInitRuntime)
 	assert.Error(e.Startup(t.Context()), "the injected fault")
-	assert.Must(assert.NoError(e.Startup(t.Context()), "a failed Startup cannot be retried"))
+	assert.MustNoError(e.Startup(t.Context()), "a failed Startup cannot be retried")
 	assert.Equal(http.StatusConflict, errors.StatusCode(e.Startup(t.Context())), "a started engine started again")
 	runCtx, cancel := context.WithTimeout(ctx, 30*time.Second*enginetest.TimeoutScale())
 	defer cancel()
@@ -247,7 +247,7 @@ func TestLifecycle_AShutdownDuringTheLaunch(t *testing.T) {
 			// The engine reports itself started, so the call is admitted, and its step is offered to the cache before
 			// the crew exists.
 			_, err := e.Create(t.Context(), "lifecycle.during/g", nil, nil)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 
 			stopped := make(chan error, 1)
 			if cutoff {
@@ -265,7 +265,7 @@ func TestLifecycle_AShutdownDuringTheLaunch(t *testing.T) {
 			assert.Equal(http.StatusServiceUnavailable, errors.StatusCode(err), "a call was admitted after Shutdown was called")
 
 			seams.Resume(diagnostics.CheckpointRuntimeStarted)
-			assert.Must(assert.NoError(receive(t, started, "Startup")))
+			assert.MustNoError(receive(t, started, "Startup"))
 			if cutoff {
 				assert.True(e.crew.Load().Interrupted(), "the cutoff that fired during the launch was lost")
 				assert.NoError(e.Shutdown(context.Background()))
@@ -295,9 +295,9 @@ func TestLifecycle_ALaterShutdownsCutoffInterrupts(t *testing.T) {
 		cancelledAt.Store(time.Now().UnixNano())
 		return ctx.Err()
 	}))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	_, err := e.Create(t.Context(), "lifecycle.later/g", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	<-inCall
 
 	first := make(chan error, 1)
@@ -347,16 +347,16 @@ func TestLifecycle_ACallThatIgnoresItsInterrupt(t *testing.T) {
 		}
 	}()
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	// A reader of the same database, outlasting e's stop, to read what it recorded.
 	reader := NewEngineUnderTest(t.Name())
 	defer reader.Shutdown(context.Background())
 	reader.SetHost(mux)
-	assert.Must(assert.NoError(reader.SetWorkers(0)))
-	assert.Must(assert.NoError(reader.Startup(t.Context())))
+	assert.MustNoError(reader.SetWorkers(0))
+	assert.MustNoError(reader.Startup(t.Context()))
 
 	fk, err := e.Create(t.Context(), "lifecycle.ignores/g", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	<-inCall
 	shutCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
@@ -373,7 +373,7 @@ func TestLifecycle_ACallThatIgnoresItsInterrupt(t *testing.T) {
 	close(release)
 	assert.NoError(e.Shutdown(context.Background()))
 	out, err := reader.Snapshot(t.Context(), fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusCompleted, out.Status, "the late success was not recorded")
 	assert.Equal(int32(1), calls.Load())
 }
@@ -402,15 +402,15 @@ func TestLifecycle_AStandbyRunsAHandedBackStepAtItsRerunTime(t *testing.T) {
 	e.SetHost(mux)
 	e.leaseMargin = 5 * time.Second
 	e.rerunMargin = margin
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	standby := NewEngineUnderTest(t.Name())
 	defer standby.Shutdown(context.Background())
 	standby.SetHost(mux)
-	assert.Must(assert.NoError(standby.Startup(t.Context())))
+	assert.MustNoError(standby.Startup(t.Context()))
 
 	beforeClaim := time.Now()
 	fk, err := e.Create(t.Context(), "lifecycle.standby/g", nil, &workflow.FlowOptions{TimeBudget: budget})
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	select {
 	case <-inCall:
 	case <-time.After(30 * time.Second * enginetest.TimeoutScale()):
@@ -425,9 +425,9 @@ func TestLifecycle_AStandbyRunsAHandedBackStepAtItsRerunTime(t *testing.T) {
 	var status string
 	var leaseSeq, attempt, redeliveries int
 	var dueInMs float64
-	assert.Must(assert.NoError(firstShard(standby).DB().QueryRowContext(t.Context(),
+	assert.MustNoError(firstShard(standby).DB().QueryRowContext(t.Context(),
 		"SELECT status, lease_seq, attempt, redeliveries, DATE_DIFF_MILLIS(not_before, NOW_UTC()) FROM dwarf_steps WHERE task_name='A'").
-		Scan(&status, &leaseSeq, &attempt, &redeliveries, &dueInMs)))
+		Scan(&status, &leaseSeq, &attempt, &redeliveries, &dueInMs))
 	if calls.Load() == 1 { // the standby has not run it yet
 		assert.Equal(workflow.StatusPending, status)
 		assert.Equal(1, leaseSeq, "the step was not handed back by its own worker")
@@ -439,7 +439,7 @@ func TestLifecycle_AStandbyRunsAHandedBackStepAtItsRerunTime(t *testing.T) {
 	awaitCtx, cancelAwait := context.WithTimeout(context.Background(), 60*time.Second*enginetest.TimeoutScale())
 	defer cancelAwait()
 	out, err := standby.Await(awaitCtx, fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusCompleted, out.Status)
 	assert.Equal(int32(2), calls.Load())
 	ranAfter := time.Unix(0, rerunAt.Load()).Sub(beforeClaim)
@@ -462,9 +462,9 @@ func TestLifecycle_AShutdownWhoseCtxEndsInterrupts(t *testing.T) {
 		<-ctx.Done()
 		return ctx.Err()
 	}))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	_, err := e.Create(t.Context(), "lifecycle.ctxends/g", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	<-inCall
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -537,9 +537,9 @@ func TestLifecycle_ACancellationThatBlocksDoesNotHoldShutdown(t *testing.T) {
 		<-ctx.Done()
 		return ctx.Err()
 	}))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	_, err := e.Create(t.Context(), "lifecycle.stuck/g", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	<-inCall
 
 	cancelled, cancel := context.WithCancel(context.Background())

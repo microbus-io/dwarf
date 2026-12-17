@@ -59,7 +59,7 @@ func flowRows(t *testing.T, e *Engine, fk string) (*sequel.DB, int, int) {
 	shard, _, flowID, _, err := keys.ParseFlowKey(fk)
 	assert.NoError(err)
 	sh, err := e.db.Shard(shard)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	var stepID int
 	assert.NoError(db.QueryRowContext(t.Context(), "SELECT step_id FROM dwarf_steps WHERE flow_id=?", flowID).Scan(&stepID))
@@ -88,7 +88,7 @@ func TestPayloadVer_NewerFlowIsDeferredUnrun(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	fk := createInterruptedFlow(t, e, "newerpayload/g")
 	assert.Equal(int32(1), runs.Load())
@@ -147,7 +147,7 @@ func TestPayloadVer_DeferralBoundFailsTheStep(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	// A flow with state of its own, so an empty final state shows the tails were refused rather than empty.
 	fk, err := e.Create(ctx, "payloadbound/g", map[string]any{"kept": 1}, nil)
@@ -187,7 +187,7 @@ func TestPayloadVer_ReadersRefuseNewerFlows(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	// A flow with state of its own, so an empty final state shows the tails were refused rather than empty.
 	fk, err := e.Create(ctx, "payloadreads/g", map[string]any{"kept": 1}, nil)
@@ -240,16 +240,16 @@ func TestPayloadVer_ContinueReadsANewerSource(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	fk, out, err := e.Run(ctx, "continuenewer/g", map[string]any{"kept": 1}, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusCompleted, out.Status)
 	db, flowID, _ := flowRows(t, e, fk)
 	setFlowPayloadVer(t, db, flowID, payloadVer+1)
 
 	next, err := e.Continue(ctx, fk, map[string]any{"added": 2})
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	out, err = e.Await(ctx, next)
 	assert.NoError(err)
 	if assert.NotNil(out) {
@@ -278,7 +278,7 @@ func TestPayloadVer_ForkRefusesANewerFlow(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	fk, out, err := e.Run(ctx, "forknewer/g", nil, nil)
 	assert.NoError(err)
@@ -329,7 +329,7 @@ func TestPayloadVer_ForkRefusesANewerChainFlow(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	fk, out, err := e.Run(ctx, "forknewersub/parent", nil, nil)
 	assert.NoError(err)
@@ -337,7 +337,7 @@ func TestPayloadVer_ForkRefusesANewerChainFlow(t *testing.T) {
 	shard, hour, flowID, _, err := keys.ParseFlowKey(fk)
 	assert.NoError(err)
 	sh, err := e.db.Shard(shard)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	var childID, doneID int
 	var doneToken string
@@ -379,7 +379,7 @@ func TestPayloadVer_CreateStampsForkCopies(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	fk, out, err := e.Run(ctx, "forkcopies/g", nil, nil)
 	assert.NoError(err)

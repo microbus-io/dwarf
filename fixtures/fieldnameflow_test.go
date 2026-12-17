@@ -47,7 +47,7 @@ func TestFieldNameFlow(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	// Echo copies the hyphenated input to an output, proving such a name reaches the task and comes back.
 	mux.HandleTask(fieldNamePrefix+"/echo", func(ctx context.Context, f *workflow.Flow) error {

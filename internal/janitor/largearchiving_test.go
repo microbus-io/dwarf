@@ -245,14 +245,14 @@ func TestStage_StampGroupsAreAMillisecondApart(t *testing.T) {
 	}
 	rows, err := r.db.QueryContext(ctx, "SELECT archived_at, COUNT(*), MAX(CASE WHEN flow_id=root_flow_id THEN 1 ELSE 0 END)"+
 		" FROM "+migrations.FlowsTable(today)+" WHERE root_flow_id=? GROUP BY archived_at ORDER BY archived_at", root)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	defer rows.Close()
 	var times []time.Time
 	var counts, roots []int
 	for rows.Next() {
 		var at time.Time
 		var n, isRoot int
-		assert.Must(assert.NoError(rows.Scan(&at, &n, &isRoot)))
+		assert.MustNoError(rows.Scan(&at, &n, &isRoot))
 		times, counts, roots = append(times, database.StoredTime(at)), append(counts, n), append(roots, isRoot)
 	}
 	assert.Equal([]int{stageGroup, 1, 1}, counts)
@@ -367,8 +367,8 @@ func TestStage_AnAttemptKeepsItsDay(t *testing.T) {
 	today, err := r.archive.Today(ctx)
 	assert.NoError(err)
 	yesterday := today - 1
-	assert.Must(assert.NoError(makeArchiveDay(t, r, yesterday)))
-	assert.Must(assert.NoError(r.archive.Refresh(ctx)))
+	assert.MustNoError(makeArchiveDay(t, r, yesterday))
+	assert.MustNoError(r.archive.Refresh(ctx))
 	root := seedWideTree(t, r.db, 3, 10, 3)
 	wantFlows, _ := treeRows(t, r, "dwarf_flows", "dwarf_steps", root)
 	setAttempt(t, r, root, r.archive.DayEnds(yesterday).Add(-2*time.Minute))
@@ -376,8 +376,8 @@ func TestStage_AnAttemptKeepsItsDay(t *testing.T) {
 	gotFlows, _ := treeRows(t, r, migrations.FlowsTable(yesterday), migrations.StepsTable(yesterday), root)
 	assert.Equal(wantFlows, gotFlows, "published into the attempt's day")
 	var latest time.Time
-	assert.Must(assert.NoError(r.db.QueryRowContext(ctx, "SELECT archived_at FROM "+migrations.FlowsTable(yesterday)+
-		" WHERE root_flow_id=? ORDER BY archived_at DESC LIMIT_OFFSET(1, 0)", root).Scan(&latest)))
+	assert.MustNoError(r.db.QueryRowContext(ctx, "SELECT archived_at FROM "+migrations.FlowsTable(yesterday)+
+		" WHERE root_flow_id=? ORDER BY archived_at DESC LIMIT_OFFSET(1, 0)", root).Scan(&latest))
 	assert.True(database.StoredTime(latest).Before(r.archive.DayEnds(yesterday)), "inside the day: %v", latest)
 }
 
@@ -392,8 +392,8 @@ func TestStage_ADroppedDayIsReplaced(t *testing.T) {
 	today, err := r.archive.Today(ctx)
 	assert.NoError(err)
 	yesterday := today - 1
-	assert.Must(assert.NoError(makeArchiveDay(t, r, yesterday)))
-	assert.Must(assert.NoError(r.archive.Refresh(ctx)))
+	assert.MustNoError(makeArchiveDay(t, r, yesterday))
+	assert.MustNoError(r.archive.Refresh(ctx))
 	root := seedWideTree(t, r.db, 3, 10, 3)
 	wantFlows, wantSteps := treeRows(t, r, "dwarf_flows", "dwarf_steps", root)
 	stale := r.archive.DayEnds(yesterday).Add(-2 * time.Minute)
@@ -403,7 +403,7 @@ func TestStage_ADroppedDayIsReplaced(t *testing.T) {
 	assert.Must(assert.True(len(copied) > 0, "part copied into yesterday"))
 
 	_, err = r.archive.DropBefore(ctx, today)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.True(r.chunk(ctx), "the chunk finds the day gone, and the attempt is replaced")
 	at := attemptAt(t, r, root)
 	assert.False(at.Equal(stale), "replaced")
@@ -472,9 +472,9 @@ func TestStage_AnOpenFlowHoldsTheTree(t *testing.T) {
 	assert.NoError(err)
 	root := seedWideTree(t, r.db, 3, 10, 3)
 	var child int
-	assert.Must(assert.NoError(r.db.QueryRowContext(ctx, "SELECT MAX(flow_id) FROM dwarf_flows WHERE root_flow_id=?", root).Scan(&child)))
+	assert.MustNoError(r.db.QueryRowContext(ctx, "SELECT MAX(flow_id) FROM dwarf_flows WHERE root_flow_id=?", root).Scan(&child))
 	_, err = r.db.ExecContext(ctx, "UPDATE dwarf_flows SET status='running' WHERE flow_id=?", child)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	r.pass(ctx)
 	assert.Zero(visibleInDay(t, r, today, root))
 	f, _, there := rowsOf(t, r, root)
@@ -493,10 +493,10 @@ func TestStage_TheDirectoryNamesALateFlow(t *testing.T) {
 	assert.NoError(err)
 	root := seedWideTree(t, r.db, 3, 10, 3)
 	var child, hour int
-	assert.Must(assert.NoError(r.db.QueryRowContext(ctx, "SELECT MAX(flow_id) FROM dwarf_flows WHERE root_flow_id=?", root).Scan(&child)))
+	assert.MustNoError(r.db.QueryRowContext(ctx, "SELECT MAX(flow_id) FROM dwarf_flows WHERE root_flow_id=?", root).Scan(&child))
 	_, err = r.db.ExecContext(ctx, "UPDATE dwarf_flows SET created_hour=created_hour-96 WHERE flow_id=?", child)
-	assert.Must(assert.NoError(err))
-	assert.Must(assert.NoError(r.db.QueryRowContext(ctx, "SELECT created_hour FROM dwarf_flows WHERE flow_id=?", child).Scan(&hour)))
+	assert.MustNoError(err)
+	assert.MustNoError(r.db.QueryRowContext(ctx, "SELECT created_hour FROM dwarf_flows WHERE flow_id=?", child).Scan(&hour))
 	r.pass(ctx)
 	if now, _ := r.archive.Today(ctx); now != today {
 		t.Skip("midnight passed during the test")
@@ -517,14 +517,14 @@ func TestStage_AHalfDroppedDayIsReplaced(t *testing.T) {
 	today, err := r.archive.Today(ctx)
 	assert.NoError(err)
 	yesterday := today - 1
-	assert.Must(assert.NoError(makeArchiveDay(t, r, yesterday)))
-	assert.Must(assert.NoError(r.archive.Refresh(ctx)))
+	assert.MustNoError(makeArchiveDay(t, r, yesterday))
+	assert.MustNoError(r.archive.Refresh(ctx))
 	root := seedWideTree(t, r.db, 3, 10, 3)
 	stale := r.archive.DayEnds(yesterday).Add(-2 * time.Minute)
 	setAttempt(t, r, root, stale)
 	r.chunk(ctx)
 	_, err = r.db.ExecContext(ctx, "DROP TABLE "+migrations.FlowsTable(yesterday))
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	r.chunk(ctx)
 	assert.False(attemptAt(t, r, root).Equal(stale), "replaced")
 	r.pass(ctx)
@@ -621,14 +621,14 @@ func TestStage_AnAttemptGoesOnWhenNoneMayStart(t *testing.T) {
 	today, err := r.archive.Today(ctx)
 	assert.NoError(err)
 	yesterday := today - 1
-	assert.Must(assert.NoError(makeArchiveDay(t, r, yesterday)))
+	assert.MustNoError(makeArchiveDay(t, r, yesterday))
 	old := seedWideTree(t, r.db, 3, 10, 3)
 	setAttempt(t, r, old, r.archive.DayEnds(yesterday).Add(-2*time.Minute))
 	fresh := seedWideTree(t, r.db, 3, 10, 3)
 	small := seedTrees(t, r.db, 1, callShape)[0]
 	_, err = r.db.ExecContext(ctx, "DROP TABLE "+migrations.FlowsTable(today+1))
-	assert.Must(assert.NoError(err))
-	assert.Must(assert.NoError(r.archive.Refresh(ctx)))
+	assert.MustNoError(err)
+	assert.MustNoError(r.archive.Refresh(ctx))
 	if now, _ := r.archive.Today(ctx); now != today {
 		t.Skip("midnight passed during the test")
 	}
@@ -730,8 +730,8 @@ func TestStage_ArchiveTimesStopAtTheDaysEnd(t *testing.T) {
 	}
 	assert.True(visibleInDay(t, r, today, root) > 0, "published in its day")
 	var latest time.Time
-	assert.Must(assert.NoError(r.db.QueryRowContext(ctx, "SELECT archived_at FROM "+migrations.FlowsTable(today)+
-		" WHERE root_flow_id=? ORDER BY archived_at DESC LIMIT_OFFSET(1, 0)", root).Scan(&latest)))
+	assert.MustNoError(r.db.QueryRowContext(ctx, "SELECT archived_at FROM "+migrations.FlowsTable(today)+
+		" WHERE root_flow_id=? ORDER BY archived_at DESC LIMIT_OFFSET(1, 0)", root).Scan(&latest))
 	assert.Equal(last, database.StoredTime(latest), "held at the day's last millisecond")
 }
 
@@ -746,11 +746,11 @@ func TestStage_AStaleDirectoryRowIsMoved(t *testing.T) {
 	assert.NoError(err)
 	root := seedWideTree(t, r.db, 3, 10, 3)
 	var child int
-	assert.Must(assert.NoError(r.db.QueryRowContext(ctx, "SELECT MAX(flow_id) FROM dwarf_flows WHERE root_flow_id=?", root).Scan(&child)))
+	assert.MustNoError(r.db.QueryRowContext(ctx, "SELECT MAX(flow_id) FROM dwarf_flows WHERE root_flow_id=?", root).Scan(&child))
 	_, err = r.db.ExecContext(ctx, "UPDATE dwarf_flows SET created_hour=created_hour-96 WHERE flow_id=?", child)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	_, err = r.db.ExecContext(ctx, "INSERT INTO "+archiver.DirectoryTable+" (flow_id, day) VALUES (?, ?)", child, today-5)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	r.pass(ctx)
 	if now, _ := r.archive.Today(ctx); now != today {
 		t.Skip("midnight passed during the test")
@@ -827,14 +827,14 @@ func TestStage_AStartedAttemptBehindABatchIsReached(t *testing.T) {
 	today, err := r.archive.Today(ctx)
 	assert.NoError(err)
 	yesterday := today - 1
-	assert.Must(assert.NoError(makeArchiveDay(t, r, yesterday)))
+	assert.MustNoError(makeArchiveDay(t, r, yesterday))
 	ahead := seedTrees(t, r.db, 3, callShape) // due first: closed first
 	time.Sleep(5 * time.Millisecond)
 	root := seedWideTree(t, r.db, 3, 10, 3)
 	setAttempt(t, r, root, r.archive.DayEnds(yesterday).Add(-2*time.Minute))
 	_, err = r.db.ExecContext(ctx, "DROP TABLE "+migrations.FlowsTable(today+1))
-	assert.Must(assert.NoError(err))
-	assert.Must(assert.NoError(r.archive.Refresh(ctx)))
+	assert.MustNoError(err)
+	assert.MustNoError(r.archive.Refresh(ctx))
 	if now, _ := r.archive.Today(ctx); now != today {
 		t.Skip("midnight passed during the test")
 	}
@@ -857,8 +857,8 @@ func TestStage_ADroppedDayIsReplacedWhileWaitingToPublish(t *testing.T) {
 	today, err := r.archive.Today(ctx)
 	assert.NoError(err)
 	dest := today - 2 // its next day is not made: the copy finishes and waits
-	assert.Must(assert.NoError(makeArchiveDay(t, r, dest)))
-	assert.Must(assert.NoError(r.archive.Refresh(ctx)))
+	assert.MustNoError(makeArchiveDay(t, r, dest))
+	assert.MustNoError(r.archive.Refresh(ctx))
 	root := seedWideTree(t, r.db, 3, 10, 3)
 	stale := r.archive.DayEnds(dest).Add(-2 * time.Minute)
 	setAttempt(t, r, root, stale)
@@ -868,7 +868,7 @@ func TestStage_ADroppedDayIsReplacedWhileWaitingToPublish(t *testing.T) {
 	assert.Equal(10, r.large().stages[root].seen, "the waiting copy keeps its position")
 
 	_, err = r.archive.DropBefore(ctx, dest+1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.True(r.chunk(ctx), "the wait finds the day gone, and the attempt is replaced")
 	assert.False(attemptAt(t, r, root).Equal(stale), "replaced")
 	r.pass(ctx)
@@ -989,8 +989,8 @@ func TestStage_ADroppedDayDuringTheLiveCleanup(t *testing.T) {
 	today, err := r.archive.Today(ctx)
 	assert.NoError(err)
 	yesterday := today - 1
-	assert.Must(assert.NoError(makeArchiveDay(t, r, yesterday)))
-	assert.Must(assert.NoError(r.archive.Refresh(ctx)))
+	assert.MustNoError(makeArchiveDay(t, r, yesterday))
+	assert.MustNoError(r.archive.Refresh(ctx))
 	root := seedWideTree(t, r.db, 3, 10, 3)
 	setAttempt(t, r, root, r.archive.DayEnds(yesterday).Add(-2*time.Minute))
 	r.pass(ctx) // published; the live copy is larger than a batch, so it stays
@@ -999,7 +999,7 @@ func TestStage_ADroppedDayDuringTheLiveCleanup(t *testing.T) {
 	assert.Must(assert.True(there, "the live copy still there"))
 
 	_, err = r.archive.DropBefore(ctx, today)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	errorsBefore := r.logs.count("Janitor:")
 	r.cleanUp(ctx)
 	_, _, there = rowsOf(t, r, root)
@@ -1082,8 +1082,8 @@ func TestStage_OldestAttemptDuringDayOutage(t *testing.T) {
 	setAttempt(t, r, root, updatedAt(t, r, root).Add(-time.Minute))
 	r.seams.InjectN(diagnostics.Join(diagnostics.FaultReapStageChunk, strconv.Itoa(root)), 1000)
 	_, err = r.db.ExecContext(ctx, "DROP TABLE "+migrations.FlowsTable(today+1))
-	assert.Must(assert.NoError(err))
-	assert.Must(assert.NoError(r.archive.Refresh(ctx)))
+	assert.MustNoError(err)
+	assert.MustNoError(r.archive.Refresh(ctx))
 	r.pass(ctx)
 	age, ok := r.oldestAttempt()
 	assert.True(ok && age >= time.Minute, "an unpublished minute-old attempt: %v", age)
@@ -1106,7 +1106,7 @@ func TestStage_TheCopiedRowsAreCounted(t *testing.T) {
 	}
 	staged := func() int64 {
 		var rm metricdata.ResourceMetrics
-		assert.Must(assert.NoError(reader.Collect(ctx, &rm)))
+		assert.MustNoError(reader.Collect(ctx, &rm))
 		return counterSum(rm, "dwarf_archive_staged_rows")
 	}
 	partial := staged()
@@ -1214,7 +1214,7 @@ func TestStage_PublishedCleanupNotUnarchived(t *testing.T) {
 			deleteLive(t, r, ordinary)
 			r.cleanUp(ctx)
 			var rm metricdata.ResourceMetrics
-			assert.Must(assert.NoError(reader.Collect(ctx, &rm)))
+			assert.MustNoError(reader.Collect(ctx, &rm))
 			assert.Equal(int64(11), counterSum(rm, "dwarf_flows_archived"))
 			assert.Equal(int64(2), counterSum(rm, "dwarf_flows_reaped"), "the ordinary tree alone")
 			flows, _, _ := rowsOf(t, r, root)
@@ -1239,7 +1239,7 @@ func TestStage_APublishedLiveCopyDeletedInChunksIsNotReaped(t *testing.T) {
 	f, _, _ := rowsOf(t, r, root)
 	assert.Zero(f, "the live copy is deleted")
 	var rm metricdata.ResourceMetrics
-	assert.Must(assert.NoError(reader.Collect(ctx, &rm)))
+	assert.MustNoError(reader.Collect(ctx, &rm))
 	assert.Equal(int64(11), counterSum(rm, "dwarf_flows_archived"))
 	assert.Zero(counterSum(rm, "dwarf_flows_reaped"), "archived, so not reaped")
 }
@@ -1254,7 +1254,7 @@ func TestSize_AStagingChunkKeepsToItsBytes(t *testing.T) {
 	r.settings.stageRows, r.settings.stageBytes = 1000, 5000
 	r.settings.batchRows, r.settings.batchBytes = 4096, 7000
 	today, err := r.archive.Today(ctx)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	root := seedWideTree(t, r.db, 2, 3, 2) // 4 flows, 8 steps
 	setStepBytes(t, r, root, 3000, 0)      // 24,000 bytes
 	r.startAttempts(ctx)
@@ -1262,7 +1262,7 @@ func TestSize_AStagingChunkKeepsToItsBytes(t *testing.T) {
 	for i := 0; i < 40 && visibleInDay(t, r, today, root) == 0; i++ {
 		r.chunk(ctx)
 		var n int
-		assert.Must(assert.NoError(r.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+migrations.StepsTable(today)).Scan(&n)))
+		assert.MustNoError(r.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+migrations.StepsTable(today)).Scan(&n))
 		copied = append(copied, n)
 	}
 	if now, _ := r.archive.Today(ctx); now != today {
@@ -1390,13 +1390,13 @@ func TestSize_AStagedFlowRowIsChargedItsBytes(t *testing.T) {
 			r := newRig(t, 30)
 			r.settings.stageRows, r.settings.batchRows, r.settings.batchBytes = 1, 4096, budget
 			today, err := r.archive.Today(ctx)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			root := seedWideTree(t, r.db, shape.rootSteps, shape.kids, shape.kidSts)
 			setStepBytes(t, r, root, 3000, 6000)
 			ids := treeIDs(t, r, root)
 			due, dueArgs := closedDueSQL(0)
 			at, ok, err := claimAttempt(ctx, r.db, root, due, dueArgs, filing(t, r), time.Time{})
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			assert.Must(assert.True(ok, "claimed"))
 			r.janitor()
 			pos := stagePos{at: at}
@@ -1404,7 +1404,7 @@ func TestSize_AStagedFlowRowIsChargedItsBytes(t *testing.T) {
 			for i := 0; ; i++ {
 				assert.Must(assert.True(i < 20, "not finished in 20 chunks"))
 				n, _, done, err := r.large().stageChunk(ctx, r.db, root, &pos)
-				assert.Must(assert.NoError(err))
+				assert.MustNoError(err)
 				now := treeSize(t, r, migrations.FlowsTable(today), migrations.StepsTable(today), ids)
 				took := size{rows: now.rows - before.rows, bytes: now.bytes - before.bytes}
 				assert.True(took.bytes <= budget || took.rows == 1, "a chunk took %d rows of %d bytes", took.rows, took.bytes)
@@ -1446,7 +1446,7 @@ func TestStage_AFailingCopyIsAFailureUntilALapFailsNone(t *testing.T) {
 	assert.True(r.large().failingFor(time.Now()) >= 20*time.Millisecond, "held through the rounds since")
 
 	var rm metricdata.ResourceMetrics
-	assert.Must(assert.NoError(reader.Collect(ctx, &rm)))
+	assert.MustNoError(reader.Collect(ctx, &rm))
 	var labelled bool
 	for _, sm := range rm.ScopeMetrics {
 		for _, m := range sm.Metrics {

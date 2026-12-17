@@ -49,7 +49,7 @@ func TestDeepsubgraphflow(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	const depth = 4 // intermediate levels g0..g3; g4 is the interrupting leaf
 

@@ -49,7 +49,7 @@ func TestLeaseFence_FailStep(t *testing.T) {
 	setup := func(t *testing.T, e *Engine, ownerSeq int) {
 		assert := testarossa.For(t)
 		sh, err := e.db.Shard(1)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		db := sh.DB()
 		// flow_id is auto-increment; the first insert on a fresh per-test DB is flow_id=1 on every driver.
 		_, err = db.ExecContext(ctx,
@@ -69,7 +69,7 @@ func TestLeaseFence_FailStep(t *testing.T) {
 	statuses := func(t *testing.T, e *Engine) (flowStatus, stepStatus string) {
 		assert := testarossa.For(t)
 		sh, err := e.db.Shard(1)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		db := sh.DB()
 		db.QueryRowContext(ctx, "SELECT status FROM dwarf_flows WHERE flow_id=1").Scan(&flowStatus)
 		db.QueryRowContext(ctx, "SELECT status FROM dwarf_steps WHERE step_id=1").Scan(&stepStatus)
@@ -81,7 +81,7 @@ func TestLeaseFence_FailStep(t *testing.T) {
 		e := NewEngineUnderTest(t.Name())
 		defer e.Shutdown(ctx)
 		e.SetHost(hosts.NewMux())
-		assert.Must(assert.NoError(e.Startup(t.Context())))
+		assert.MustNoError(e.Startup(t.Context()))
 		setup(t, e, 5) // the owner holds generation 5
 
 		// A zombie holding the prior generation 4 returns an error late. It must write nothing.
@@ -99,7 +99,7 @@ func TestLeaseFence_FailStep(t *testing.T) {
 		e := NewEngineUnderTest(t.Name())
 		defer e.Shutdown(ctx)
 		e.SetHost(hosts.NewMux())
-		assert.Must(assert.NoError(e.Startup(t.Context())))
+		assert.MustNoError(e.Startup(t.Context()))
 		setup(t, e, 5)
 
 		// The current owner (generation 5) fails the step normally.
@@ -223,7 +223,7 @@ func TestLeaseFence_CompletionNoDuplicateSuccessor(t *testing.T) {
 	eng.setClaimsTrackerEnabled(false)
 	assert.NoError(eng.SetWorkers(3))
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	flowKey, outcome, unblock := zombieDispatch(t, eng, "lfb/g", "A", &aCalls, aStarted, aRelease)
 	defer unblock()
@@ -298,7 +298,7 @@ func TestLeaseFence_CohortNoDoubleArrival(t *testing.T) {
 	eng.setClaimsTrackerEnabled(false)
 	assert.NoError(eng.SetWorkers(4))
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	flowKey, outcome, unblock := zombieDispatch(t, eng, "lfc/g", "X", &xCalls, xStarted, xRelease)
 	defer unblock()
@@ -365,7 +365,7 @@ func TestLeaseFence_RecoveryResetFenced(t *testing.T) {
 	eng.setClaimsTrackerEnabled(false)
 	assert.NoError(eng.SetWorkers(3))
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	// The first (zombie) dispatch of A completes, its transition tx fails, and the recovery defer freezes at the
 	// reset checkpoint with A `completed` under generation N.
@@ -482,7 +482,7 @@ func TestLeaseFence_RetryRewindFenced(t *testing.T) {
 	eng.setClaimsTrackerEnabled(false)
 	assert.NoError(eng.SetWorkers(3))
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	flowKey, outcome, unblock := zombieDispatch(t, eng, "lfr/g", "A", &aCalls, aStarted, aRelease)
 	defer unblock()
@@ -563,7 +563,7 @@ func TestLeaseFence_SubgraphParkFenced(t *testing.T) {
 	eng.setClaimsTrackerEnabled(false)
 	assert.NoError(eng.SetWorkers(3))
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	flowKey, outcome, unblock := zombieDispatch(t, eng, "lfs/g", "A", &aCalls, aStarted, aRelease)
 	defer unblock()
@@ -634,7 +634,7 @@ func TestLeaseRecovery_EndToEnd(t *testing.T) {
 	assert.NoError(eng.SetWorkers(3))
 	eng.SetHost(mux)
 	eng.SetMeterProvider(mp)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	flowKey, outcome, unblock := zombieDispatch(t, eng, "lr/g", "A", &aCalls, aStarted, aRelease)
 	defer unblock()
@@ -692,9 +692,9 @@ func TestFailStep_TerminalStatusGuard(t *testing.T) {
 		assert := testarossa.For(t)
 		e := NewEngineUnderTest(t.Name())
 		e.SetHost(hosts.NewMux())
-		assert.Must(assert.NoError(e.Startup(t.Context())))
+		assert.MustNoError(e.Startup(t.Context()))
 		sh, err := e.db.Shard(1)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		db := sh.DB()
 		_, err = db.ExecContext(ctx,
 			"INSERT INTO dwarf_flows (flow_token, workflow_url, workflow_name, graph, graph_hash, status, root_flow_id, time_budget_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -788,9 +788,9 @@ func TestFailStep_HeldStates(t *testing.T) {
 			e := NewEngineUnderTest(t.Name())
 			defer e.Shutdown(ctx)
 			e.SetHost(hosts.NewMux())
-			assert.Must(assert.NoError(e.Startup(t.Context())))
+			assert.MustNoError(e.Startup(t.Context()))
 			sh, err := e.db.Shard(1)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			db := sh.DB()
 
 			flowStatus := tc.row.flowStatus
@@ -859,7 +859,7 @@ func createdHourOf(t *testing.T, e *Engine, flowID int) int {
 	t.Helper()
 	assert := testarossa.For(t)
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	var hour int
 	assert.NoError(db.QueryRowContext(t.Context(), "SELECT created_hour FROM dwarf_flows WHERE flow_id=?", flowID).Scan(&hour))

@@ -56,7 +56,7 @@ func TestRefillDecoupled_MultiShardDrains(t *testing.T) {
 	assert.NoError(e.SetHost(mux))
 	assert.NoError(e.SetShard(ShardSpec{Index: 1}))
 	assert.NoError(e.SetShard(ShardSpec{Index: 2}))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	keys := make([]string, 24)
 	for i := range keys {
@@ -96,7 +96,7 @@ func TestRefillInterval_OneCyclePerPistonNoTrigger(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	assert.NoError(e.SetHost(mux))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	// diagnostics.FaultDropDoorbell removes the local Offer entirely, so nothing but a cycle can discover this step.
 	e.diags.Seams().InjectN(diagnostics.FaultDropDoorbell, 1<<20)
@@ -124,7 +124,7 @@ func TestRefillInterval_OverridePinsAndRestores(t *testing.T) {
 	defer e.Shutdown(t.Context())
 	assert.NoError(e.SetHost(hosts.NewMux()))
 	assert.NoError(e.SetShard(ShardSpec{Index: 1, MaxConnections: 48}))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	derived, tallyGap := e.actorsOn(1).piston.TallyCadence()
 	assert.True(derived > 0, "a started engine derives and pushes a period")
@@ -246,7 +246,7 @@ func TestRefillInterval_IndependentOfShardCount(t *testing.T) {
 		for idx := 1; idx <= shards; idx++ {
 			assert.NoError(e.SetShard(ShardSpec{Index: idx, MaxConnections: 48}))
 		}
-		assert.Must(assert.NoError(e.Startup(t.Context())))
+		assert.MustNoError(e.Startup(t.Context()))
 	}
 
 	one := newSolo(t, "one")
@@ -287,7 +287,7 @@ func TestRefillInterval_DeepBacklogLiveness(t *testing.T) {
 	e.SetHost(mux)
 	e.SetWorkers(1)                                            // capacity 2, against a backlog of 10
 	assert.NoError(e.setRefillInterval(50 * time.Millisecond)) // the over-limiting regime; must still drain, just slower
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	keys := make([]string, 10)
 	for i := range keys {
@@ -329,7 +329,7 @@ func TestRefillScan_BoundedPerFairnessKey(t *testing.T) {
 	defer e.Shutdown(ctx)
 	assert.NoError(e.SetHost(mux))
 	assert.NoError(e.SetWorkers(0))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	// A deep backlog on two tenants: 40 steps each, far past any per-key limit used below.
 	const perTenant = 40
@@ -412,7 +412,7 @@ func TestRefillInterval_OverrideSerializesWithAPoolRecompute(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(t.Context())
 	assert.NoError(e.SetHost(noopHost{}))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	derived, _ := e.actorsOn(1).piston.SupplyCadence()
 	const pinned = 42 * time.Millisecond
 	if !assert.NotEqual(pinned, derived, "fixture: the pin must differ from the derived period") {

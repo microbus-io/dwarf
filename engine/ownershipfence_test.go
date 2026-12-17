@@ -70,14 +70,14 @@ func TestCompleteFlow_StaleWorkerIsFenced(t *testing.T) {
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
 	assert.NoError(e.SetWorkers(0))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	fk, err := e.Create(ctx, "stalecomplete/g", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	shard, _, flowID, _, err := keys.ParseFlowKey(fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	sh, err := e.db.Shard(shard)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	stepOf := func(task string) int {
 		var id int
@@ -195,16 +195,16 @@ func TestSubgraphRevive_StaleChildDoesNotSettleNewPark(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	// The first child's revive is lost, wedging the caller on a completed child.
 	e.diags.Seams().Inject(diagnostics.FaultSubgraphReviveLost)
 	fk, err := e.Create(ctx, "stalechild/root", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	shard, _, rootFlowID, _, err := keys.ParseFlowKey(fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	sh, err := e.db.Shard(shard)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	var callerID int
 	assert.NoError(db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE flow_id=? AND task_name='Caller'", rootFlowID).Scan(&callerID))
@@ -300,12 +300,12 @@ func TestResume_ConcurrentResumesOfOneLeaf(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	fk, err := e.Create(ctx, "twogates/g", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	shard, _, flowID, _, err := keys.ParseFlowKey(fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	interrupted := "SELECT COUNT(*) FROM dwarf_steps WHERE flow_id=? AND status='" + workflow.StatusInterrupted + "'"
 	assert.True(enginetest.WaitUntil(t, 10*time.Second, func() bool { return enginetest.CountRows(t, e, shard, interrupted, flowID) == 2 }),
 		"both branches never interrupted")
@@ -407,18 +407,18 @@ func TestSubgraphRevive_StaleDeliveryWaitingOnTheRowLock(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	if db.DriverName() != "pgx" {
 		t.Skip("the snapshot-before-lock interleaving is PostgreSQL's")
 	}
 
 	fk, err := e.Create(ctx, "rowlock/root", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	shard, _, rootFlowID, _, err := keys.ParseFlowKey(fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	select {
 	case <-started:
 	case <-time.After(10 * time.Second * enginetest.TimeoutScale()):
@@ -431,10 +431,10 @@ func TestSubgraphRevive_StaleDeliveryWaitingOnTheRowLock(t *testing.T) {
 
 	// Hold the caller row, and start a stale delivery for A: it takes its snapshot and waits on the row.
 	holder, err := db.BeginTx(ctx, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	defer holder.Rollback()
 	_, err = holder.ExecContext(ctx, "SELECT step_id FROM dwarf_steps WHERE step_id=? FOR UPDATE", callerID)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	var staleRevived bool
 	delivered := make(chan error, 1)
 	go func() {
@@ -449,7 +449,7 @@ func TestSubgraphRevive_StaleDeliveryWaitingOnTheRowLock(t *testing.T) {
 	assert.NoError(err)
 	_, err = holder.ExecContext(ctx, "UPDATE dwarf_steps SET parked_child_flow_id=? WHERE step_id=?", childA+1_000_000, callerID)
 	assert.NoError(err)
-	assert.Must(assert.NoError(holder.Commit()))
+	assert.MustNoError(holder.Commit())
 	select {
 	case err := <-delivered:
 		assert.NoError(err)
@@ -573,13 +573,13 @@ func staleResumeOfAReinterruptedLeaf(t *testing.T, freeze string, sibling bool) 
 	defer close(releaseSibling) // ahead of the Shutdowns, so a held Sibling never blocks a drain
 	for _, eng := range []*Engine{e, p} {
 		eng.SetHost(mux)
-		assert.Must(assert.NoError(eng.Startup(t.Context())))
+		assert.MustNoError(eng.Startup(t.Context()))
 	}
 
 	fk, err := e.Create(ctx, "reinterrupt/g", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	shard, _, flowID, _, err := keys.ParseFlowKey(fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	interrupted := func(task string, attempt int) bool {
 		q := "SELECT COUNT(*) FROM dwarf_steps WHERE flow_id=? AND task_name=? AND attempt=? AND status='" + workflow.StatusInterrupted + "'"
 		return enginetest.CountRows(t, e, shard, q, flowID, task, attempt) == 1
@@ -600,7 +600,7 @@ func staleResumeOfAReinterruptedLeaf(t *testing.T, freeze string, sibling bool) 
 	case <-time.After(10 * time.Second * enginetest.TimeoutScale()):
 		t.Fatal("the stale Resume never reached its checkpoint")
 	}
-	assert.Must(assert.NoError(p.Resume(ctx, fk, map[string]any{"answer": "first"}))) // answers Gate's first interrupt
+	assert.MustNoError(p.Resume(ctx, fk, map[string]any{"answer": "first"})) // answers Gate's first interrupt
 	assert.Must(assert.True(enginetest.WaitUntil(t, 10*time.Second, func() bool { return interrupted("Gate", 1) }), "Gate never interrupted again"))
 
 	e.diags.Seams().Resume(freeze)
@@ -722,13 +722,13 @@ func TestResume_AChainIsSelectedFromOneRead(t *testing.T) {
 	defer close(releaseSibling) // ahead of the Shutdowns, so a held Sibling never blocks a drain
 	for _, eng := range []*Engine{e, p} {
 		eng.SetHost(mux)
-		assert.Must(assert.NoError(eng.Startup(t.Context())))
+		assert.MustNoError(eng.Startup(t.Context()))
 	}
 
 	fk, err := e.Create(ctx, "chainsel/root", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	shard, _, _, _, err := keys.ParseFlowKey(fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	waiting := func(task string, attempt int) bool {
 		q := "SELECT COUNT(*) FROM dwarf_steps WHERE task_name=? AND attempt=? AND status='" + workflow.StatusInterrupted + "'"
 		return enginetest.CountRows(t, e, shard, q, task, attempt) == 1
@@ -748,7 +748,7 @@ func TestResume_AChainIsSelectedFromOneRead(t *testing.T) {
 	case <-time.After(10 * time.Second * enginetest.TimeoutScale()):
 		t.Fatal("the Resume never read the tree's flows")
 	}
-	assert.Must(assert.NoError(p.Resume(ctx, fk, map[string]any{"answer": "first"}))) // answers Gate's first interrupt
+	assert.MustNoError(p.Resume(ctx, fk, map[string]any{"answer": "first"})) // answers Gate's first interrupt
 	assert.Must(assert.True(enginetest.WaitUntil(t, 10*time.Second, func() bool { return waiting("Gate", 1) }), "Gate never interrupted again"))
 
 	e.diags.Seams().Resume(freeze)

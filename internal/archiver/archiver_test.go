@@ -182,8 +182,8 @@ func TestArchiver_ADayHasTheLiveTablesColumns(t *testing.T) {
 	db := openShard(t)
 	a := archiver.New(db, archiver.DefaultDayLength, migrations.Archive())
 	today, err := a.Today(ctx)
-	assert.Must(assert.NoError(err))
-	assert.Must(assert.NoError(archiver.Ensure(ctx, a, today)))
+	assert.MustNoError(err)
+	assert.MustNoError(archiver.Ensure(ctx, a, today))
 	for live, day := range map[string]string{"dwarf_flows": migrations.FlowsTable(today), "dwarf_steps": migrations.StepsTable(today)} {
 		want := columnShapes(t, db, live)
 		assert.Equal(columnsOf(t, db, live), columnsOf(t, db, day), "%s's column order", live)

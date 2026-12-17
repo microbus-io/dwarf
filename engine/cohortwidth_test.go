@@ -77,7 +77,7 @@ func TestCohortWidth_Measure(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	holdOff := os.Getenv("DWARF_TESTING_COHORT_HOLD") == "0"
 	if holdOff {
 		e.fanInHoldAt.Store(0)

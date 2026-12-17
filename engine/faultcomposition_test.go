@@ -99,7 +99,7 @@ func TestFaultComposition_FanOutBranch(t *testing.T) {
 	assert.NoError(e.SetWorkers(4))
 	e.SetHost(mux)
 	reader := withManualReader(e)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	// X's transition transaction fails once after X was marked completed with a non-contention error: persist
 	// retries the transaction in place, so X's task runs only ONCE and the cohort arrival is still bumped
@@ -120,7 +120,7 @@ func TestFaultComposition_FanOutBranch(t *testing.T) {
 	_, _, flowID, _, err := keys.ParseFlowKey(fk)
 	assert.NoError(err)
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	var arrivals, size, jSteps int
 	assert.NoError(db.QueryRowContext(context.Background(), "SELECT cohort_arrivals, cohort_size FROM dwarf_steps WHERE flow_id=? AND task_name='A'", flowID).Scan(&arrivals, &size))
@@ -161,7 +161,7 @@ func TestFaultComposition_SubgraphChild(t *testing.T) {
 	e.persistBackoff = shortPersistBackoff
 	e.SetHost(mux)
 	reader := withManualReader(e)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	// X's transition (X->Y) inside the child fails once after X was marked completed: persist retries the
 	// transaction in place, so the child proceeds to Y->END and completes without re-running X, and the parent
@@ -228,7 +228,7 @@ func TestFaultComposition_CompoundWakeLoss(t *testing.T) {
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
 	reader := withManualReader(e)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	// Drop the create-time doorbell AND the terminal signalStop: neither wake reaches its consumer.
 	e.diags.Seams().Inject(diagnostics.FaultDropDoorbell)
@@ -299,7 +299,7 @@ func TestFaultComposition_DeepSubgraphReviveLoss(t *testing.T) {
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
 	reader := withManualReader(e)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	// The first child to complete is the deepest (l3, reviving l2's caller): drop that one revive so l2's caller
 	// wedges running+parkedSubgraph with a terminal child.
@@ -311,7 +311,7 @@ func TestFaultComposition_DeepSubgraphReviveLoss(t *testing.T) {
 	shard, _, _, _, err := keys.ParseFlowKey(fk)
 	assert.NoError(err)
 	sh, err := e.db.Shard(shard)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 
 	// Wait until the leaf child (l3) has gone terminal - at that point l2's caller is wedged. The stop fires

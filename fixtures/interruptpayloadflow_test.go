@@ -45,7 +45,7 @@ func TestInterruptpayloadflow(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	graph := workflow.NewGraph("Interrupt")
 	graph.SetURL("Setup", "interruptpayloadflow.verify:428/setup")
@@ -105,7 +105,7 @@ func TestInterruptpayloadflow_AskAgain(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	again := workflow.NewGraph("AskAgain")
 	again.SetURL("Ask", "interruptpayloadflow.verify:428/askagain")
@@ -152,17 +152,17 @@ func TestInterruptpayloadflow_AskAgain(t *testing.T) {
 	asks := func(t *testing.T, workflowURL string) []string {
 		assert := testarossa.For(t)
 		flowKey, err := eng.Create(ctx, workflowURL, nil, nil)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		var questions []string
 		for range 3 {
 			outcome, err := eng.Await(ctx, flowKey)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			if outcome.Status != workflow.StatusInterrupted {
 				assert.Equal(workflow.StatusCompleted, outcome.Status)
 				return questions
 			}
 			questions = append(questions, outcome.InterruptPayload.GetString("question"))
-			assert.Must(assert.NoError(eng.Resume(ctx, flowKey, nil)))
+			assert.MustNoError(eng.Resume(ctx, flowKey, nil))
 		}
 		t.Fatal("the flow is still interrupted after three resumes")
 		return nil

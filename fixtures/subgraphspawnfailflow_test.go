@@ -89,7 +89,7 @@ func TestSubgraphSpawnFailFlow(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(host)
-	assert.Must(assert.NoError(eng.Startup(t.Context())))
+	assert.MustNoError(eng.Startup(t.Context()))
 
 	// A child graph that fails Validate: no transition to END.
 	invalid := workflow.NewGraph("Invalid")

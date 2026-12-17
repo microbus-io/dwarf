@@ -92,9 +92,9 @@ func overlapReviveAndTerminate(t *testing.T, terminateFirst bool) {
 	defer e.Shutdown(ctx)
 	defer close(callBlock) // ahead of Shutdown, which waits for a worker held in the task
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	if db.DriverName() != "pgx" {
 		t.Skip("the overlap is held on PostgreSQL's row locks")
@@ -121,14 +121,14 @@ func overlapReviveAndTerminate(t *testing.T, terminateFirst bool) {
 	seams.Break(diagnostics.CheckpointBeforeCompleteFlowWrite)
 	defer seams.Resume(diagnostics.CheckpointBeforeCompleteFlowWrite)
 	fk, err := e.Create(ctx, "rvo/parent", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Must(assert.True(seams.WaitTimeout(ctx, diagnostics.CheckpointBeforeCompleteFlowWrite, hold), "the child's completion never began"))
 	shard, _, rootFlowID, _, err := keys.ParseFlowKey(fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	var callerID, childFlowID, xID int
-	assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE flow_id=? AND task_name='Call'", rootFlowID).Scan(&callerID)))
-	assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT flow_id FROM dwarf_flows WHERE surgraph_step_id=?", callerID).Scan(&childFlowID)))
-	assert.Must(assert.NoError(db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE flow_id=? AND task_name='X'", childFlowID).Scan(&xID)))
+	assert.MustNoError(db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE flow_id=? AND task_name='Call'", rootFlowID).Scan(&callerID))
+	assert.MustNoError(db.QueryRowContext(ctx, "SELECT flow_id FROM dwarf_flows WHERE surgraph_step_id=?", callerID).Scan(&childFlowID))
+	assert.MustNoError(db.QueryRowContext(ctx, "SELECT step_id FROM dwarf_steps WHERE flow_id=? AND task_name='X'", childFlowID).Scan(&xID))
 
 	// The termination locks the tree's live steps, the parked caller's among them, and holds before the flow rows.
 	seams.Break(diagnostics.CheckpointTerminateAfterStepsLocked)

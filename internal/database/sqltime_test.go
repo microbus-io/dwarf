@@ -39,10 +39,10 @@ func TestSQLTime_ReadsAsTheInstantItNames(t *testing.T) {
 		TestID:      TestID(t.Name()),
 		TestConnCap: 4,
 	})
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	defer set.Close()
 	sh, err := set.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	db := sh.DB()
 	diff := func(x sequel.Executor) float64 {
 		expr, arg := SQLTime(db.DriverName(), time.Now())

@@ -78,7 +78,7 @@ func newHandbackRig(t *testing.T, redeliver bool, work func(ctx context.Context,
 	} else {
 		r.e.SetHost(mux)
 	}
-	assert.Must(assert.NoError(r.e.Startup(t.Context())))
+	assert.MustNoError(r.e.Startup(t.Context()))
 	return r
 }
 
@@ -88,7 +88,7 @@ func (r *handbackRig) create(t *testing.T) {
 	assert := testarossa.For(t)
 	var err error
 	r.flowKey, err = r.e.Create(t.Context(), "handback/g", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 }
 
 // awaitStarted waits for the task to be called.
@@ -173,7 +173,7 @@ func TestHandback_AnInterruptedCall(t *testing.T) {
 			assert.Equal(parkedAsleep, after.parked)
 			assert.Equal(int32(1), r.calls.Load())
 			snap, err := r.e.Snapshot(t.Context(), r.flowKey)
-			assert.Must(assert.NoError(err))
+			assert.MustNoError(err)
 			assert.Equal(workflow.StatusRunning, snap.Status)
 		})
 	}
@@ -190,7 +190,7 @@ func TestHandback_AnInterruptedCall(t *testing.T) {
 		r.awaitStarted(t)
 		r.e.crew.Load().Interrupt()
 		out, err := r.e.Await(t.Context(), r.flowKey)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		assert.Equal(workflow.StatusCompleted, out.Status)
 		assert.Equal(1, out.State.GetInt("x"))
 	})
@@ -268,7 +268,7 @@ func TestHandback_ASubgraphAskedForAsTheInterruptLandsIsSpawned(t *testing.T) {
 	e := coverageEngine(t, mux)
 
 	fk, err := e.Create(t.Context(), "handbackspawn/root", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	<-started
 	e.crew.Load().Interrupt()
 	assert.True(enginetest.WaitUntil(t, 10*time.Second, func() bool {
@@ -296,11 +296,11 @@ func TestHandback_ATerminateBeforeTheHandbackWins(t *testing.T) {
 	r.e.crew.Load().Interrupt()
 	assert.Must(assert.True(seams.WaitTimeout(t.Context(), diagnostics.CheckpointBeforeHandback, 10*time.Second*enginetest.TimeoutScale()), "no hand-back"))
 
-	assert.Must(assert.NoError(r.e.Terminate(t.Context(), r.flowKey, "stopped")))
+	assert.MustNoError(r.e.Terminate(t.Context(), r.flowKey, "stopped"))
 	root := listedRoot(t, r.e, r.flowKey)
 	finishWalk(t, r.e, root, beginWalk(t, r.e, root, 4000))
 	out, err := r.e.Await(t.Context(), r.flowKey)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusTerminated, out.Status)
 
 	seams.Resume(diagnostics.CheckpointBeforeHandback)
@@ -350,7 +350,7 @@ func TestHandback_ContentionOnTheHandback(t *testing.T) {
 		assert.Equal(claimed.leaseSeq, after.leaseSeq)
 		assert.Zero(after.attempt)
 		snap, err := r.e.Snapshot(t.Context(), r.flowKey)
-		assert.Must(assert.NoError(err))
+		assert.MustNoError(err)
 		assert.Equal(workflow.StatusRunning, snap.Status)
 	})
 }

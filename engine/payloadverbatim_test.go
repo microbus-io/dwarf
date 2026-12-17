@@ -50,16 +50,16 @@ func TestPayload_StoredAsWritten(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
+	assert.MustNoError(e.Startup(t.Context()))
 
 	fk, outcome, err := e.Run(ctx, "verbatim/wf", nil, nil)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	assert.Equal(workflow.StatusCompleted, outcome.Status, outcome.Error)
 
 	_, _, flowID, _, err := keys.ParseFlowKey(fk)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
+	assert.MustNoError(err)
 	read := func(column, task string) map[string]json.RawMessage {
 		var data []byte
 		assert.NoError(sh.DB().QueryRowContext(ctx, "SELECT "+column+" FROM dwarf_steps WHERE flow_id=? AND task_name=?", flowID, task).Scan(&data))
