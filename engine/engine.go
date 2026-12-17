@@ -196,9 +196,8 @@ type Engine struct {
 	// while its own claim is still in flight) and expires it with no per-entry sweep - see the package doc.
 	claims *claimstracker.Tracker
 
-	// actors is the run's actors by shard (actors.go): Startup builds and publishes a fresh map per run, so a host
-	// still serving through a Shutdown/Startup restart reads one run's map or the other's - a map assigned in place
-	// under that read is a fatal throw. Each published map is read-only. runDayLength is the run's archive day, in
+	// actors is the run's actors by shard (actors.go): Startup builds and publishes a fresh map, so a host already
+	// serving while it runs reads none or the whole of it - a map assigned in place under that read is a fatal throw. Each published map is read-only. runDayLength is the run's archive day, in
 	// nanoseconds, stored with it.
 	actors       atomic.Pointer[map[int]*shardActors]
 	runDayLength atomic.Int64
