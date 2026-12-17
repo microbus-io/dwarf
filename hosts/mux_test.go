@@ -66,3 +66,21 @@ func TestMux_UnknownURLIsNotFound(t *testing.T) {
 	err = mux.ExecuteTask(ctx, "https://example.com/missing", workflow.NewFlow())
 	assert.Equal(http.StatusNotFound, errors.StatusCode(err))
 }
+
+// TestMux_AnEndedContextRunsNoTask pins that Mux starts no task on a context that has already ended: the engine may
+// cancel a call after its own last check, and a task started anyway would run on past the engine's stop.
+func TestMux_AnEndedContextRunsNoTask(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ran := false
+	mux := hosts.NewMux()
+	mux.HandleTask("https://example.com/hello", func(ctx context.Context, flow *workflow.Flow) error {
+		ran = true
+		return nil
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := mux.ExecuteTask(ctx, "https://example.com/hello", workflow.NewFlow())
+	assert.True(errors.Is(err, context.Canceled), "%v", err)
+	assert.False(ran, "the task ran on an ended context")
+}

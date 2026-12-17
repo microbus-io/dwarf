@@ -1015,34 +1015,32 @@ func TestDispatchers_DrainingReplicasClassPassesToAPeer(t *testing.T) {
 	assert.True(inDrainerClass > 0, "none of the work fell in the drainer's residue class")
 }
 
-// TestDispatchers_RoleFlagsSurviveARestartUnderLoad pins that the role flags are published, not assigned in
-// place: a host still serving through a Shutdown/Startup restart reads them from Create while Startup
-// builds the next run's set, and an in-place map assignment under that read is a fatal throw. Meaningful
-// under -race.
-func TestDispatchers_RoleFlagsSurviveARestartUnderLoad(t *testing.T) {
+// TestDispatchers_RoleFlagsSurviveAStartupUnderLoad pins that the role flags are published, not assigned in place: a
+// host already serving reads them from Create while Startup builds the run's set, and an in-place map assignment under
+// that read is a fatal throw. Meaningful under -race.
+func TestDispatchers_RoleFlagsSurviveAStartupUnderLoad(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
-	e := NewEngineUnderTest(t.Name())
-	defer e.Shutdown(t.Context())
-	assert.NoError(e.SetHost(noopHost{}))
-	assert.NoError(e.SetShard(ShardSpec{Index: 1, MaxConnections: 24}))
-	assert.Must(assert.NoError(e.Startup(t.Context())))
-
-	var stop atomic.Bool
-	var wg sync.WaitGroup
-	wg.Go(func() {
-		for !stop.Load() {
-			e.dispatchesOn(1)
-			e.pickShard(context.Background())
+	for i := range 3 {
+		e := NewEngineUnderTest(t.Name() + "#" + strconv.Itoa(i))
+		assert.NoError(e.SetHost(noopHost{}))
+		assert.NoError(e.SetShard(ShardSpec{Index: 1, MaxConnections: 24}))
+		var stop atomic.Bool
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			for !stop.Load() {
+				e.dispatchesOn(1)
+				e.pickShard(context.Background())
+			}
+		})
+		err := e.Startup(t.Context())
+		stop.Store(true)
+		wg.Wait()
+		if assert.NoError(err) {
+			assert.True(e.dispatchesOn(1))
 		}
-	})
-	for range 3 {
-		assert.NoError(e.Shutdown(t.Context()))
-		assert.Must(assert.NoError(e.Startup(t.Context())))
+		assert.NoError(e.Shutdown(context.Background()))
 	}
-	stop.Store(true)
-	wg.Wait()
-	assert.True(e.dispatchesOn(1))
 }
 
 // twoReplicaFleet stands up a dispatcher (dispatcherID) and a reader (readerID) on one two-dispatcher shard, beside

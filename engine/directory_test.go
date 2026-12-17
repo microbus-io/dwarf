@@ -17,6 +17,7 @@ limitations under the License.
 package engine
 
 import (
+	"context"
 	"net/http"
 	"testing"
 	"time"
@@ -65,7 +66,7 @@ func TestDirectory_ShortDaysNameMovesFarFromTheHour(t *testing.T) {
 	assert := testarossa.For(t)
 	ctx := t.Context()
 	e := NewEngineUnderTest(t.Name())
-	t.Cleanup(func() { e.Shutdown(ctx) })
+	t.Cleanup(func() { e.Shutdown(context.Background()) })
 	e.SetHost(treeMux())
 	e.archiveGrace = 0
 	e.archiveDayOverride = shortArchiveDay

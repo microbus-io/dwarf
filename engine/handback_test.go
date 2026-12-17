@@ -104,8 +104,8 @@ func (r *handbackRig) awaitStarted(t *testing.T) {
 // workRow is Work's step row as one read sees it.
 type workRow struct {
 	stepID, leaseSeq, attempt, redeliveries, parked, changesBytes int
-	status                                                          string
-	dueInMs                                                         float64
+	status                                                        string
+	dueInMs                                                       float64
 }
 
 func (r *handbackRig) work(t *testing.T) workRow {
@@ -158,7 +158,7 @@ func TestHandback_AnInterruptedCall(t *testing.T) {
 			r.create(t)
 			r.awaitStarted(t)
 			claimed := r.work(t)
-			r.e.crew.Interrupt()
+			r.e.crew.Load().Interrupt()
 			enginetest.AwaitVisitCount(t, r.e.diags.Seams(), 1, 10*time.Second, r.dispatchDone(t))
 
 			after := r.work(t)
@@ -188,7 +188,7 @@ func TestHandback_AnInterruptedCall(t *testing.T) {
 		})
 		r.create(t)
 		r.awaitStarted(t)
-		r.e.crew.Interrupt()
+		r.e.crew.Load().Interrupt()
 		out, err := r.e.Await(t.Context(), r.flowKey)
 		assert.Must(assert.NoError(err))
 		assert.Equal(workflow.StatusCompleted, out.Status)
@@ -196,9 +196,9 @@ func TestHandback_AnInterruptedCall(t *testing.T) {
 	})
 }
 
-// TestHandback_AnInterruptBeforeTheCallMakesNone pins the context check after registration: a worker registered, held
-// there while the interrupt lands, calls no host and hands the step back due at once - no call ran, so none can
-// overlap - its attempt untouched.
+// TestHandback_AnInterruptBeforeTheCallMakesNone pins the context check after admission: a worker registered and
+// admitted, held there while the interrupt lands, finds its context ended, calls no host and hands the step back due
+// at once - no call ran, so none can overlap - its attempt untouched. Read as a spent budget, the step would fail.
 func TestHandback_AnInterruptBeforeTheCallMakesNone(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
@@ -208,7 +208,7 @@ func TestHandback_AnInterruptBeforeTheCallMakesNone(t *testing.T) {
 	defer seams.Resume(diagnostics.CheckpointTaskRegistered)
 	r.create(t)
 	assert.Must(assert.True(seams.WaitTimeout(t.Context(), diagnostics.CheckpointTaskRegistered, 10*time.Second*enginetest.TimeoutScale()), "the call was never registered"))
-	r.e.crew.Interrupt()
+	r.e.crew.Load().Interrupt()
 	seams.Resume(diagnostics.CheckpointTaskRegistered)
 	enginetest.AwaitVisitCount(t, seams, 1, 10*time.Second, r.dispatchDone(t))
 
@@ -226,7 +226,7 @@ func TestHandback_ARefusedCallIsNotMade(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
 	r := newHandbackRig(t, false, func(ctx context.Context, f *workflow.Flow) error { return nil })
-	r.e.crew.Interrupt()
+	r.e.crew.Load().Interrupt()
 	r.create(t)
 	enginetest.AwaitVisitCount(t, r.e.diags.Seams(), 1, 10*time.Second, r.dispatchDone(t))
 
@@ -268,7 +268,7 @@ func TestHandback_ASubgraphAskedForAsTheInterruptLandsIsSpawned(t *testing.T) {
 	fk, err := e.Create(t.Context(), "handbackspawn/root", nil, nil)
 	assert.Must(assert.NoError(err))
 	<-started
-	e.crew.Interrupt()
+	e.crew.Load().Interrupt()
 	assert.True(enginetest.WaitUntil(t, 10*time.Second, func() bool {
 		return treeRows(t, e, fk, false, "f.surgraph_flow_id<>0") == 1
 	}), "the child was not spawned")
@@ -291,7 +291,7 @@ func TestHandback_ATerminateBeforeTheHandbackWins(t *testing.T) {
 	r.create(t)
 	r.awaitStarted(t)
 	done := r.dispatchDone(t)
-	r.e.crew.Interrupt()
+	r.e.crew.Load().Interrupt()
 	assert.Must(assert.True(seams.WaitTimeout(t.Context(), diagnostics.CheckpointBeforeHandback, 10*time.Second*enginetest.TimeoutScale()), "no hand-back"))
 
 	assert.Must(assert.NoError(r.e.Terminate(t.Context(), r.flowKey, "stopped")))
@@ -324,7 +324,7 @@ func TestHandback_ContentionOnTheHandback(t *testing.T) {
 		r.e.diags.Seams().InjectN(fault, 3)
 		r.create(t)
 		r.awaitStarted(t)
-		r.e.crew.Interrupt()
+		r.e.crew.Load().Interrupt()
 		enginetest.AwaitVisitCount(t, r.e.diags.Seams(), 1, 10*time.Second, r.dispatchDone(t))
 		assert.Equal(3, r.e.diags.Seams().Trips(fault), "every armed contention tripped")
 		after := r.work(t)
@@ -340,7 +340,7 @@ func TestHandback_ContentionOnTheHandback(t *testing.T) {
 		r.create(t)
 		r.awaitStarted(t)
 		claimed := r.work(t)
-		r.e.crew.Interrupt()
+		r.e.crew.Load().Interrupt()
 		enginetest.AwaitVisitCount(t, r.e.diags.Seams(), 1, 10*time.Second, r.dispatchDone(t))
 		assert.Equal(contentionMaxAttempts, r.e.diags.Seams().Trips(fault))
 		after := r.work(t)

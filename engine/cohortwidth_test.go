@@ -100,7 +100,7 @@ func TestCohortWidth_Measure(t *testing.T) {
 			if holdOff {
 				e.fanInHoldAt.Store(0) // a pool recompute re-derives it
 			}
-			if r := int64(e.crew.Resident()); r > crewPeak.Load() {
+			if r := int64(e.crew.Load().Resident()); r > crewPeak.Load() {
 				crewPeak.Store(r)
 			}
 			if n%20 == 0 {
@@ -134,5 +134,5 @@ func TestCohortWidth_Measure(t *testing.T) {
 		" (%.0f arrivals/s overall) crew-peak=%d (resident %d, max %d, hold at %d) heap-peak=%dMB",
 		width, driver, !holdOff, total.Round(time.Millisecond), spawn.Round(time.Millisecond), branches.Round(time.Millisecond), drain.Round(time.Millisecond),
 		float64(width)/time.Duration(joinAt.Load()-firstBranch.Load()).Seconds(),
-		crewPeak.Load(), e.crew.Min(), e.crew.Max(), e.fanInHoldAt.Load(), heapPeak.Load()>>20)
+		crewPeak.Load(), e.crew.Load().Min(), e.crew.Load().Max(), e.fanInHoldAt.Load(), heapPeak.Load()>>20)
 }

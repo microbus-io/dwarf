@@ -28,29 +28,12 @@ import (
 	"github.com/microbus-io/dwarf/internal/keys"
 	"github.com/microbus-io/dwarf/internal/migrations"
 	"github.com/microbus-io/dwarf/workflow"
-	"github.com/microbus-io/sequel"
 	"github.com/microbus-io/testarossa"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
 
 // sweepKinds are the kinds the janitor's sweep gauges are reported for.
 var sweepKinds = []string{"closed", "deleted", "retention"}
-
-// holdARoot leaves the janitor holding one closed root on shard 1: its archive move fails, so sweep archiving counts it
-// held, and fast archiving's probe reads an archive lag.
-func holdARoot(t *testing.T, e *Engine, db *sequel.DB) {
-	t.Helper()
-	root := seedTrees(t, db, 1, callShape)[0]
-	closeTreesAgo(t, db, 2*time.Minute, root)
-	// The sweep's held readings are of trees it archives itself; a staged tree's failures are large-tree archiving's,
-	// and DWARF_TESTING_STAGE_ROWS would stage every tree.
-	e.reapStageRows = 0
-	e.sweepOverdue = 0
-	e.reapBatch = 1
-	e.diags.Seams().InjectN(diagnostics.FaultReapArchiveErr, 10000)
-	defer e.diags.Seams().Withdraw(diagnostics.FaultReapArchiveErr)
-	e.drainJanitors(t.Context())
-}
 
 // assertNoJanitorReadings asserts that the janitor's gauges on shard 1 report no reading of a previous run: every
 // kind's held count at zero, and no archive lag.
@@ -68,57 +51,6 @@ func assertNoJanitorReadings(t *testing.T, rm metricdata.ResourceMetrics) {
 	assert.Zero(failing)
 	_, ok = gaugeAt(rm, "dwarf_archive_lag_seconds", map[string]string{"shard": "1"})
 	assert.False(ok, "no lag until a round probes")
-}
-
-// assertHeldReadings asserts that holdARoot's readings are reported, so a test that then expects them gone starts from
-// readings that were there.
-func assertHeldReadings(t *testing.T, rm metricdata.ResourceMetrics) {
-	t.Helper()
-	assert := testarossa.For(t)
-	_, held, _ := gaugeOver(rm, "dwarf_archive_held_roots", map[string]string{"shard": "1", "kind": "closed"})
-	assert.Equal(float64(1), held)
-	failing, _ := failingAt(rm, "1")
-	assert.True(failing > 0, "archiving is failing")
-	_, ok := gaugeAt(rm, "dwarf_archive_lag_seconds", map[string]string{"shard": "1"})
-	assert.True(ok, "a lag was read")
-}
-
-// TestJanitorContract_ARestartForgetsTheWalksAndTheLag pins that the janitor's readings live as long as the engine's run:
-// after a held root, a Shutdown and a Startup report no held root, no sweep in progress and no archive lag.
-func TestJanitorContract_ARestartForgetsTheWalksAndTheLag(t *testing.T) {
-	t.Parallel()
-	assert := testarossa.For(t)
-	ctx := t.Context()
-	e, reader := meteredArchiveEngine(t, hosts.NewMux(), 30)
-	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
-	db := sh.DB()
-	holdARoot(t, e, db)
-	assertHeldReadings(t, collect(t, reader))
-
-	assert.NoError(e.Shutdown(ctx))
-	assert.Must(assert.NoError(e.Startup(ctx)))
-	assertNoJanitorReadings(t, collect(t, reader))
-}
-
-// TestJanitorContract_AFailedStartupLeavesNoReadings pins that a Startup that fails, and the one that then succeeds,
-// report none of the previous run's readings.
-func TestJanitorContract_AFailedStartupLeavesNoReadings(t *testing.T) {
-	t.Parallel()
-	assert := testarossa.For(t)
-	ctx := t.Context()
-	e, reader := meteredArchiveEngine(t, hosts.NewMux(), 30)
-	sh, err := e.db.Shard(1)
-	assert.Must(assert.NoError(err))
-	db := sh.DB()
-	holdARoot(t, e, db)
-	assertHeldReadings(t, collect(t, reader))
-
-	assert.NoError(e.Shutdown(ctx))
-	e.diags.Seams().InjectN(diagnostics.FaultInitRuntime, 1)
-	assert.Error(e.Startup(ctx))
-	assert.Must(assert.NoError(e.Startup(ctx)))
-	assertNoJanitorReadings(t, collect(t, reader))
 }
 
 // TestJanitorContract_EveryKindIsReportedFromTheStart pins that a dispatching engine reports the janitor's sweep gauges

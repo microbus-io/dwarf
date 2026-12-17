@@ -244,8 +244,8 @@ is real complexity for a need that does not arise in practice.
 
 These are methods on `*engine.Engine`.
 
-**Every public operation is admitted by `admitIngress` (503 when the engine is not running), and `Shutdown` ends
-every call it admitted before it drains anything (`ingress.go`).** The 503 is not a nicety: without it a
+**Every public operation is admitted by `admitIngress` (503 when the engine is not running, or once Shutdown has been
+called), and the stop ends every call admitted before it drains anything (`ingress.go`).** The 503 is not a nicety: without it a
 stopped engine *lies*. The key-addressed operations all route through `ShardSet.Shard`, which returns
 **"flow not found" (404)** when no shard is open - so a stopped engine tells the caller its flow does not
 exist, and the caller may act on that (stop retrying, recreate the work). The cross-shard operations are
@@ -254,10 +254,11 @@ result** - "you have no flows." Both are indistinguishable from the truth; 503 s
 still serving while it tears the engine down reaches it, so it is a production state, not API misuse.
 
 A gate alone does not cover a call **already past it** when `Shutdown` lands. Such a call would run on against
-closing shards (the 404 again), and one held in host code across a restart would read the per-run state the next
-`Startup` assigns in place - `e.metrics`, `e.graphs`, the candidate cache's fields - with nothing ordering the reads
-after the writes. So `closeIngress` runs first in `Shutdown` (and in `unwindRuntime`): it flips `started`, cancels
-every admitted call's context with `errIngressShutdown`, and waits until each has returned.
+closing shards (the 404 again); and after a failed Startup's unwind, one held in host code would read the per-run
+state a retried `Startup` assigns in place - `e.metrics`, `e.graphs`, the candidate cache's fields - with nothing
+ordering the reads after the writes. So `closeIngress` runs in the stop before anything closes (and in
+`unwindRuntime`): it flips `started`, cancels every admitted call's context with `errIngressShutdown`, and waits until
+each has returned.
 - **A call it ended returns 503 (`shutdownErr`), decided by the context's cause, not the error:** what a cancelled
   statement or wait returns varies. So an error the call produced after the cancellation reads 503 too, even one
   that was the caller's own - a 404 from a host's `LoadGraph` that ignored its ctx - and the caller's retry learns it.
@@ -297,9 +298,9 @@ every admitted call's context with `errIngressShutdown`, and waits until each ha
   `TestDeadline_ARunCutShortInItsWaitIs504` (fails with the created mark off). A background pass logs a deadline that
   ended it, and not a stop (`logSweepError`, `logExpireError`).
 - **The check of `started` and the count-in share `ingressMu` with `closeIngress`.** Checked outside it, a call
-  passes the check, `closeIngress` finds nothing in flight, and the call runs into the next run.
+  passes the check, `closeIngress` finds nothing in flight, and the call runs on against closing shards.
 - **The record of `dwarf_ingress_operations` is made inside `release`, before the call counts out.** After it, its
-  read of `e.metrics` races the next `Startup`'s write again. `-race` does not catch that order reliably (the drain's
+  read of `e.metrics` races the write of a `Startup` retrying a failed one. `-race` does not catch that order reliably (the drain's
   own reads of the field crowd the released call's out of the detector's history), so
   `TestIngress_TheCallIsCountedBeforeItLeaves` holds the call inside the counter's `Add` and asserts it is still
   counted in. The count-out is `release`'s defer, so a panic in the host's meter cannot strand `Shutdown`.
@@ -311,17 +312,17 @@ every admitted call's context with `errIngressShutdown`, and waits until each ha
   at up to tens of thousands of calls a second; the map rides the two acquisitions of `ingressMu` admission takes
   anyway. The call's own queries register on its context (pgx's per-query watch, see "Worker context"), which no
   other call shares, so the cancellable context adds no shared lock to them.
-- **`Shutdown` waits as long as the slowest admitted call takes to notice its cancellation:** a host's `LoadGraph`
-  that ignores its ctx holds it until it returns, as an overrunning task holds the worker drain. A `Shutdown` called
-  from inside a host call waits for that call - itself - forever, as one inside `ExecuteTask` waits on the worker
-  drain. `Shutdown`'s godoc says both.
+- **The stop waits as long as the slowest admitted call takes to notice its cancellation:** a host's `LoadGraph`
+  that ignores its ctx holds it until it returns, as an overrunning task holds the worker drain. A `Shutdown` caller
+  keeps its own deadline all the same; one called from inside a host call returns only when its ctx ends, since the
+  stop waits for that call. `Shutdown`'s godoc says both.
 - **`pickShard` keeps its own no-open-shards guard** although no admitted call reaches it on closed shards: indexing
   the empty index slice (`rand.IntN(0)`) **panicked the host's process**, so the guard does not rest on that order.
 
 Pinned by `TestPoolSizing_NoOpenShardsIs503` (operations called after Shutdown) and `engine/ingress_test.go`: a
-Create held in `LoadGraph` ended by Shutdown, a `LoadGraph` that ignores its ctx keeping Shutdown from its drain, an
+Create held in `LoadGraph` ended by Shutdown, a `LoadGraph` that ignores its ctx keeping the stop from finishing, an
 Await, a Poll, a Run's await and a ShardInfo ended with a 503, and the count recorded while the call is still
-counted in. Each restarts the engine after Shutdown, under `-race` in the gate.
+counted in.
 
 **Policy is set once at genesis and inherited by derivation; the operation is the inherit-vs-default selector.**
 A flow's policy (priority, fairness, time budget, baggage) is authored
@@ -2453,7 +2454,7 @@ the completion write.
   again). Do not predict a
   retry's duration to stop the ladder early instead: it fails a step that a later retry would have landed, and it
   needs per-dispatch timing carried through `processStep`.
-- **Drain aborts it.** A worker asleep in the backoff selects on `drainStop` (closed at the top of `drainRuntime` -
+- **Drain aborts it.** A worker asleep in the backoff selects on `drainStop` (closed first in `stopTakingWork` -
   the lifetime ctx is deliberately not cancelled until *after* the workers drain, so there is nothing else to
   watch), releases its lease, and exits. That *does* re-execute the task on the peer that picks it up - it is the
   at-least-once contract, and it is what lease expiry would have done anyway, only sooner.
@@ -3417,9 +3418,9 @@ most of the `R` idle, instead of `max(budget, 2R)` active.
   while leaving takes one are in `internal/peers/CLAUDE.md`, "Who dispatches"). A mid-order leave demotes a
   live replica on each later shard, and a handoff errs a dispatcher short.
 - **The role flags are PUBLISHED, not assigned** (`roles` is an `atomic.Pointer` to a per-run map): a
-  host still serving through a Shutdown/Startup restart reads them from `Create` while `Startup` builds the
-  next run's set, and a map assigned in place under that read is a fatal throw. Pinned under `-race` by
-  `TestDispatchers_RoleFlagsSurviveARestartUnderLoad`.
+  host already serving reads them from `Create` while `Startup` builds the run's set, and a map assigned in
+  place under that read is a fatal throw. Pinned under `-race` by
+  `TestDispatchers_RoleFlagsSurviveAStartupUnderLoad`.
 - **The role changes in a fixed order** (`applyRole` under `poolsLock`): a replica leaving a shard idles its
   piston and closes its doorbell *before* its pool shrinks; one joining grows its pool *before* it
   dispatches. Idling the piston is `piston.SetIdle`, which withdraws the shard from the planner and empties
@@ -3473,7 +3474,7 @@ most of the `R` idle, instead of `max(budget, 2R)` active.
   connections" is configured - always, on Azure SQL - so there the check effectively never fires. It never resizes
   anything: shrinking
   dispatchers to make room for idle readers is the wrong trade, and a fleet that size wants a pooler.
-- **A draining replica withdraws if its drain outlasts one registry read cadence** (`drainRuntime`, a timer
+- **A draining replica withdraws if its drain outlasts one registry read cadence** (`stopTakingWork`, a timer
   armed before `crew.Drain` and joined after it): `Sonar.Withdraw` sets its rows' `working=0`, so its peers
   re-rank without it on their next reading while it finishes its in-flight tasks. Without it the row stays
   fresh - and keeps its rank - for the whole drain, which can be minutes, and a small shard whose dispatchers
@@ -4723,7 +4724,7 @@ child, and a load the interrupt cancelled would resolve it as a failed spawn. Wh
 **The hand-back never reaches `outcome` and never returns an error**: the failure classifier must not see a
 cancellation, and `recoverStep` resets with no rerun time. A hand-back that does not land is lease recovery's. It is
 counted in `dwarf_steps_executed` as `handed_back`. Pinned by `engine/handback_test.go`: the three handed-back cases
-and a success (each fails with no hand-back, or with one due at once), the context checked after registration (fails
+and a success (each fails with no hand-back, or with one due at once), the context checked after admission (fails
 with it read as a spent budget), a refused registration, a Subgraph answer that is spawned (fails with the load on the
 call's context), a Terminate's take-back winning over the hand-back, and contention on its write - retried until it
 lands, and once the retries are spent the step left running for lease recovery (fails with the error returned, which
@@ -4773,35 +4774,69 @@ within its deadline is handed back and run again each time, which `dwarf_db_dead
 running past its deadline is not transient either: it has outgrown the database, and is split into batches rather than
 given longer.
 
-### Shutdown ordering: the calls in flight, then janitors, then workers, then archive/latch, then the pistons, then the Sonars
+### Shutdown ordering: stop taking work, then the calls in flight, then janitors, workers, archive/latch, pistons, Sonars
 
-**Startup and Shutdown each hold `lifecycleMu` for their whole run, so neither overlaps the other.** `started` cannot
-say so: it is false throughout a Shutdown (`closeIngress` flips it first) and true inside a Startup that can still
-fail (`initRuntime` sets it before the crew is built). Without the lock, a Startup during a Shutdown re-initializes
-the runtime the drain is stopping, and the drain then waits on it forever; and a Shutdown landing in a failing
-Startup's window takes the flip and drains a crew that was never built (a nil dereference).
-- **The second call waits; it is not refused.** A Shutdown refused during a Startup would leave the engine that
-  Startup brings up running, with nothing left to stop it. So a Shutdown during a Startup stops what it started, a
-  Startup during a Shutdown starts afterwards, and a second Shutdown returns once the engine has stopped.
-- **Nothing inside either takes it again, and nothing holding another lock takes it**, so it adds no lock order. A
-  Shutdown called from inside a host call already waits for itself (see "Every public operation is admitted").
+**Shutdown starts the stop and waits for it, bounded by its own context; the stop runs on a goroutine of its own.**
+`stopRequested` is set by the first call, whose CAS starts `stop`; every call then waits on `stopped` or its ctx, and
+returns ctx's error with the stop going on. Nothing bounds the stop itself: a host call that ignores its interrupt, a
+`LoadGraph` that ignores its ctx or a janitor unwinding holds it, and each caller's wait still keeps its deadline. A
+process that exits mid-stop has crashed, which the rerun time makes safe; one that does not finds the stop finishing on
+its own, a late call's outcome recorded on shards still open. **No caller takes `lifecycleMu`**, so nothing waits
+before its own bounded wait.
+- **An engine starts once.** Startup refuses a started engine and one whose `stopRequested` is set (409); a failed
+  Startup unwinds and can be called again. Do not support a restart in place: the per-run state Startup assigns
+  (`e.metrics`, the cache, the actors) would be read by calls of the previous run, and a host restarts by building
+  a new engine. Startup's per-run resets remain for a failed Startup's retry.
+- **The stop and Startup each hold `lifecycleMu` for their whole run, so neither overlaps the other.** `started`
+  cannot say so: it is false throughout a stop (`closeIngress` flips it) and true inside a Startup that can still fail
+  (`initRuntime` sets it before the crew is built). So the stop waits out a Startup under way and never meets a
+  half-built runtime. A Startup during a stop is refused before it takes the lock: the answer is a 409 either way, and
+  behind a stop a hung call holds it would wait with no deadline.
+- **Startup reads `stopRequested` once more just before it launches anything** (`CheckpointBeforeLaunch`): set, it
+  unwinds and returns 503. A Shutdown landing after that read does not stop Startup: it finishes, and the stop runs as
+  soon as it lets go of the lock. **Nothing is claimed meanwhile**: the crew's callback reads `stopRequested` before
+  `TryClaim` and lets the candidate go - a candidate cached before the crew existed included.
+- **Each Shutdown call has its own cutoff**: a timer at `shutdownCutoff` (0.8) of the time to its ctx's deadline
+  (`armCutoff`), stopped as the call returns, and `e.interrupt` called by the call itself when its ctx ends, before it
+  returns. So a later call with a deadline interrupts after an earlier one with none. **Do not arm the ctx's end with
+  `context.AfterFunc`**: the call returns on `ctx.Done` too, and its deferred disarm can stop the AfterFunc before it
+  starts - measured, the cutoff was lost in 62-64 calls of 64. `e.interrupt` sets the sticky `interruptRequested`,
+  then interrupts the published crew (`e.crew`, an atomic pointer); `initRuntime` publishes the crew, then reads the
+  flag - so a cutoff that fires during the launch still reaches the crew. **The crew is walked on a goroutine of its
+  own, and the flag is what closes admission at once** (`execute` reads it after `Admit`): a cancel runs the task
+  context's cleanup, which a context a host or a tracer supplied can make block, and the caller may be a Shutdown whose
+  own context has ended (`TestLifecycle_ACancellationThatBlocksDoesNotHoldShutdown`). What the interrupt leaves is under "Worker
+  context".
+- **No call is admitted once Shutdown has been called** (`admitIngress` reads `stopRequested` beside `started`, under
+  `ingressMu`): `started` stays true until the stop reaches `closeIngress`, so a call arriving during a Startup's
+  tail, or while the stop waits on the lock, would otherwise run.
+- **The construction-time setters refuse once Shutdown has been called** (`configFrozen`), on an engine never
+  started too.
 
-Pinned by `engine/lifecycle_test.go`, which holds a Startup at `CheckpointRuntimeStarted` with `FaultInitRuntime`
-armed, and holds a Shutdown on an admitted call whose `LoadGraph` ignores its ctx.
+Pinned by `engine/lifecycle_test.go`: a Startup during a stop refused at once; a failed Startup retried; a
+Shutdown before the launch (Startup 503, Shutdown keeping its deadline) and during it, with no deadline (fails with the
+claim gate off) and on a cancelled ctx (fails with the flag not read after the crew is published); a later Shutdown's
+cutoff (fails with only the first call arming one); a call that ignores its interrupt; the setters; and a standby
+running a handed-back step only at its rerun time.
 
 There is no timer goroutine and no wake channel to close (see "A cycle is UNCONDITIONAL"), so no send can
-race a close and panic a worker mid-`processStep`. `Shutdown` runs `closeIngress` first - every call to an exported
-operation it admitted is cancelled and returned (see "Every public operation is admitted") - and then `drainRuntime`:
+race a close and panic a worker mid-`processStep`. The stop first **stops taking work, as one block, before anything
+that can wait** (`stopTakingWork`): a hung ingress call holds `closeIngress`, and idle pistons with no withdrawal would
+keep this replica's dispatcher slots meanwhile, so a standby outside the cut could not take them. Then `closeIngress`
+- every call to an exported operation it admitted is cancelled and returned (see "Every public operation is admitted")
+- and then `drainRuntime`:
 
 ```
 close(drainStop)                             // a worker asleep in a persist backoff releases its lease and exits
 close(reconcileStop); reconcileWorker.Wait() // in-memory only: nothing in flight to wait for
 SetIdle(true) on every piston                // stops the dispatch evidence, so peers take this replica's residue class
 arm withdrawal timer                         // gives up dispatcher slots if the drain outlasts a read cadence
+cache.Close()                                // releases the parked workers; nothing new is taken
+--- closeIngress, then drainRuntime:
 closeMetrics()                               // no collection may run against a closing engine
 backlogCancel(); backlogWorker.Wait()        // nor the backlog refresh against a closing database
 janitorCancel(); stopJanitors()             // a job's statement would hold a connection a worker needs to finish
-cache.Close(); db.CloseTurns()              // BOTH: a worker parks on one or waits on the other
+db.CloseTurns()                             // with the cache closed above, BOTH: a worker parks on one or waits on the other
 crew.Drain(); withdrawal.Wait()
 archiveCancel();     archiveWorker.Wait()  // abandons a catalog refresh in flight
 latchCancel();       latchWorker.Wait()    // the detectors stop before the boards close

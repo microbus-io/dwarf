@@ -72,13 +72,13 @@ func (h *heldGraphHost) LoadGraph(ctx context.Context, workflowURL string) (*wor
 	return h.Mux.LoadGraph(ctx, workflowURL)
 }
 
-// assertNoDrainYet asserts that Shutdown has not begun its drain - the first thing drainRuntime does is close
-// drainStop - while a call it admitted is held. A Shutdown that did not wait for the call would begin it at once, so
-// the window only has to outlast that.
-func assertNoDrainYet(t *testing.T, drainStop chan struct{}, why string) {
+// assertNoStopYet asserts that the stop Shutdown started has not finished - it closes the shards just before it
+// does - while a call it admitted is held. A stop that did not wait for the call would finish at once, so the window
+// only has to outlast that.
+func assertNoStopYet(t *testing.T, stopped chan struct{}, why string) {
 	assert := testarossa.For(t)
 	select {
-	case <-drainStop:
+	case <-stopped:
 		assert.Must(assert.True(false, why))
 	case <-time.After(200 * time.Millisecond):
 	}
@@ -104,23 +104,9 @@ func callsInFlight(e *Engine) int {
 	return len(e.ingress)
 }
 
-// assertRestartServes restarts a shut-down engine and runs a flow on it. A caller restarts before it collects what the
-// previous run's calls returned, so that under -race nothing those calls did after counting out - a read of e.metrics,
-// say - is ordered before the restart's writes of the per-run state.
-func assertRestartServes(t *testing.T, e *Engine, workflowURL string) {
-	assert := testarossa.For(t)
-	assert.Must(assert.NoError(e.Startup(t.Context())))
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second*enginetest.TimeoutScale())
-	defer cancel()
-	_, outcome, err := e.Run(ctx, workflowURL, nil, nil)
-	if assert.NoError(err) {
-		assert.Equal(workflow.StatusCompleted, outcome.Status)
-	}
-}
-
 // TestIngress_ShutdownEndsACallInFlight pins that Shutdown cancels a call it admitted and returns only after the call
 // has: a Create held in the host's LoadGraph, which honors its ctx, is ended with a 503 before Shutdown returns, so it
-// cannot run on into the restarted engine.
+// cannot run on against closed shards.
 func TestIngress_ShutdownEndsACallInFlight(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
@@ -146,7 +132,6 @@ func TestIngress_ShutdownEndsACallInFlight(t *testing.T) {
 
 	assert.NoError(e.Shutdown(ctx))
 	assert.Must(assert.Zero(callsInFlight(e), "Shutdown returned with a call it admitted still in flight"))
-	assertRestartServes(t, e, "ingress.end/g")
 	select {
 	case err := <-created:
 		if assert.Error(err) {
@@ -158,8 +143,8 @@ func TestIngress_ShutdownEndsACallInFlight(t *testing.T) {
 }
 
 // TestIngress_ShutdownWaitsForACallThatIgnoresItsContext pins that Shutdown waits for every call it admitted, not
-// only for those that heed the cancellation: while the host holds LoadGraph past its ctx's end, Shutdown does not begin
-// its drain, and the Create, released, ends with a 503 before Shutdown returns.
+// only for those that heed the cancellation: while the host holds LoadGraph past its ctx's end, the stop does not
+// finish, and the Create, released, ends with a 503 before Shutdown returns.
 func TestIngress_ShutdownWaitsForACallThatIgnoresItsContext(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
@@ -171,7 +156,6 @@ func TestIngress_ShutdownWaitsForACallThatIgnoresItsContext(t *testing.T) {
 	defer host.Release() // below the Shutdown defer, so it unwinds first: a held LoadGraph would hold the drain
 	e.SetHost(host)
 	assert.Must(assert.NoError(e.Startup(t.Context())))
-	drainStop := e.drainStop
 
 	created := make(chan error, 1)
 	go func() {
@@ -193,7 +177,7 @@ func TestIngress_ShutdownWaitsForACallThatIgnoresItsContext(t *testing.T) {
 	case <-time.After(30 * time.Second * enginetest.TimeoutScale()):
 		assert.Must(assert.True(false, "Shutdown never cancelled the call it admitted"))
 	}
-	assertNoDrainYet(t, drainStop, "Shutdown began its drain while the host still held a call it admitted")
+	assertNoStopYet(t, e.stopped, "the stop finished while the host still held a call it admitted")
 
 	host.Release()
 	select {
@@ -203,7 +187,6 @@ func TestIngress_ShutdownWaitsForACallThatIgnoresItsContext(t *testing.T) {
 		assert.Must(assert.True(false, "Shutdown did not return once the host released the call"))
 	}
 	assert.Must(assert.Zero(callsInFlight(e), "Shutdown returned before the call it admitted did"))
-	assertRestartServes(t, e, "ingress.wait/g")
 	select {
 	case err := <-created:
 		if assert.Error(err) {
@@ -310,7 +293,6 @@ func TestIngress_TheCallIsCountedBeforeItLeaves(t *testing.T) {
 	case <-time.After(30 * time.Second * enginetest.TimeoutScale()):
 		assert.Must(assert.True(false, "Shutdown did not return once the count was recorded"))
 	}
-	assertRestartServes(t, e, "ingress.count/g")
 	select {
 	case err := <-created:
 		assert.Equal(http.StatusServiceUnavailable, errors.StatusCode(err))
@@ -402,7 +384,6 @@ func TestIngress_ShutdownEndsTheWaits(t *testing.T) {
 
 	assert.NoError(e.Shutdown(ctx))
 	assert.Must(assert.Zero(callsInFlight(e), "Shutdown returned with a wait still parked"))
-	assertRestartServes(t, e, "ingress.park/g")
 	for _, w := range waits {
 		select {
 		case r := <-w.result:
@@ -480,7 +461,6 @@ func TestIngress_ShutdownEndsShardInfo(t *testing.T) {
 	case <-time.After(30 * time.Second * enginetest.TimeoutScale()):
 		assert.Must(assert.True(false, "Shutdown never returned"))
 	}
-	assertRestartServes(t, e, "ingress.shards/g")
 }
 
 // TestIngress_ADatabaseDeadlineIs503 pins the release's reading of a shard deadline: an operation whose database work

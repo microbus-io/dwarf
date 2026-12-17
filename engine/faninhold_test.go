@@ -114,10 +114,10 @@ func TestFanInHold_AQueuedFanInStopsTheCrew(t *testing.T) {
 	assert.NoError(e.SetShard(ShardSpec{Index: 1, MaxConnections: 16}))
 	assert.Must(assert.NoError(e.Startup(t.Context())))
 
-	floor, depth, capacity := e.crew.Min(), int(e.fanInHoldAt.Load()), e.cache.Capacity()
+	floor, depth, capacity := e.crew.Load().Min(), int(e.fanInHoldAt.Load()), e.cache.Capacity()
 	bound := floor + depth + capacity
 	width.Store(int64(3 * bound))
-	assert.Must(assert.True(int64(bound) < int64(e.crew.Max()), "the crew's maximum must leave room to see it grow"))
+	assert.Must(assert.True(int64(bound) < int64(e.crew.Load().Max()), "the crew's maximum must leave room to see it grow"))
 
 	fk, err := e.Create(ctx, "fih/g", nil, nil)
 	assert.Must(assert.NoError(err))
@@ -135,9 +135,9 @@ func TestFanInHold_AQueuedFanInStopsTheCrew(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	// Then wait for the crew to stop growing: no new peak for half a second, with the stripe still held.
-	peak, quietSince := e.crew.Resident(), time.Now()
+	peak, quietSince := e.crew.Load().Resident(), time.Now()
 	for time.Since(quietSince) < 500*time.Millisecond && time.Now().Before(deadline) {
-		if r := e.crew.Resident(); r > peak {
+		if r := e.crew.Load().Resident(); r > peak {
 			peak, quietSince = r, time.Now()
 		}
 		time.Sleep(5 * time.Millisecond)

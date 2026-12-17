@@ -464,7 +464,7 @@ func TestPoolSizing_PoolGrowsForLongTasks(t *testing.T) {
 	assert.NoError(e.SetHost(mux))
 	assert.NoError(e.SetShard(ShardSpec{Index: 1, MaxConnections: 8})) // a resident set of 64 keeps the flow count small
 	assert.Must(assert.NoError(e.Startup(t.Context())))
-	resident := int32(e.crew.Resident())
+	resident := int32(e.crew.Load().Resident())
 	assert.Equal(int32(max(64, residentWorkersPerConn*sizingOf(e, 1).budget)), resident,
 		"resident set is the connection-derived floor")
 
@@ -480,9 +480,9 @@ func TestPoolSizing_PoolGrowsForLongTasks(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	assert.Equal(int32(flows), running.Load(), "every parked task got a worker")
-	assert.True(int32(e.crew.Resident()) > resident, "the pool grew beyond its resident set (got %d, was %d)",
-		int32(e.crew.Resident()), resident)
-	assert.True(e.crew.Resident() <= int(e.workers.Load()), "growth stays under the ceiling")
+	assert.True(int32(e.crew.Load().Resident()) > resident, "the pool grew beyond its resident set (got %d, was %d)",
+		int32(e.crew.Load().Resident()), resident)
+	assert.True(e.crew.Load().Resident() <= int(e.workers.Load()), "growth stays under the ceiling")
 	close(release)
 }
 
@@ -542,7 +542,7 @@ func TestPoolSizing_SaturationDoesNotGrowThePool(t *testing.T) {
 	// A deliberately tiny pool makes the connection the binding resource: workers WILL queue on it.
 	assert.NoError(e.SetShard(ShardSpec{Index: 1, MaxConnections: 2}))
 	assert.Must(assert.NoError(e.Startup(t.Context())))
-	resident := int32(e.crew.Resident())
+	resident := int32(e.crew.Load().Resident())
 
 	// A deep backlog of DB-bound steps: every worker is contending for 2 connections, continuously.
 	var done atomic.Int32
@@ -565,13 +565,13 @@ func TestPoolSizing_SaturationDoesNotGrowThePool(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	assert.Equal(int32(400), done.Load(), "the backlog drained")
-	assert.Equal(resident, int32(e.crew.Resident()),
-		"saturation must not grow the pool (was %d, now %d)", resident, int32(e.crew.Resident()))
+	assert.Equal(resident, int32(e.crew.Load().Resident()),
+		"saturation must not grow the pool (was %d, now %d)", resident, int32(e.crew.Load().Resident()))
 	// The last Run returns once its flow completes, which can be before the worker that completed it goes idle.
-	for deadline := time.Now().Add(10 * time.Second * enginetest.TimeoutScale()); e.crew.Idle() < e.crew.Resident() && time.Now().Before(deadline); {
+	for deadline := time.Now().Add(10 * time.Second * enginetest.TimeoutScale()); e.crew.Load().Idle() < e.crew.Load().Resident() && time.Now().Before(deadline); {
 		time.Sleep(10 * time.Millisecond)
 	}
-	assert.Equal(e.crew.Resident(), e.crew.Idle(), "every worker is idle once the backlog drains")
+	assert.Equal(e.crew.Load().Resident(), e.crew.Load().Idle(), "every worker is idle once the backlog drains")
 }
 
 // TestPoolSizing_PickShard pins the weighted placement: cordoned shards are never picked, flows follow
@@ -817,7 +817,7 @@ func TestPoolSizing_DerivedWorkers(t *testing.T) {
 	// dispatch count.
 	assert.Equal(workerCeiling(zeroConfig, probedRTT(e, 1), e.shardDriver(1)), int(e.workers.Load()), "the worker max is the completion-storm ceiling")
 	assert.True(int(e.workers.Load()) > e.workersDispatch, "the max is the ceiling, not the dispatch count")
-	assert.Equal(int32(max(64, residentWorkersPerConn*zeroConfig)), int32(e.crew.Resident()), "only the resident floor is spawned eagerly")
+	assert.Equal(int32(max(64, residentWorkersPerConn*zeroConfig)), int32(e.crew.Load().Resident()), "only the resident floor is spawned eagerly")
 
 	// A large budget plus a small one: the dispatch count follows their AGGREGATE budget, while the ceiling
 	// is the WORST shard's, never the aggregate's.
@@ -845,7 +845,7 @@ func TestPoolSizing_DerivedWorkers(t *testing.T) {
 	assert.NoError(eBig.SetShard(ShardSpec{Index: 1, MaxConnections: 8})) // a dispatch count of 64, under 300
 	assert.NoError(eBig.SetWorkers(300))
 	assert.Must(assert.NoError(eBig.Startup(context.Background())))
-	assert.Equal(int32(300), int32(eBig.crew.Resident()), "an explicit SetWorkers is spawned in full")
+	assert.Equal(int32(300), int32(eBig.crew.Load().Resident()), "an explicit SetWorkers is spawned in full")
 	assert.Equal(2*max(64, workersPerConnBudget*sizingOf(eBig, 1).budget), eBig.cache.Capacity(),
 		"but the cache still follows the dispatch count")
 

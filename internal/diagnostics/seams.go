@@ -195,7 +195,7 @@ const (
 	CheckpointBeforeCompleteFlowWrite = "beforeCompleteFlowWrite" // flow completion, just before its transaction's status-gate write
 	CheckpointBeforeRecoveryReset     = "beforeRecoveryReset"     // the post-execution recovery path, just before its fenced step-reset transaction
 	CheckpointClaimedDispatchDone     = "claimedDispatchDone"     // bare and by (shard, step id): step execution returned after winning its claim, recovery reset included
-	CheckpointTaskRegistered          = "taskRegistered"          // bare and by (shard, step id): the host call is registered as interruptible, before the context check that precedes the call
+	CheckpointTaskRegistered          = "taskRegistered"          // bare and by (shard, step id): the host call is registered as interruptible and admitted, before the context check that precedes the call
 	CheckpointBeforeHandback          = "beforeHandback"          // bare and by (shard, step id): an interrupted call's step, holding its turn, before it is handed back
 
 	// CheckpointFlowRowWrite counts, by flow id, the dwarf_flows lock grabs the transition transaction issues.
@@ -254,6 +254,7 @@ const (
 
 	// Startup and connection pools:
 	CheckpointRuntimeStarted = "runtimeStarted" // initRuntime, once the engine reports itself started and before FaultInitRuntime is consulted or the crew is built
+	CheckpointBeforeLaunch   = "beforeLaunch"   // Startup, its shards open and sized, before its last read of a Shutdown request and initRuntime
 	CheckpointPoolPushHeld   = "poolPushHeld"   // recomputePools, inside poolsLock between reading the roles and pushing the sizes; reached only by the recompute FaultSlowPoolPush picks
 
 	// The refiller, each fired bare and by shard:

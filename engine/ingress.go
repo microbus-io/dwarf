@@ -92,11 +92,13 @@ func (c *ingressCall) deadlineErr(err error) error {
 // error result. op names the call in dwarf_ingress_operations; an empty op records nothing.
 //
 // The check and the count-in share ingressMu with closeIngress. Checked outside it, a call could pass the check while
-// closeIngress finds nothing in flight, and run on into the next Startup's state.
+// closeIngress finds nothing in flight, and run on against closing shards.
 func (e *Engine) admitIngress(ctx context.Context, op string) (ingressCtx context.Context, release func(opErr *error), err error) {
 	ingressCtx, cancel := context.WithCancelCause(ctx)
 	e.ingressMu.Lock()
-	if !e.started.Load() {
+	// A call arriving once Shutdown has been called is refused at once, as one after the stop: started stays true until
+	// the stop reaches closeIngress, which ends the calls admitted before.
+	if !e.started.Load() || e.stopRequested.Load() {
 		e.ingressMu.Unlock()
 		cancel(nil)
 		return nil, nil, errors.New("engine is not started", http.StatusServiceUnavailable)

@@ -132,6 +132,11 @@ func (c *Crew) Interrupt() {
 	}
 }
 
+// Interrupted reports whether Interrupt has been called.
+func (c *Crew) Interrupted() bool {
+	return c.interrupting.Load()
+}
+
 // join adds a worker to the set Interrupt walks; leave removes it.
 func (c *Crew) join(w *worker) {
 	c.workersMu.Lock()

@@ -40,7 +40,7 @@ func (f *fanOutTooWideError) Unwrap() error { return f.err }
 
 // setMaxFanOutWidth lowers the fan-out width limit for a test, before Startup.
 func (e *Engine) setMaxFanOutWidth(n int) error {
-	if e.started.Load() {
+	if e.configFrozen() {
 		return errSetAfterStartup("the fan-out width limit")
 	}
 	if n < 1 {

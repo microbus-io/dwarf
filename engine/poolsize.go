@@ -661,8 +661,8 @@ func (e *Engine) recomputeWorkerCeilingWith(ctx context.Context, sizing map[int]
 		e.workers.Store(int32(ceiling))
 		// The crew's ceiling must follow: it is read on every spawn decision, so a stale one would keep
 		// letting the crew grow past what the current connection budget can drain within stormDrain.
-		if e.crew != nil {
-			e.crew.SetMax(ceiling)
+		if c := e.crew.Load(); c != nil {
+			c.SetMax(ceiling)
 		}
 		return
 	}

@@ -24,21 +24,28 @@ limitations under the License.
 // # Lifecycle
 //
 // Build an engine with NewEngine and the Set* methods, register a Host (see SetHost), then Startup (opens
-// the database, runs migrations, starts workers). Shutdown drains the workers and closes the database. In
-// tests, NewEngineUnderTest wires isolated, auto-dropped SQLite databases keyed by a test name, so a test
-// just configures the engine, calls Startup, and defers Shutdown (see NewEngineUnderTest).
+// the database, runs migrations, starts workers). Shutdown stops taking work, waits for the tasks running - up to
+// its context's deadline, cancelling what still runs near it - and closes the database; an engine starts once. Give
+// Shutdown a context of its own, with a deadline inside the time the platform allows the process to stop: a context
+// already cancelled, such as a main's signal context, cancels every running task at once. In tests,
+// NewEngineUnderTest wires isolated, auto-dropped SQLite databases keyed by a test name, so a test just configures
+// the engine, calls Startup, and defers Shutdown (see NewEngineUnderTest).
 //
 //	eng := engine.NewEngine()
 //	eng.SetShard(engine.ShardSpec{Index: 1, DSN: "postgres://user:pass@host:5432/dwarf"})
 //	eng.SetHost(host)
 //	err := eng.Startup(ctx)
 //	if err != nil { ... }
-//	defer eng.Shutdown(ctx)
+//	defer func() {
+//		stopCtx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+//		defer cancel()
+//		eng.Shutdown(stopCtx)
+//	}()
 //
 // Each Set* method returns an error. The live one (SetTimeBudget) takes effect
 // immediately on a running engine; the construction-time-only ones (SetShard, SetWorkers, SetHost,
 // SetEngineID, SetStateCacheSize, SetMaxPriority, SetRetention, SetFlowExpiration, SetLogger, SetDebugLogger,
-// SetMeterProvider, SetTracerProvider) return an error if called after Startup.
+// SetMeterProvider, SetTracerProvider) return an error if called after Startup or Shutdown.
 //
 // Tuning derives from what the engine observes, plus two optional per-shard levers. Each shard's connection
 // budget follows the round-trip time measured at Startup and the server's own connection limit, unless

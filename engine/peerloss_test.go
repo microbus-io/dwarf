@@ -52,6 +52,8 @@ type peerLossRig struct {
 	release func()
 	// rerunAt is when the task's second run started, in Unix nanoseconds.
 	rerunAt atomic.Int64
+	// beforeClaim is the local time just before the flow was created, so before its step's claim.
+	beforeClaim time.Time
 }
 
 func newPeerLossRig(t *testing.T, trusted bool) *peerLossRig {
@@ -104,6 +106,7 @@ func newPeerLossRigWith(t *testing.T, trusted bool, opts *workflow.FlowOptions, 
 	assert.Must(assert.NoError(r.e.Startup(t.Context())))
 
 	var err error
+	r.beforeClaim = time.Now()
 	r.flowKey, err = r.e.Create(ctx, "peerloss/g", nil, opts)
 	assert.Must(assert.NoError(err))
 	select {
@@ -222,7 +225,6 @@ func TestPeerLoss_ATakenBackStepRunsAgainOnlyAfterItsCallsDeadline(t *testing.T)
 	// The budget outlasts the window in which this replica skips a step it claimed itself (claimstracker, at most
 	// 4 s), which would hold an immediate rerun back as well.
 	const budget, margin = 5 * time.Second, time.Second
-	beforeClaim := time.Now()
 	r := newPeerLossRigWith(t, true, &workflow.FlowOptions{TimeBudget: budget}, func(e *Engine) {
 		e.leaseMargin = 8 * time.Second // the lease outlasts the rerun time, so lease expiry plays no part
 		e.rerunMargin = margin
@@ -238,7 +240,7 @@ func TestPeerLoss_ATakenBackStepRunsAgainOnlyAfterItsCallsDeadline(t *testing.T)
 	assert.Equal(workflow.StatusCompleted, outcome.Status, outcome.Error)
 	assert.Equal(2, outcome.State.GetInt("run"), "the step taken back ran again")
 	// The database's clock rounds to the millisecond.
-	ranAfter := time.Unix(0, r.rerunAt.Load()).Sub(beforeClaim)
+	ranAfter := time.Unix(0, r.rerunAt.Load()).Sub(r.beforeClaim)
 	assert.True(ranAfter >= budget+margin-5*time.Millisecond, "ran again %v after the claim, before its call's deadline and the margin (%v)", ranAfter, budget+margin)
 	r.release()
 	enginetest.AssertInvariants(t, r.e)

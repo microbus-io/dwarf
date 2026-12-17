@@ -58,6 +58,14 @@ type Host interface {
 	// responsibility - tasks must be idempotent. Honor the ctx deadline (it bounds the step's time budget);
 	// a task that ignores it can only be recovered by lease expiry, not cancelled.
 	//
+	// Shutdown can cancel ctx before its deadline, to stop a call still running when the engine must stop. A call
+	// cancelled that way that returns an error or a Redeliver is run again, but no sooner than its deadline plus 30
+	// seconds, so a run that goes on where the host sent it does not overlap the next. That holds only if the host:
+	//   - starts no work on a ctx that has already ended;
+	//   - carries the deadline to wherever the task runs, and ends the task there by it;
+	//   - reports a task ended by cancellation as an error, never as a success, which is recorded and moves the flow
+	//     on.
+	//
 	// A host that cannot reach the task's worker may wait for it with flow.Redeliver, up to a horizon of its own:
 	//
 	//	if yield, err := flow.Redeliver(time.Second, 2, 30*time.Second, horizon); yield || err != nil {

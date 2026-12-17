@@ -40,7 +40,7 @@ import (
 // database: any replica dispatching a shard may expire its flows, so the smallest value in the fleet wins. A value
 // under a millisecond counts as one. Construction-time only.
 func (e *Engine) SetFlowExpiration(d time.Duration) error {
-	if e.started.Load() {
+	if e.configFrozen() {
 		return errSetAfterStartup("flow expiration")
 	}
 	if d < 0 {

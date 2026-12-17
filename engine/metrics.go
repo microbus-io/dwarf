@@ -417,8 +417,8 @@ func (e *Engine) observeGauges(ctx context.Context, o metric.Observer, g observa
 	// Local in-memory gauges - no DB.
 	o.ObserveInt64(g.queueDepth, int64(e.cache.Len()))
 
-	if e.crew != nil {
-		o.ObserveInt64(g.workersRes, int64(e.crew.Resident()))
+	if c := e.crew.Load(); c != nil {
+		o.ObserveInt64(g.workersRes, int64(c.Resident()))
 	}
 
 	// Read as a pair, in this order, so a collection landing mid-dispatch cannot report bytes against a
@@ -610,7 +610,7 @@ func (e *Engine) metricShardOperation(ctx context.Context, op string, shardNum i
 
 // metricIngressOperation counts one call to an exported operation by how it ended (dwarf_ingress_operations). The release
 // that admitIngress hands each exported operation calls it while the call is still admitted, which orders the read of
-// e.metrics after initMetrics wrote it and before the next Startup writes it; no operation calls another, so every call
+// e.metrics after initMetrics wrote it and before a Startup retrying a failed one writes it; no operation calls another, so every call
 // counts once.
 func (e *Engine) metricIngressOperation(ctx context.Context, op string, err *error) {
 	if e.metrics == nil {

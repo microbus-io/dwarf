@@ -331,11 +331,11 @@ func impairedShard(t *testing.T, mode int32) {
 	took, failed := runOnShard(e, 1, n, timeout)
 	assert.Zero(failed, "flows on the healthy shard did not complete")
 	t.Logf("impaired: p50 %s, max %s; goroutines %d -> %d, crew %d of %d", pct(took, 0.5), pct(took, 1),
-		goroutines, runtime.NumGoroutine(), e.crew.Resident(), e.crew.Max())
+		goroutines, runtime.NumGoroutine(), e.crew.Load().Resident(), e.crew.Load().Max())
 	assert.True(pct(took, 0.5) <= 2*pct(control, 0.5)+500*time.Millisecond,
 		"the healthy shard slowed from a p50 of %s to %s", pct(control, 0.5), pct(took, 0.5))
 	assert.True(runtime.NumGoroutine()-goroutines < 100, "goroutines grew from %d to %d", goroutines, runtime.NumGoroutine())
-	assert.True(e.crew.Resident() <= e.crew.Min()+n, "the crew grew to %d workers", e.crew.Resident())
+	assert.True(e.crew.Load().Resident() <= e.crew.Load().Min()+n, "the crew grew to %d workers", e.crew.Load().Resident())
 
 	// Placement leaves out a shard this replica's Sonar reads as blind. A refused or hung shard's registry reads stop
 	// landing, so once it reads blind every Create must land on the healthy shard. A slow shard's reads may still

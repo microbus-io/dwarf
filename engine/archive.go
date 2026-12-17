@@ -47,7 +47,7 @@ const defaultRetentionDays = 30
 // Use the same value on every replica sharing a database: any of them may drop an expired day. Construction-time
 // only.
 func (e *Engine) SetRetention(days int) error {
-	if e.started.Load() {
+	if e.configFrozen() {
 		return errSetAfterStartup("retention")
 	}
 	if days < 0 {
@@ -249,7 +249,7 @@ func archiveFlowVisible(ctx context.Context, db *sequel.DB, t flowTables, flowID
 // where a day of minutes shows day rollover and retention under load in one run, and reached through
 // accessors.SetArchiveDay, since the engine's test seams are inert in a bench binary. Construction-time only.
 func (e *Engine) setArchiveDay(d time.Duration) error {
-	if e.started.Load() {
+	if e.configFrozen() {
 		return errSetAfterStartup("the archive day")
 	}
 	if d < time.Second || d%time.Second != 0 {
@@ -263,7 +263,7 @@ func (e *Engine) setArchiveDay(d time.Duration) error {
 // benchmark that measures the archive's cost, which needs every closed flow archived within its window, or one that
 // measures the live tables, which needs them held longer. Construction-time only; production keeps the minute.
 func (e *Engine) setArchiveGrace(d time.Duration) error {
-	if e.started.Load() {
+	if e.configFrozen() {
 		return errSetAfterStartup("the archive grace")
 	}
 	if d < 0 {
@@ -285,7 +285,7 @@ func (e *Engine) setStageBytes(n int) error {
 }
 
 func (e *Engine) setStageThreshold(what string, field *int, n int) error {
-	if e.started.Load() {
+	if e.configFrozen() {
 		return errSetAfterStartup(what)
 	}
 	if n < 0 {

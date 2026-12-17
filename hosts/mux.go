@@ -84,6 +84,10 @@ func (p *Mux) ExecuteTask(ctx context.Context, taskURL string, flow *workflow.Fl
 	if !ok {
 		return errors.New("task not found: %s", taskURL, http.StatusNotFound)
 	}
+	// A call whose context has already ended starts nothing: the engine may cancel it after its own last check.
+	if err := ctx.Err(); err != nil {
+		return errors.Trace(err)
+	}
 	if err := h(ctx, flow); err != nil {
 		return err
 	}

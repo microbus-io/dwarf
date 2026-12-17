@@ -247,7 +247,9 @@ func (e *Engine) processStep(ctx context.Context, j *workers.Job) (err error) {
 	e.metrics.turnWait.Record(ctx, time.Since(turnWaitStart).Seconds(), e.metrics.shardAttrOpts(shardNum).rec...)
 
 	if d.handBack != handBackNone {
-		return e.handStepBack(ctx, d)
+		// Never an error: recoverStep would reset the step due at once.
+		e.handStepBack(ctx, d)
+		return nil
 	}
 	if execErr == nil && !d.row.replaying && e.diags.Seams().Enabled() && e.diags.Seams().IsFault(diagnostics.Join(diagnostics.FaultExecuteTask, d.row.taskName)) {
 		execErr = errors.New("injected fault: "+diagnostics.FaultExecuteTask+" "+d.row.taskName, http.StatusInternalServerError)
@@ -836,13 +838,20 @@ func (e *Engine) execute(ctx context.Context, d *dispatch) (execErr error, hostC
 		// The crew is interrupting: the call is not made, and the step goes back as it was, due at once.
 		d.handBack = handBackNow
 	default:
-		e.diags.CheckpointBy(ctx, diagnostics.CheckpointTaskRegistered, d.shard, d.stepID)
 		// Checked last before the call: a worker can register, be descheduled, and resume after the interrupt. The
 		// crew's cutoff is read, not the context: the interrupt sets it before it cancels anything.
 		if !d.job.Admit() {
 			d.handBack = handBackNow
 			break
 		}
+		// The engine's cutoff, published before the crew is walked on a goroutine of its own (interrupt).
+		if e.interruptRequested.Load() {
+			d.job.Settled()
+			d.handBack = handBackNow
+			break
+		}
+		e.diags.CheckpointBy(ctx, diagnostics.CheckpointTaskRegistered, d.shard, d.stepID)
+		// The context too: an interrupt landing after Admit has ended it, and so has a budget load spent.
 		if err := d.taskCtx.Err(); err != nil {
 			if d.job.Settled() {
 				d.handBack = handBackNow
@@ -1320,15 +1329,15 @@ const (
 
 // handStepBack returns a step whose host call the crew's interrupt stopped, or kept from starting, to pending as it
 // was claimed: attempt, redeliveries and changes untouched, the run's changes dropped. A call that started waits for
-// its rerun time; one that never did is due at once. It returns nil whatever the write did, so recoverStep, which
-// resets with no rerun time, never touches the step: a hand-back that does not land leaves the step to lease
-// recovery, whose lease outlasts the call. Fenced on the claim's generation, so a step a Terminate, the stops job or a
+// its rerun time; one that never did is due at once. It returns no error whatever the write did, and processStep returns
+// nil after it, so recoverStep, which resets with no rerun time, never touches the step: a hand-back that does not land
+// leaves the step to lease recovery, whose lease outlasts the call. Fenced on the claim's generation, so a step a Terminate, the stops job or a
 // take-back reached first is left as they left it.
-func (e *Engine) handStepBack(ctx context.Context, d *dispatch) error {
+func (e *Engine) handStepBack(ctx context.Context, d *dispatch) {
 	e.diags.CheckpointBy(ctx, diagnostics.CheckpointBeforeHandback, d.shard, d.stepID)
 	if d.handBack == handBackNow {
 		e.releaseLease(ctx, d.sh, d.stepID, d.row.leaseSeq)
-		return nil
+		return
 	}
 	var handed bool
 	err := retryContention(ctx, func() error {
@@ -1353,15 +1362,14 @@ func (e *Engine) handStepBack(ctx context.Context, d *dispatch) error {
 	if err != nil {
 		e.diags.Logger().WarnContext(ctx, "Handing back an interrupted step failed; lease recovery takes it",
 			"step", d.stepID, "task", d.row.taskName, "error", err)
-		return nil
+		return
 	}
 	if !handed {
-		return nil
+		return
 	}
 	e.diags.Logger().InfoContext(ctx, "Handed back an interrupted step; it runs again once its call's deadline has passed",
 		"step", d.stepID, "task", d.row.taskName)
 	e.metricStepExecuted(ctx, "handed_back", d.shard)
-	return nil
 }
 
 // redeliverStep re-pends the step for the later run its host asked for, as it stands: its changes, its attempt, its
