@@ -359,6 +359,19 @@ func (e *Engine) rerunAfterArgs() []any {
 	return []any{offset, offset, parkLead.Milliseconds()}
 }
 
+// redeliverAfterRerunSQL sets a step whose host call the crew's interrupt cut, and its host redelivered, to wait for the
+// later of the redelivery's delay from now and the call's rerun time (rerunAfterSQL's), parked asleep when that is
+// further off than the park lead. Its binds are redeliverAfterRerunArgs'. On MySQL it comes before lease_expires moves.
+var redeliverAfterRerunSQL = "not_before=CASE WHEN DATE_ADD_MILLIS(lease_expires, ?)>DATE_ADD_MILLIS(NOW_UTC(), ?)" +
+	" THEN DATE_ADD_MILLIS(lease_expires, ?) ELSE DATE_ADD_MILLIS(NOW_UTC(), ?) END," +
+	" parked=CASE WHEN DATE_ADD_MILLIS(lease_expires, ?)>DATE_ADD_MILLIS(NOW_UTC(), ?) THEN " + strconv.Itoa(parkedAsleep) + " ELSE ? END"
+
+// redeliverAfterRerunArgs are redeliverAfterRerunSQL's binds, for a redelivery delayMs from now.
+func (e *Engine) redeliverAfterRerunArgs(delayMs int64) []any {
+	offset := (min(e.rerunMargin, e.leaseMargin) - e.leaseMargin).Milliseconds()
+	return []any{offset, delayMs, offset, delayMs, offset, parkLead.Milliseconds(), parkFor(delayMs)}
+}
+
 // takeBack resets running steps whose lease has not run out to pending, each at the run and the generation the pass
 // read it at, and bumps the generation: an owner that is alive after all is fenced at its next write rather than
 // raced, and a step re-claimed since the read is left to its new owner. Each runs again only after its rerun time

@@ -4715,17 +4715,22 @@ child, and a load the interrupt cancelled would resolve it as a failed spawn. Wh
   since nothing can overlap. The budget is checked before registering, so a context ended there is the budget's (a
   408), never an interrupt's; and a call registered as the interrupt lands starts on an ended context and is cut like
   any interrupted call.
-- **An interrupted call that returned any error, or a `Redeliver`**: handed back (`handStepBack`) at its rerun time
-  (`rerunAfterSQL`), counting nothing - attempt, redeliveries and changes as claimed. A host reports a cancellation in
-  its own words, which the engine cannot recognise, so every error is read as one; and a host that maps a cancelled
-  call to `Redeliver` would otherwise spend a redelivery and re-pend at its backoff while the remote runs on. The
-  cost: a genuine failure landing with the interrupt runs again once instead of failing.
+- **An interrupted call that returned any error**: handed back (`handStepBack`) at its rerun time (`rerunAfterSQL`),
+  counting nothing - attempt, redeliveries and changes as claimed. A host reports a cancellation in its own words,
+  which the engine cannot recognise, so every error is read as one. The cost: a genuine failure landing with the
+  interrupt runs again once instead of failing.
+- **An interrupted call its host redelivered**: redelivered as any `Redeliver` is - counted, the run's changes kept -
+  but due at the later of its backoff and its rerun time (`d.interrupted`, `redeliverAfterRerunSQL`). So a
+  `Redeliver` means one thing everywhere, and the wait is only ever lengthened. **Do not hand it back uncounted**:
+  that ignores the host's backoff and its count, a `Redeliver` behaving differently only at a Shutdown - which a host
+  reading its own `Redeliveries()` cannot see. Pinned by `TestHandback_ARedeliverOfAnInterruptedCall` (a backoff
+  shorter and one longer than the rerun time; fails with either one alone, and with the hand-back).
 - **A success, or a request the task's code armed** (Retry, Goto, Sleep, Interrupt, Subgraph): recorded as without
   the interrupt.
 
 **The hand-back never reaches `outcome` and never returns an error**: the failure classifier must not see a
 cancellation, and `recoverStep` resets with no rerun time. A hand-back that does not land is lease recovery's. It is
-counted in `dwarf_steps_executed` as `handed_back`. Pinned by `engine/handback_test.go`: the three handed-back cases
+counted in `dwarf_steps_executed` as `handed_back`. Pinned by `engine/handback_test.go`: the two handed-back errors
 and a success (each fails with no hand-back, or with one due at once), the context checked after admission (fails
 with it read as a spent budget), a refused registration, a Subgraph answer that is spawned (fails with the load on the
 call's context), a Terminate's take-back winning over the hand-back, and contention on its write - retried until it

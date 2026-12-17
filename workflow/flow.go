@@ -573,10 +573,10 @@ was cancelled is not redelivered: Redeliver returns the cancellation, which the 
 A task that arms Redeliver fails: the host checks what the task returned with ValidateResult, which refuses it. Called
 in a step of a cancelled flow it returns the cancellation first and arms nothing, as Retry does.
 
-The backoff is the host's to choose. A host that redelivers a call whose reply was lost, while the task may still be
-running, owns the overlap: a backoff shorter than the time the task can still run lets two runs overlap. A call the
-engine's Shutdown cancelled is the exception: its Redeliver is not counted, and the step runs again no sooner than the
-call's deadline plus 30 seconds.
+The backoff is the host's to choose, and a host that redelivers a call whose reply was lost, while the task may still be
+running, owns the overlap: a backoff shorter than the time the task can still run lets two runs overlap. For a call the
+engine's Shutdown cancelled, the engine lengthens the wait if it must: the step runs again no sooner than the call's
+deadline plus 30 seconds, or after the backoff if that is later. The Redeliver counts as any other.
 */
 func (f *Flow) Redeliver(initialDelay time.Duration, delayMultiplier float64, maxIntervalDelay time.Duration, giveUpAfter time.Duration) (yield bool, err error) {
 	yield, err = f.backoff("Redeliver", initialDelay, delayMultiplier, maxIntervalDelay, giveUpAfter, f.redeliveries)

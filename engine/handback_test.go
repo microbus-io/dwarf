@@ -31,14 +31,17 @@ import (
 	"github.com/microbus-io/testarossa"
 )
 
-// redeliverOnCancel is a host that answers a call its context ended with flow.Redeliver, as a host that cannot tell
-// whether the remote finished might.
-type redeliverOnCancel struct{ *hosts.Mux }
+// redeliverOnCancel is a host that answers a call its context ended with flow.Redeliver after delay, as a host that
+// cannot tell whether the remote finished might.
+type redeliverOnCancel struct {
+	*hosts.Mux
+	delay time.Duration
+}
 
 func (h redeliverOnCancel) ExecuteTask(ctx context.Context, taskURL string, f *workflow.Flow) error {
 	err := h.Mux.ExecuteTask(ctx, taskURL, f)
 	if ctx.Err() != nil {
-		f.Redeliver(time.Second, 1, time.Second, 0)
+		f.Redeliver(h.delay, 1, h.delay, 0)
 		return nil
 	}
 	return err
@@ -52,9 +55,9 @@ type handbackRig struct {
 	started chan struct{}
 }
 
-// newHandbackRig starts an engine on a graph of one task, Work, which runs work. With redeliver, the host answers a
-// call its context ended with flow.Redeliver. The flow is not created.
-func newHandbackRig(t *testing.T, redeliver bool, work func(ctx context.Context, f *workflow.Flow) error) *handbackRig {
+// newHandbackRig starts an engine on a graph of one task, Work, which runs work. With a redeliver delay, the host
+// answers a call its context ended with flow.Redeliver after it. The flow is not created.
+func newHandbackRig(t *testing.T, redeliver time.Duration, work func(ctx context.Context, f *workflow.Flow) error) *handbackRig {
 	t.Helper()
 	assert := testarossa.For(t)
 	r := &handbackRig{started: make(chan struct{}, 1)}
@@ -73,8 +76,8 @@ func newHandbackRig(t *testing.T, redeliver bool, work func(ctx context.Context,
 	})
 	r.e = NewEngineUnderTest(t.Name())
 	t.Cleanup(func() { r.e.Shutdown(context.Background()) })
-	if redeliver {
-		r.e.SetHost(redeliverOnCancel{mux})
+	if redeliver > 0 {
+		r.e.SetHost(redeliverOnCancel{Mux: mux, delay: redeliver})
 	} else {
 		r.e.SetHost(mux)
 	}
@@ -126,35 +129,30 @@ func (r *handbackRig) dispatchDone(t *testing.T) string {
 }
 
 // TestHandback_AnInterruptedCall pins what an interrupted call leaves. One that fails - whatever its host made of the
-// cancellation - or whose host would redeliver it is handed back as it was claimed: pending, its attempt, redeliveries,
-// changes and generation untouched, due no sooner than its call's deadline plus the rerun margin (the default budget's,
-// so parked asleep), not run again, its flow running. One that succeeds is recorded, and its flow goes on.
+// cancellation - is handed back as it was claimed: pending, its attempt, redeliveries, changes and generation
+// untouched, due no sooner than its call's deadline plus the rerun margin (the default budget's, so parked asleep),
+// not run again, its flow running. One that succeeds is recorded, and its flow goes on.
 func TestHandback_AnInterruptedCall(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
-		name      string
-		redeliver bool
-		work      func(ctx context.Context, f *workflow.Flow) error
+		name string
+		work func(ctx context.Context, f *workflow.Flow) error
 	}{
-		{"its_contexts_error", false, func(ctx context.Context, f *workflow.Flow) error {
+		{"its_contexts_error", func(ctx context.Context, f *workflow.Flow) error {
 			<-ctx.Done()
 			f.SetInt("x", 1)
 			return ctx.Err()
 		}},
-		{"an_error_of_its_own", false, func(ctx context.Context, f *workflow.Flow) error {
+		{"an_error_of_its_own", func(ctx context.Context, f *workflow.Flow) error {
 			<-ctx.Done()
 			return errors.New("the remote's own words for it")
-		}},
-		{"redelivered_by_its_host", true, func(ctx context.Context, f *workflow.Flow) error {
-			<-ctx.Done()
-			return ctx.Err()
 		}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
 			assert := testarossa.For(t)
-			r := newHandbackRig(t, c.redeliver, c.work)
+			r := newHandbackRig(t, 0, c.work)
 			r.create(t)
 			r.awaitStarted(t)
 			claimed := r.work(t)
@@ -181,7 +179,7 @@ func TestHandback_AnInterruptedCall(t *testing.T) {
 	t.Run("a_success", func(t *testing.T) {
 		t.Parallel()
 		assert := testarossa.For(t)
-		r := newHandbackRig(t, false, func(ctx context.Context, f *workflow.Flow) error {
+		r := newHandbackRig(t, 0, func(ctx context.Context, f *workflow.Flow) error {
 			<-ctx.Done()
 			f.SetInt("x", 1)
 			return nil
@@ -196,13 +194,57 @@ func TestHandback_AnInterruptedCall(t *testing.T) {
 	})
 }
 
+// TestHandback_ARedeliverOfAnInterruptedCall pins a Redeliver its host returned for a call the interrupt cut: it is
+// redelivered as any Redeliver is - counted, the run's changes kept - and waits for the later of its backoff and the
+// call's rerun time, since the remote may still be running it. A backoff shorter than the rerun time waits for the
+// rerun time; a longer one keeps its own.
+func TestHandback_ARedeliverOfAnInterruptedCall(t *testing.T) {
+	t.Parallel()
+	rerun := 2*time.Minute + defaultRerunMargin // the default budget, from the claim
+	cases := []struct {
+		name    string
+		backoff time.Duration
+		dueIn   time.Duration
+	}{
+		{"a_backoff_shorter_than_the_rerun_time", time.Second, rerun},
+		{"a_backoff_longer_than_the_rerun_time", 10 * time.Minute, 10 * time.Minute},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			assert := testarossa.For(t)
+			r := newHandbackRig(t, c.backoff, func(ctx context.Context, f *workflow.Flow) error {
+				<-ctx.Done()
+				f.SetInt("x", 1)
+				return ctx.Err()
+			})
+			r.create(t)
+			r.awaitStarted(t)
+			claimed := r.work(t)
+			r.e.crew.Load().Interrupt()
+			enginetest.AwaitVisitCount(t, r.e.diags.Seams(), 1, 10*time.Second, r.dispatchDone(t))
+
+			after := r.work(t)
+			assert.Equal(workflow.StatusPending, after.status)
+			assert.Equal(claimed.leaseSeq, after.leaseSeq)
+			assert.Equal(1, after.redeliveries, "the redelivery was not counted")
+			assert.True(after.changesBytes > claimed.changesBytes, "the run's changes were dropped")
+			assert.Zero(after.attempt)
+			dueIn := time.Duration(after.dueInMs) * time.Millisecond
+			assert.True(dueIn <= c.dueIn && dueIn > c.dueIn-10*time.Second*enginetest.TimeoutScale(), "due in %v, not about %v", dueIn, c.dueIn)
+			assert.Equal(parkedAsleep, after.parked)
+			assert.Equal(int32(1), r.calls.Load())
+		})
+	}
+}
+
 // TestHandback_AnInterruptAfterRegistrationCutsTheCall pins an interrupt landing between a call's registration and
 // the call: the call starts on a context already ended or about to end, the host reports the cancellation, and the step
 // is handed back to wait out its rerun time like any interrupted call - not failed, nothing counted.
 func TestHandback_AnInterruptAfterRegistrationCutsTheCall(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
-	r := newHandbackRig(t, false, func(ctx context.Context, f *workflow.Flow) error {
+	r := newHandbackRig(t, 0, func(ctx context.Context, f *workflow.Flow) error {
 		<-ctx.Done()
 		return ctx.Err()
 	})
@@ -227,7 +269,7 @@ func TestHandback_AnInterruptAfterRegistrationCutsTheCall(t *testing.T) {
 func TestHandback_ARefusedCallIsNotMade(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
-	r := newHandbackRig(t, false, func(ctx context.Context, f *workflow.Flow) error { return nil })
+	r := newHandbackRig(t, 0, func(ctx context.Context, f *workflow.Flow) error { return nil })
 	r.e.crew.Load().Interrupt()
 	r.create(t)
 	enginetest.AwaitVisitCount(t, r.e.diags.Seams(), 1, 10*time.Second, r.dispatchDone(t))
@@ -283,7 +325,7 @@ func TestHandback_ASubgraphAskedForAsTheInterruptLandsIsSpawned(t *testing.T) {
 func TestHandback_ATerminateBeforeTheHandbackWins(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
-	r := newHandbackRig(t, false, func(ctx context.Context, f *workflow.Flow) error {
+	r := newHandbackRig(t, 0, func(ctx context.Context, f *workflow.Flow) error {
 		<-ctx.Done()
 		return ctx.Err()
 	})
@@ -321,7 +363,7 @@ func TestHandback_ContentionOnTheHandback(t *testing.T) {
 	t.Run("retried", func(t *testing.T) {
 		t.Parallel()
 		assert := testarossa.For(t)
-		r := newHandbackRig(t, false, work)
+		r := newHandbackRig(t, 0, work)
 		fault := diagnostics.Join(diagnostics.FaultHandbackContention, "Work")
 		r.e.diags.Seams().InjectN(fault, 3)
 		r.create(t)
@@ -336,7 +378,7 @@ func TestHandback_ContentionOnTheHandback(t *testing.T) {
 	t.Run("exhausted", func(t *testing.T) {
 		t.Parallel()
 		assert := testarossa.For(t)
-		r := newHandbackRig(t, false, work)
+		r := newHandbackRig(t, 0, work)
 		fault := diagnostics.Join(diagnostics.FaultHandbackContention, "Work")
 		r.e.diags.Seams().InjectN(fault, contentionMaxAttempts) // every attempt
 		r.create(t)

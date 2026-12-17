@@ -59,8 +59,9 @@ type Host interface {
 	// a task that ignores it can only be recovered by lease expiry, not cancelled.
 	//
 	// Shutdown can cancel ctx before its deadline, to stop a call still running when the engine must stop. A call
-	// cancelled that way that returns an error or a Redeliver is run again, but no sooner than its deadline plus 30
-	// seconds, so a run that goes on where the host sent it does not overlap the next. That holds only if the host:
+	// cancelled that way that returns an error is run again, but no sooner than its deadline plus 30 seconds, so a run
+	// that goes on where the host sent it does not overlap the next; one the host redelivers counts as any Redeliver
+	// and waits for the later of its backoff and that time. That holds only if the host:
 	//   - starts no work on a ctx that has already ended;
 	//   - carries the deadline to wherever the task runs, and ends the task there by it;
 	//   - reports a task ended by cancellation as an error, never as a success, which is recorded and moves the flow

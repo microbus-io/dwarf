@@ -87,8 +87,10 @@ type dispatch struct {
 	cancelTask context.CancelFunc // ends taskCtx: the budget's deadline, or the crew's interrupt (Job.Interruptible)
 
 	// Set by execute: whether the step goes back to pending rather than recording an outcome, and when it may run
-	// again (handStepBack).
-	handBack handBack
+	// again (handStepBack); and whether the crew's interrupt cut the host call, so a Redeliver it returned waits out the
+	// call too (redeliverStep).
+	handBack    handBack
+	interrupted bool
 
 	// Set by execute: the step is a covered subgraph caller revived after its child, run holding the cancellation.
 	held bool
@@ -856,11 +858,13 @@ func (e *Engine) execute(ctx context.Context, d *dispatch) (execErr error, hostC
 			}
 			return e.host.ExecuteTask(d.taskCtx, dispatchURL, &d.flow.Flow)
 		})
-		// An interrupted call that failed - in whatever words its host reports a cancellation - or that its host
-		// would redeliver may still be running at the remote, so the step waits out the call. A success, or a
-		// request the task's own code armed, stands as it would have.
+		// An interrupted call that failed - in whatever words its host reports a cancellation - may still be running at
+		// the remote, so the step is handed back to wait out the call. One its host redelivers is redelivered as any
+		// is, waiting out the call as well (redeliverStep). A success, or a request the task's own code armed, stands
+		// as it would have.
 		if d.job.Settled() {
-			if _, _, _, redeliver := d.flow.RedeliverRequested(); execErr != nil || redeliver {
+			d.interrupted = true
+			if execErr != nil {
 				d.handBack = handBackRerun
 			}
 		}
@@ -1375,10 +1379,17 @@ func (e *Engine) redeliverStep(ctx context.Context, d *dispatch) error {
 		// Not a transaction, so it retries its own contention, as resolveFailedSpawn does.
 		return retryContention(ctx, func() error {
 			redelivered = false
+			// A call the crew's interrupt cut may still be running at the remote: the step waits for the later of its
+			// backoff and its rerun time. The wait before lease_expires moves (rerunAfterSQL).
+			wait, waitArgs := "not_before=DATE_ADD_MILLIS(NOW_UTC(), ?), parked=?", []any{redeliverSleepMs, parkFor(redeliverSleepMs)}
+			if d.interrupted {
+				wait, waitArgs = redeliverAfterRerunSQL, e.redeliverAfterRerunArgs(redeliverSleepMs)
+			}
 			dbCtx, dbCancel := d.sh.DeadlineShort(ctx)
+			args := append([]any{workflow.StatusPending, d.changesJSON, len(d.changesJSON), d.row.redeliveries + 1}, waitArgs...)
 			res, err := d.db.ExecContext(dbCtx,
-				"UPDATE dwarf_steps SET status=?, changes=?, changes_bytes=?, redeliveries=?, not_before=DATE_ADD_MILLIS(NOW_UTC(), ?), parked=?, lease_expires=NOW_UTC(), updated_at=NOW_UTC() WHERE step_id=? AND status='"+workflow.StatusRunning+"' AND lease_seq=?",
-				workflow.StatusPending, d.changesJSON, len(d.changesJSON), d.row.redeliveries+1, redeliverSleepMs, parkFor(redeliverSleepMs), d.stepID, d.row.leaseSeq,
+				"UPDATE dwarf_steps SET status=?, changes=?, changes_bytes=?, redeliveries=?, "+wait+", lease_expires=NOW_UTC(), updated_at=NOW_UTC() WHERE step_id=? AND status='"+workflow.StatusRunning+"' AND lease_seq=?",
+				append(args, d.stepID, d.row.leaseSeq)...,
 			)
 			err = database.Deadlined(dbCtx, err)
 			dbCancel()
@@ -1395,7 +1406,7 @@ func (e *Engine) redeliverStep(ctx context.Context, d *dispatch) error {
 	}
 	e.claims.RelinquishClaim(d.shard, d.stepID)
 	e.metricStateWriteBytes(ctx, "changes", len(d.changesJSON))
-	if redeliverSleepMs == 0 {
+	if redeliverSleepMs == 0 && !d.interrupted {
 		e.enqueueStepDue(ctx, d.shard, d.stepID, d.row.lineageID, d.row.flowPriority)
 	}
 	e.metricStepExecuted(ctx, "redelivered", d.shard)
