@@ -350,9 +350,6 @@ type Engine struct {
 	// and the construction-time setters refuse. stopped is closed when the stop that Shutdown started has finished.
 	stopRequested atomic.Bool
 	stopped       chan struct{}
-	// interruptRequested is set by a Shutdown's cutoff and never cleared. interrupt writes it and then reads crew,
-	// initRuntime publishes crew and then reads it, so a cutoff that fires while Startup launches the crew is not lost.
-	interruptRequested atomic.Bool
 	// The calls to exported operations in flight (admitIngress), each by the cancel of the context it runs on, so
 	// Shutdown can end them and wait for them (closeIngress). ingressDrained's lock is ingressMu; it wakes Shutdown as
 	// the last call returns. Owned by ingressMu, which also orders the check of started with the count-in.
@@ -987,12 +984,11 @@ func (e *Engine) Startup(ctx context.Context) error {
 	// The last moment a Shutdown keeps Startup from launching anything. One landing after it lets Startup finish, and
 	// the stop runs as soon as Startup lets go of the lock; nothing is claimed meanwhile (the crew's callback).
 	if e.stopRequested.Load() {
-		e.leaveFleet(context.Background())
-		e.stopJanitors()
-		e.db.Close()
-		return errors.New("engine is shutting down", http.StatusServiceUnavailable)
+		err = errors.New("engine is shutting down", http.StatusServiceUnavailable)
+	} else {
+		err = e.initRuntime()
 	}
-	if err := e.initRuntime(); err != nil {
+	if err != nil {
 		// initRuntime fails only before it spawns anything, so what remains to undo is Startup's own work: the
 		// registry rows joinFleet wrote, which peers would otherwise count for the fresh window, the janitors'
 		// gauges, and the open shards. Shutdown cannot do it - the engine never reported itself started.
@@ -1031,21 +1027,30 @@ func (e *Engine) Shutdown(ctx context.Context) error {
 	if e.stopRequested.CompareAndSwap(false, true) {
 		go e.stop()
 	}
-	disarm := e.armCutoff(ctx)
-	defer disarm()
-	select {
-	case <-e.stopped:
-		return nil
-	default:
+	// Each call has its own cutoff, so a later Shutdown with a deadline interrupts after an earlier one with none: at
+	// shutdownCutoff of the time to ctx's deadline, and when ctx ends, before the call returns.
+	var cutoff <-chan time.Time
+	if deadline, ok := ctx.Deadline(); ok {
+		timer := time.NewTimer(max(time.Duration(float64(time.Until(deadline))*shutdownCutoff), 0))
+		defer timer.Stop()
+		cutoff = timer.C
 	}
-	select {
-	case <-e.stopped:
-		return nil
-	case <-ctx.Done():
-		// Here, before returning: a ctx that ends is a cutoff, and nothing armed on it could be relied on to fire
-		// once this call has returned.
-		e.interrupt()
-		return errors.Trace(ctx.Err())
+	for {
+		select {
+		case <-e.stopped:
+			return nil
+		case <-cutoff:
+			e.interrupt()
+			cutoff = nil
+		case <-ctx.Done():
+			select {
+			case <-e.stopped:
+				return nil
+			default:
+			}
+			e.interrupt()
+			return errors.Trace(ctx.Err())
+		}
 	}
 }
 
@@ -1053,16 +1058,18 @@ func (e *Engine) Shutdown(ctx context.Context) error {
 // still running are interrupted. The rest is for the interrupted calls to return and their steps to be handed back.
 const shutdownCutoff = 0.8
 
-// stop stops the engine, once, on its own goroutine, and closes stopped when it is done. It takes lifecycleMu, so a
-// Startup under way finishes - or unwinds - first and the stop never meets a half-built runtime. Its waits are
+// stop stops the engine, once, on its own goroutine, and closes stopped when it is done. Its waits are
 // unbounded: each Shutdown caller bounds only its own wait, and the stop goes on after the last of them has returned.
 // A task that ignores its interrupt holds it until the task returns, and then records its outcome on shards still
 // open; a process that exits first has crashed, which the rerun time makes safe.
 func (e *Engine) stop() {
 	defer close(e.stopped)
+	// The lock only waits out a Startup under way, so the stop never meets a half-built runtime. A Startup that takes
+	// it after reads stopRequested and refuses, so nothing is gained by holding it through the stop.
 	e.lifecycleMu.Lock()
-	defer e.lifecycleMu.Unlock()
-	if !e.started.Load() {
+	started := e.started.Load()
+	e.lifecycleMu.Unlock()
+	if !started {
 		return
 	}
 	// Before anything that can wait: a hung ingress call holds closeIngress, and an engine that kept its dispatcher
@@ -1073,26 +1080,12 @@ func (e *Engine) stop() {
 	e.db.Close()
 }
 
-// armCutoff arms one Shutdown call's timed cutoff: the interrupt at shutdownCutoff of the time to ctx's deadline. The
-// cutoff when ctx ends is the call's own, as it returns. Each call arms its own, so a later Shutdown with a deadline
-// interrupts after an earlier one with none; the returned disarm stops the timer as the call returns.
-func (e *Engine) armCutoff(ctx context.Context) (disarm func()) {
-	deadline, ok := ctx.Deadline()
-	if !ok {
-		return func() {}
-	}
-	timer := time.AfterFunc(max(time.Duration(float64(time.Until(deadline))*shutdownCutoff), 0), e.interrupt)
-	return func() { timer.Stop() }
-}
-
-// interrupt is a Shutdown's cutoff: the crew's interrupt, now or as soon as initRuntime publishes the crew. The flag is
-// published here, and closes admission to new host calls at once (execute reads it); the crew is walked on a goroutine
-// of its own, since a cancel runs the task context's cleanup, which a context the host or a tracer supplied can make
-// block, and the caller may be a Shutdown whose own context has ended.
+// interrupt is a Shutdown's cutoff: the crew's interrupt, which returns at once - the cancels run on goroutines of
+// their own. No crew yet means no call to interrupt: the crew is published before any worker starts, and no worker
+// claims once Shutdown was called.
 func (e *Engine) interrupt() {
-	e.interruptRequested.Store(true)
 	if c := e.crew.Load(); c != nil {
-		go c.Interrupt()
+		c.Interrupt()
 	}
 }
 
@@ -1141,13 +1134,6 @@ func (e *Engine) initRuntime() error {
 	if err != nil {
 		e.diags.Logger().ErrorContext(e.lifetimeCtx, "Initializing metrics", "error", err)
 	}
-	e.started.Store(true)
-
-	e.diags.Seams().Checkpoint(e.lifetimeCtx, diagnostics.CheckpointRuntimeStarted)
-	if e.diags.Seams().IsFault(diagnostics.FaultInitRuntime) {
-		e.unwindRuntime()
-		return errors.New("injected fault: " + diagnostics.FaultInitRuntime)
-	}
 	// A piston idles on a shard this replica does not dispatch, and on every shard of an await-only replica
 	// (SetWorkers(0)): it claims no work, and its idling reports as much, which is what keeps the replica out of
 	// that shard's candidate partition.
@@ -1190,14 +1176,12 @@ func (e *Engine) initRuntime() error {
 		return e.processStep(ctx, j)
 	})
 	if perr != nil {
-		e.unwindRuntime()
+		e.closeMetrics()
 		return errors.Trace(perr)
 	}
-	// Published, then the cutoff read: interrupt writes its flag, then reads this.
+	// Published before any worker starts, so a Shutdown that finds no crew has no call to interrupt: every worker
+	// starts after it, and claims nothing once Shutdown was called.
 	e.crew.Store(crew)
-	if e.interruptRequested.Load() {
-		crew.Interrupt()
-	}
 	// The crew measures how long entry blocked; the instrument is named here, because instrument names are
 	// a public surface and belong with the owner rather than with a package that gates anything.
 	crew.SetGateWaitObserver(func(shard int, waited time.Duration) {
@@ -1211,6 +1195,15 @@ func (e *Engine) initRuntime() error {
 	//
 	// NOT cancelable, deliberately: no worker can observe the lifetime ctx's cancellation (it lands after
 	// Drain), and a cancelable parent makes every query of every worker register on its one mutex.
+	//
+	if e.diags.Seams().IsFault(diagnostics.FaultInitRuntime) {
+		e.closeMetrics()
+		return errors.New("injected fault: " + diagnostics.FaultInitRuntime)
+	}
+	// The engine reports itself started here, after everything that can fail and before the first worker, so a task
+	// that calls back into the engine is admitted, and a failed Startup never admitted a call it would have to end.
+	e.started.Store(true)
+	e.diags.Seams().Checkpoint(e.lifetimeCtx, diagnostics.CheckpointRuntimeStarted)
 	crew.Start(context.WithoutCancel(e.lifetimeCtx), resident)
 	// The pistons run on a CHILD of the lifetime ctx, because they must stop before it does: the lifetime
 	// ctx is deliberately left live until every other goroutine has drained, while piston.Run ends on ctx
@@ -1267,16 +1260,6 @@ func (e *Engine) initRuntime() error {
 		e.runReconcileLoop()
 	})
 	return nil
-}
-
-// unwindRuntime undoes the part of initRuntime that runs before any goroutine is spawned, so a failed
-// Startup leaves an engine that reports itself stopped rather than started-but-inert. The engine reported itself
-// started, so a call may have been admitted; it is ended first, as Shutdown ends one, before Startup closes the
-// shards. Then the metrics callback - it is registered with the OTEL reader and would otherwise query a database
-// nobody is driving.
-func (e *Engine) unwindRuntime() {
-	e.closeIngress()
-	e.closeMetrics()
 }
 
 // stopTakingWork is the stop's first block: nothing in it waits on a task, an admitted call or the database, so it

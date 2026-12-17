@@ -196,13 +196,16 @@ func TestHandback_AnInterruptedCall(t *testing.T) {
 	})
 }
 
-// TestHandback_AnInterruptBeforeTheCallMakesNone pins the context check after admission: a worker registered and
-// admitted, held there while the interrupt lands, finds its context ended, calls no host and hands the step back due
-// at once - no call ran, so none can overlap - its attempt untouched. Read as a spent budget, the step would fail.
-func TestHandback_AnInterruptBeforeTheCallMakesNone(t *testing.T) {
+// TestHandback_AnInterruptAfterRegistrationCutsTheCall pins an interrupt landing between a call's registration and
+// the call: the call starts on a context already ended or about to end, the host reports the cancellation, and the step
+// is handed back to wait out its rerun time like any interrupted call - not failed, nothing counted.
+func TestHandback_AnInterruptAfterRegistrationCutsTheCall(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
-	r := newHandbackRig(t, false, func(ctx context.Context, f *workflow.Flow) error { return nil })
+	r := newHandbackRig(t, false, func(ctx context.Context, f *workflow.Flow) error {
+		<-ctx.Done()
+		return ctx.Err()
+	})
 	seams := r.e.diags.Seams()
 	seams.Break(diagnostics.CheckpointTaskRegistered)
 	defer seams.Resume(diagnostics.CheckpointTaskRegistered)
@@ -213,10 +216,9 @@ func TestHandback_AnInterruptBeforeTheCallMakesNone(t *testing.T) {
 	enginetest.AwaitVisitCount(t, seams, 1, 10*time.Second, r.dispatchDone(t))
 
 	after := r.work(t)
-	assert.Zero(r.calls.Load(), "the host was called after the interrupt")
 	assert.Equal(workflow.StatusPending, after.status)
-	assert.True(after.dueInMs <= 0, "due in %vms", after.dueInMs)
-	assert.Equal(parkedNone, after.parked)
+	assert.Equal(parkedAsleep, after.parked, "not handed back at its rerun time")
+	assert.True(after.dueInMs > 0, "due in %vms", after.dueInMs)
 	assert.Zero(after.attempt)
 }
 

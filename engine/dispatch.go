@@ -834,34 +834,18 @@ func (e *Engine) execute(ctx context.Context, d *dispatch) (execErr error, hostC
 	switch {
 	case d.row.replaying || preempted:
 		// No host call, so nothing to interrupt.
+	case d.taskCtx.Err() != nil:
+		// The budget runs from the claim, so load can spend it all; nothing else can have ended the context, which no
+		// interrupt reaches before it is registered. No host call: the step takes the path of a task that ran out of
+		// its budget.
+		execErr = errors.New("task did not start within its time budget: %w", d.taskCtx.Err(), http.StatusRequestTimeout)
 	case !d.job.Interruptible(d.cancelTask):
 		// The crew is interrupting: the call is not made, and the step goes back as it was, due at once.
 		d.handBack = handBackNow
 	default:
-		// Checked last before the call: a worker can register, be descheduled, and resume after the interrupt. The
-		// crew's cutoff is read, not the context: the interrupt sets it before it cancels anything.
-		if !d.job.Admit() {
-			d.handBack = handBackNow
-			break
-		}
-		// The engine's cutoff, published before the crew is walked on a goroutine of its own (interrupt).
-		if e.interruptRequested.Load() {
-			d.job.Settled()
-			d.handBack = handBackNow
-			break
-		}
+		// Registered last before the call. An interrupt landing between the two cancels the call as it starts - a
+		// host starts nothing on an ended context - and the step waits out its rerun time like any interrupted call.
 		e.diags.CheckpointBy(ctx, diagnostics.CheckpointTaskRegistered, d.shard, d.stepID)
-		// The context too: an interrupt landing after Admit has ended it, and so has a budget load spent.
-		if err := d.taskCtx.Err(); err != nil {
-			if d.job.Settled() {
-				d.handBack = handBackNow
-			} else {
-				// The budget runs from the claim, so load can spend it all. No host call: the step takes the path of
-				// a task that ran out of its budget.
-				execErr = errors.New("task did not start within its time budget: %w", err, http.StatusRequestTimeout)
-			}
-			break
-		}
 		// A panic in the in-process host is caught here so it flows through the normal error disposition
 		// rather than wedging this leased step until lease expiry.
 		execErr = errors.CatchPanic(func() error {

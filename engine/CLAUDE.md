@@ -257,7 +257,7 @@ A gate alone does not cover a call **already past it** when `Shutdown` lands. Su
 closing shards (the 404 again); and after a failed Startup's unwind, one held in host code would read the per-run
 state a retried `Startup` assigns in place - `e.metrics`, `e.graphs`, the candidate cache's fields - with nothing
 ordering the reads after the writes. So `closeIngress` runs in the stop before anything closes (and in
-`unwindRuntime`): it flips `started`, cancels every admitted call's context with `errIngressShutdown`, and waits until
+on a launch that fails after reporting itself started): it flips `started`, cancels every admitted call's context with `errIngressShutdown`, and waits until
 each has returned.
 - **A call it ended returns 503 (`shutdownErr`), decided by the context's cause, not the error:** what a cancelled
   statement or wait returns varies. So an error the call produced after the cancellation reads 503 too, even one
@@ -4709,10 +4709,10 @@ never a shared parent: `execute` registers the call's own cancel (`d.cancelTask`
 call registers - a replay and a preempted step make none - and the spawn's graph load runs on the call's deadline
 alone (`context.WithoutCancel`, re-bounded): a task that answered the interrupt with `flow.Subgraph` asked for its
 child, and a load the interrupt cancelled would resolve it as a failed spawn. What the interrupt leaves:
-- **No call made** - the registration refused, or the cutoff begun between it and the call (a worker can register, be
-  descheduled and resume after the interrupt, so `Job.Admit` reads the crew's flag last; the context alone misses the
-  moment the interrupt has taken the cancel and not yet called it): the step goes back due at once (`releaseLease`),
-  since nothing can overlap.
+- **No call made** - the registration refused, the crew interrupting: the step goes back due at once (`releaseLease`),
+  since nothing can overlap. The budget is checked before registering, so a context ended there is the budget's (a
+  408), never an interrupt's; and a call registered as the interrupt lands starts on an ended context and is cut like
+  any interrupted call.
 - **An interrupted call that returned any error, or a `Redeliver`**: handed back (`handStepBack`) at its rerun time
   (`rerunAfterSQL`), counting nothing - attempt, redeliveries and changes as claimed. A host reports a cancellation in
   its own words, which the engine cannot recognise, so every error is read as one; and a host that maps a cancelled
@@ -4787,26 +4787,26 @@ before its own bounded wait.
   Startup unwinds and can be called again. Do not support a restart in place: the per-run state Startup assigns
   (`e.metrics`, the cache, the actors) would be read by calls of the previous run, and a host restarts by building
   a new engine. Startup's per-run resets remain for a failed Startup's retry.
-- **The stop and Startup each hold `lifecycleMu` for their whole run, so neither overlaps the other.** `started`
-  cannot say so: it is false throughout a stop (`closeIngress` flips it) and true inside a Startup that can still fail
-  (`initRuntime` sets it before the crew is built). So the stop waits out a Startup under way and never meets a
-  half-built runtime. A Startup during a stop is refused before it takes the lock: the answer is a 409 either way, and
-  behind a stop a hung call holds it would wait with no deadline.
+- **Startup holds `lifecycleMu` for its whole run, and the stop takes it only to wait Startup out**, so the stop never
+  meets a half-built runtime. Holding it through the stop protects nothing: a Startup that takes it after reads
+  `stopRequested` and refuses. A Startup during a stop is refused before it takes the lock: the answer is a 409 either
+  way, and behind a stop a hung call holds it would wait with no deadline. **`started` is published just before the
+  crew starts**, after everything that can fail, so a failed Startup admitted no call; a task that calls back into the
+  engine is admitted.
 - **Startup reads `stopRequested` once more just before it launches anything** (`CheckpointBeforeLaunch`): set, it
   unwinds and returns 503. A Shutdown landing after that read does not stop Startup: it finishes, and the stop runs as
   soon as it lets go of the lock. **Nothing is claimed meanwhile**: the crew's callback reads `stopRequested` before
   `TryClaim` and lets the candidate go - a candidate cached before the crew existed included.
-- **Each Shutdown call has its own cutoff**: a timer at `shutdownCutoff` (0.8) of the time to its ctx's deadline
-  (`armCutoff`), stopped as the call returns, and `e.interrupt` called by the call itself when its ctx ends, before it
-  returns. So a later call with a deadline interrupts after an earlier one with none. **Do not arm the ctx's end with
-  `context.AfterFunc`**: the call returns on `ctx.Done` too, and its deferred disarm can stop the AfterFunc before it
-  starts - measured, the cutoff was lost in 62-64 calls of 64. `e.interrupt` sets the sticky `interruptRequested`,
-  then interrupts the published crew (`e.crew`, an atomic pointer); `initRuntime` publishes the crew, then reads the
-  flag - so a cutoff that fires during the launch still reaches the crew. **The crew is walked on a goroutine of its
-  own, and the flag is what closes admission at once** (`execute` reads it after `Admit`): a cancel runs the task
-  context's cleanup, which a context a host or a tracer supplied can make block, and the caller may be a Shutdown whose
-  own context has ended (`TestLifecycle_ACancellationThatBlocksDoesNotHoldShutdown`). What the interrupt leaves is under "Worker
-  context".
+- **Each Shutdown call has its own cutoff, in its own wait**: a timer case at `shutdownCutoff` (0.8) of the time to
+  its ctx's deadline, and the `ctx.Done` case, which interrupts before the call returns. So a later call with a deadline
+  interrupts after an earlier one with none. **Do not arm the ctx's end with `context.AfterFunc` and disarm it as the
+  call returns**: the call returns on `ctx.Done` too, and the disarm can stop the AfterFunc before it starts -
+  measured, the cutoff was lost in 62-64 calls of 64. `e.interrupt` is the crew's `Interrupt` (`e.crew`, an atomic
+  pointer), which returns at once, its cancels on goroutines of their own (`internal/workers/CLAUDE.md`), so a task
+  context whose cleanup blocks holds no Shutdown caller (`TestLifecycle_ACancellationThatBlocksDoesNotHoldShutdown`).
+  **The engine keeps no cutoff state of its own**: the crew is published before any worker starts, so a Shutdown that
+  finds none has no call to interrupt, and the claim gate keeps every later worker from claiming. What the interrupt
+  leaves is under "Worker context".
 - **No call is admitted once Shutdown has been called** (`admitIngress` reads `stopRequested` beside `started`, under
   `ingressMu`): `started` stays true until the stop reaches `closeIngress`, so a call arriving during a Startup's
   tail, or while the stop waits on the lock, would otherwise run.
@@ -4815,8 +4815,8 @@ before its own bounded wait.
 
 Pinned by `engine/lifecycle_test.go`: a Startup during a stop refused at once; a failed Startup retried; a
 Shutdown before the launch (Startup 503, Shutdown keeping its deadline) and during it, with no deadline (fails with the
-claim gate off) and on a cancelled ctx (fails with the flag not read after the crew is published); a later Shutdown's
-cutoff (fails with only the first call arming one); a call that ignores its interrupt; the setters; and a standby
+claim gate off) and on a cancelled ctx; a later Shutdown's cutoff at 80% of its time (fails with only the first call
+arming one, and with no timer); a call that ignores its interrupt; the setters; and a standby
 running a handed-back step only at its rerun time.
 
 There is no timer goroutine and no wake channel to close (see "A cycle is UNCONDITIONAL"), so no send can

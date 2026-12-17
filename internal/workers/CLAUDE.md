@@ -73,13 +73,16 @@ joined when one starts and left when it exits, under a lock taken only there and
   of the interrupt's reach - including on a worker spawned after the walk copied the set. Pinned by
   `TestJob_InterruptibleRacingInterruptReachesEveryCall` and `TestJob_InterruptibleRefusesOnceInterrupted` (both fail
   with the flag read removed).
-- **The admission point is the flag, read last before the call (`Admit`), not the call's context.** `Interrupt` takes
-  every registered cancel under its lock and calls them after it, so in between a registered call's context is alive
-  though the cutoff has begun, and a worker resuming there would start fresh work after it. The flag is set before
-  anything is taken. Pinned by `TestJob_AdmitRefusesOnceTheCutoffHasBegun` (fails with `Admit` never refusing); the
-  engine's call to it is not pinned, since an engine test cannot hold `Interrupt` between the two.
-- **The cancels run outside the lock**: a cancel runs its context's `AfterFunc`s, which must not run under a lock a
-  spawning or exiting worker takes.
+- **`Interrupt` refuses and claims synchronously, and cancels on goroutines.** By the time it returns, the flag is
+  set and every registered call's cancel taken from its slot; each cancel then runs on a goroutine of its own. A cancel
+  runs its context's cleanup, which a context a host or a tracer supplied can make block: run in turn, one such cancel
+  holds the caller - a Shutdown whose own context has ended - and every cancel behind it. Pinned by
+  `TestJob_ABlockedCancelHoldsNeitherInterruptNorTheOthers` (fails with the cancels called in turn). **Every slot is
+  claimed before any cancel runs**: a cancel can end a peer's call at once, and a peer that settles before its slot is
+  claimed reports its call uninterrupted, so its step skips the rerun time. Pinned by
+  `TestJob_EveryCallIsClaimedBeforeAnyCancelRuns` (fails with each cancel launched as its slot is claimed). A caller registers
+  last before its call: a call registered as the interrupt lands starts on a context ended, or about to end, and is
+  cut as any interrupted call is.
 - **The crew calls `Settled` after every callback**, so a handler that panics between `Interruptible` and `Settled`
   leaves nothing registered for the worker's next job. Pinned by
   `TestJob_APanicBetweenInterruptibleAndSettledLeavesNothingRegistered` (fails without that call).

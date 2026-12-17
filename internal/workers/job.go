@@ -68,8 +68,8 @@ func (j *Job) Release() {
 }
 
 // Interruptible registers cancel as the way to interrupt the call the job is about to make. It reports false,
-// registering nothing, once the crew is interrupting: the caller must not start the call. After a true, ask Admit last
-// before the call, and end the registration with Settled on every path, once the call has returned or been abandoned.
+// registering nothing, once the crew is interrupting: the caller must not start the call. Call it last before the call,
+// and after a true, end the registration with Settled on every path, once the call has returned or been abandoned.
 func (j *Job) Interruptible(cancel context.CancelFunc) bool {
 	w := j.w
 	// The slot gets a cell of its own that nothing writes again: Interrupt calls what it swapped out after Settled
@@ -87,18 +87,6 @@ func (j *Job) Interruptible(cancel context.CancelFunc) bool {
 	return true
 }
 
-// Admit reports whether the call Interruptible registered may start: false once the crew is interrupting, in which
-// case it settles the registration and the caller must not start the call. Call it last before the call. A context
-// still alive is no substitute: Interrupt takes the registered cancels before it calls them, so between the two a
-// registered call's context has not ended though the cutoff has begun.
-func (j *Job) Admit() bool {
-	if c := j.w.crew; c != nil && c.interrupting.Load() {
-		j.Settled()
-		return false
-	}
-	return true
-}
-
 // Settled ends the registration Interruptible made, and reports whether Interrupt claimed the call. A claimed call
 // is cancelled by Interrupt, which may not have done so yet when Settled returns. A job with nothing registered
 // reports false.
@@ -112,13 +100,17 @@ func (j *Job) Settled() (interrupted bool) {
 }
 
 // Interrupt cancels every call registered with Interruptible, and from then on Interruptible refuses. It cannot be
-// undone, and calling it again does nothing more. It does not wait for the interrupted calls to return.
+// undone, and calling it again does nothing more. Interruptible refuses, and every registered call is claimed, by the
+// time Interrupt returns; the cancels themselves run on goroutines of their own, so it waits for none of them, nor for
+// the interrupted calls to return.
 func (c *Crew) Interrupt() {
 	if c.interrupting.Swap(true) {
 		return
 	}
-	// The cancels are collected under the lock and called outside it: a cancel runs whatever its context's
-	// AfterFuncs do, which must not run under a lock a spawning or exiting worker takes.
+	// Every registered call is claimed before any cancel runs: a cancel can end a peer's call, whose Settled would then
+	// find its slot unclaimed and report it uninterrupted. Collected under the lock, called outside it, each on its own
+	// goroutine: a cancel runs its context's cleanup, which a context a host or a tracer supplied can make block -
+	// holding the caller, or the cancels behind it.
 	var cancels []context.CancelFunc
 	c.workersMu.Lock()
 	for w := range c.workers {
@@ -128,7 +120,7 @@ func (c *Crew) Interrupt() {
 	}
 	c.workersMu.Unlock()
 	for _, cancel := range cancels {
-		cancel()
+		go cancel()
 	}
 }
 

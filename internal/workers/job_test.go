@@ -21,6 +21,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/microbus-io/dwarf/internal/candidates"
 	"github.com/microbus-io/testarossa"
@@ -101,7 +102,7 @@ func TestJob_InterruptibleRacingInterruptReachesEveryCall(t *testing.T) {
 		wg.Go(c.Interrupt)
 		wg.Wait()
 		if started {
-			if !assert.Equal(int32(1), called.Load(), "a call that started must be cancelled by the Interrupt it raced") {
+			if !assert.True(cancelledOnce(&called, 1), "a call that started must be cancelled by the Interrupt it raced") {
 				return
 			}
 			assert.True(w.job.Settled())
@@ -131,7 +132,7 @@ func TestJob_SettledRacingInterruptOwnsTheCancelOnce(t *testing.T) {
 		if interrupted {
 			want = 1
 		}
-		if !assert.Equal(want, called.Load(), "interrupted=%v", interrupted) {
+		if !assert.True(cancelledOnce(&called, want), "interrupted=%v, called %d", interrupted, called.Load()) {
 			return
 		}
 	}
@@ -172,7 +173,7 @@ func TestJob_InterruptCallsTheCancelThatWasRegistered(t *testing.T) {
 		if interruptedA {
 			wantA = 1
 		}
-		if !assert.Equal(wantA, calledA.Load(), "interruptedA=%v", interruptedA) {
+		if !assert.True(cancelledOnce(&calledA, wantA), "interruptedA=%v, called %d", interruptedA, calledA.Load()) {
 			return
 		}
 		// A refused registration may have been claimed, and so cancelled, before Interruptible took it back: its call
@@ -182,7 +183,7 @@ func TestJob_InterruptCallsTheCancelThatWasRegistered(t *testing.T) {
 			if interruptedB {
 				wantB = 1
 			}
-			if !assert.Equal(wantB, calledB.Load(), "interruptedB=%v", interruptedB) {
+			if !assert.True(cancelledOnce(&calledB, wantB), "interruptedB=%v, called %d", interruptedB, calledB.Load()) {
 				return
 			}
 		}
@@ -243,39 +244,80 @@ func TestJob_APanicBetweenInterruptibleAndSettledLeavesNothingRegistered(t *test
 	crew.Drain()
 }
 
-// TestJob_AdmitRefusesOnceTheCutoffHasBegun pins the admission point: Interrupt sets the crew's flag, then takes the
-// registered cancels, and only then calls them, so a worker that resumes in between finds its context alive. Admit
-// reads the flag: it refuses there, settling the registration, where a context check would start the call.
-func TestJob_AdmitRefusesOnceTheCutoffHasBegun(t *testing.T) {
+// cancelledOnce reports whether a cancel was called want times, 0 or 1. Interrupt claims a cancel before it returns
+// and calls it on a goroutine of its own, so a claimed one is waited for; one never claimed is never called.
+func cancelledOnce(called *atomic.Int32, want int32) bool {
+	if want == 0 {
+		return called.Load() == 0
+	}
+	return eventually(func() bool { return called.Load() == 1 })
+}
+
+// TestJob_ABlockedCancelHoldsNeitherInterruptNorTheOthers pins that each cancel runs on its own goroutine: a cancel
+// whose context's cleanup blocks holds neither the caller of Interrupt - a Shutdown whose own context has ended - nor
+// the cancels of the other calls. Interruptible refuses by the time Interrupt returns.
+func TestJob_ABlockedCancelHoldsNeitherInterruptNorTheOthers(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
-	c, w := newBareWorker()
-	ctx, cancelCtx := context.WithCancel(context.Background())
-	defer cancelCtx()
-	entered, release := make(chan struct{}), make(chan struct{})
-	cancel := context.CancelFunc(func() {
-		close(entered)
-		<-release // Interrupt is between taking this cancel and the context ending
-		cancelCtx()
-	})
-	assert.Must(assert.True(w.job.Interruptible(cancel)))
-	assert.True(w.job.Admit(), "refused before the cutoff")
+	c, w1 := newBareWorker()
+	w2 := &worker{crew: c}
+	w2.job.w = w2
+	c.join(w2)
+	release := make(chan struct{})
+	defer close(release)
+	var other atomic.Int32
+	assert.Must(assert.True(w1.job.Interruptible(func() { <-release })))
+	assert.Must(assert.True(w2.job.Interruptible(func() { other.Add(1) })))
 
-	done := make(chan struct{})
+	returned := make(chan struct{})
 	go func() {
 		c.Interrupt()
-		close(done)
+		close(returned)
 	}()
-	<-entered
-	assert.NoError(ctx.Err(), "the context ended before the cancel ran")
-	assert.False(w.job.Admit(), "admitted a call once the cutoff had begun")
-	assert.False(w.job.registered, "a refused call stays registered")
-	close(release)
-	<-done
+	select {
+	case <-returned:
+	case <-time.After(5 * time.Second * timeoutScale):
+		assert.Must(assert.True(false, "Interrupt was held by a cancel"))
+	}
+	assert.True(eventually(func() bool { return other.Load() == 1 }), "one blocked cancel held another")
+	w3 := &worker{crew: c}
+	w3.job.w = w3
+	assert.False(w3.job.Interruptible(func() {}), "registered after Interrupt returned")
+	assert.True(w1.job.Settled())
+	assert.True(w2.job.Settled())
+}
 
-	// A job outside a crew is never refused.
-	j := NewJob(candidates.Job{}, nil)
-	assert.True(j.Interruptible(func() {}))
-	assert.True(j.Admit())
-	j.Settled()
+// TestJob_EveryCallIsClaimedBeforeAnyCancelRuns pins that Interrupt claims every registered call before it runs a
+// cancel: a cancel can end a peer's call at once, and the peer's Settled must then find its slot claimed, or it reports
+// the call uninterrupted and its step takes the ordinary error path.
+func TestJob_EveryCallIsClaimedBeforeAnyCancelRuns(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	for range 500 {
+		c := &Crew{workers: map[*worker]struct{}{}}
+		ws := make([]*worker, 8)
+		for i := range ws {
+			ws[i] = &worker{crew: c}
+			ws[i].job.w = ws[i]
+			c.join(ws[i])
+		}
+		var unclaimed atomic.Int32
+		var ran sync.WaitGroup
+		for _, w := range ws {
+			ran.Add(1)
+			assert.Must(assert.True(w.job.Interruptible(func() {
+				defer ran.Done()
+				for _, peer := range ws {
+					if peer.call.Load() != nil {
+						unclaimed.Add(1)
+					}
+				}
+			})))
+		}
+		c.Interrupt()
+		ran.Wait()
+		if !assert.Zero(unclaimed.Load(), "a cancel ran while a peer's call was still unclaimed") {
+			return
+		}
+	}
 }

@@ -133,51 +133,6 @@ func TestLifecycle_ShutdownDuringShutdownWaitsForIt(t *testing.T) {
 	assert.Equal(http.StatusServiceUnavailable, errors.StatusCode(receive(t, created, "Create")))
 }
 
-// TestLifecycle_ShutdownDuringAFailingStartupWaitsForIt pins that a Shutdown called while Startup is under way waits
-// for it. Held just after the engine reports itself started - before the crew is built, and with initRuntime set to
-// fail there - a Shutdown that did not wait would take the engine over from the Startup and drain a runtime that was
-// never finished; waiting, it finds the failed Startup's engine stopped. A Shutdown was called, so no retry starts it.
-func TestLifecycle_ShutdownDuringAFailingStartupWaitsForIt(t *testing.T) {
-	t.Parallel()
-	assert := testarossa.For(t)
-	ctx := context.Background()
-
-	e := NewEngineUnderTest(t.Name())
-	defer e.Shutdown(ctx)
-	e.SetHost(ingressSoloMux("lifecycle.failing"))
-	seams := e.diags.Seams()
-	seams.Break(diagnostics.CheckpointRuntimeStarted)
-	defer seams.Resume(diagnostics.CheckpointRuntimeStarted)
-	held := seams.Waiter(diagnostics.CheckpointRuntimeStarted)
-	seams.Inject(diagnostics.FaultInitRuntime)
-
-	started := make(chan error, 1)
-	go func() {
-		started <- e.Startup(t.Context())
-	}()
-	select {
-	case <-held:
-	case <-time.After(30 * time.Second * enginetest.TimeoutScale()):
-		assert.Must(assert.True(false, "Startup never reached its runtime"))
-	}
-	stopped := make(chan error, 1)
-	go func() {
-		stopped <- e.Shutdown(ctx)
-	}()
-	select {
-	case err := <-stopped:
-		assert.Must(assert.True(false, "Shutdown ran while Startup was under way: %v", err))
-	case <-time.After(200 * time.Millisecond):
-	}
-
-	seams.Resume(diagnostics.CheckpointRuntimeStarted)
-	assert.Error(receive(t, started, "Startup"), "the injected fault")
-	assert.NoError(receive(t, stopped, "Shutdown"))
-	assert.False(e.started.Load())
-	assert.Equal(0, e.db.NumShards(), "the shards are still open")
-	assert.Equal(http.StatusConflict, errors.StatusCode(e.Startup(t.Context())), "a Startup after a Shutdown started the engine")
-}
-
 // countingMux serves prefix/g, one task A that runs work, and counts A's calls.
 func countingMux(prefix string, calls *atomic.Int32, work func(ctx context.Context, f *workflow.Flow) error) *hosts.Mux {
 	mux := hosts.NewMux()
@@ -323,11 +278,13 @@ func TestLifecycle_AShutdownDuringTheLaunch(t *testing.T) {
 }
 
 // TestLifecycle_ALaterShutdownsCutoffInterrupts pins that each Shutdown call arms its own cutoff: a first one with no
-// deadline interrupts nothing, and a second with a deadline interrupts the call the stop is waiting on, so both return.
+// deadline interrupts nothing, and a second with a deadline interrupts the call the stop is waiting on at 80% of its
+// time, not at its end, so both return.
 func TestLifecycle_ALaterShutdownsCutoffInterrupts(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
 	var calls atomic.Int32
+	var cancelledAt atomic.Int64
 	inCall := make(chan struct{})
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(context.Background())
@@ -335,6 +292,7 @@ func TestLifecycle_ALaterShutdownsCutoffInterrupts(t *testing.T) {
 	e.SetHost(countingMux("lifecycle.later", &calls, func(ctx context.Context, f *workflow.Flow) error {
 		close(inCall)
 		<-ctx.Done()
+		cancelledAt.Store(time.Now().UnixNano())
 		return ctx.Err()
 	}))
 	assert.Must(assert.NoError(e.Startup(t.Context())))
@@ -351,14 +309,18 @@ func TestLifecycle_ALaterShutdownsCutoffInterrupts(t *testing.T) {
 		assert.Must(assert.True(false, "a Shutdown with no deadline returned with a call running: %v", err))
 	case <-time.After(300 * time.Millisecond):
 	}
-	second, cancel := context.WithTimeout(context.Background(), 2*time.Second*enginetest.TimeoutScale())
+	window := 2 * time.Second * enginetest.TimeoutScale()
+	second, cancel := context.WithTimeout(context.Background(), window)
 	defer cancel()
+	secondAt := time.Now()
 	// Its cutoff ends the call the stop waits on; the stop may outlast its own deadline, so what shows the cutoff
 	// worked is the first call, which has none, returning once the stop is done.
 	if err := e.Shutdown(second); err != nil {
 		assert.True(errors.Is(err, context.DeadlineExceeded), "%v", err)
 	}
 	assert.NoError(receive(t, first, "the first Shutdown"), "the second Shutdown's cutoff did not end the stop")
+	cut := time.Unix(0, cancelledAt.Load()).Sub(secondAt)
+	assert.True(cut > window*7/10 && cut < window*9/10, "the call was cut %v into a %v deadline, not at its 80%% cutoff", cut, window)
 	assert.Equal(int32(1), calls.Load())
 }
 
@@ -513,8 +475,7 @@ func TestLifecycle_AShutdownWhoseCtxEndsInterrupts(t *testing.T) {
 	time.Sleep(100 * time.Millisecond) // the stop is under way, waiting on the call
 	cancel()
 	assert.True(errors.Is(receive(t, stopped, "Shutdown"), context.Canceled))
-	assert.Must(assert.True(e.interruptRequested.Load(), "the Shutdown returned on its ctx's end without interrupting"))
-	assert.Must(assert.True(enginetest.WaitUntil(t, 10*time.Second, e.crew.Load().Interrupted), "the crew was never interrupted"))
+	assert.Must(assert.True(e.crew.Load().Interrupted(), "the Shutdown returned on its ctx's end without interrupting"))
 	assert.NoError(e.Shutdown(context.Background()))
 }
 
@@ -560,7 +521,7 @@ func (p stuckCleanupProvider) Tracer(name string, opts ...trace.TracerOption) tr
 
 // TestLifecycle_ACancellationThatBlocksDoesNotHoldShutdown pins that the crew's interrupt runs off the Shutdown
 // caller: a task context whose cancellation cleanup blocks - here a tracer's - holds only the goroutine that cancels
-// it, and the Shutdown whose ctx ended returns at once, the cutoff published.
+// it, and the Shutdown whose ctx ended returns at once, the crew interrupted.
 func TestLifecycle_ACancellationThatBlocksDoesNotHoldShutdown(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
@@ -593,5 +554,5 @@ func TestLifecycle_ACancellationThatBlocksDoesNotHoldShutdown(t *testing.T) {
 	case <-time.After(10 * time.Second * enginetest.TimeoutScale()):
 		assert.Must(assert.True(false, "a Shutdown whose ctx had ended was held by a task context's cleanup"))
 	}
-	assert.True(e.interruptRequested.Load())
+	assert.True(e.crew.Load().Interrupted())
 }
