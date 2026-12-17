@@ -2405,7 +2405,9 @@ before the claim - plus the budget (`startTask`). The engine's reads before the 
 refs) and their waits for a turn count against it. That keeps the deadline no later than the rerun time a take-back
 reads off the lease (`rerunAfterSQL`); started after `load`, a call outlives it by however long `load` took, up to a
 medium deadline on a large ref resolve. A budget spent before the call calls no host: `execute` returns a 408
-wrapping the deadline, and the step takes a timed-out task's path - its `onError`, else it fails. Pinned by
+wrapping the deadline, and the step takes a timed-out task's path - its `onError`, else it fails. **Do not hand such a
+step back instead** on the grounds that the task never ran: a budget shorter than `load` (1 ms, say) then loops on
+claim, load and hand-back forever. A task with a very short budget can fail; that is expected (user, 2026-12-16). Pinned by
 `TestDeadline_ABudgetSpentBeforeTheCallSkipsTheHost` (fails with the deadline taken at `startTask`, and with the check
 before the call removed).
 
