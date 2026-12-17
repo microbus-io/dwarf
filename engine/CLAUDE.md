@@ -646,6 +646,12 @@ once, in one statement, and a page is half the round's remaining budget so both 
 `TestCancelWalk_WakesTheCoveredWaitsAndLeavesTheExecuting`, `TestCancelWalk_AWokenLeafLeavesNoRecord`,
 `TestCancelWalk_APartialWakeThroughASharedCaller`, and the generated histories, whose model wakes the covered waits at
 the walk (`historymodel_test.go`'s `cancelMark`).
+- **A subgraph caller its child revived is left at its time, covered or not** (`subgraph_done=1`). Its claim runs its
+  task again, held, and a revived caller is pending with a later `not_before` only on a Redeliver's backoff or a
+  take-back's rerun time, behind a host call that may still be running; made due, the two runs overlap. So a caller
+  backing off a Redeliver under a Cancel waits out its backoff. **Do not move the skip into `makeDue`**: the terminate
+  path shares it, and there the claim preempts the caller before any host call. Pinned by
+  `TestCancelWalk_LeavesARevivedCallersRerunTime` (fails with the skip removed).
 - **Each walk has a fixed end** - the shard's highest step and flow ids as it begins, Terminate's too - so a tree adding
   steps as fast as the walk reads them cannot keep it from its end; what lands past the end came after the Cancel, and
   its claim reads the bit (`TestCancelWalk_EndsAtItsFixedEnd`).
@@ -783,7 +789,10 @@ of the tree up, so the root closes last.
   executing step taken back from its worker, with lease recovery's fence (`takeBack`: the run and the generation read,
   a new generation, and `parked=0`, so a park its worker lands first wins - a park bumps no generation, so without it
   the take-back writes the parked caller pending, which nothing claims or recovers:
-  `TestTerminateDrain_ATakeBackLosesToAParkCommittedFirst`). A parked or interrupted caller is left to
+  `TestTerminateDrain_ATakeBackLosesToAParkCommittedFirst`). Unlike lease recovery's take-back it makes the step due
+  at once, with no rerun time: its claim preempts it before `load`, a revived subgraph caller included, so no host is
+  called while the abandoned run may still be going (`TestTerminateDrain_ARevivedCallerTakenBackRunsNoTask`, fails with
+  a revived caller exempted). A parked or interrupted caller is left to
   its child, and a step pending and due to dispatch. The task of a step taken back runs on to its end or its budget,
   its writes fenced. **The job cannot set pending steps `terminated` itself:** a cohort resolves only when every
   branch has been counted, which only `failStep` does.
@@ -1345,7 +1354,8 @@ the engine's `TimeBudget`, sized for one surviving sweeper, no crash-detection t
 is 10 minutes, so the lease alone would cost a crash 13 at the defaults. So lease recovery and the orphan repair
 also take back a step whose lease is live but whose owner (`dwarf_steps.run_id`, the claiming run, minted fresh at
 each `Startup`) is gone from the shard's registry - no row refreshed within the straggler age (80 s) names it
-(`peers.Sonar.LiveRuns`). About 80 s plus up to a recovery interval. Four rules hold it:
+(`peers.Sonar.LiveRuns`). About 80 s plus up to a recovery interval - though a running step taken back then waits out
+its rerun time (below). The rules that hold it:
 - **Only behind the registry's health window** (`peerLossSonar`): the Sonar's `HealthyFor` - the registry
   continuously readable with this replica's own row fresh - must have run `peerLossPatience`, the patience the
   peers prune waits for (`peers.PruneHealthyFor`, 5 min). Right after a stall every row reads stale, and this
@@ -1363,6 +1373,17 @@ each `Startup`) is gone from the shard's registry - no row refreshed within the 
 - **Each reset matches the step at the owner and generation read, and bumps the generation.** The lease is live, so
   an owner alive after all - its beats starved of a connection - can still write; the bump fences it at its next
   write. A step re-claimed in between is left alone.
+- **A running step taken back runs again only after its rerun time** (`rerunAfterSQL`): the deadline of the host call
+  its owner made - the claim's time plus the budget - plus `rerunMargin` (30 s), read on the database's clock as
+  `lease_expires` less the lease margin, so no column is added. A gone owner's call does not end at a remote host when
+  the owner does, so a sooner rerun overlaps it. The registry finds the loss in ~80 s, but the step runs again only once
+  its budget has passed: the take-back saves the 10-minute margin, not the budget, and a step interrupted on a long
+  budget waits most of it. Parked asleep past the park lead, as a sleep is. A replay calls no host, so a running step
+  that is one (`advancing=1`) is due at once, as is an advancing step the orphan repair rewinds; held to the rerun time,
+  a replica lost mid-replay stalls its flow for the whole budget (`TestPeerLoss_ARunningReplayTakenBackIsDueAtOnce`,
+  fails with the replay held). `rerunMargin` is held to `leaseMargin` (`rerunAfterArgs`): past it, expiry would take the step
+  back first, due at once. Pinned by `TestPeerLoss_ATakenBackStepRunsAgainOnlyAfterItsCallsDeadline` (in real time;
+  fails with the take-back due at once) and the take-back tests' `waitsForItsRerun`.
 - **Ordinary expiry is untouched**: it needs neither the registry nor its health. A failed or untrusted registry
   read costs only the early take-back; the orphan repair still rewinds the expired steps it found.
 - **A restart under a pinned id** (`SetEngineID`) is a new run: its first beat writes the new `run_id` on the id's
@@ -2377,6 +2398,15 @@ consequences below. The only bound is storage: `maxTimeBudget`, 24 days, because
 is computed as a 32-bit integer on Postgres. It is a round number below 2^31-1 ms rather than that limit less the
 margin, so the margin can grow by up to about 0.85 days without moving a limit flows already carry;
 `maxTimeBudgetFits` stops the build if the margin outgrows it.
+
+**The budget runs from the claim, not from the host call**: the call's deadline is `leaseFrom` - the local time just
+before the claim - plus the budget (`startTask`). The engine's reads before the call (the flow row, the graph, the
+refs) and their waits for a turn count against it. That keeps the deadline no later than the rerun time a take-back
+reads off the lease (`rerunAfterSQL`); started after `load`, a call outlives it by however long `load` took, up to a
+medium deadline on a large ref resolve. A budget spent before the call calls no host: `execute` returns a 408
+wrapping the deadline, and the step takes a timed-out task's path - its `onError`, else it fails. Pinned by
+`TestDeadline_ABudgetSpentBeforeTheCallSkipsTheHost` (fails with the deadline taken at `startTask`, and with the check
+before the call removed).
 
 The worker lease is sized from the **step's own `time_budget_ms`** + `leaseMargin` (10 min), written self-referentially
 in the claim CAS (`lease_expires = DATE_ADD_MILLIS(NOW_UTC(), time_budget_ms + ?)`, only the margin a bind param), so

@@ -42,7 +42,8 @@ type FlowOptions struct {
 	// TimeBudget overrides the engine's default per-task time budget for this flow, bounding every
 	// ExecuteTask call's context deadline. Subgraph descendants inherit it. Zero uses the engine's
 	// SetTimeBudget default. Frozen at Create and immutable for the flow's life; a per-task default, not a
-	// flow-wide deadline.
+	// flow-wide deadline. It runs from when a replica takes the step up, so the engine's own reads before the
+	// call count against it; a budget spent before the call fails the task as a timeout without calling it.
 	//
 	// Create rejects a negative value, or a positive one below 1ms - the budget is persisted in
 	// milliseconds, so a sub-millisecond value would truncate to zero and dispatch every task with a

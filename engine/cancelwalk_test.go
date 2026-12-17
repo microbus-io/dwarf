@@ -607,3 +607,65 @@ func TestCancelWalk_KeepsAPageAndItsPredecessorsInTheBudget(t *testing.T) {
 	}
 	assert.Equal(pairs, treeRows(t, e, fk, true, "s.task_name='Pair' AND s.status='pending' AND s.not_before<=NOW_UTC()"), "every inheriting sleeper is made due")
 }
+
+// TestCancelWalk_LeavesARevivedCallersRerunTime pins the walk's skip of a subgraph caller its child revived. Taken back
+// while its run after the child may still be running at the remote, the caller waits for its rerun time; covered, its
+// claim runs its task again, held, so a walk that made it due would overlap the two runs. The walk leaves it; once its
+// rerun time passes, the caller runs once more holding the cancellation, and takes it.
+func TestCancelWalk_LeavesARevivedCallersRerunTime(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx := t.Context()
+	mux := hosts.NewMux()
+	root := workflow.NewGraph("RevivedCaller")
+	root.SetURL("Call", "revivedcaller/call")
+	root.AddTransition("Call", workflow.End)
+	assert.Must(assert.NoError(root.Validate()))
+	mux.HandleGraph("revivedcaller/root", root)
+	child := workflow.NewGraph("RevivedChild")
+	child.SetURL("X", "revivedcaller/x")
+	child.AddTransition("X", workflow.End)
+	assert.Must(assert.NoError(child.Validate()))
+	mux.HandleGraph("revivedcaller/child", child)
+	afterChild := newBlocking() // the caller's first run after its child returned
+	defer afterChild.let()
+	var c counter
+	mux.HandleTask("revivedcaller/call", c.task("Call", func(ctx context.Context, f *workflow.Flow) error {
+		yield, err := f.Subgraph("revivedcaller/child", nil, nil)
+		if yield {
+			return nil
+		}
+		afterChild.run()
+		return err
+	}))
+	mux.HandleTask("revivedcaller/x", noopTask)
+	e := coverageEngine(t, mux)
+
+	fk, err := e.Create(ctx, "revivedcaller/root", nil, nil)
+	assert.Must(assert.NoError(err))
+	<-afterChild.entered
+	// Taken back as a gone owner's step is: pending until its rerun time, an hour off and so parked, its generation new.
+	db := firstShard(e).DB()
+	res, err := db.ExecContext(ctx, "UPDATE dwarf_steps SET status=?, lease_seq=lease_seq+1, not_before=DATE_ADD_MILLIS(NOW_UTC(), 3600000), parked=?, lease_expires=NOW_UTC()"+
+		" WHERE task_name='Call' AND subgraph_done=1 AND status='"+workflow.StatusRunning+"'", workflow.StatusPending, parkedAsleep)
+	assert.Must(assert.NoError(err))
+	n, _ := res.RowsAffected()
+	assert.Must(assert.Equal(int64(1), n, "the revived caller was not running"))
+
+	stampCancel(t, e, fk, "walked")
+	r := listedRoot(t, e, fk)
+	finishWalk(t, e, r, beginWalk(t, e, r, 4000))
+	assert.Equal(1, treeRows(t, e, fk, true, "s.task_name='Call' AND s.status='"+workflow.StatusPending+"' AND s.not_before>DATE_ADD_MILLIS(NOW_UTC(), 1800000)"),
+		"the walk made the revived caller due before its rerun time")
+	assert.Equal(2, c.of("Call"), "the caller ran again before its rerun time")
+
+	afterChild.let() // the abandoned run returns, its writes fenced
+	_, err = db.ExecContext(ctx, "UPDATE dwarf_steps SET not_before=NOW_UTC(), parked=? WHERE task_name='Call' AND status=?", parkedNone, workflow.StatusPending)
+	assert.Must(assert.NoError(err))
+	out, err := e.Await(ctx, fk)
+	assert.Must(assert.NoError(err))
+	assert.Equal(workflow.StatusCancelled, out.Status)
+	assert.Equal("walked", out.CancelReason)
+	assert.Equal(3, c.of("Call"), "it spawns, runs after its child, and runs once more held")
+	enginetest.AssertInvariants(t, e)
+}

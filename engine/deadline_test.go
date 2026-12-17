@@ -469,3 +469,44 @@ func TestDeadline_ACallEndsWithTheLease(t *testing.T) {
 	assert.Contains(outcome.Error, "the task's own failure")
 	assert.Equal(int32(2), runs.Load(), "lease recovery runs the task again once its lease ran out")
 }
+
+// TestDeadline_ABudgetSpentBeforeTheCallSkipsTheHost pins that a step's budget runs from its claim: a dispatch held
+// after its claim until the budget is spent calls no host, and the step takes the path of a task that ran out of its
+// budget - with no handler, it fails. A take-back's rerun time (rerunAfterSQL) assumes the call has ended by the claim's
+// time plus the budget; a budget started after load would outrun it.
+func TestDeadline_ABudgetSpentBeforeTheCallSkipsTheHost(t *testing.T) {
+	assert := testarossa.For(t)
+	ctx := t.Context()
+	mux := hosts.NewMux()
+	g := workflow.NewGraph("SpentBudget")
+	g.SetURL("Work", "spentbudget/work")
+	g.AddTransition("Work", workflow.End)
+	mux.HandleGraph("spentbudget/g", g)
+	var calls atomic.Int32
+	mux.HandleTask("spentbudget/work", func(ctx context.Context, f *workflow.Flow) error {
+		calls.Add(1)
+		return nil
+	})
+
+	e := NewEngineUnderTest(t.Name())
+	defer e.Shutdown(context.Background())
+	e.SetHost(mux)
+	assert.Must(assert.NoError(e.Startup(ctx)))
+	seams := e.diags.Seams()
+	seams.Break(diagnostics.CheckpointClaimRead)
+	defer seams.Resume(diagnostics.CheckpointClaimRead)
+
+	const budget = 200 * time.Millisecond
+	fk, err := e.Create(ctx, "spentbudget/g", nil, &workflow.FlowOptions{TimeBudget: budget})
+	assert.Must(assert.NoError(err))
+	assert.Must(assert.True(seams.WaitTimeout(ctx, diagnostics.CheckpointClaimRead, 10*time.Second*enginetest.TimeoutScale()), "the step was never claimed"))
+	time.Sleep(2 * budget)
+	seams.Resume(diagnostics.CheckpointClaimRead)
+
+	out, err := e.Await(ctx, fk)
+	assert.Must(assert.NoError(err))
+	assert.Equal(workflow.StatusFailed, out.Status)
+	assert.Contains(out.Error, "did not start within its time budget")
+	assert.Zero(calls.Load(), "the host was called with the step's budget spent")
+	enginetest.AssertInvariants(t, e)
+}

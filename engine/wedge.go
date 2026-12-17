@@ -125,7 +125,8 @@ func (e *Engine) wedgeSweep(ctx context.Context, db *sequel.DB, shard int) error
 // the defaults, and ~1.1x the lease at a 2s budget - plus a pass's own length, since the next begins an interval after the
 // last ended. A crashed replica's steps come back sooner: once the shard's registry has been healthy for
 // peerLossPatience, the pass also takes back a step whose lease is live but whose owner is gone from the registry
-// (recoverLostOwners) - its row stale past peers' straggler age, 80 s, plus up to an interval. The path runs when a replica died without draining, and also on a
+// (recoverLostOwners) - its row stale past peers' straggler age, 80 s, plus up to an interval, though a running step then
+// waits out its abandoned call (rerunAfterSQL). The path runs when a replica died without draining, and also on a
 // live one: persist leaves a step for lease recovery when the database is unreachable for both the outcome write
 // and failStep, and a release on drain can fail the same way. A sweep run only at startup, or triggered by a
 // peer's stale registry row, never reaches those. The SELECT walks the selection index's whole `running` range
@@ -333,17 +334,46 @@ func (e *Engine) recoverLostOwners(ctx context.Context, db *sequel.DB, shard int
 		"Lease recovery: a step's owner is gone from the registry, so its task runs again")
 }
 
+// rerunAfterSQL sets a step taken back while its host call may still be running to run again no sooner than that
+// call's deadline plus the rerun margin, so the two runs do not overlap - parked asleep when that is further off than
+// the park lead, as parkFor parks a sleep. The claim set lease_expires to the database's NOW plus the budget and the lease margin, and the call's
+// deadline is the claim's local time plus the budget (startTask), so lease_expires less the lease margin is the
+// database-clock image of that deadline: no clock is read in Go and no column is added. Its binds are
+// rerunAfterArgs'.
+//
+// A replay (advancing=1: its task completed, its transition did not land) calls no host, so it waits for nothing and
+// is due at once: held to its rerun time, a replica lost mid-replay would stall the flow for the whole budget.
+//
+// On MySQL a SET reads the columns as its earlier assignments left them, so a statement puts rerunAfterSQL before it moves
+// lease_expires.
+var rerunAfterSQL = "not_before=CASE WHEN advancing=1 THEN NOW_UTC() ELSE DATE_ADD_MILLIS(lease_expires, ?) END," +
+	" parked=CASE WHEN advancing=0 AND DATE_ADD_MILLIS(lease_expires, ?)>DATE_ADD_MILLIS(NOW_UTC(), ?) THEN " +
+	strconv.Itoa(parkedAsleep) + " ELSE " + strconv.Itoa(parkedNone) + " END"
+
+// rerunAfterArgs are rerunAfterSQL's binds: the rerun time's offset from lease_expires, twice, and the park lead. The
+// rerun margin is held to the lease margin, so the rerun time never comes after the lease runs out - past it,
+// expired-lease recovery would take the step back to run at once. A test that shortens the lease margin shortens the
+// rerun margin with it.
+func (e *Engine) rerunAfterArgs() []any {
+	offset := (min(e.rerunMargin, e.leaseMargin) - e.leaseMargin).Milliseconds()
+	return []any{offset, offset, parkLead.Milliseconds()}
+}
+
 // takeBack resets running steps whose lease has not run out to pending, each at the run and the generation the pass
 // read it at, and bumps the generation: an owner that is alive after all is fenced at its next write rather than
-// raced, and a step re-claimed since the read is left to its new owner. reason labels dwarf_steps_recovered, and msg
-// is the warning each step taken back logs.
+// raced, and a step re-claimed since the read is left to its new owner. Each runs again only after its rerun time
+// (rerunAfterSQL): its host call may still be running at the remote, whatever became of its owner, and must not
+// overlap the next. reason labels
+// dwarf_steps_recovered, and msg is the warning each step taken back logs.
 func (e *Engine) takeBack(ctx context.Context, db *sequel.DB, shard int, steps []recoveryCandidate, reason, msg string) error {
 	var failed error
+	rerunAfter := e.rerunAfterArgs()
 	for _, s := range steps {
+		// The rerun time before lease_expires moves (rerunAfterSQL).
 		res, err := db.ExecContext(ctx,
-			"UPDATE dwarf_steps SET status=?, lease_seq=lease_seq+1, not_before=NOW_UTC(), lease_expires=NOW_UTC(), updated_at=NOW_UTC()"+
+			"UPDATE dwarf_steps SET status=?, lease_seq=lease_seq+1, "+rerunAfterSQL+", lease_expires=NOW_UTC(), updated_at=NOW_UTC()"+
 				" WHERE step_id=? AND run_id=? AND lease_seq=? AND status='"+workflow.StatusRunning+"' AND parked=0",
-			workflow.StatusPending, s.stepID, s.run, s.leaseSeq,
+			append(append([]any{workflow.StatusPending}, rerunAfter...), s.stepID, s.run, s.leaseSeq)...,
 		)
 		if err != nil {
 			e.logSweepError(ctx, "Lease recovery sweep: taking back a step", "shard", shard, "step", s.stepID, "error", err)

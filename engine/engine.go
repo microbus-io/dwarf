@@ -355,6 +355,7 @@ type Engine struct {
 	// read-only); a white-box test shortens one directly, before Startup for the one read once at Startup
 	// (recoveryInterval), so an otherwise minutes-long path is observable.
 	leaseMargin         time.Duration // added to a step's budget when sizing the crash-recovery lease (defaultLeaseMargin)
+	rerunMargin         time.Duration // added to an abandoned host call's deadline before its step runs again (defaultRerunMargin); held to leaseMargin (rerunAfterArgs)
 	latchSweepInterval  time.Duration // Await latch detector cadence - the bound on cross-replica wake (50ms)
 	awaitDefaultBudget  time.Duration // how long Await blocks when the caller's ctx carries no deadline (15m)
 	recoveryInterval    time.Duration // lease recovery's and orphan repair's interval; the wedge sweep's is wedgeSweepEvery of them; read once at Startup (1m)
@@ -411,6 +412,7 @@ func NewEngine() *Engine {
 	e.ingress = map[uint64]context.CancelCauseFunc{}
 	e.ingressDrained.L = &e.ingressMu
 	e.leaseMargin = defaultLeaseMargin
+	e.rerunMargin = defaultRerunMargin
 	// The detector's cost scales with concurrent AWAITERS, not with step throughput - one small indexed
 	// IN-lookup per shard holding one, and nothing at all when nobody is waiting - so the cadence is picked
 	// from what a synchronous caller wants rather than from what the engine can afford. 50ms puts a
@@ -641,8 +643,12 @@ func (e *Engine) SetStateCacheSize(bytes int64) error {
 // FairnessWeight, 0 cannot mean "unset" here: this setter IS the default. It must be at least a millisecond:
 // a shorter positive duration counts as zero, a deadline already passed.
 //
+// The budget runs from when a replica takes the step up, so the engine's own reads before the call count against it;
+// a budget spent before the call fails the task as a timeout without calling it.
+//
 // The budget is at most 24 days. A step whose replica's crash goes unnoticed is not run again until its budget has
-// passed, so a task that waits for days should Sleep or Interrupt rather than hold one long call.
+// passed, nor is one whose replica was found gone while its call may still be running, so a task that waits for days
+// should Sleep or Interrupt rather than hold one long call.
 func (e *Engine) SetTimeBudget(d time.Duration) error {
 	if d < time.Millisecond {
 		return errors.New("time budget must be at least 1ms (it is stored in milliseconds)", http.StatusBadRequest)
@@ -670,6 +676,12 @@ const maxTimeBudgetFits = uint64(time.Duration(math.MaxInt32)*time.Millisecond -
 // slowest of them: a medium call before the task and another after it. It is also what a crash costs: a step whose
 // worker died is taken back at most this long after its budget ran out.
 const defaultLeaseMargin = 10 * time.Minute
+
+// defaultRerunMargin is how long past a host call's deadline its step waits before it can run again, when the engine
+// takes it back while the call may still be running (rerunAfterSQL). The call's deadline is on this process's clock
+// and the remote's own starts later - transport, queueing at the remote - and the remote takes a moment to act on it,
+// so the margin covers both.
+const defaultRerunMargin = 30 * time.Second
 
 // maxPriorityCeiling is the largest maximum SetMaxPriority accepts. Every band up to the maximum costs the
 // selection scan an index probe on every cycle, whether or not anything uses it.

@@ -597,3 +597,51 @@ func TestTerminateDrain_ATakeBackLosesToAParkCommittedFirst(t *testing.T) {
 	assert.Zero(treeRows(t, e, fk, true, "s.status='"+workflow.StatusPending+"' AND s.parked<>0"), "no caller left pending and parked")
 	enginetest.AssertInvariants(t, e)
 }
+
+// TestTerminateDrain_ARevivedCallerTakenBackRunsNoTask pins why the stops job's take-back of an executing step under a
+// terminate mark makes it due at once, with no rerun time to wait out: its claim preempts it before load, so no host is
+// called while the abandoned run may still be going - a subgraph caller its child revived included, the one step a
+// Cancel's claim runs again.
+func TestTerminateDrain_ARevivedCallerTakenBackRunsNoTask(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx := t.Context()
+	mux := hosts.NewMux()
+	root := workflow.NewGraph("TerminateRevived")
+	root.SetURL("Call", "terminaterevived/call")
+	root.AddTransition("Call", workflow.End)
+	assert.Must(assert.NoError(root.Validate()))
+	mux.HandleGraph("terminaterevived/root", root)
+	child := workflow.NewGraph("TerminateRevivedChild")
+	child.SetURL("X", "terminaterevived/x")
+	child.AddTransition("X", workflow.End)
+	assert.Must(assert.NoError(child.Validate()))
+	mux.HandleGraph("terminaterevived/child", child)
+	afterChild := newBlocking() // the caller's run after its child returned
+	defer afterChild.let()
+	var c counter
+	mux.HandleTask("terminaterevived/call", c.task("Call", func(ctx context.Context, f *workflow.Flow) error {
+		yield, err := f.Subgraph("terminaterevived/child", nil, nil)
+		if yield {
+			return nil
+		}
+		afterChild.run()
+		return err
+	}))
+	mux.HandleTask("terminaterevived/x", noopTask)
+	e := coverageEngine(t, mux)
+
+	fk, err := e.Create(ctx, "terminaterevived/root", nil, nil)
+	assert.Must(assert.NoError(err))
+	<-afterChild.entered
+	assert.Must(assert.NoError(e.Terminate(ctx, fk, "stopped")))
+	r := listedRoot(t, e, fk)
+	finishWalk(t, e, r, beginWalk(t, e, r, 4000))
+
+	out, err := e.Await(ctx, fk)
+	assert.Must(assert.NoError(err))
+	assert.Equal(workflow.StatusTerminated, out.Status)
+	assert.Equal(2, c.of("Call"), "the caller taken back ran its task again")
+	afterChild.let()
+	enginetest.AssertInvariants(t, e)
+}

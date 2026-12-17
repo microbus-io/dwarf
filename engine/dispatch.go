@@ -770,9 +770,11 @@ func (e *Engine) startTask(ctx context.Context, d *dispatch) {
 		),
 	)
 	// The step's time_budget_ms bounds the executor call's context deadline; the surrounding DB work keeps using
-	// the undeadlined ctx so persistence is never cut short.
+	// the undeadlined ctx so persistence is never cut short. The budget runs from the claim, not from here: the
+	// deadline is then no later than the rerun time a take-back computes from the lease (rerunAfterSQL), whatever
+	// load took.
 	if d.row.timeBudgetMs > 0 {
-		taskCtx, d.cancelTask = context.WithTimeout(taskCtx, time.Duration(d.row.timeBudgetMs)*time.Millisecond)
+		taskCtx, d.cancelTask = context.WithDeadline(taskCtx, d.leaseFrom.Add(time.Duration(d.row.timeBudgetMs)*time.Millisecond))
 	}
 	d.taskCtx = taskCtx
 }
@@ -821,6 +823,10 @@ func (e *Engine) execute(ctx context.Context, d *dispatch) (execErr error, hostC
 	}
 	if d.row.replaying || preempted {
 		// No host call.
+	} else if err := d.taskCtx.Err(); err != nil {
+		// The budget runs from the claim, so load can spend it all. No host call: the step takes the path of a task
+		// that ran out of its budget.
+		execErr = errors.New("task did not start within its time budget: %w", err, http.StatusRequestTimeout)
 	} else {
 		// A panic in the in-process host is caught here so it flows through the normal error disposition
 		// rather than wedging this leased step until lease expiry.

@@ -50,9 +50,18 @@ type peerLossRig struct {
 	stepID  int
 	runs    atomic.Int32
 	release func()
+	// rerunAt is when the task's second run started, in Unix nanoseconds.
+	rerunAt atomic.Int64
 }
 
 func newPeerLossRig(t *testing.T, trusted bool) *peerLossRig {
+	t.Helper()
+	return newPeerLossRigWith(t, trusted, nil, nil)
+}
+
+// newPeerLossRigWith is newPeerLossRig with the flow created under opts, and setup applied to the engine before it
+// starts.
+func newPeerLossRigWith(t *testing.T, trusted bool, opts *workflow.FlowOptions, setup func(e *Engine)) *peerLossRig {
 	t.Helper()
 	assert := testarossa.For(t)
 	ctx := context.Background()
@@ -70,6 +79,9 @@ func newPeerLossRig(t *testing.T, trusted bool) *peerLossRig {
 	r.release = func() { once.Do(func() { close(released) }) }
 	mux.HandleTask("peerloss/work", func(ctx context.Context, f *workflow.Flow) error {
 		n := r.runs.Add(1)
+		if n == 2 {
+			r.rerunAt.Store(time.Now().UnixNano())
+		}
 		if n == 1 {
 			close(started)
 			<-released
@@ -82,6 +94,9 @@ func newPeerLossRig(t *testing.T, trusted bool) *peerLossRig {
 	t.Cleanup(func() { r.e.Shutdown(ctx) })
 	t.Cleanup(r.release) // ahead of Shutdown, which waits for a worker parked in the task
 	r.e.SetHost(mux)
+	if setup != nil {
+		setup(r.e)
+	}
 	if trusted {
 		r.e.peerLossPatience = 0
 		r.e.peerLossClaimAge = 0 // a step claimed a moment ago is old enough (TestPeerLoss_ARecentClaimIsLeftToItsOwner)
@@ -89,7 +104,7 @@ func newPeerLossRig(t *testing.T, trusted bool) *peerLossRig {
 	assert.Must(assert.NoError(r.e.Startup(t.Context())))
 
 	var err error
-	r.flowKey, err = r.e.Create(ctx, "peerloss/g", nil, nil)
+	r.flowKey, err = r.e.Create(ctx, "peerloss/g", nil, opts)
 	assert.Must(assert.NoError(err))
 	select {
 	case <-started:
@@ -136,23 +151,48 @@ func (r *peerLossRig) takenBack(t *testing.T, leaseSeq int) (status string, seq 
 	}
 }
 
+// waitsForItsRerun asserts the step was taken back to wait out its abandoned call: pending, not run again, and due no
+// sooner than the call's deadline plus the rerun margin - the engine's budget's, so asleep - by the database's clock.
+// The claim was a moment before the take-back, so the wait left is at most that and not much less.
+func (r *peerLossRig) waitsForItsRerun(t *testing.T) {
+	t.Helper()
+	assert := testarossa.For(t)
+	var status string
+	var parked int
+	var dueInMs float64
+	assert.Must(assert.NoError(r.db.QueryRowContext(context.Background(),
+		"SELECT status, parked, DATE_DIFF_MILLIS(not_before, NOW_UTC()) FROM dwarf_steps WHERE step_id=?", r.stepID).Scan(&status, &parked, &dueInMs)))
+	assert.Equal(workflow.StatusPending, status)
+	want := time.Duration(r.e.timeBudgetMs.Load())*time.Millisecond + defaultRerunMargin
+	dueIn := time.Duration(dueInMs) * time.Millisecond
+	assert.True(dueIn <= want && dueIn > want-10*time.Second*enginetest.TimeoutScale(), "due in %v, not about %v", dueIn, want)
+	assert.Equal(parkedAsleep, parked, "a rerun further off than the park lead is parked")
+	assert.Equal(int32(1), r.runs.Load(), "the step ran again before its abandoned call's deadline")
+}
+
+// rerunNow makes the step taken back due now, as the passing of its abandoned call's deadline and the wake job would.
+func (r *peerLossRig) rerunNow(t *testing.T) {
+	t.Helper()
+	assert := testarossa.For(t)
+	_, err := r.db.ExecContext(context.Background(), "UPDATE dwarf_steps SET not_before=NOW_UTC(), parked=? WHERE step_id=? AND status='"+workflow.StatusPending+"'",
+		parkedNone, r.stepID)
+	assert.Must(assert.NoError(err))
+}
+
 // TestPeerLoss_AGoneOwnersRunningStepIsTakenBack pins lease recovery's early take-back: a running step whose lease
-// has not run out, owned by an engine gone from the registry, is reset and bumped, runs again, and completes the flow.
-// The worker that claimed it is alive after all, and its late completion write is fenced: the second run's output
-// stands and the flow completes once.
+// has not run out, owned by an engine gone from the registry, is reset and bumped, waits out its abandoned call, runs
+// again, and completes the flow. The worker that claimed it is alive after all, and its late completion write is
+// fenced: the second run's output stands and the flow completes once.
 func TestPeerLoss_AGoneOwnersRunningStepIsTakenBack(t *testing.T) {
 	assert := testarossa.For(t)
 	ctx := context.Background()
 	r := newPeerLossRig(t, true)
 	leaseSeq := r.ownedByAGoneEngine(t)
 
-	// The reset bumps the generation itself: one past the read while the step waits, two once re-claimed.
-	status, seq := r.takenBack(t, leaseSeq)
-	if status == workflow.StatusPending {
-		assert.Equal(leaseSeq+1, seq, "the reset did not bump the generation")
-	} else {
-		assert.Equal(leaseSeq+2, seq, "the reset did not bump the generation before the re-claim")
-	}
+	_, seq := r.takenBack(t, leaseSeq)
+	assert.Equal(leaseSeq+1, seq, "the reset did not bump the generation")
+	r.waitsForItsRerun(t)
+	r.rerunNow(t)
 	awaitCtx, cancel := context.WithTimeout(ctx, 30*time.Second*enginetest.TimeoutScale())
 	defer cancel()
 	outcome, err := r.e.Await(awaitCtx, r.flowKey)
@@ -170,6 +210,65 @@ func TestPeerLoss_AGoneOwnersRunningStepIsTakenBack(t *testing.T) {
 	assert.Must(assert.NoError(err))
 	assert.Equal(2, snap.State.GetInt("run"), "the fenced first run changed nothing")
 	enginetest.AssertInvariants(t, r.e)
+}
+
+// TestPeerLoss_ATakenBackStepRunsAgainOnlyAfterItsCallsDeadline pins the rerun time as it passes: a step taken back
+// while its task is still running - its owner gone from the registry, the task blocked as a remote ignoring its
+// cancellation would be - runs again no sooner than the task's deadline, measured from the claim, plus the rerun
+// margin, and then completes the flow.
+func TestPeerLoss_ATakenBackStepRunsAgainOnlyAfterItsCallsDeadline(t *testing.T) {
+	assert := testarossa.For(t)
+	ctx := context.Background()
+	// The budget outlasts the window in which this replica skips a step it claimed itself (claimstracker, at most
+	// 4 s), which would hold an immediate rerun back as well.
+	const budget, margin = 5 * time.Second, time.Second
+	beforeClaim := time.Now()
+	r := newPeerLossRigWith(t, true, &workflow.FlowOptions{TimeBudget: budget}, func(e *Engine) {
+		e.leaseMargin = 8 * time.Second // the lease outlasts the rerun time, so lease expiry plays no part
+		e.rerunMargin = margin
+	})
+	leaseSeq := r.ownedByAGoneEngine(t)
+	_, seq := r.takenBack(t, leaseSeq)
+	assert.Must(assert.True(seq > leaseSeq, "not taken back"))
+
+	awaitCtx, cancel := context.WithTimeout(ctx, 30*time.Second*enginetest.TimeoutScale())
+	defer cancel()
+	outcome, err := r.e.Await(awaitCtx, r.flowKey)
+	assert.Must(assert.NoError(err))
+	assert.Equal(workflow.StatusCompleted, outcome.Status, outcome.Error)
+	assert.Equal(2, outcome.State.GetInt("run"), "the step taken back ran again")
+	// The database's clock rounds to the millisecond.
+	ranAfter := time.Unix(0, r.rerunAt.Load()).Sub(beforeClaim)
+	assert.True(ranAfter >= budget+margin-5*time.Millisecond, "ran again %v after the claim, before its call's deadline and the margin (%v)", ranAfter, budget+margin)
+	r.release()
+	enginetest.AssertInvariants(t, r.e)
+}
+
+// TestPeerLoss_ARunningReplayTakenBackIsDueAtOnce pins that a replay waits for no rerun time: a running step whose
+// task already completed (advancing=1, a replay's claim) calls no host when it runs again, so its take-back makes it due
+// at once rather than holding the flow for its budget.
+func TestPeerLoss_ARunningReplayTakenBackIsDueAtOnce(t *testing.T) {
+	assert := testarossa.For(t)
+	ctx := context.Background()
+	r := newPeerLossRig(t, true)
+	_, err := r.db.ExecContext(ctx, "UPDATE dwarf_steps SET advancing=1 WHERE step_id=?", r.stepID)
+	assert.Must(assert.NoError(err))
+	leaseSeq := r.ownedByAGoneEngine(t)
+	_, seq := r.takenBack(t, leaseSeq)
+	assert.Must(assert.True(seq > leaseSeq, "not taken back"))
+
+	// One read, so the status and the generation agree: a worker can claim the replay again between two.
+	var status string
+	var parked, nowSeq int
+	var dueInMs float64
+	assert.Must(assert.NoError(r.db.QueryRowContext(ctx,
+		"SELECT status, parked, lease_seq, DATE_DIFF_MILLIS(not_before, NOW_UTC()) FROM dwarf_steps WHERE step_id=?", r.stepID).Scan(&status, &parked, &nowSeq, &dueInMs)))
+	if status == workflow.StatusPending {
+		assert.True(dueInMs <= 0, "the replay waits %vms for a rerun time", dueInMs)
+		assert.Equal(parkedNone, parked, "the replay is parked")
+	} else {
+		assert.True(nowSeq > leaseSeq+1, "neither pending nor claimed again")
+	}
 }
 
 // TestPeerLoss_NothingIsTakenBackBeforeTheRegistryIsTrusted pins the health window: until the shard's registry has
@@ -400,8 +499,8 @@ func TestPeerLoss_ExpiredAdvancingStepIsRewoundWhenThePeerReadFails(t *testing.T
 // TestPeerLoss_ARestartUnderAPinnedIDReleasesItsPreviousRunsSteps pins lease recovery's release of a previous run's
 // steps: a replica restarting under a pinned engine id finds a running step claimed under that id before it started -
 // one the early take-back would leave alone, since the restarted run's fresh row makes its owner read as live - and
-// takes it back on its first pass, its lease live. The step runs again and completes the flow; the worker that held
-// it is fenced.
+// takes it back on its first pass, its lease live. The step waits out its abandoned call, runs again and completes the
+// flow; the worker that held it is fenced.
 func TestPeerLoss_ARestartUnderAPinnedIDReleasesItsPreviousRunsSteps(t *testing.T) {
 	assert := testarossa.For(t)
 	ctx := context.Background()
@@ -419,6 +518,8 @@ func TestPeerLoss_ARestartUnderAPinnedIDReleasesItsPreviousRunsSteps(t *testing.
 	assert.Must(assert.NoError(restarted.SetEngineID(pinned)))
 	assert.Must(assert.NoError(restarted.Startup(t.Context())))
 	restarted.recoverLeases(ctx) // the janitor's first pass, which test mode runs only when driven
+	r.waitsForItsRerun(t)
+	r.rerunNow(t)
 
 	awaitCtx, cancel := context.WithTimeout(ctx, 30*time.Second*enginetest.TimeoutScale())
 	defer cancel()
@@ -584,7 +685,7 @@ func TestPeerLoss_ARestartUnderAPinnedIDReplaysItsPreviousRunsAdvancingStep(t *t
 // TestPeerLoss_APinnedRestartAsAReaderLeavesItsOldRunGone pins that a step's owner is the run that claimed it, not
 // the engine id: a replica restarted under a pinned id as a reader (SetWorkers(0)) dispatches no shard, so its own
 // recovery never runs there, and its fresh registry row keeps the id live. The row names its new run, so its old
-// run's step reads as a gone owner's to the shard's dispatcher, which takes it back.
+// run's step reads as a gone owner's to the shard's dispatcher, which takes it back, to wait out its abandoned call.
 func TestPeerLoss_APinnedRestartAsAReaderLeavesItsOldRunGone(t *testing.T) {
 	assert := testarossa.For(t)
 	ctx := context.Background()
@@ -607,6 +708,8 @@ func TestPeerLoss_APinnedRestartAsAReaderLeavesItsOldRunGone(t *testing.T) {
 
 	_, seq := r.takenBack(t, leaseSeq)
 	assert.True(seq > leaseSeq, "the dispatcher left the old run's step to its lease while the pinned id's row was fresh")
+	r.waitsForItsRerun(t)
+	r.rerunNow(t)
 	r.release()
 	awaitCtx, cancel := context.WithTimeout(ctx, 30*time.Second*enginetest.TimeoutScale())
 	defer cancel()

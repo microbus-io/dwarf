@@ -269,13 +269,14 @@ func (e *Engine) clearCancelWork(ctx context.Context, db *sequel.DB, rootID int)
 const maxStepID = math.MaxInt
 
 // stoppingStep is one step as a stopping tree's walk read it. sleeping is a step dispatch would not reach now: due
-// later, or parked asleep, which is not dispatched however long past its time until it is unparked.
+// later, or parked asleep, which is not dispatched however long past its time until it is unparked. subgraphDone is a
+// subgraph caller its child revived (subgraph_done).
 type stoppingStep struct {
 	stepID, flowID, hour, leaseSeq int
 	status                         string
 	parked, parkedChild            int
 	runID                          int64
-	sleeping, marked               bool
+	sleeping, marked, subgraphDone bool
 	predecessorID                  int
 }
 
@@ -287,7 +288,7 @@ func (e *Engine) stoppingSteps(ctx context.Context, db *sequel.DB, flowID, after
 		from += " FORCE INDEX (idx_dwarf_steps_flow_id)"
 	}
 	rows, err := db.QueryContext(ctx, "SELECT step_id, flow_created_hour, status, parked, parked_child_flow_id, run_id, lease_seq,"+
-		" CASE WHEN not_before>NOW_UTC() OR parked="+strconv.Itoa(parkedAsleep)+" THEN 1 ELSE 0 END, cancelling, predecessor_id FROM "+from+
+		" CASE WHEN not_before>NOW_UTC() OR parked="+strconv.Itoa(parkedAsleep)+" THEN 1 ELSE 0 END, cancelling, subgraph_done, predecessor_id FROM "+from+
 		" WHERE flow_id=? AND step_id>? AND step_id<=? ORDER BY step_id LIMIT_OFFSET(?, 0)", flowID, after, through, limit)
 	if err != nil {
 		return nil, errors.Trace(err)
@@ -296,11 +297,11 @@ func (e *Engine) stoppingSteps(ctx context.Context, db *sequel.DB, flowID, after
 	var steps []stoppingStep
 	for rows.Next() {
 		s := stoppingStep{flowID: flowID}
-		var sleeping, marked int
-		if err := rows.Scan(&s.stepID, &s.hour, &s.status, &s.parked, &s.parkedChild, &s.runID, &s.leaseSeq, &sleeping, &marked, &s.predecessorID); err != nil {
+		var sleeping, marked, subgraphDone int
+		if err := rows.Scan(&s.stepID, &s.hour, &s.status, &s.parked, &s.parkedChild, &s.runID, &s.leaseSeq, &sleeping, &marked, &subgraphDone, &s.predecessorID); err != nil {
 			return nil, errors.Trace(err)
 		}
-		s.sleeping, s.marked = sleeping != 0, marked != 0
+		s.sleeping, s.marked, s.subgraphDone = sleeping != 0, marked != 0, subgraphDone != 0
 		steps = append(steps, s)
 	}
 	return steps, errors.Trace(rows.Err())
@@ -399,6 +400,11 @@ func (e *Engine) wakeStoppingLeaf(ctx context.Context, db *sequel.DB, shard int,
 // a handler that caught the cancellation keeps its own sleep, and its own interrupt waits for its human. A woken leaf
 // is offered to this replica's cache; a sleeper made due is found by its shard's next cycle.
 //
+// A subgraph caller its child revived is left to wait too, covered or not: its claim runs its task again, held (the
+// one covered step that is not preempted), and a revived caller waits only on a Redeliver's backoff or on a
+// take-back's rerun time (rerunAfterSQL), behind a host call that may still be running. Made due, the two runs would overlap. The
+// terminate path makes it due, since its claim preempts it before any host call (makeDue).
+//
 // The predecessors whose marks decide the steps' coverage are read once a page, each once: the successors of a step
 // running at the Cancel - a fan-out's branches asleep, say - all inherit from it. It returns how many rows those reads
 // read.
@@ -407,7 +413,7 @@ func (e *Engine) cancelSteps(ctx context.Context, db *sequel.DB, shard int, root
 	var predecessors []int
 	asked := map[int]bool{}
 	for _, s := range steps {
-		sleeping := s.status == workflow.StatusPending && s.sleeping
+		sleeping := s.status == workflow.StatusPending && s.sleeping && !s.subgraphDone
 		leaf := s.status == workflow.StatusInterrupted && s.parkedChild == 0
 		if !sleeping && !leaf {
 			continue
