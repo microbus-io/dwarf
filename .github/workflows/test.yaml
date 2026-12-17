@@ -13,39 +13,32 @@ concurrency:
 
 # `go test -timeout` bounds EACH TEST BINARY (i.e. each package), not the whole `./...` run, so the value must
 # cover the slowest single package - `engine` or `fixtures` - not their sum. The suite is dominated by waiting,
-# not computing (~40% CPU): it exercises poll intervals, lease expiry, and backoffs, so wall-clock is set by
-# timers that a faster machine does not shorten. Each test also creates and migrates its own isolated database,
-# which is the bulk of the per-test cost on the server dialects.
+# not computing: it exercises poll intervals, lease expiry, and backoffs, so wall-clock is set by timers that a
+# faster machine does not shorten, and each test creates and migrates its own isolated database, which is the bulk
+# of the per-test cost on the server dialects.
 #
-# Measured per package on a dev machine, then given ~3x headroom for a CI runner's smaller vCPU count:
-#
-#   dialect      engine   fixtures   timeout
-#   SQLite         48s       44s       5m
-#   MariaDB        55s       44s      10m
-#   PostgreSQL     68s       71s      10m
-#   SQL Server    224s      282s      20m
-#
-# SQL Server is the outlier (~4x SQLite) and is why the former uniform `-timeout 2m` was not survivable: the
-# engine package alone already exceeded it on a dev machine, so that job could only ever have passed on a
-# smaller suite. Raise these when a package's real runtime grows; do not lower them to catch hangs - the
-# job-level `timeout-minutes` is the hang backstop, and it fails fast without killing a healthy slow run.
+# Every dialect gets 20m. A CI runner is several times slower than a dev machine and varies from run to run - on one
+# run MySQL's engine package passed 600s while MariaDB, identical to it here, finished the whole job in 5m - so a
+# per-dialect value fit to one measurement leaves no room. Do not lower it to catch hangs: the job-level
+# `timeout-minutes`, above the package timeout, is the hang backstop, and it fails fast without killing a healthy
+# slow run.
 jobs:
   sqlite:
     name: SQLite
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
       - name: Test (SQLite in-memory)
-        run: go test ./... -count=1 -timeout 5m
+        run: go test ./... -count=1 -timeout 20m
 
   postgres:
     name: PostgreSQL
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     services:
       postgres:
         image: postgres:16
@@ -66,12 +59,12 @@ jobs:
         with:
           go-version-file: go.mod
       - name: Test (PostgreSQL)
-        run: go test ./... -count=1 -timeout 10m
+        run: go test ./... -count=1 -timeout 20m
 
   mysql:
     name: MySQL
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     services:
       mysql:
         image: mysql:8
@@ -101,7 +94,7 @@ jobs:
             -e "SELECT @@GLOBAL.transaction_isolation")
           test "$level" = READ-COMMITTED
       - name: Test (MySQL)
-        run: go test ./... -count=1 -timeout 10m
+        run: go test ./... -count=1 -timeout 20m
       # REPEATABLE-READ is the server's default, where InnoDB fixes a transaction's snapshot at its first plain read, so
       # Cancel's lock and cutoff run at it too.
       - name: Test Cancel's lock at REPEATABLE-READ (MySQL)
@@ -111,14 +104,14 @@ jobs:
           level=$(docker exec ${{ job.services.mysql.id }} mysql -uroot -proot -N -B \
             -e "SELECT @@GLOBAL.transaction_isolation")
           test "$level" = REPEATABLE-READ
-          go test ./engine/ -run '^(TestCancel_TakesNoStepLock|TestCancel_TheCutoffCoversAStepCommittedWhileItWaited)$' -count=1 -timeout 10m
+          go test ./engine/ -run '^(TestCancel_TakesNoStepLock|TestCancel_TheCutoffCoversAStepCommittedWhileItWaited)$' -count=1 -timeout 20m
 
   # The mariadb:// DSN makes sequel report the `mariadb` driver name, which this job exists to exercise; the MySQL job
   # covers the MySQL driver's own DSN form. 10.6 is the oldest MariaDB the docs support (SKIP LOCKED).
   mariadb:
     name: MariaDB
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     services:
       mariadb:
         image: mariadb:10.6
@@ -147,7 +140,7 @@ jobs:
             -e "SELECT @@GLOBAL.tx_isolation")
           test "$level" = READ-COMMITTED
       - name: Test (MariaDB)
-        run: go test ./... -count=1 -timeout 10m
+        run: go test ./... -count=1 -timeout 20m
       # REPEATABLE-READ, as for MySQL.
       - name: Test Cancel's lock at REPEATABLE-READ (MariaDB)
         run: |
@@ -156,7 +149,7 @@ jobs:
           level=$(docker exec ${{ job.services.mariadb.id }} mariadb -uroot -proot -N -B \
             -e "SELECT @@GLOBAL.tx_isolation")
           test "$level" = REPEATABLE-READ
-          go test ./engine/ -run '^(TestCancel_TakesNoStepLock|TestCancel_TheCutoffCoversAStepCommittedWhileItWaited)$' -count=1 -timeout 10m
+          go test ./engine/ -run '^(TestCancel_TakesNoStepLock|TestCancel_TheCutoffCoversAStepCommittedWhileItWaited)$' -count=1 -timeout 20m
 
   sqlserver:
     name: SQL Server
