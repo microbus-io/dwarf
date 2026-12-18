@@ -543,6 +543,10 @@ The delay before attempt N is min(initialDelay * delayMultiplier^N, maxIntervalD
 immediate retries, and a zero maxIntervalDelay for no per-interval cap. To hold the delay constant (e.g. honoring a
 provider's Retry-After carried in initialDelay), pass delayMultiplier 1.0. Sleep, if also set, is added on top as a
 floor.
+
+The engine adds no jitter. Steps that fail in the same moment - a downstream's outage - share a schedule and come due
+together on every attempt. To spread them, scale initialDelay and maxIntervalDelay by one random factor on each call,
+say between 0.8 and 1.2: the bound is computed from the same arguments, so it still holds.
 */
 func (f *Flow) Retry(initialDelay time.Duration, delayMultiplier float64, maxIntervalDelay time.Duration, giveUpAfter time.Duration) (yield bool, err error) {
 	yield, err = f.backoff("Retry", initialDelay, delayMultiplier, maxIntervalDelay, giveUpAfter, f.attempt)
@@ -568,7 +572,12 @@ kept.
 Its results, arguments, backoff and bound are Retry's, the bound counted by Redeliveries instead of Attempt: yield is
 true while the backoff delays of every redelivery so far, the next one included, add up to at most giveUpAfter. A
 Retry resets Redeliveries, and so does the step resolving an Interrupt or a Subgraph. A step that runs after its flow
-was cancelled is not redelivered: Redeliver returns the cancellation, which the host returns.
+was cancelled is not redelivered: Redeliver returns the cancellation, which the host returns. Spread its delays as
+Retry's are, if steps redelivered together should not come due together.
+
+giveUpAfter is a backoff budget, not a deadline: time the step spends waiting on the engine - behind other work, or
+after a Shutdown - does not use it up. Choose it for how long a worker may stay unreachable, not from the task's time
+budget. A task that must finish by some time checks StepCreatedAt itself; the engine does not promise when a step runs.
 
 A task that arms Redeliver fails: the host checks what the task returned with ValidateResult, which refuses it. Called
 in a step of a cancelled flow it returns the cancellation first and arms nothing, as Retry does.

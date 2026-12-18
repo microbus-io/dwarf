@@ -490,7 +490,8 @@ func TestRemote_GivesUpPastItsHorizon(t *testing.T) {
 
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
-	// A 1s backoff, then 2s: the second would take the summed backoff to 3s, past the 2s horizon.
+	// A backoff of about 1s, then about 2s: the second takes the summed backoff to about 3s - at least 2.4s, spread by
+	// up to 20% - past the 2s horizon.
 	eng.SetHost(&hosts.Remote{Client: client, HTTPRetryHorizon: 2 * time.Second})
 	assert.MustNoError(eng.Startup(t.Context()))
 
@@ -897,9 +898,10 @@ func TestRemote_MapsReplies(t *testing.T) {
 		assert.NoError(down.ExecuteTask(ctx, "http://down.verify:428/task", &flow.Flow))
 		delay, multiplier, maxDelay, ok := flow.RedeliverRequested()
 		if assert.True(ok, "a refused connection defers the step") {
-			assert.Equal(time.Second, delay)
+			// Spread by up to 20% either way, the delay and its cap by the same factor.
+			assert.True(delay >= 800*time.Millisecond && delay <= 1200*time.Millisecond, "delay %v", delay)
 			assert.Equal(2.0, multiplier)
-			assert.Equal(30*time.Second, maxDelay)
+			assert.True((30*delay-maxDelay).Abs() < time.Microsecond, "the cap %v is not spread by the delay's factor (%v)", maxDelay, delay)
 		}
 
 		// A dial still hanging when the budget runs out never reached the server: the step waits, not fails.
@@ -1018,4 +1020,23 @@ type timedOutReads struct{ net.Conn }
 
 func (timedOutReads) Read([]byte) (int, error) {
 	return 0, &net.OpError{Op: "read", Net: "tcp", Err: syscall.ETIMEDOUT}
+}
+
+// TestRemote_SpreadsItsRedeliveries pins the jitter on a redelivery's backoff: the steps a server's outage left waiting
+// share a schedule, and each redelivery's delay is spread so they do not reach the server together as it comes back.
+func TestRemote_SpreadsItsRedeliveries(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	down := &hosts.Remote{Client: gatedClient("down.verify:428", &atomic.Bool{}, nil)}
+	delays := map[time.Duration]bool{}
+	for range 20 {
+		flow := workflow.NewRawFlow()
+		assert.NoError(down.ExecuteTask(t.Context(), "http://down.verify:428/task", &flow.Flow))
+		delay, _, _, ok := flow.RedeliverRequested()
+		if assert.True(ok, "a refused connection defers the step") {
+			assert.True(delay >= 800*time.Millisecond && delay <= 1200*time.Millisecond, "delay %v", delay)
+			delays[delay] = true
+		}
+	}
+	assert.True(len(delays) > 1, "every redelivery waited exactly %v", delays)
 }

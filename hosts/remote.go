@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
@@ -53,11 +54,13 @@ const (
 // DefaultHTTPRetryHorizon is how long Remote keeps a step waiting for its task server when HTTPRetryHorizon is zero.
 const DefaultHTTPRetryHorizon = 10 * time.Minute
 
-// The backoff of a step waiting for a task server that gave no answer.
+// The backoff of a step waiting for a task server that gave no answer, and the spread of each redelivery's delay:
+// retryJitter either side of it.
 const (
 	retryDelay      = time.Second
 	retryMultiplier = 2
 	retryMaxDelay   = 30 * time.Second
+	retryJitter     = 0.2
 )
 
 // maxErrorBody bounds how much of an error reply's body is read, and maxErrorMessage how much of it becomes the
@@ -132,7 +135,8 @@ way stays small. The request runs under the step's time budget, and the outcome 
     no status as a request to wait, a 429 or a 503 included: a task server that wants the step run again later
     replies with a result carrying flow.Retry.
   - No answer - a server that cannot be reached, or a reply lost after the request was sent: the step is
-    dispatched again later, after a backoff from 1s doubling to 30s. Past HTTPRetryHorizon the step fails with
+    dispatched again later, after a backoff from about 1s doubling to about 30s, each delay spread by up to 20% either
+    way so the steps waiting on one server do not reach it together. Past HTTPRetryHorizon the step fails with
     status 503.
   - No reply within the time budget, the request having been sent: the step fails with status 408.
   - A certificate the client refuses: status 502. A request the client cannot send: status 400.
@@ -303,7 +307,11 @@ func (r *Remote) wait(flow *workflow.Flow, cause error) error {
 		// short, so the Redeliver arms nothing.
 		horizon = time.Nanosecond
 	}
-	yield, err := flow.Redeliver(retryDelay, retryMultiplier, retryMaxDelay, horizon)
+	// Each redelivery's delay and cap are spread by one random factor: the steps a server's outage left waiting share a
+	// schedule, and without the spread they would reach it together on every round as it comes back. The horizon is
+	// computed from the same arguments, so it holds.
+	spread := 1 - retryJitter + 2*retryJitter*rand.Float64()
+	yield, err := flow.Redeliver(time.Duration(float64(retryDelay)*spread), retryMultiplier, time.Duration(float64(retryMaxDelay)*spread), horizon)
 	if yield || err != nil {
 		return errors.Trace(err)
 	}

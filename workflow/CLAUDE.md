@@ -589,8 +589,13 @@ Tasks signal the engine via control methods on the `Flow` carrier (distinct from
   Redeliver re-pends the step as it stands"). Pinned by `TestFlow_RetryAndRedeliverReturnTheCancellation`, the `cancelled` golden files and
   `redeliverflow_test.go`'s `a_cancelled_caller_stops_redelivering` (a host that returns the cancellation, one that
   ignores it and runs the task, and one whose caller routes it to `onError`; each fails with the carrier left unset).
-- **No jitter on retry backoff:** the worker pool already throttles per-replica concurrency, so simultaneous retries
-  queue in the pool rather than overwhelm downstream. Jitter would add latency for no throughput benefit.
+- **No jitter in the engine's backoff.** Jitter belongs where the backoff is chosen: a task's `Retry`, a host's
+  `Redeliver`, by scaling `initialDelay` and `maxIntervalDelay` by one random factor per call - the bound is computed
+  from the call's own arguments, so it holds, and the godoc says how. In the engine it would be a policy knob on every
+  backoff and a random term in the bound's arithmetic, and the engine owns no backpressure policy ("Backpressure is
+  the task's or host's job" in `engine/CLAUDE.md`). The crew bounds each replica's concurrency, not the fleet's, so
+  steps failed in the same moment by a downstream's outage come due together on every round; the bundled
+  `hosts.Remote` spreads its own `Redeliver` by 20% either way (`retryJitter`, `TestRemote_SpreadsItsRedeliveries`).
 - **`flow.Sleep(duration)`** - delay the *next* step's execution by setting its `not_before`. There is no timer:
   the step is invisible to selection until `not_before` passes, and the next scheduling cycle after that picks it
   up. In fan-out, only the last sibling's sleep affects the fan-in point.
