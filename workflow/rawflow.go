@@ -112,7 +112,7 @@ func (f *RawFlow) SetInterruptResolution(resumeData State) {
 // SetSubgraphResolution records that a subgraph park has resolved, with the child's final state (result)
 // and error (nil for none), so flow.Subgraph returns them (with yield=false) on re-entry instead of re-arming.
 // The orchestrator calls this only once the child flow has actually completed. The error is kept as an
-// *errors.TracedError without its stack: its message, status code, fault code, hop, trace ID and properties reach the
+// *errors.TracedError without its stack: its message, status code, fault code, trace ID and properties reach the
 // task.
 func (f *RawFlow) SetSubgraphResolution(result State, err error) {
 	f.subgraphDone = true

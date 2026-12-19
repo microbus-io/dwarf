@@ -31,9 +31,9 @@ import (
 )
 
 // TestSubgraphError_ReachesTheCallerWhole pins the subgraph_error column: a failed child's error reaches the
-// caller's flow.Subgraph with its status code, fault code, hop and properties, its message sanitized as every error
+// caller's flow.Subgraph with its status code, fault code and properties, its message sanitized as every error
 // message stored for a task is (a NUL in it replaced), and a caller retried after it sees no error on the re-run
-// child. When the properties make the JSON too big to store, the caller still gets the message, status code, hop and
+// child. When the properties make the JSON too big to store, the caller still gets the message, status code and
 // fault code, unless the fault code is too long to keep.
 func TestSubgraphError_ReachesTheCallerWhole(t *testing.T) {
 	t.Parallel()
@@ -72,9 +72,7 @@ func TestSubgraphError_ReachesTheCallerWhole(t *testing.T) {
 			if f.Attempt() > 0 || got != nil {
 				return nil
 			}
-			failure := errors.Convert(errors.New("bad\x00thing", http.StatusTeapot, "["+faultCode+"]", "detail", detail))
-			failure.Hop = 2
-			return failure
+			return errors.New("bad\x00thing", http.StatusTeapot, "["+faultCode+"]", "detail", detail)
 		})
 
 		e := NewEngineUnderTest(t.Name())
@@ -99,7 +97,6 @@ func TestSubgraphError_ReachesTheCallerWhole(t *testing.T) {
 			assert.Equal("bad�thing", got.Error())
 			assert.Equal(http.StatusTeapot, errors.StatusCode(got))
 			assert.Equal("bad_thing", errors.FaultCode(got))
-			assert.Equal(2, errors.Hop(got))
 			assert.Equal("small", errors.Convert(got).Properties["detail"])
 		}
 	})
@@ -111,7 +108,6 @@ func TestSubgraphError_ReachesTheCallerWhole(t *testing.T) {
 			assert.Equal("bad�thing", got.Error())
 			assert.Equal(http.StatusTeapot, errors.StatusCode(got))
 			assert.Equal("bad_thing", errors.FaultCode(got))
-			assert.Equal(2, errors.Hop(got))
 			_, has := errors.Convert(got).Properties["detail"]
 			assert.False(has, "properties too big to store are dropped")
 		}
@@ -123,7 +119,6 @@ func TestSubgraphError_ReachesTheCallerWhole(t *testing.T) {
 		if assert.Error(got) {
 			assert.Equal(http.StatusTeapot, errors.StatusCode(got))
 			assert.Equal("", errors.FaultCode(got))
-			assert.Equal(2, errors.Hop(got))
 		}
 	})
 }

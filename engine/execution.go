@@ -52,11 +52,11 @@ func cohortLockStripe(shard, spawnStepID int) int {
 // and a subgraph child's error for its caller (subgraph_error). The stack frames are stripped - onErr rides into
 // changes -> final_state and is readable by any state-bearing reader (Snapshot's final_state, Step's
 // state/changes), and internal stack traces are code-structure disclosure - and the message passes
-// sanitizeErrorMessage. The task still gets the message, status code, fault code, hop, trace id and properties for
+// sanitizeErrorMessage. The task still gets the message, status code, fault code, trace id and properties for
 // routing.
 //
 // Its writers must not fail on what the error holds. Properties are the task's own, unbounded and unchecked, so when
-// the error's JSON is one checkPayload refuses, only the message, status code, hop and fault code are kept, the fault
+// the error's JSON is one checkPayload refuses, only the message, status code and fault code are kept, the fault
 // code only if it is short and storable text - a cancellation marker among the properties is then lost, a smaller
 // cost than the alternatives: a refused onErr fails the step as if the task had written it, skipping the handler and
 // losing the error, and a refused subgraph_error is a failure write that cannot land, which the classifier reads as
@@ -74,7 +74,6 @@ func (e *Engine) deliveredError(err error) *errors.TracedError {
 			Err:        delivered.Err,
 			StatusCode: delivered.StatusCode,
 			FaultCode:  faultCode,
-			Hop:        delivered.Hop,
 		}
 	}
 	return &delivered

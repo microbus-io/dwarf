@@ -8,7 +8,7 @@ require (
 	github.com/go-sql-driver/mysql v1.10.2
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/microbus-io/boolexp v1.3.0
-	github.com/microbus-io/errors v1.2.0
+	github.com/microbus-io/errors v1.3.0
 	github.com/microbus-io/seamster v0.5.0
 	github.com/microbus-io/sequel v1.21.0
 	github.com/microbus-io/testarossa v0.7.5

@@ -604,16 +604,12 @@ func TestRemote_MapsReplies(t *testing.T) {
 		case "/odd":
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnprocessableEntity)
-			_, _ = w.Write([]byte(`{"error":"validation failed","statusCode":"422","field":"name","faultCode":7,"hop":"one"}`))
-		case "/negative-hop":
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusConflict)
-			_, _ = w.Write([]byte(`{"error":"taken","faultCode":"seat_taken","hop":-1}`))
+			_, _ = w.Write([]byte(`{"error":"validation failed","statusCode":"422","field":"name","faultCode":7}`))
 		case "/fault":
-			// An error the task server passed on from further away, with its fault code and hop.
+			// An error with a fault code and a property.
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusConflict)
-			_, _ = w.Write([]byte(`{"error":"taken","statusCode":409,"faultCode":"seat_taken","hop":2,"seat":"4C"}`))
+			_, _ = w.Write([]byte(`{"error":"taken","statusCode":409,"faultCode":"seat_taken","seat":"4C"}`))
 		case "/redeliver":
 			// A raw reply, not a hosts.Mux's: a task server whose task armed the host's Redeliver.
 			_, _ = io.Copy(io.Discard, r.Body)
@@ -724,18 +720,13 @@ func TestRemote_MapsReplies(t *testing.T) {
 		err := remote.ExecuteTask(ctx, srv.URL+"/reject", workflow.NewFlow())
 		assert.Equal(http.StatusUnprocessableEntity, errors.StatusCode(err))
 		assert.Contains(err.Error(), "bad input")
-		assert.Equal(1, errors.Hop(err), "a reply's error is a hop away")
 		err = remote.ExecuteTask(ctx, srv.URL+"/fail", workflow.NewFlow())
 		assert.Equal(http.StatusInternalServerError, errors.StatusCode(err))
 		assert.Equal("boom", err.Error())
-		assert.Equal(1, errors.Hop(err), "a reply's error is a hop away")
 		err = remote.ExecuteTask(ctx, srv.URL+"/fault", workflow.NewFlow())
 		assert.Equal(http.StatusConflict, errors.StatusCode(err))
 		assert.Equal("seat_taken", errors.FaultCode(err))
-		assert.Equal(3, errors.Hop(err), "one more than the reply's hop")
-		assert.Equal(map[string]any{"seat": "4C"}, errors.Convert(err).Properties, "the fault code and hop are not properties")
-		err = remote.ExecuteTask(ctx, srv.URL+"/negative-hop", workflow.NewFlow())
-		assert.Equal(1, errors.Hop(err), "a negative hop is taken as none, not as this process")
+		assert.Equal(map[string]any{"seat": "4C"}, errors.Convert(err).Properties, "the fault code is not a property")
 		err = remote.ExecuteTask(ctx, srv.URL+"/cancelled", workflow.NewFlow())
 		assert.True(workflow.IsCancelled(err), "the cancellation's marker crosses the wire")
 		assert.Equal("flow cancelled: stop", err.Error())
@@ -760,7 +751,6 @@ func TestRemote_MapsReplies(t *testing.T) {
 		assert.Equal(http.StatusUnprocessableEntity, errors.StatusCode(err))
 		assert.Equal("name", errors.Convert(err).Properties["field"], "and the other properties")
 		assert.Equal("", errors.FaultCode(err), "a fault code of another type is dropped")
-		assert.Equal(1, errors.Hop(err), "as is a hop of another type")
 		_, has := errors.Convert(err).Properties["faultCode"]
 		assert.False(has)
 		err = remote.ExecuteTask(ctx, srv.URL+"/big-cancelled", workflow.NewFlow())
@@ -776,7 +766,6 @@ func TestRemote_MapsReplies(t *testing.T) {
 		assert.False(redelivered, "the request was sent: no wait, no resend")
 		err = remote.ExecuteTask(ctx, srv.URL+"/unversioned", workflow.NewFlow())
 		assert.Equal(http.StatusBadGateway, errors.StatusCode(err), "a reply without its carrier version")
-		assert.Equal(0, errors.Hop(err), "Remote's own error is not a hop away")
 		err = remote.ExecuteTask(ctx, srv.URL+"/empty", workflow.NewFlow())
 		assert.Equal(http.StatusBadGateway, errors.StatusCode(err), "a 2xx must carry a result")
 		err = remote.ExecuteTask(ctx, "mux:428/task", workflow.NewFlow())
