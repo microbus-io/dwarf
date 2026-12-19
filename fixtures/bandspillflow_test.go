@@ -70,11 +70,11 @@ func TestBandSpillflow(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	assert.NoError(eng.SetHost(buildMux()))
-	assert.NoError(eng.SetWorkers(8)) // a cache of 16
+	assert.NoError(eng.SetMaxWorkers(8)) // a cache of 16
 	creator := engine.NewEngineUnderTest(t.Name())
 	defer creator.Shutdown(ctx)
 	assert.NoError(creator.SetHost(buildMux()))
-	assert.NoError(creator.SetWorkers(0))
+	assert.NoError(creator.SetMaxWorkers(0))
 	assert.MustNoError(eng.Startup(ctx))
 	assert.MustNoError(creator.Startup(ctx))
 

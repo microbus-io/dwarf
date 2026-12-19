@@ -468,7 +468,7 @@ replica ladder run that way measures none of them.
 
 To put load on the scan path, work must be created by a replica that cannot dispatch it: `-replica-workers
 "0,64,64"` makes replica 0 await-only, and its creations are reachable only by a peer SCANNING. That is the
-`peerFleet`/`stealFleet` shape, and it is why those fixtures create through a `SetWorkers(0)` engine.
+`peerFleet`/`stealFleet` shape, and it is why those fixtures create through a `SetMaxWorkers(0)` engine.
 
 **Deep backlog needs `-fanout-width` or open-loop.** A linear flow holds one pending step at a time, so a
 closed-loop generator's backlog can never exceed its concurrency.

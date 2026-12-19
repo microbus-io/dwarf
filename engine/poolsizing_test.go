@@ -18,6 +18,7 @@ package engine
 
 import (
 	"context"
+	"math"
 	"net/http"
 	"slices"
 	"sync/atomic"
@@ -835,28 +836,29 @@ func TestPoolSizing_DerivedWorkers(t *testing.T) {
 	ceiling2 := workerCeiling(8, probedRTT(e2, 2), e2.shardDriver(2))
 	assert.Equal(min(ceiling1, ceiling2), int(e2.workers.Load()), "the worst shard's ceiling sets the max")
 
-	// An explicit SetWorkers is spawned IN FULL, even above the connection-derived dispatch count: the
-	// operator asked for that many workers, and no-op tasks never park, so growth would never take the
-	// pool there on its own. (The derived maximum - the completion-storm ceiling - is the opposite: never
-	// spawned up front, filled on demand.)
+	// An explicit SetMaxWorkers is a maximum like the derived one: only the resident floor is spawned, however large
+	// the number, and the crew grows toward it on demand.
 	eBig := newSolo(t, "eBig")
 	defer eBig.Shutdown(t.Context())
 	assert.NoError(eBig.SetHost(noopHost{}))
-	assert.NoError(eBig.SetShard(ShardSpec{Index: 1, MaxConnections: 8})) // a dispatch count of 64, under 300
-	assert.NoError(eBig.SetWorkers(300))
+	assert.NoError(eBig.SetShard(ShardSpec{Index: 1, MaxConnections: 8})) // a dispatch count and a resident floor of 64
+	assert.NoError(eBig.SetMaxWorkers(math.MaxInt32))
 	assert.MustNoError(eBig.Startup(context.Background()))
-	assert.Equal(int32(300), int32(eBig.crew.Load().Resident()), "an explicit SetWorkers is spawned in full")
+	assert.Equal(64, eBig.crew.Load().Resident(), "an explicit SetMaxWorkers spawns only the resident floor")
+	assert.Equal(64, eBig.crew.Load().Min(), "and the crew may shrink back to that floor")
+	assert.Equal(math.MaxInt32, eBig.crew.Load().Max(), "and may grow to the number given")
 	assert.Equal(2*max(64, workersPerConnBudget*sizingOf(eBig, 1).budget), eBig.cache.Capacity(),
-		"but the cache still follows the dispatch count")
+		"the cache follows the dispatch count")
 
-	// Explicit SetWorkers pins, regardless of shards.
+	// An explicit SetMaxWorkers under the floor caps the resident set too, so the crew is exactly that size.
 	e3 := newSolo(t, "e3")
 	defer e3.Shutdown(t.Context())
 	assert.NoError(e3.SetHost(noopHost{}))
 	assert.NoError(e3.SetShard(ShardSpec{Index: 1, MaxConnections: 48}))
-	assert.NoError(e3.SetWorkers(2))
+	assert.NoError(e3.SetMaxWorkers(2))
 	assert.MustNoError(e3.Startup(context.Background()))
 	assert.Equal(2, int(e3.workers.Load()))
+	assert.Equal(2, e3.crew.Load().Resident())
 }
 
 // TestPoolSizing_CacheFollowsTheReplicaSplit pins that the candidate cache follows the connection budget down

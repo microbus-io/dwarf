@@ -68,12 +68,12 @@ func TestCrossReplica_LostTerminalWake_AwaiterPolls(t *testing.T) {
 	awaiter := NewEngineUnderTest(t.Name())
 	defer awaiter.Shutdown(ctx)
 	awaiter.SetHost(muxAwaiter)
-	assert.NoError(awaiter.SetWorkers(0))
+	assert.NoError(awaiter.SetMaxWorkers(0))
 
 	worker := NewEngineUnderTest(t.Name())
 	defer worker.Shutdown(ctx)
 	worker.SetHost(muxWorker)
-	assert.NoError(worker.SetWorkers(2))
+	assert.NoError(worker.SetMaxWorkers(2))
 
 	assert.MustNoError(awaiter.Startup(ctx))
 	assert.MustNoError(worker.Startup(ctx))
@@ -133,7 +133,7 @@ func TestCrossReplica_ClaimedStepRecoveredByPeer(t *testing.T) {
 	defer repA.Shutdown(ctx)
 	repA.SetHost(buildMux())
 	assert.NoError(repA.SetShard(ShardSpec{Index: 1, DSN: dsn}))
-	assert.NoError(repA.SetWorkers(2))
+	assert.NoError(repA.SetMaxWorkers(2))
 	assert.MustNoError(repA.Startup(ctx))
 
 	repA.diags.Seams().Inject(diagnostics.Join(diagnostics.FaultLeaseStaleWrite, "A"))
@@ -156,7 +156,7 @@ func TestCrossReplica_ClaimedStepRecoveredByPeer(t *testing.T) {
 	defer repB.Shutdown(ctx)
 	repB.SetHost(buildMux())
 	assert.NoError(repB.SetShard(ShardSpec{Index: 1, DSN: dsn}))
-	assert.NoError(repB.SetWorkers(2))
+	assert.NoError(repB.SetMaxWorkers(2))
 	assert.MustNoError(repB.Startup(ctx))
 
 	// While A's lease is still valid, the flow is stranded `running` - B cannot recover a live lease, its own lease

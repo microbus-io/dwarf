@@ -367,7 +367,7 @@ func slotsOf(roles map[int]roleReading) map[int]int {
 	return slots
 }
 
-// zeroWorkers reports a replica configured with SetWorkers(0): it creates, awaits and reads, and dispatches
+// zeroWorkers reports a replica configured with SetMaxWorkers(0): it creates, awaits and reads, and dispatches
 // no shard.
 func (e *Engine) zeroWorkers() bool {
 	return e.workers.Load() == 0
@@ -611,7 +611,7 @@ func (e *Engine) applyRole(shard int, dispatches bool) {
 // recomputeWorkerCeiling re-derives the worker maximum from each shard's CURRENT pool and its probed
 // RTT, taking the worst shard's number. It must follow the pool: the ceiling encodes how fast a
 // synchronized completion storm can drain (M / txTime), so a pool that shrank when peers appeared
-// leaves a stale, too-high ceiling whose storm math no longer holds. An explicit SetWorkers is honored
+// leaves a stale, too-high ceiling whose storm math no longer holds. An explicit SetMaxWorkers is honored
 // as-is - an operator may consciously trade storm-re-execution risk for long-task throughput - but is
 // reported when it exceeds the ceiling.
 //

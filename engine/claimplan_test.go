@@ -53,7 +53,7 @@ func TestClaim_NoPartialIndexPlan(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	assert.NoError(e.SetHost(mux))
-	assert.NoError(e.SetWorkers(0)) // nothing dispatches: the entry step stays pending
+	assert.NoError(e.SetMaxWorkers(0)) // nothing dispatches: the entry step stays pending
 	assert.MustNoError(e.Startup(t.Context()))
 	_, err := e.Create(ctx, "claimplan/g", nil, nil)
 	if !assert.NoError(err) {

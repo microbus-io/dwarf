@@ -131,7 +131,7 @@ func TestRefillInterval_OverridePinsAndRestores(t *testing.T) {
 
 	// The two loops are paced SEPARATELY, and the supply loop's gap is derived from its own period rather
 	// than pinned. A flat constant cannot stay a fuse: wherever the derived period lands under it - any
-	// pinned SetWorkers - it silently becomes the supply rate and under-supplies the cache against its own
+	// pinned SetMaxWorkers - it silently becomes the supply rate and under-supplies the cache against its own
 	// drain. The tally loop keeps the constant, having no buffer to derive from.
 	supplyInterval, supplyGap := e.actorsOn(1).piston.SupplyCadence()
 	assert.Equal(derived, supplyInterval, "both loops start from the same derived period")
@@ -215,7 +215,7 @@ func TestRefillInterval_DerivedFromStaticConfig(t *testing.T) {
 	// buffer means few workers, which means a slow drain, so the two move together instead of the buffer
 	// collapsing against a drain that assumed a whole connection budget. Once workers are the binding
 	// channel the period settles at share/(2 * 120 * share/2) = 1/sustainedDrainPerConn ~= 8.3ms,
-	// independent of the buffer - where without the term SetWorkers(1) against a 30-connection pool derived
+	// independent of the buffer - where without the term SetMaxWorkers(1) against a 30-connection pool derived
 	// 0.28ms, an order of magnitude under the gap, which then silently became the supply rate.
 	assert.Equal(deriveRefillInterval(2, 384, 1), deriveRefillInterval(8, 384, 4),
 		"once workers bind the drain, the period is independent of the buffer")
@@ -228,7 +228,7 @@ func TestRefillInterval_DerivedFromStaticConfig(t *testing.T) {
 // recomputeRefillIntervals that decides WHOSE. Every other term is per-shard - the pool is that shard's - so
 // the crew must be too. Crediting the whole replica's crew to each shard
 // over-states the drain by exactly N and divides the period by it, which lands right back in the over-supply
-// regime the worker term exists to close: an 8-shard engine at SetWorkers(8) derives 1.04ms rather than
+// regime the worker term exists to close: an 8-shard engine at SetMaxWorkers(8) derives 1.04ms rather than
 // 8.33ms, so eight supply loops plan+fetch+push at ~1ms against eight workers total.
 //
 // The two engines are deliberately separate deployments (newSolo), not one fleet: sharing a test database
@@ -237,12 +237,12 @@ func TestRefillInterval_IndependentOfShardCount(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
 
-	// SetWorkers pins the crew small enough that WORKERS bind the drain rather than the connection budget,
+	// SetMaxWorkers pins the crew small enough that WORKERS bind the drain rather than the connection budget,
 	// which is the only regime where the term - and so the bug - is observable at all.
 	start := func(e *Engine, shards int) {
 		t.Helper()
 		assert.NoError(e.SetHost(noopHost{}))
-		assert.NoError(e.SetWorkers(8))
+		assert.NoError(e.SetMaxWorkers(8))
 		for idx := 1; idx <= shards; idx++ {
 			assert.NoError(e.SetShard(ShardSpec{Index: idx, MaxConnections: 48}))
 		}
@@ -285,7 +285,7 @@ func TestRefillInterval_DeepBacklogLiveness(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	e.SetWorkers(1)                                            // capacity 2, against a backlog of 10
+	e.SetMaxWorkers(1)                                         // capacity 2, against a backlog of 10
 	assert.NoError(e.setRefillInterval(50 * time.Millisecond)) // the over-limiting regime; must still drain, just slower
 	assert.MustNoError(e.Startup(t.Context()))
 
@@ -323,12 +323,12 @@ func TestRefillScan_BoundedPerFairnessKey(t *testing.T) {
 	mux.HandleGraph("scan/g", g)
 	mux.HandleTask("scan/a", func(ctx context.Context, f *workflow.Flow) error { return nil })
 
-	// SetWorkers(0): nothing dispatches, so every created flow's entry step stays `pending` and the scan
+	// SetMaxWorkers(0): nothing dispatches, so every created flow's entry step stays `pending` and the scan
 	// sees a real backlog. It also idles the pistons, so nothing races these hand-driven queries.
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	assert.NoError(e.SetHost(mux))
-	assert.NoError(e.SetWorkers(0))
+	assert.NoError(e.SetMaxWorkers(0))
 	assert.MustNoError(e.Startup(t.Context()))
 
 	// A deep backlog on two tenants: 40 steps each, far past any per-key limit used below.
@@ -343,7 +343,7 @@ func TestRefillScan_BoundedPerFairnessKey(t *testing.T) {
 
 	// Phase 1: one aggregate row per key regardless of backlog depth, carrying that key's due count
 	// CAPPED at the cache capacity (min(due, capacity)) - the scan stops counting a key past capacity,
-	// which is all the plan can ever consume from one key, so the cap is lossless. SetWorkers(0) makes
+	// which is all the plan can ever consume from one key, so the cap is lossless. SetMaxWorkers(0) makes
 	// this fixture's capacity small, so the assertion is the capped value, not the raw backlog depth.
 	band, tallies, err := e.actorsOn(1).piston.ScanBand(ctx, 1)
 	if !assert.NoError(err) {

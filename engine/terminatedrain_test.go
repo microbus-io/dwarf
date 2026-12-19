@@ -44,7 +44,7 @@ func drainEngine(t *testing.T, mux *hosts.Mux, manual bool) *Engine {
 	e.janitorManual = manual
 	e.janitorIdle = 20 * time.Millisecond
 	e.stopBackstop = 200 * time.Millisecond
-	if err := e.SetWorkers(8); err != nil {
+	if err := e.SetMaxWorkers(8); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.Startup(t.Context()); err != nil {

@@ -55,7 +55,7 @@ const (
 	// THE GAP IS A FRACTION OF THE DRAIN TIME, not a constant, because a constant cannot stay a fuse. The
 	// period is the time the workers take to drain one buffer's worth (see deriveRefillInterval), and a fixed
 	// 20ms gap silently BECOMES the supply rate wherever that period lands under it - which is any pinned
-	// SetWorkers, where it under-supplies a small cache against its own drain. It is applied under a
+	// SetMaxWorkers, where it under-supplies a small cache against its own drain. It is applied under a
 	// min(DefaultMinGap, ...) so it only ever SCALES THE GAP DOWN - the measured-good 20ms stands wherever the
 	// period is 60ms or longer, and the divisor bites only below that. Raising it instead would throttle
 	// supply on precisely the slowest shards (333ms at the 1s refillIntervalCap, where a 900ms fetch would
@@ -86,11 +86,11 @@ const (
 // tracks the cache-sizing constants: a change to worker or cache sizing rescales the period with it,
 // instead of leaving a pinned number that exceeds what the buffer can cover.
 func deriveRefillInterval(bufferShare, poolConns, dispatchers int) time.Duration {
-	// WORKERS BOUND THE DRAIN, and leaving them out is what makes a pinned SetWorkers derive a nonsense
+	// WORKERS BOUND THE DRAIN, and leaving them out is what makes a pinned SetMaxWorkers derive a nonsense
 	// period. They are what CONSUMES candidates: one worker cannot drain a connection budget's worth however
 	// many connections exist, and it holds no connection while its task runs. Without this term the buffer
 	// shrinks with the worker count (capacity is twice it) while the assumed drain does not, so the period
-	// collapses - measured at 0.28ms for SetWorkers(1) against a 30-connection pool, i.e. far under the gap,
+	// collapses - measured at 0.28ms for SetMaxWorkers(1) against a 30-connection pool, i.e. far under the gap,
 	// which then silently becomes the supply rate instead of the fuse it is meant to be. A worker that never
 	// waits for a connection drains at the same per-connection rate, which is why one constant serves both.
 	drain := float64(sustainedDrainPerConn) * float64(min(poolConns, max(1, dispatchers)))

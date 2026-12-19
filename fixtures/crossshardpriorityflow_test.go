@@ -96,7 +96,7 @@ func TestCrossShardPriorityflow(t *testing.T) {
 	assertSetup.NoError(eng.SetShard(engine.ShardSpec{Index: 3}))
 	// One worker: dispatch order is then observable directly as completion order, with no interleaving
 	// to reason around.
-	assertSetup.NoError(eng.SetWorkers(1))
+	assertSetup.NoError(eng.SetMaxWorkers(1))
 	assert.MustNoError(eng.Startup(t.Context()))
 
 	// A deep low-priority backlog, created first and spread across all three shards.

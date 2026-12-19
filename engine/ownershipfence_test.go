@@ -69,7 +69,7 @@ func TestCompleteFlow_StaleWorkerIsFenced(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.NoError(e.SetWorkers(0))
+	assert.NoError(e.SetMaxWorkers(0))
 	assert.MustNoError(e.Startup(t.Context()))
 
 	fk, err := e.Create(ctx, "stalecomplete/g", nil, nil)

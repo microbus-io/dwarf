@@ -46,7 +46,7 @@ func parkEngine(t *testing.T, host Host) *Engine {
 	t.Cleanup(func() { e.Shutdown(context.Background()) })
 	e.SetHost(host)
 	e.janitorManual = true
-	if err := e.SetWorkers(8); err != nil {
+	if err := e.SetMaxWorkers(8); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.Startup(t.Context()); err != nil {
@@ -284,7 +284,7 @@ func TestSleepPark_TheWakeReadsTheSleeperIndex(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(hosts.NewMux())
-	assert.NoError(e.SetWorkers(0))
+	assert.NoError(e.SetMaxWorkers(0))
 	assert.MustNoError(e.Startup(t.Context()))
 	db := firstShard(e).DB()
 	var explain, priceOutScans string
@@ -359,7 +359,7 @@ func TestSleepPark_TheUnparkCannotUseAPartialIndex(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(hosts.NewMux())
-	assert.NoError(e.SetWorkers(0))
+	assert.NoError(e.SetMaxWorkers(0))
 	assert.MustNoError(e.Startup(t.Context()))
 	db := firstShard(e).DB()
 	if db.DriverName() != "pgx" {

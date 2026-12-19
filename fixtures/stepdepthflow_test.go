@@ -155,7 +155,7 @@ func TestStepDepth_FanInIsMaxCohortDepthPlus1(t *testing.T) {
 
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
-	assert.NoError(eng.SetWorkers(4)) // so the gated shallow branch doesn't starve the deep one
+	assert.NoError(eng.SetMaxWorkers(4)) // so the gated shallow branch doesn't starve the deep one
 	eng.SetHost(mux)
 	assert.MustNoError(eng.Startup(t.Context()))
 

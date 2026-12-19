@@ -49,7 +49,7 @@ func TestSetters_ConstructionTimeOnly(t *testing.T) {
 	// Construction-time-only: rejected after Startup, as a wrong-state 409.
 	for _, err := range []error{
 		e.SetShard(ShardSpec{Index: 2, DSN: "file:other.sqlite"}), // shard set is immutable after Startup
-		e.SetWorkers(8),
+		e.SetMaxWorkers(8),
 		e.SetEngineID(12345),         // id is registered at Startup and baked into signal-echo suppression
 		e.SetStateCacheSize(1 << 20), // the replica's one cache is sized at Startup
 		e.SetHost(noopHost{}),
@@ -85,18 +85,18 @@ func TestSetShard_RejectsBadSpecs(t *testing.T) {
 	assert.Equal(http.StatusBadRequest, errors.StatusCode(e.Startup(t.Context()))) // no host
 }
 
-// TestSetWorkers_RejectsOutOfRange pins SetWorkers' bounds. The count is stored as an int32, so a value past it
+// TestSetMaxWorkers_RejectsOutOfRange pins SetMaxWorkers' bounds. The count is stored as an int32, so a value past it
 // wrapped negative: the engine started and never dispatched.
-func TestSetWorkers_RejectsOutOfRange(t *testing.T) {
+func TestSetMaxWorkers_RejectsOutOfRange(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
 
 	e := NewEngine()
-	assert.Equal(http.StatusBadRequest, errors.StatusCode(e.SetWorkers(-1)))
-	assert.Equal(http.StatusBadRequest, errors.StatusCode(e.SetWorkers(math.MaxInt32+1)))
-	assert.NoError(e.SetWorkers(math.MaxInt32))
+	assert.Equal(http.StatusBadRequest, errors.StatusCode(e.SetMaxWorkers(-1)))
+	assert.Equal(http.StatusBadRequest, errors.StatusCode(e.SetMaxWorkers(math.MaxInt32+1)))
+	assert.NoError(e.SetMaxWorkers(math.MaxInt32))
 	assert.Equal(int32(math.MaxInt32), e.workers.Load())
-	assert.NoError(e.SetWorkers(0))
+	assert.NoError(e.SetMaxWorkers(0))
 }
 
 // TestOperations_UnmarshalableInputIs400 pins that Resume's data and Fork's overrides are rejected as bad

@@ -248,7 +248,7 @@ func TestDispatchers_PinnedRestartKeepsOneOrder(t *testing.T) {
 			// A peer holds the shards' databases open while the pinned replica is down.
 			keeper := NewEngineUnderTest(t.Name())
 			assert.NoError(keeper.SetHost(noopHost{}))
-			assert.NoError(keeper.SetWorkers(0))
+			assert.NoError(keeper.SetMaxWorkers(0))
 			assert.NoError(keeper.SetShard(ShardSpec{Index: 1}))
 			assert.NoError(keeper.SetShard(ShardSpec{Index: 2}))
 			assert.MustNoError(keeper.Startup(t.Context()))
@@ -646,7 +646,7 @@ func TestDispatchers_ZeroWorkersReplicaRegistersButNeverRanks(t *testing.T) {
 	defer e.Shutdown(t.Context())
 	e.testConnCap = 0
 	assert.NoError(e.SetHost(noopHost{}))
-	assert.NoError(e.SetWorkers(0))
+	assert.NoError(e.SetMaxWorkers(0))
 	assert.MustNoError(e.Startup(t.Context()))
 
 	sh, err := e.db.Shard(1)
@@ -701,7 +701,7 @@ func TestDispatchers_DoorbellRingsOnlyForDispatchedShards(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(t.Context())
 	assert.NoError(e.SetHost(noopHost{}))
-	assert.NoError(e.SetWorkers(0)) // no crew draining the cache while the test looks at it
+	assert.NoError(e.SetMaxWorkers(0)) // no crew draining the cache while the test looks at it
 	assert.MustNoError(e.Startup(t.Context()))
 
 	e.dispatchFlag(1).Store(false)
@@ -945,7 +945,7 @@ func TestDispatchers_DrainingReplicasClassPassesToAPeer(t *testing.T) {
 		e := NewEngineUnderTest(t.Name())
 		assert.NoError(e.SetHost(mux))
 		if workers >= 0 {
-			assert.NoError(e.SetWorkers(workers))
+			assert.NoError(e.SetMaxWorkers(workers))
 		}
 		return e
 	}

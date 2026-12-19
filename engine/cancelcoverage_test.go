@@ -1222,7 +1222,7 @@ func TestClaim_ACoveredFanInHeldBehindARivalClaimIsLost(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	assert.NoError(e.SetWorkers(0))
+	assert.NoError(e.SetMaxWorkers(0))
 	assert.MustNoError(e.Startup(t.Context()))
 	if !readsLockWaits(firstShard(e).DB().DriverName()) {
 		t.Skip("no lock wait to observe on " + firstShard(e).DB().DriverName())

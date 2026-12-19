@@ -105,11 +105,11 @@ func TestFanInReplicaflow(t *testing.T) {
 	eng1 := engine.NewEngineUnderTest(t.Name())
 	defer eng1.Shutdown(ctx)
 	eng1.SetHost(mux1)
-	assert.NoError(eng1.SetWorkers(4))
+	assert.NoError(eng1.SetMaxWorkers(4))
 	eng2 := engine.NewEngineUnderTest(t.Name())
 	defer eng2.Shutdown(ctx)
 	eng2.SetHost(mux2)
-	assert.NoError(eng2.SetWorkers(4))
+	assert.NoError(eng2.SetMaxWorkers(4))
 	assert.MustNoError(eng1.Startup(ctx))
 	assert.MustNoError(eng2.Startup(ctx))
 

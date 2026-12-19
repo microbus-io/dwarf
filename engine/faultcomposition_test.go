@@ -96,7 +96,7 @@ func TestFaultComposition_FanOutBranch(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(t.Context())
 	e.persistBackoff = shortPersistBackoff
-	assert.NoError(e.SetWorkers(4))
+	assert.NoError(e.SetMaxWorkers(4))
 	e.SetHost(mux)
 	reader := withManualReader(e)
 	assert.MustNoError(e.Startup(t.Context()))

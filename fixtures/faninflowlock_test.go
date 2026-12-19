@@ -68,7 +68,7 @@ func TestFanInFlowLock_NonFinalArrivalTakesNoFlowRowWrite(t *testing.T) {
 		defer e.Shutdown(ctx)
 		mux := hosts.NewMux()
 		e.SetHost(mux)
-		e.SetWorkers(1) // determinism: one worker, so no sibling races and no contention retries
+		e.SetMaxWorkers(1) // determinism: one worker, so no sibling races and no contention retries
 		assert.MustNoError(e.Startup(t.Context()))
 
 		g := workflow.NewGraph("Fan")

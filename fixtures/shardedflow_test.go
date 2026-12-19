@@ -69,7 +69,7 @@ func TestShardedflow(t *testing.T) {
 	// holding a gated task would never return.
 	defer close(done)
 	eng.SetHost(mux)
-	eng.SetWorkers(1)
+	eng.SetMaxWorkers(1)
 	eng.SetMaxPriority(10) // the ordering below spans more bands than the default five
 	for i := 1; i <= 8; i++ {
 		eng.SetShard(engine.ShardSpec{Index: i})

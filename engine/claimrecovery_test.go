@@ -55,7 +55,7 @@ func TestMySQLClaim_ReadErrorRecovery(t *testing.T) {
 			})
 			e := NewEngineUnderTest(t.Name())
 			defer e.Shutdown(ctx)
-			if err := e.SetWorkers(0); err != nil {
+			if err := e.SetMaxWorkers(0); err != nil {
 				t.Fatal(err)
 			}
 			e.SetHost(mux)
@@ -150,7 +150,7 @@ func TestLeaseFence_RecoveryRequiresKnownGeneration(t *testing.T) {
 				mux.HandleGraph("g", g)
 				e := NewEngineUnderTest(t.Name())
 				defer e.Shutdown(ctx)
-				if err := e.SetWorkers(0); err != nil {
+				if err := e.SetMaxWorkers(0); err != nil {
 					t.Fatal(err)
 				}
 				e.SetHost(mux)

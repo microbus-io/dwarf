@@ -75,7 +75,7 @@ func TestPriorityflow(t *testing.T) {
 	// one still holding this would never return.
 	defer release()
 	eng.SetHost(mux)
-	eng.SetWorkers(1)
+	eng.SetMaxWorkers(1)
 	eng.SetMaxPriority(10) // the ordering below spans more bands than the default five
 	assert.MustNoError(eng.Startup(t.Context()))
 

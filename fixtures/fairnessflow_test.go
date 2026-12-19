@@ -74,7 +74,7 @@ func TestFairnessflow(t *testing.T) {
 	// one still holding this would never return.
 	defer release()
 	eng.SetHost(mux)
-	eng.SetWorkers(1)
+	eng.SetMaxWorkers(1)
 	assert.MustNoError(eng.Startup(t.Context()))
 
 	t.Run("weighted_share_and_liveness", func(t *testing.T) {

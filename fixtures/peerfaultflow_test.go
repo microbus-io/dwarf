@@ -65,15 +65,15 @@ func peerFleet(t *testing.T, name string) (creator, eng1, eng2 *engine.Engine, r
 
 	eng1 = engine.NewEngineUnderTest(t.Name())
 	eng1.SetHost(buildMux("1"))
-	assert.NoError(eng1.SetWorkers(4))
+	assert.NoError(eng1.SetMaxWorkers(4))
 	eng2 = engine.NewEngineUnderTest(t.Name())
 	eng2.SetHost(buildMux("2"))
-	assert.NoError(eng2.SetWorkers(4))
+	assert.NoError(eng2.SetMaxWorkers(4))
 	// Await-only: it holds connections and counts toward the pool divisor, but claims no work, so it never
 	// earns a residue class. Its creations are therefore the fleet's only scan-discovered work.
 	creator = engine.NewEngineUnderTest(t.Name())
 	creator.SetHost(buildMux("0"))
-	assert.NoError(creator.SetWorkers(0))
+	assert.NoError(creator.SetMaxWorkers(0))
 
 	ctx := context.Background()
 	fleet := []*engine.Engine{eng1, eng2, creator}

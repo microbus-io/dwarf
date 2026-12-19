@@ -92,7 +92,7 @@ func TestStoppedTask_FanOutInterrupts(t *testing.T) {
 
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
-	assert.NoError(eng.SetWorkers(4))
+	assert.NoError(eng.SetMaxWorkers(4))
 	eng.SetHost(mux)
 	assert.MustNoError(eng.Startup(t.Context()))
 
@@ -176,7 +176,7 @@ func TestStoppedTask_TerminateKeepsWhatWasRecorded(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	defer close(release) // declared after Shutdown, so it unwinds first
-	assert.NoError(eng.SetWorkers(4))
+	assert.NoError(eng.SetMaxWorkers(4))
 	eng.SetHost(mux)
 	assert.MustNoError(eng.Startup(t.Context()))
 
@@ -246,7 +246,7 @@ func TestStoppedTask_Linear(t *testing.T) {
 	defer eng.Shutdown(ctx)
 	var releaseOnce sync.Once
 	defer releaseOnce.Do(func() { close(release) }) // declared after Shutdown, so it unwinds first
-	assert.NoError(eng.SetWorkers(4))
+	assert.NoError(eng.SetMaxWorkers(4))
 	eng.SetHost(mux)
 	assert.MustNoError(eng.Startup(t.Context()))
 

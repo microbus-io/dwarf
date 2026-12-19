@@ -95,7 +95,7 @@ func newCohortRaceRig(t *testing.T, prefix string) *cohortRaceRig {
 	})
 
 	r.e = NewEngineUnderTest(t.Name())
-	assert.NoError(r.e.SetWorkers(4)) // both branches must be in their tasks at once
+	assert.NoError(r.e.SetMaxWorkers(4)) // both branches must be in their tasks at once
 	r.e.SetHost(mux)
 	assert.MustNoError(r.e.Startup(t.Context()))
 	// Cleanups run LIFO: the gates open first, so no worker is left blocked in a task when Shutdown drains.
@@ -382,7 +382,7 @@ func TestFork_ReplaysAFencedArrivalInAnInnerCohort(t *testing.T) {
 	defer e.Shutdown(context.Background())
 	defer open() // below the Shutdown, so no worker is left in Held when it drains
 	e.SetHost(mux)
-	assert.MustNoError(e.SetWorkers(5))
+	assert.MustNoError(e.SetMaxWorkers(5))
 	assert.MustNoError(e.Startup(ctx))
 	fk, err := e.Create(ctx, "innerfenced/g", nil, nil)
 	assert.MustNoError(err)
@@ -480,7 +480,7 @@ func forkAtFencedSibling(t *testing.T, prefix string, branch func(g *workflow.Gr
 
 	e := NewEngineUnderTest(t.Name())
 	e.SetHost(mux)
-	assert.MustNoError(e.SetWorkers(4))
+	assert.MustNoError(e.SetMaxWorkers(4))
 	assert.MustNoError(e.Startup(t.Context()))
 	// Cleanups run LIFO: the gate opens first, so no worker is left in A when Shutdown drains.
 	t.Cleanup(func() { e.Shutdown(context.Background()) })

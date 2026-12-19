@@ -53,7 +53,7 @@ func TestRestartSurvival(t *testing.T) {
 		e := engine.NewEngine()
 		e.SetHost(mux)
 		assert.NoError(e.SetShard(engine.ShardSpec{Index: 1, DSN: fmt.Sprintf("file:%s/db%%d.sqlite?_pragma=busy_timeout(5000)", dir)}))
-		assert.NoError(e.SetWorkers(workers))
+		assert.NoError(e.SetMaxWorkers(workers))
 		return e
 	}
 

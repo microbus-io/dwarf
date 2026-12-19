@@ -170,11 +170,11 @@ func TestLifecycle_AFailedStartupCanBeRetriedAndAShutdownIsFinal(t *testing.T) {
 	}
 	assert.NoError(e.Shutdown(ctx))
 	assert.Equal(http.StatusConflict, errors.StatusCode(e.Startup(t.Context())), "a shut down engine started again")
-	assert.Equal(http.StatusConflict, errors.StatusCode(e.SetWorkers(4)), "a setter after Shutdown")
+	assert.Equal(http.StatusConflict, errors.StatusCode(e.SetMaxWorkers(4)), "a setter after Shutdown")
 
 	never := NewEngine()
 	assert.NoError(never.Shutdown(ctx))
-	assert.Equal(http.StatusConflict, errors.StatusCode(never.SetWorkers(4)), "a setter after Shutdown of an engine never started")
+	assert.Equal(http.StatusConflict, errors.StatusCode(never.SetMaxWorkers(4)), "a setter after Shutdown of an engine never started")
 	assert.Equal(http.StatusConflict, errors.StatusCode(never.Startup(t.Context())), "Startup after Shutdown of an engine never started")
 }
 
@@ -352,7 +352,7 @@ func TestLifecycle_ACallThatIgnoresItsInterrupt(t *testing.T) {
 	reader := NewEngineUnderTest(t.Name())
 	defer reader.Shutdown(context.Background())
 	reader.SetHost(mux)
-	assert.MustNoError(reader.SetWorkers(0))
+	assert.MustNoError(reader.SetMaxWorkers(0))
 	assert.MustNoError(reader.Startup(t.Context()))
 
 	fk, err := e.Create(t.Context(), "lifecycle.ignores/g", nil, nil)

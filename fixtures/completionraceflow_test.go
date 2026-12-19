@@ -75,7 +75,7 @@ func TestCompletionRaceflow(t *testing.T) {
 	eng.SetHost(mux)
 	eng.SetShard(engine.ShardSpec{Index: 1})
 	eng.SetShard(engine.ShardSpec{Index: 2})
-	eng.SetWorkers(4)
+	eng.SetMaxWorkers(4)
 	assert.MustNoError(eng.Startup(t.Context()))
 
 	t.Run("every_flow_terminates", func(t *testing.T) {

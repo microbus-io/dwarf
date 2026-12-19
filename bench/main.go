@@ -372,7 +372,7 @@ func run() error {
 			replicaWorkerCount = *workers
 		}
 		if replicaWorkerCount > 0 || perReplicaWorkers[i] == 0 {
-			setters = append(setters, eng.SetWorkers(replicaWorkerCount))
+			setters = append(setters, eng.SetMaxWorkers(replicaWorkerCount))
 		}
 		if *refillIntervalMs > 0 {
 			setters = append(setters, accessors.SetRefillInterval(eng, time.Duration(*refillIntervalMs)*time.Millisecond))

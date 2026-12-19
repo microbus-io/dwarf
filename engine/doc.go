@@ -43,7 +43,7 @@ limitations under the License.
 //	}()
 //
 // Each Set* method returns an error. The live one (SetTimeBudget) takes effect
-// immediately on a running engine; the construction-time-only ones (SetShard, SetWorkers, SetHost,
+// immediately on a running engine; the construction-time-only ones (SetShard, SetMaxWorkers, SetHost,
 // SetEngineID, SetStateCacheSize, SetMaxPriority, SetRetention, SetFlowExpiration, SetLogger, SetDebugLogger,
 // SetMeterProvider, SetTracerProvider) return an error if called after Startup or Shutdown.
 //
@@ -55,7 +55,7 @@ limitations under the License.
 // count is ever declared, and nothing is sent between replicas to establish it. The worker maximum is derived
 // from how fast a burst of completions must drain and the measured round-trip time, so it holds for any task duration;
 // the worker pool grows into it only on demand, so short-task deployments never pay for the headroom. The
-// SetWorkers override exists for tests, benchmarks, and memory-bounded hosts.
+// SetMaxWorkers override exists for tests, benchmarks, and memory-bounded hosts.
 //
 // # Host
 //

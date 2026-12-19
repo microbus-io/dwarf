@@ -241,7 +241,7 @@ func TestTelemetry_CarriesNoKeyToken(t *testing.T) {
 	eng.setClaimsTrackerEnabled(false)
 	defer releaseHold() // below the Shutdown defer, so it runs first
 	assert.NoError(eng.SetHost(mux))
-	assert.NoError(eng.SetWorkers(6))
+	assert.NoError(eng.SetMaxWorkers(6))
 	assert.NoError(eng.SetLogger(slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))))
 	assert.NoError(eng.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spans))))
 	assert.NoError(eng.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))))

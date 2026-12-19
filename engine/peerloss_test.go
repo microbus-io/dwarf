@@ -685,7 +685,7 @@ func TestPeerLoss_ARestartUnderAPinnedIDReplaysItsPreviousRunsAdvancingStep(t *t
 }
 
 // TestPeerLoss_APinnedRestartAsAReaderLeavesItsOldRunGone pins that a step's owner is the run that claimed it, not
-// the engine id: a replica restarted under a pinned id as a reader (SetWorkers(0)) dispatches no shard, so its own
+// the engine id: a replica restarted under a pinned id as a reader (SetMaxWorkers(0)) dispatches no shard, so its own
 // recovery never runs there, and its fresh registry row keeps the id live. The row names its new run, so its old
 // run's step reads as a gone owner's to the shard's dispatcher, which takes it back, to wait out its abandoned call.
 func TestPeerLoss_APinnedRestartAsAReaderLeavesItsOldRunGone(t *testing.T) {
@@ -702,7 +702,7 @@ func TestPeerLoss_APinnedRestartAsAReaderLeavesItsOldRunGone(t *testing.T) {
 	t.Cleanup(func() { reader.Shutdown(ctx) })
 	reader.SetHost(r.mux)
 	assert.MustNoError(reader.SetEngineID(pinned))
-	assert.MustNoError(reader.SetWorkers(0))
+	assert.MustNoError(reader.SetMaxWorkers(0))
 	assert.MustNoError(reader.Startup(t.Context()))
 	var rowRun int64
 	assert.MustNoError(r.db.QueryRowContext(ctx, "SELECT run_id FROM dwarf_peers WHERE engine_id=?", pinned).Scan(&rowRun))

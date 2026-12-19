@@ -128,7 +128,7 @@ type Engine struct {
 
 	// Configuration (atomically updated, safe to change after Startup)
 	workers                atomic.Int32
-	workersSet             atomic.Bool // SetWorkers was called: skip the derived default
+	workersSet             atomic.Bool // SetMaxWorkers was called: skip the derived default
 	timeBudgetMs           atomic.Int64
 	maxPriority            int           // construction-time only, see SetMaxPriority
 	retentionDays          int           // construction-time only, see SetRetention
@@ -244,7 +244,7 @@ type Engine struct {
 	testHashedID string
 
 	// Candidate cache and worker pool. `workers` is the pool's MAXIMUM (the completion-storm ceiling, or an
-	// explicit SetWorkers); the pool is grow-on-demand: initRuntime spawns `workersResident` (2 x conns,
+	// explicit SetMaxWorkers); the pool is grow-on-demand: initRuntime spawns `workersResident` (2 x conns,
 	// floored at 64), and a worker that takes a candidate and leaves nobody idle spawns one more, up to the
 	// max. The candidate cache and its refill scan are sized from `workersDispatch` (8 x conns), never from
 	// the max: a worker blocked in a long ExecuteTask holds no connection, so the ceiling can be large
@@ -564,23 +564,23 @@ func (e *Engine) SetShard(spec ShardSpec) error {
 	return nil
 }
 
-// SetWorkers is an expert override that pins the maximum number of worker goroutines, replacing the
-// derived default. The default is the completion-storm ceiling: the largest pool that keeps a synchronized
-// completion storm (every in-flight task released at once by a recovering downstream) draining within
-// 30 seconds, derived at Startup from each shard's connection budget and its
-// measured round-trip time. It contains no assumption about task duration, so it is correct for any
-// workload; the pool grows into it only on demand, so a short-task deployment never pays for the
-// headroom.
+// SetMaxWorkers is an expert override that sets the maximum number of worker goroutines, replacing the
+// derived default. It is only a maximum: the engine starts with a small set of workers sized by its connection
+// budget, never more than n, and adds workers on demand up to n. The default is the completion-storm ceiling:
+// the largest pool that keeps a synchronized completion storm (every in-flight task released at once by a
+// recovering downstream) draining within 30 seconds, derived at Startup from each shard's connection budget and
+// its measured round-trip time. It contains no assumption about task duration, so it is correct for any workload,
+// and a short-task deployment never pays for the headroom.
 //
 // Operators normally never call this. Reasons to: memory (the ceiling can be tens of thousands of
 // workers, and each in-flight step also holds its state map - a bound the engine cannot see); a
-// deliberately smaller global concurrency cap; deterministic tests (SetWorkers(1) serializes dispatch);
+// deliberately smaller global concurrency cap; deterministic tests (SetMaxWorkers(1) serializes dispatch);
 // and benchmark sweeps. Setting it ABOVE the ceiling is allowed - an operator may consciously trade the
 // risk of duplicate task execution in a storm for long-task throughput - and is logged as a warning at
-// Startup. SetWorkers(0) is a valid shape: a replica that creates, awaits, and serves reads but never
-// executes tasks. It holds two connections to each shard and is never chosen as any shard's dispatcher. Construction-time only: the pool bound is fixed at Startup, so a call on a running
-// engine is rejected.
-func (e *Engine) SetWorkers(n int) error {
+// Startup. SetMaxWorkers(0) is a valid shape: a replica that creates, awaits, and serves reads but never
+// executes tasks. It holds two connections to each shard and is never chosen as any shard's dispatcher.
+// Construction-time only: the pool bound is fixed at Startup, so a call on a running engine is rejected.
+func (e *Engine) SetMaxWorkers(n int) error {
 	if e.configFrozen() {
 		return errSetAfterStartup("workers")
 	}
@@ -1092,23 +1092,19 @@ func (e *Engine) interrupt() {
 // failure that would leave the engine half-supplied - see the piston build below.
 func (e *Engine) initRuntime() error {
 	e.lifetimeCtx, e.lifetimeCancel = context.WithCancel(context.Background())
-	// How many workers to spawn eagerly. An explicit SetWorkers is a request for exactly that many, so it
-	// is honored in full: the operator's number is the pool, not a ceiling the pool might never reach
-	// (no-op tasks never park, so growth would never take it there). The DERIVED maximum is the
-	// completion-storm ceiling - tens of thousands - and is emphatically not spawned up front; there the
-	// resident set is the connection-derived floor and growth fills the rest on demand.
+	// How many workers to spawn eagerly: the connection-derived floor, capped by the maximum. Growth fills the
+	// rest on demand. An explicit SetMaxWorkers is a maximum like the derived one and is NOT spawned in full: the
+	// eager set is also the floor the crew never shrinks below, so a large number given as a memory bound would
+	// cost its stacks, and their scan on every GC cycle, for the engine's whole run.
 	maxWorkers := int(e.workers.Load())
-	resident := maxWorkers
-	if !e.workersSet.Load() {
-		resident = min(e.workersResident, maxWorkers)
-	}
+	resident := min(e.workersResident, maxWorkers)
 	// The cache (and every refill scan, which reads up to its capacity) is sized from the DISPATCH count,
 	// never from the worker maximum: a worker parked in a long ExecuteTask holds no connection and
 	// dispatches nothing, so letting the ceiling size the cache would scan a backlog orders of magnitude
 	// larger than the engine can ever claim. workersDispatch is always resolved here - Startup computes it
 	// (max(64, ...), so never zero) before it calls initRuntime, which is its only caller - so there is no
 	// unresolved-dispatch case to fall back from. It is capped by the worker maximum, not the resident set:
-	// a pinned SetWorkers spawns its maximum in full, and the derived resident set is only a floor.
+	// the resident set is only a floor, and the crew grows past it.
 	e.cache.Init(min(maxWorkers, e.workersDispatch))
 	e.fanInHoldAt.Store(int64(min(maxWorkers, e.workersDispatch)))
 	e.drainStop = make(chan struct{})
@@ -1134,7 +1130,7 @@ func (e *Engine) initRuntime() error {
 		e.diags.Logger().ErrorContext(e.lifetimeCtx, "Initializing metrics", "error", err)
 	}
 	// A piston idles on a shard this replica does not dispatch, and on every shard of an await-only replica
-	// (SetWorkers(0)): it claims no work, and its idling reports as much, which is what keeps the replica out of
+	// (SetMaxWorkers(0)): it claims no work, and its idling reports as much, which is what keeps the replica out of
 	// that shard's candidate partition.
 	idle := e.zeroWorkers()
 	for idx, a := range e.allActors() {

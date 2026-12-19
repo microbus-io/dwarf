@@ -398,7 +398,7 @@ func TestDeleteOnCompletion_OutcomeObservableUnderConcurrency(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(mux)
-	e.SetWorkers(8)
+	e.SetMaxWorkers(8)
 	// Keep grace at the production default and the janitors run only by the test, so no flow is removed mid-test
 	// and a missing/errored outcome would signal a real defect.
 	shortenDeletion(e, time.Minute, time.Hour)

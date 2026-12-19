@@ -185,14 +185,14 @@ func TestPeerRollingRestart_FleetNeverExceedsTheShardBudget(t *testing.T) {
 		budget   = 48
 		replicas = 2
 	)
-	// Every replica of the fleet shares one registry, which is all a fleet is. SetWorkers(1) keeps the
+	// Every replica of the fleet shares one registry, which is all a fleet is. SetMaxWorkers(1) keeps the
 	// resident crews small - this test asserts on pool arithmetic, and a derived crew per replica would
 	// spawn hundreds of goroutines that none of it depends on.
 	build := func() *Engine {
 		e := NewEngineUnderTest(t.Name())
 		e.testConnCap = 0 // assert the real derived sizes, not the test-mode cap
 		assert.NoError(e.SetHost(noopHost{}))
-		assert.NoError(e.SetWorkers(1))
+		assert.NoError(e.SetMaxWorkers(1))
 		assert.NoError(e.SetShard(ShardSpec{Index: shard, MaxConnections: budget}))
 		return e
 	}
@@ -284,7 +284,7 @@ func TestPeerRollingRestart_ShardsStayOnBudgetAndRebalance(t *testing.T) {
 		e := NewEngineUnderTest(t.Name())
 		e.testConnCap = 0
 		assert.NoError(e.SetHost(noopHost{}))
-		assert.NoError(e.SetWorkers(1))
+		assert.NoError(e.SetMaxWorkers(1))
 		for _, idx := range shards {
 			assert.NoError(e.SetShard(ShardSpec{Index: idx, MaxConnections: budget}))
 		}

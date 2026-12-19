@@ -571,7 +571,7 @@ func TestFault_RefillScanErrPreservesCache(t *testing.T) {
 	e := NewEngineUnderTest(t.Name())
 	defer e.Shutdown(ctx)
 	e.SetHost(hosts.NewMux())
-	assert.NoError(e.SetWorkers(0)) // no workers, so nothing drains the cache underneath the assertion
+	assert.NoError(e.SetMaxWorkers(0)) // no workers, so nothing drains the cache underneath the assertion
 	assert.MustNoError(e.Startup(t.Context()))
 
 	// Seed the cache as a healthy cycle would have, then make every scan fail (sticky, so a background

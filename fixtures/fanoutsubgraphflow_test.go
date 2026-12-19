@@ -84,7 +84,7 @@ func TestFanoutSubgraphflow(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
-	eng.SetWorkers(4)
+	eng.SetMaxWorkers(4)
 	assert.MustNoError(eng.Startup(t.Context()))
 
 	t.Run("every_flow_terminates", func(t *testing.T) {

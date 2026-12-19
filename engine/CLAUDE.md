@@ -223,12 +223,12 @@ engine:
   The RTT the ceiling is derived from, and the server's connection limit the budget is clamped to, are measured by
   the shard set as each shard opens (`database.Shard.RTT`, `MaxConnections`) and fixed for the run;
   `shardFacts` derives every shard's sizing and ceiling RTT from them and the specs whenever a recompute needs them.
-- **Construction-time only** (return an error if called after `Startup`): `SetShard(ShardSpec)`, `SetWorkers`,
+- **Construction-time only** (return an error if called after `Startup`): `SetShard(ShardSpec)`, `SetMaxWorkers`,
   `SetEngineID`, `SetStateCacheSize`, `SetHost`, `SetLogger`, `SetMeterProvider`, `SetTracerProvider` (plus the
   `SetDebugLogger` convenience). Applying
   these on a running engine would mean opening live connections and mutating a shard set that flow keys already
   encode (`SetShard` - see "Database Sharding"), resizing the worker Crew + candidate
-  cache (`SetWorkers`), or re-resolving a frozen provider - so the setter **rejects** it with an explicit error rather
+  cache (`SetMaxWorkers`), or re-resolving a frozen provider - so the setter **rejects** it with an explicit error rather
   than silently no-op'ing. The error is a 409, worded `"<what> cannot be changed after Startup"`.
 
 For the observability providers specifically (`SetLogger`/`SetMeterProvider`/`SetTracerProvider`): the engine
@@ -1095,7 +1095,7 @@ the host/author, matching the engine's "carry facts, not policy" posture (baggag
 
 ### Execution Model
 
-The engine uses a **queue-as-cache execution model** with a configurable worker Crew (`SetWorkers`) and **one
+The engine uses a **queue-as-cache execution model** with a configurable worker Crew (`SetMaxWorkers`) and **one
 piston per shard** (`internal/piston`; never one merged refiller fanning out through `OnEach`: that is a barrier
 whose max-over-shards wait measured 2.02x by 6 shards, on the path that is the engine's throughput ceiling).
 The in-memory `candidates.Cache` is bounded, **partitioned by shard** (each
@@ -2091,7 +2091,7 @@ its steps; `internal/piston`'s STEAL is the answer** (measured: a crippled peer 
 - **`dwarf_steps_stolen{shard}` is the operator's signal that a peer is alive but not serving its share** - zero
   in a healthy fleet by construction (the grace blocks a fleet that is keeping up); read
   `dwarf_steps_claim_lost` against it, since stealing trades exclusivity for coverage.
-- **The doorbell bypasses all of it, so a fixture must create from an await-only (`SetWorkers(0)`) replica to
+- **The doorbell bypasses all of it, so a fixture must create from an await-only (`SetMaxWorkers(0)`) replica to
   test any of this**: a chain created on a dispatcher walks hop by hop there and never consults a class. The
   fixtures keep the production doorbell and still exercise the steal.
 
@@ -3449,7 +3449,7 @@ most of the `R` idle, instead of `max(budget, 2R)` active.
   safe because no code path holds one pooled connection while acquiring a second from the same pool.
 - **`recomputePools`' derivations all take its one role reading** rather than re-read the roles, so a reading
   landing mid-pass cannot give the cache, the refill periods and the worker ceiling different answers.
-- **An await-only replica (`SetWorkers(0)`) registers `working=0`**, so it is counted in the fleet (its reader
+- **An await-only replica (`SetMaxWorkers(0)`) registers `working=0`**, so it is counted in the fleet (its reader
   pools are real connections, and the fleet check prices them) but takes no rank. Registered as working, it
   could win a slot it will never serve - leaving a shard with fewer working dispatchers than `X`, or none.
   **`working` is intent, not evidence of serving**, and the registry must never carry a claim to be serving (a
@@ -3541,7 +3541,7 @@ The worker count is split into two numbers, because they answer different questi
   (`workersPerConnBudget`). Dispatch is DATABASE-bound, so the connection budget is what sizes it; the 8
   is a generous `T/db` allowance (measured ~3 for no-op tasks).
 - **`workersResident` (eagerly spawned, and the floor the crew never shrinks below)** =
-  `max(64, 2 x sum(per-shard open))` (`residentWorkersPerConn`). A floor, not a target: under saturation
+  `max(64, 2 x sum(per-shard open))` (`residentWorkersPerConn`), capped by the maximum. A floor, not a target: under saturation
   the crew grows to the turn count whatever the floor is (below), so the floor only sets the idle crew.
   **The cache - and therefore the refiller's selection, which fills at most the cache capacity of candidates
   and fetches per fairness key capped by it (see "Selection") - must never be sized from the maximum below**:
@@ -3594,10 +3594,14 @@ The worker count is split into two numbers, because they answer different questi
   `TestPoolSizing_PoolGrowsForLongTasks` and `TestPoolSizing_SaturationDoesNotGrowThePool`. Shutdown is the
   crew's two-phase `Drain`, and the engine's half is closing the CACHE **and the TURNSTILES** first: a worker
   with nothing to run is parked on one of them, and closing the cache alone leaves `Drain` waiting forever.
-- **`SetWorkers` pins the maximum** (deterministic tests use `SetWorkers(1)`, which also disables growth;
-  benchmark sweeps; hosts wanting a smaller global bound, e.g. for memory - the in-flight state maps are
-  a cost the engine cannot see). Setting it ABOVE the ceiling is allowed and warned about at Startup: an
-  operator may consciously trade storm-re-execution risk for long-task throughput. `SetWorkers(0)` is the
+- **`SetMaxWorkers` sets the maximum, and only the maximum** (deterministic tests use `SetMaxWorkers(1)`, which also
+  disables growth, as any number up to the resident floor does; benchmark sweeps; hosts wanting a smaller global
+  bound, e.g. for memory - the in-flight state maps are a cost the engine cannot see). **Do not spawn an explicit
+  number in full:** the eager set is also the floor the crew never shrinks below, so a large memory bound would be
+  paid in stacks for the whole run. It has no upper limit of its own: the ceiling is linear in the connections,
+  which `ShardSpec.MaxConnections` sets freely, so a fixed limit would refuse numbers the engine derives itself.
+  Setting it ABOVE the ceiling is allowed and warned about at Startup: an
+  operator may consciously trade storm-re-execution risk for long-task throughput. `SetMaxWorkers(0)` is the
   await-only replica.
 
 The worker count is deliberately **not** a backpressure knob: a global cap cannot express "64 concurrent
@@ -3732,7 +3736,7 @@ them by a scalar subquery on `dwarf_flows` per inserted row** - that is 3N PK lo
   graph, not urgency; priority only arbitrates *between* flows competing for workers, so it is resolved once at
   `Create` and immutable (`workflow.FlowOptions` is flow-level for the same reason).
 - **Workers default to the completion-storm ceiling with a grow-on-demand crew** (see "Worker sizing"); an
-  explicit `SetWorkers` pins the maximum. A worker blocked on an `ExecuteTask` call is just a goroutine
+  explicit `SetMaxWorkers` pins the maximum. A worker blocked on an `ExecuteTask` call is just a goroutine
   stack plus a socket, so the derivation errs generous - and the crew only grows into it when work is
   actually parked.
 - **Fairness weight is denormalized at `Create`, never resolved on the selection path** (a resolver hook would put
@@ -4135,7 +4139,7 @@ load-bearing.** Two atomics on the Engine, bracketed in `processStep` around the
   strictly stronger evidence than a single number moving. A gauge that fell along with the heap could not
   distinguish "we removed the expansion" from "we did less work".
 
-They also close a blind spot: `SetWorkers`' godoc concedes that each in-flight step holds its state map, a
+They also close a blind spot: `SetMaxWorkers`' godoc concedes that each in-flight step holds its state map, a
 bound the engine cannot see, and the turnstile lets the crew grow to thousands of
 goroutines for long tasks - so held state x crew size is a memory ceiling nothing else reports.
 

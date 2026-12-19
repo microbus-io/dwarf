@@ -47,7 +47,7 @@ window, never prevent it, and it can never be why a lease-recovered step fails t
 ## The two-generation roll, not a sweep
 
 Do not use one map plus a per-entry timestamp and a sweep. That fails under a **pinned** worker
-pool at high throughput (`SetWorkers(512)` at thousands of steps/s): the live population outgrows any
+pool at high throughput (`SetMaxWorkers(512)` at thousands of steps/s): the live population outgrows any
 size gate, and the sweep walks the whole map on every claim, under one lock.
 
 Two maps hold the current two-second generation and the previous one; a lookup checks both. Once a

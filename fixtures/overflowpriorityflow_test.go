@@ -78,11 +78,11 @@ func TestOverflowPriorityflow(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	assert.NoError(eng.SetHost(buildMux()))
-	assert.NoError(eng.SetWorkers(2)) // a cache of 4; the default maximum, 5
+	assert.NoError(eng.SetMaxWorkers(2)) // a cache of 4; the default maximum, 5
 	creator := engine.NewEngineUnderTest(t.Name())
 	defer creator.Shutdown(ctx)
 	assert.NoError(creator.SetHost(buildMux()))
-	assert.NoError(creator.SetWorkers(0))
+	assert.NoError(creator.SetMaxWorkers(0))
 	assert.NoError(creator.SetMaxPriority(10))
 	assert.MustNoError(eng.Startup(ctx))
 	assert.MustNoError(creator.Startup(ctx))

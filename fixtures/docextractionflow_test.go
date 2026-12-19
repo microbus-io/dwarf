@@ -106,7 +106,7 @@ func TestDocextractionflow(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
-	eng.SetWorkers(4)
+	eng.SetMaxWorkers(4)
 	assert.MustNoError(eng.Startup(t.Context()))
 
 	t.Run("extracts_every_page", func(t *testing.T) {

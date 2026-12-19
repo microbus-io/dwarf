@@ -153,7 +153,7 @@ func TestGraphCache_DispatchMissInterns(t *testing.T) {
 	creator := NewEngineUnderTest(t.Name())
 	defer creator.Shutdown(ctx)
 	creator.SetHost(mux)
-	assert.NoError(creator.SetWorkers(0))
+	assert.NoError(creator.SetMaxWorkers(0))
 	assert.MustNoError(creator.Startup(t.Context()))
 	runner := NewEngineUnderTest(t.Name()) // same name, same database
 	defer runner.Shutdown(ctx)
@@ -195,7 +195,7 @@ func TestGraphCache_HashHitReadsNoGraph(t *testing.T) {
 	creator := NewEngineUnderTest(t.Name())
 	defer creator.Shutdown(ctx)
 	creator.SetHost(mux)
-	assert.NoError(creator.SetWorkers(0))
+	assert.NoError(creator.SetMaxWorkers(0))
 	assert.MustNoError(creator.Startup(t.Context()))
 	runner := NewEngineUnderTest(t.Name()) // same name, same database
 	defer runner.Shutdown(ctx)

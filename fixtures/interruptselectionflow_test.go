@@ -140,7 +140,7 @@ func TestInterruptSnapshotMatchesResume(t *testing.T) {
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	// Several workers so B's gate-block doesn't starve A on a single worker.
-	assert.NoError(eng.SetWorkers(4))
+	assert.NoError(eng.SetMaxWorkers(4))
 	eng.SetHost(mux)
 	assert.MustNoError(eng.Startup(t.Context()))
 
@@ -226,7 +226,7 @@ func TestInterruptSnapshotFollowsTheRecordedInterrupt(t *testing.T) {
 
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
-	assert.NoError(eng.SetWorkers(4))
+	assert.NoError(eng.SetMaxWorkers(4))
 	eng.SetHost(mux)
 	assert.MustNoError(eng.Startup(t.Context()))
 
@@ -324,7 +324,7 @@ func TestInterruptParallelSubgraphResume(t *testing.T) {
 
 	eng := engine.NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
-	assert.NoError(eng.SetWorkers(4))
+	assert.NoError(eng.SetMaxWorkers(4))
 	eng.SetHost(mux)
 	assert.MustNoError(eng.Startup(t.Context()))
 

@@ -58,7 +58,7 @@ func openScanEngine(t *testing.T, workers int) *Engine {
 	e.janitorManual = true
 	assert.NoError(e.SetShard(ShardSpec{Index: 1, DSN: dsn}))
 	if workers >= 0 {
-		assert.NoError(e.SetWorkers(workers))
+		assert.NoError(e.SetMaxWorkers(workers))
 	}
 	return e
 }

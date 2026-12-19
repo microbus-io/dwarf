@@ -107,7 +107,7 @@ func TestSharedCallerInterrupt_EachLeafIsResumedInTurn(t *testing.T) {
 
 			eng := engine.NewEngineUnderTest(t.Name())
 			defer eng.Shutdown(ctx)
-			assert.NoError(eng.SetWorkers(4))
+			assert.NoError(eng.SetMaxWorkers(4))
 			eng.SetHost(mux)
 			assert.MustNoError(eng.Startup(t.Context()))
 

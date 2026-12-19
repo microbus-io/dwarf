@@ -223,7 +223,7 @@ the test registers handlers; fixture task/graph URLs are namespaced per file (`<
 convention. A fixture asserting over the **full** flow set (the lists/`Purge`/`ShardInfo`) gets a clean database for free
 - its engine sees only its own flows.
 
-A fixture needing a **non-default topology** (multiple `SetShard`s, `SetTimeBudget`, a specific `SetWorkers` count) or
+A fixture needing a **non-default topology** (multiple `SetShard`s, `SetTimeBudget`, a specific `SetMaxWorkers` count) or
 **host singletons** (a custom host wrapping `hosts.Mux`) configures
 them on its own engine/mux between `NewEngineUnderTest` and `Startup` - the same per-test ownership, just with
 non-default knobs.

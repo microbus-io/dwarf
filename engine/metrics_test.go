@@ -423,7 +423,7 @@ func TestMetrics_BacklogGauges(t *testing.T) {
 	defer e.Shutdown(ctx)
 	assert.NoError(e.SetHost(mux))
 	assert.NoError(e.SetMeterProvider(mp))
-	assert.NoError(e.SetWorkers(1)) // one worker, held inside the first task: the rest stay pending
+	assert.NoError(e.SetMaxWorkers(1)) // one worker, held inside the first task: the rest stay pending
 	assert.MustNoError(e.Startup(t.Context()))
 	var flowKeys []string
 	for range 4 {
@@ -518,7 +518,7 @@ func TestMetrics_APriorityPastFiveIsOther(t *testing.T) {
 	assert.NoError(e.SetHost(mux))
 	assert.NoError(e.SetMeterProvider(mp))
 	assert.NoError(e.SetMaxPriority(10))
-	assert.NoError(e.SetWorkers(1)) // one worker, held inside the first task: the rest stay pending
+	assert.NoError(e.SetMaxWorkers(1)) // one worker, held inside the first task: the rest stay pending
 	assert.MustNoError(e.Startup(t.Context()))
 	create := func(priority int) string {
 		flowKey, err := e.Create(ctx, "prioritylabel/g", nil, &workflow.FlowOptions{Priority: priority})
@@ -688,7 +688,7 @@ func TestBacklog_ResumeStampsNotBefore(t *testing.T) {
 // and paid a round-trip to fetch. Those steps stay `pending` and are re-selected, so it is cost, not loss.
 // The selected/discarded ratio is the only way to see it.
 //
-// SetWorkers(0) makes all of this deterministic: nothing dispatches, so the backlog is stable and the
+// SetMaxWorkers(0) makes all of this deterministic: nothing dispatches, so the backlog is stable and the
 // second pass necessarily discards exactly what the first one cached.
 func TestMetrics_RefillInstrumented(t *testing.T) {
 	t.Parallel()
@@ -710,7 +710,7 @@ func TestMetrics_RefillInstrumented(t *testing.T) {
 	defer e.Shutdown(ctx)
 	assert.NoError(e.SetHost(mux))
 	assert.NoError(e.SetMeterProvider(mp))
-	assert.NoError(e.SetWorkers(0)) // nothing dispatches: the backlog stays put
+	assert.NoError(e.SetMaxWorkers(0)) // nothing dispatches: the backlog stays put
 	assert.MustNoError(e.Startup(t.Context()))
 
 	for range 8 {

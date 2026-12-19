@@ -79,11 +79,11 @@ func TestCrossShardReplicaAwait(t *testing.T) {
 	eng1 := engine.NewEngineUnderTest(t.Name())
 	defer eng1.Shutdown(ctx)
 	assert.NoError(eng1.SetHost(mux1))
-	assert.NoError(eng1.SetWorkers(0))
+	assert.NoError(eng1.SetMaxWorkers(0))
 	eng2 := engine.NewEngineUnderTest(t.Name())
 	defer eng2.Shutdown(ctx)
 	assert.NoError(eng2.SetHost(mux2))
-	assert.NoError(eng2.SetWorkers(4))
+	assert.NoError(eng2.SetMaxWorkers(4))
 	for shard := 1; shard <= shards; shard++ {
 		assert.NoError(eng1.SetShard(engine.ShardSpec{Index: shard}))
 		assert.NoError(eng2.SetShard(engine.ShardSpec{Index: shard}))

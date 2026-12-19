@@ -133,7 +133,7 @@ func (e *Engine) partitionOn(shard int) (replicas, ordinal int, ok bool) {
 // themselves - so that shard holds up to about twice its budget, in exchange for never being left without a
 // dispatcher. New fails only on arguments this caller cannot get wrong, so the case is near-impossible.
 //
-// Each Sonar states this replica's probed RTT and whether it is await-only (SetWorkers(0)) in its row. The
+// Each Sonar states this replica's probed RTT and whether it is await-only (SetMaxWorkers(0)) in its row. The
 // RTT is there for operators to query. The await-only flag keeps the replica out of every shard's ranking,
 // where it could otherwise win a dispatcher slot it will never serve, while leaving it counted in the fleet
 // its reader pools are part of.

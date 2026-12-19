@@ -61,7 +61,7 @@ func TestCancelledfanoutflow(t *testing.T) {
 	// to cover dispatch on a loaded suite is a guess, and one that reads as "no branch ever ran" when it is
 	// short), and the hold is what keeps a second branch from starting behind the first (a fixed branch
 	// duration has to outlast the Terminate round trip, which is equally unbounded). With the worker held and
-	// growth disabled by SetWorkers(1), exactly one branch can ever have run when the terminate lands.
+	// growth disabled by SetMaxWorkers(1), exactly one branch can ever have run when the terminate lands.
 	// The release is deferred at the engine below rather than here, so it unwinds BEFORE the Shutdown
 	// defer (LIFO); the drain would otherwise wait forever on the very worker this is holding.
 	var executedOnce sync.Once
@@ -98,7 +98,7 @@ func TestCancelledfanoutflow(t *testing.T) {
 	// one still holding this would never return.
 	defer letGo()
 	eng.SetHost(mux)
-	eng.SetWorkers(1)
+	eng.SetMaxWorkers(1)
 	assert.MustNoError(eng.Startup(t.Context()))
 
 	t.Run("terminate_mid_fan_out", func(t *testing.T) {

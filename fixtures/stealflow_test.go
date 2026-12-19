@@ -40,7 +40,7 @@ import (
 // TWO INDEPENDENT CRIPPLINGS, because the coupling is a property of the PARTITION rather than of how a
 // replica goes slow, and one mechanism alone cannot show that:
 //
-//   - CAPACITY (SetWorkers(1)): the replica can hold one step in flight at a time. Pins the maximum and
+//   - CAPACITY (SetMaxWorkers(1)): the replica can hold one step in flight at a time. Pins the maximum and
 //     disables grow-on-demand, so it cannot heal itself.
 //   - LATENCY (SimulateRTT): every operation it makes - scan, claim, write - pays a round trip, so its
 //     piston also cycles slower. This is the cross-region replica, and it is the more realistic shape.
@@ -100,15 +100,15 @@ func stealFleet(t *testing.T, name string, crippledWorkers int, crippledDelay ti
 
 	healthy = engine.NewEngineUnderTest(t.Name())
 	healthy.SetHost(build("healthy"))
-	assert.NoError(healthy.SetWorkers(4))
+	assert.NoError(healthy.SetMaxWorkers(4))
 	crippled = engine.NewEngineUnderTest(t.Name())
 	crippled.SetHost(build("crippled"))
-	assert.NoError(crippled.SetWorkers(crippledWorkers))
+	assert.NoError(crippled.SetMaxWorkers(crippledWorkers))
 	// Await-only: it holds a reader pool, is never ranked as a dispatcher and claims no work, so it earns no
 	// residue class. Its creations are the fleet's only scan-discovered work.
 	creator = engine.NewEngineUnderTest(t.Name())
 	creator.SetHost(build("creator"))
-	assert.NoError(creator.SetWorkers(0))
+	assert.NoError(creator.SetMaxWorkers(0))
 
 	ctx := context.Background()
 	fleet := []*engine.Engine{healthy, crippled, creator}

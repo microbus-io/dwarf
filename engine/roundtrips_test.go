@@ -47,7 +47,7 @@ func TestRoundTrips_LinearStep(t *testing.T) {
 	defer e.Shutdown(ctx)
 	mux := hosts.NewMux()
 	e.SetHost(mux)
-	assert.NoError(e.SetWorkers(1))
+	assert.NoError(e.SetMaxWorkers(1))
 	assert.MustNoError(e.Startup(t.Context()))
 
 	run := func(steps int) time.Duration {
@@ -109,7 +109,7 @@ func TestRoundTrips_FanInCycle(t *testing.T) {
 	defer e.Shutdown(ctx)
 	mux := hosts.NewMux()
 	e.SetHost(mux)
-	assert.NoError(e.SetWorkers(1))
+	assert.NoError(e.SetMaxWorkers(1))
 	assert.MustNoError(e.Startup(t.Context()))
 
 	// Cycle i: Src<i> -forEach-> Work<i> -> Join<i>, and Join<i> is Src<i+1>.
@@ -171,7 +171,7 @@ func TestRoundTrips_OneStepFlow(t *testing.T) {
 	defer e.Shutdown(ctx)
 	mux := hosts.NewMux()
 	e.SetHost(mux)
-	assert.NoError(e.SetWorkers(1))
+	assert.NoError(e.SetMaxWorkers(1))
 	assert.MustNoError(e.Startup(t.Context()))
 
 	g := workflow.NewGraph("One")

@@ -221,7 +221,7 @@ func TestLeaseFence_CompletionNoDuplicateSuccessor(t *testing.T) {
 	eng := NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.setClaimsTrackerEnabled(false)
-	assert.NoError(eng.SetWorkers(3))
+	assert.NoError(eng.SetMaxWorkers(3))
 	eng.SetHost(mux)
 	assert.MustNoError(eng.Startup(t.Context()))
 
@@ -296,7 +296,7 @@ func TestLeaseFence_CohortNoDoubleArrival(t *testing.T) {
 	eng := NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.setClaimsTrackerEnabled(false)
-	assert.NoError(eng.SetWorkers(4))
+	assert.NoError(eng.SetMaxWorkers(4))
 	eng.SetHost(mux)
 	assert.MustNoError(eng.Startup(t.Context()))
 
@@ -363,7 +363,7 @@ func TestLeaseFence_RecoveryResetFenced(t *testing.T) {
 	eng := NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.setClaimsTrackerEnabled(false)
-	assert.NoError(eng.SetWorkers(3))
+	assert.NoError(eng.SetMaxWorkers(3))
 	eng.SetHost(mux)
 	assert.MustNoError(eng.Startup(t.Context()))
 
@@ -480,7 +480,7 @@ func TestLeaseFence_RetryRewindFenced(t *testing.T) {
 	eng := NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.setClaimsTrackerEnabled(false)
-	assert.NoError(eng.SetWorkers(3))
+	assert.NoError(eng.SetMaxWorkers(3))
 	eng.SetHost(mux)
 	assert.MustNoError(eng.Startup(t.Context()))
 
@@ -561,7 +561,7 @@ func TestLeaseFence_SubgraphParkFenced(t *testing.T) {
 	eng := NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.setClaimsTrackerEnabled(false)
-	assert.NoError(eng.SetWorkers(3))
+	assert.NoError(eng.SetMaxWorkers(3))
 	eng.SetHost(mux)
 	assert.MustNoError(eng.Startup(t.Context()))
 
@@ -631,7 +631,7 @@ func TestLeaseRecovery_EndToEnd(t *testing.T) {
 	eng := NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
 	eng.setClaimsTrackerEnabled(false)
-	assert.NoError(eng.SetWorkers(3))
+	assert.NoError(eng.SetMaxWorkers(3))
 	eng.SetHost(mux)
 	eng.SetMeterProvider(mp)
 	assert.MustNoError(eng.Startup(t.Context()))

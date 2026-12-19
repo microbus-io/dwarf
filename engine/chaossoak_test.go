@@ -67,7 +67,7 @@ func TestChaosSoak(t *testing.T) {
 
 	eng := NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
-	assert.NoError(eng.SetWorkers(8))
+	assert.NoError(eng.SetMaxWorkers(8))
 	eng.SetHost(mux)
 	eng.SetMeterProvider(mp)
 	assert.MustNoError(eng.Startup(t.Context()))
@@ -356,7 +356,7 @@ func TestChaosSoak_Faults(t *testing.T) {
 
 	eng := NewEngineUnderTest(t.Name())
 	defer eng.Shutdown(ctx)
-	assert.NoError(eng.SetWorkers(8))
+	assert.NoError(eng.SetMaxWorkers(8))
 	eng.SetHost(mux)
 	eng.SetMeterProvider(mp)
 	assert.MustNoError(eng.Startup(t.Context()))

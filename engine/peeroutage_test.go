@@ -216,7 +216,7 @@ func runFleetOutage(t *testing.T, outage time.Duration) (worstOpen, settledOpen,
 		defer e.Shutdown(t.Context())
 		e.testConnCap = 0 // assert the real derived sizes, not the test-mode cap
 		assert.NoError(e.SetHost(noopHost{}))
-		assert.NoError(e.SetWorkers(1))
+		assert.NoError(e.SetMaxWorkers(1))
 		assert.NoError(e.SetShard(ShardSpec{Index: shard, DSN: proxied, MaxConnections: budget}))
 		fleet.add(e)
 		assert.MustNoError(e.Startup(t.Context()))

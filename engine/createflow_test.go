@@ -40,7 +40,7 @@ func TestInsertFlowTx_ConcurrentCreates(t *testing.T) {
 	defer e.Shutdown(ctx)
 	mux := hosts.NewMux()
 	e.SetHost(mux)
-	assert.NoError(e.SetWorkers(0)) // the entry steps stay as created
+	assert.NoError(e.SetMaxWorkers(0)) // the entry steps stay as created
 	assert.MustNoError(e.Startup(t.Context()))
 
 	g := workflow.NewGraph("Entry")

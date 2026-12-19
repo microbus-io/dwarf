@@ -125,7 +125,7 @@ func benchEngine(b *testing.B, numShards int) (*engine.Engine, string) {
 	if err := eng.SetHost(mux); err != nil {
 		b.Fatal(err)
 	}
-	if err := eng.SetWorkers(benchWorkers); err != nil {
+	if err := eng.SetMaxWorkers(benchWorkers); err != nil {
 		b.Fatal(err)
 	}
 	if err := setShards(eng, numShards); err != nil {

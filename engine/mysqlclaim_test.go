@@ -58,7 +58,7 @@ func TestMySQLClaim_ReadKeepsItsOwnGeneration(t *testing.T) {
 			mux.HandleTask("b", func(context.Context, *workflow.Flow) error { return nil })
 
 			e := NewEngineUnderTest(t.Name())
-			e.SetWorkers(0)
+			e.SetMaxWorkers(0)
 			e.SetHost(mux)
 			if err := e.Startup(t.Context()); err != nil {
 				t.Fatal(err)
@@ -75,7 +75,7 @@ func TestMySQLClaim_ReadKeepsItsOwnGeneration(t *testing.T) {
 			second := e
 			if peer {
 				second = NewEngineUnderTest(t.Name())
-				second.SetWorkers(0)
+				second.SetMaxWorkers(0)
 				second.SetHost(mux)
 				if err := second.Startup(t.Context()); err != nil {
 					t.Fatal(err)
