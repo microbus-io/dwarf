@@ -94,8 +94,8 @@ func TestFairnessflow(t *testing.T) {
 			t.Fatal("the holder flow never reached its task, so the worker was never occupied")
 		}
 
-		// 60 heavy (no weight set, so the default of 1000) and 60 light (weight 250), interleaved, same priority. The count is sized for the
-		// share assertion below, not for speed - see there.
+		// 60 heavy (no weight set, so the default of 1000) and 60 light (weight 250), interleaved, same priority. The
+		// count is sized for the share assertion below, not for speed - see there.
 		const perKey = 60
 		var keys []string
 		for range perKey {

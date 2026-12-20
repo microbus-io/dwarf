@@ -840,11 +840,12 @@ the job, and a child's last step, whose child closes terminated), `TestTerminate
 and the generated histories, whose model marks the tree and walks it at once after the mark, or after an execution
 that ran across it (`historymodel_test.go`'s `drain`).
 
-**Fork** - The sole recovery/exploration operation, given closed-flow immutability. `Fork(stepKey,
-stateOverrides)` copies what re-running a chosen step of a closed flow needs into a brand-new, self-contained
-**root** flow, then re-runs from that step (optionally with `stateOverrides` applied onto its input). The original is
-never mutated. It inherits the origin flow's scheduling and baggage, but for what its `FlowOptions` set. The fork point may be **any recorded step** - in the root flow or deep inside a subgraph (so an
-execution-DAG UI can fork from any clickable node). Returns the new flow's key.
+**Fork** - The sole recovery/exploration operation, given closed-flow immutability. `Fork(stepKey, stateOverrides)`
+copies what re-running a chosen step of a closed flow needs into a brand-new, self-contained **root** flow, then
+re-runs from that step (optionally with `stateOverrides` applied onto its input). The original is never mutated. It
+inherits the origin flow's scheduling and baggage, but for what its `FlowOptions` set. The fork point may be **any
+recorded step** - in the root flow or deep inside a subgraph (so an execution-DAG UI can fork from any clickable
+node). Returns the new flow's key.
 
 *Fork duplicates; it never merges, replays a fold or reasons about outcomes* (user, 2026-12-02). A step's `state` is
 a complete snapshot of everything its flow accumulated before it ran, so re-running the cut step needs nothing
@@ -944,13 +945,14 @@ an `INSERT ... SELECT` each, since each takes a fresh token and its own re-point
 opt-in). So the widest frame a fork can copy within its deadline shrinks with the database's round trip, and one too
 large fails. **Do not refuse a fork by size**: the engine does not know how fast the user's database is.
 
-*Scheduling and identity.* Scheduling (priority/fairness/time-budget) is inherited from the **root's frozen
-values**, overridden by the caller's options, resolved once and applied **uniformly to every copied flow and step**,
-because the original tree is uniform (subgraph children inherit the parent's scheduling) and a deep-subgraph fork's re-running leaf lives in a
-descendant, so it must carry the same values. Baggage the options set replaces that of **every** copied flow, the
-callers above the cut step among them, or they would re-run with the source's. The new root mints a fresh detached
-trace (like `Continue`), sets `forked_from_step` to the *original* fork step's id (provenance), and is deleted on
-completion only if the caller's options ask for it, whatever the source was. Each copied flow copies its origin's `cancel_reason`, but NOT its `cancel_watermark` (see **Cancel**).
+*Scheduling and identity.* Scheduling (priority/fairness/time-budget) is inherited from the **root's frozen values**,
+overridden by the caller's options, resolved once and applied **uniformly to every copied flow and step**, because the
+original tree is uniform (subgraph children inherit the parent's scheduling) and a deep-subgraph fork's re-running
+leaf lives in a descendant, so it must carry the same values. Baggage the options set replaces that of **every**
+copied flow, the callers above the cut step among them, or they would re-run with the source's. The new root mints a
+fresh detached trace (like `Continue`), sets `forked_from_step` to the *original* fork step's id (provenance), and is
+deleted on completion only if the caller's options ask for it, whatever the source was. Each copied flow copies its
+origin's `cancel_reason`, but NOT its `cancel_watermark` (see **Cancel**).
 
 *Caveat:* a copied row keeps the **origin's** timestamps (`created_at`/`started_at`/`updated_at`); only the chain
 steps are stamped fork-time (`NOW_UTC()`), the cut step's creation and start included. Every copied step carries the
@@ -3559,19 +3561,18 @@ The worker count is split into two numbers, because they answer different questi
   `max(64, 8 x sum(per-shard open))`
   (`workersPerConnBudget`). Dispatch is DATABASE-bound, so the connection budget is what sizes it; the 8
   is a generous `T/db` allowance (measured ~3 for no-op tasks).
-- **`workersResident` (eagerly spawned, and the floor the crew never shrinks below)** =
-  `max(64, 2 x sum(per-shard open))` (`residentWorkersPerConn`), capped by the maximum. A floor, not a target: under saturation
-  the crew grows to the turn count whatever the floor is (below), so the floor only sets the idle crew.
-  **The cache - and therefore the refiller's selection, which fills at most the cache capacity of candidates
-  and fetches per fairness key capped by it (see "Selection") - must never be sized from the maximum below**:
-  a worker parked in a long `ExecuteTask` holds no connection and dispatches nothing, so a ceiling-sized cache
-  would select far more of the backlog than the replica can ever claim.
-  **The CACHE follows the pool split; the RESIDENT WORKER COUNT does not, and that asymmetry is deliberate.**
-  Both are computed once in `Startup`, from the pools already sized for the R **discovered there** (for
+- **`workersResident` (eagerly spawned, and the floor the crew never shrinks below)** = `max(64, 2 x sum(per-shard
+  open))` (`residentWorkersPerConn`), capped by the maximum. A floor, not a target: under saturation the crew grows to
+  the turn count whatever the floor is (below), so the floor only sets the idle crew. **The cache - and therefore the
+  refiller's selection, which fills at most the cache capacity of candidates and fetches per fairness key capped by it
+  (see "Selection") - must never be sized from the maximum below**: a worker parked in a long `ExecuteTask` holds no
+  connection and dispatches nothing, so a ceiling-sized cache would select far more of the backlog than the replica
+  can ever claim. **The CACHE follows the pool split; the RESIDENT WORKER COUNT does not, and that asymmetry is
+  deliberate.** Both are computed once in `Startup`, from the pools already sized for the R **discovered there** (for
   a solo start that is R=1, so `sum(per-shard open)` is the full per-database budget). Every later fleet change
-  re-divides the pools among the shard's dispatchers (`recomputePools`), which **also re-derives the dispatch count from the post-split
-  budget and `cache.Resize`s to it** - the same "every path that changes a pool must re-derive what depends on it"
-  rule the worker ceiling obeys - but does **not** re-spawn the resident worker set.
+  re-divides the pools among the shard's dispatchers (`recomputePools`), which **also re-derives the dispatch count
+  from the post-split budget and `cache.Resize`s to it** - the same "every path that changes a pool must re-derive
+  what depends on it" rule the worker ceiling obeys - but does **not** re-spawn the resident worker set.
   - The **cache** had to follow, because it was the half that costs throughput. The refiller selects up to the
     cache's capacity of candidates and wholesale-replaces it, so a dispatcher holding a cache sized for the
     whole budget while a second dispatcher shares the shard is handed twice the candidates it can claim: stale
@@ -3734,13 +3735,14 @@ The schema carries `priority`, `fairness_key`, `fairness_weight` on **both** `dw
 `dwarf_steps` (denormalized), so the two-level selection never joins `dwarf_flows` on the hot path - the same
 split used for `time_budget_ms`/`baggage`.
 
-`resolveFlowOptions` resolves a caller's `*workflow.FlowOptions` against the engine defaults: priority falls back to the
-midpoint of `1..max` (`SetMaxPriority`), the fairness key to `""`, the weight to `1000` (`defaultFairnessWeight`), and the time budget to
-`SetTimeBudget` (no ceiling; see "Time Budgets"). These values are immutable for the flow's life (switching a flow's
-fairness key mid-run would be a self-promotion abuse vector). This is the **genesis** path (`Create`/`Run`); the
-**derived** operations inherit instead - `createSubgraphFlow` from the parent (so a high-priority parent never
-silently spawns default-priority descendants), `Continue` from the flow it continues, `Fork` from the origin, the
-latter two but for what their options set. See "Policy is set once" under Engine Operations.
+`resolveFlowOptions` resolves a caller's `*workflow.FlowOptions` against the engine defaults: priority falls back to
+the midpoint of `1..max` (`SetMaxPriority`), the fairness key to `""`, the weight to `1000` (`defaultFairnessWeight`),
+and the time budget to `SetTimeBudget` (no ceiling; see "Time Budgets"). These values are immutable for the flow's
+life (switching a flow's fairness key mid-run would be a self-promotion abuse vector). This is the **genesis** path
+(`Create`/`Run`); the **derived** operations inherit instead - `createSubgraphFlow` from the parent (so a
+high-priority parent never silently spawns default-priority descendants), `Continue` from the flow it continues,
+`Fork` from the origin, the latter two but for what their options set. See "Policy is set once" under Engine
+Operations.
 
 Propagation onto step rows: where the resolved values are in hand (the entry step), they are literal bind parameters;
 in the deep `processStep` paths (fan-out and the two fan-in inserts), the values - including the flow's frozen
