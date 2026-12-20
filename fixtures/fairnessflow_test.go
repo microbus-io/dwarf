@@ -94,14 +94,14 @@ func TestFairnessflow(t *testing.T) {
 			t.Fatal("the holder flow never reached its task, so the worker was never occupied")
 		}
 
-		// 60 heavy (weight 4) and 60 light (weight 1), interleaved, same priority. The count is sized for the
+		// 60 heavy (no weight set, so the default of 1000) and 60 light (weight 250), interleaved, same priority. The count is sized for the
 		// share assertion below, not for speed - see there.
 		const perKey = 60
 		var keys []string
 		for range perKey {
 			hk, err := eng.Create(ctx, "fairnessflow.verify:428/fairness",
 				map[string]any{"delayMs": 8, "tag": "heavy"},
-				&workflow.FlowOptions{Priority: 5, FairnessKey: "heavy", FairnessWeight: 4})
+				&workflow.FlowOptions{Priority: 5, FairnessKey: "heavy"})
 			if !assert.NoError(err) {
 				return
 			}
@@ -109,7 +109,7 @@ func TestFairnessflow(t *testing.T) {
 
 			lk, err := eng.Create(ctx, "fairnessflow.verify:428/fairness",
 				map[string]any{"delayMs": 8, "tag": "light"},
-				&workflow.FlowOptions{Priority: 5, FairnessKey: "light", FairnessWeight: 1})
+				&workflow.FlowOptions{Priority: 5, FairnessKey: "light", FairnessWeight: 250})
 			if !assert.NoError(err) {
 				return
 			}
@@ -171,7 +171,7 @@ func TestFairnessflow(t *testing.T) {
 		}
 		t.Logf("light dispatched before heavy's last: %d (expected ~15 at 4:1)", lightBeforeLastHeavy)
 		assert.True(lightBeforeLastHeavy >= 1,
-			"light (weight 1) was starved until heavy (weight 4) ran out: weight is acting as precedence, not share")
+			"light (weight 250) was starved until heavy (weight 1000) ran out: weight is acting as precedence, not share")
 		assert.True(lightBeforeLastHeavy <= 40,
 			"weighted 4:1 share too weak (may have regressed toward 1:1): %d light dispatched before heavy's last, expected ~15", lightBeforeLastHeavy)
 	})

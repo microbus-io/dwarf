@@ -288,7 +288,7 @@ func TestPlanner_TallyNormalizesWeight(t *testing.T) {
 		p.randFloat = func() float64 { n++; return []float64{0.25, 0.75}[n%2] }
 		p.Tally(1, []Tally{
 			{Band: 5, Key: "odd", Weight: w, AgeMs: 10, Count: 100},
-			{Band: 5, Key: "plain", Weight: 1, AgeMs: 10, Count: 100},
+			{Band: 5, Key: "plain", Weight: DefaultWeight, AgeMs: 10, Count: 100},
 		})
 		counts := map[string]int{}
 		for _, s := range p.Plan(1, 50).Slots {

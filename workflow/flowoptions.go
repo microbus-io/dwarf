@@ -37,8 +37,8 @@ type FlowOptions struct {
 	// key inherits.
 	FairnessKey string `json:"fairnessKey,omitzero"`
 	// FairnessWeight is the relative dispatch share of the fairness key, a whole number from 1 to
-	// 1,000,000: a key at weight 4 gets about 4x the share of a key at weight 1. Zero uses a weight
-	// of 1. Create rejects a negative weight and one above 1,000,000. In Continue and Fork a zero weight inherits,
+	// 1,000,000: a key at weight 4000 gets about 4x the share of a key at weight 1000. Zero uses a weight
+	// of 1000. Create rejects a negative weight and one above 1,000,000. In Continue and Fork a zero weight inherits,
 	// unless FairnessKey names a different key: the weight is then the default, as in Create.
 	FairnessWeight int `json:"fairnessWeight,omitzero"`
 	// TimeBudget overrides the engine's default per-task time budget for this flow, bounding every

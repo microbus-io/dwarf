@@ -69,7 +69,7 @@ probability `w_i / Σw`). Rescaling once is not enough: against a dominating key
 and re-summing those rounded values after it runs out cannot restore their ratios. **Do not draw by comparing `U^(1/w)` per
 key** (Efraimidis-Spirakis top-1): it is the same distribution in exact arithmetic, but at a large weight
 every score rounds to 1 and at a small one underflows to 0, and the strict comparison then hands the first
-key every slot - two keys at weight 1e20 split 100/0. `Tally` rewrites a NaN or infinite weight to 1 beside
+key every slot - two keys at weight 1e20 split 100/0. `Tally` rewrites a NaN or infinite weight to the default beside
 a non-positive one, since either poisons the sum for every key at the band. Pinned by
 `TestPlanner_PickIsScaleInvariant`, `TestPlanner_PickRebasesWhenTheLargestKeyRunsOut` and
 `TestPlanner_TallyNormalizesWeight`.
@@ -153,7 +153,9 @@ degraded; papering over the symptom costs the diagnosis.
 
 **Weight normalization lives in `Tally`.** The lottery draws in proportion to weight, so a zero or negative
 weight leaves its key **permanently unpickable** — silent starvation, no error anywhere — and NaN or an
-infinity poisons the draw for every key at the band. Normalizing at the boundary means no producer can
+infinity poisons the draw for every key at the band. Such a weight is read as `DefaultWeight`, which
+is the engine's default too (`defaultFairnessWeight`), not as 1, which is a thousandth of a default key's share.
+Normalizing at the boundary means no producer can
 reintroduce it.
 
 **`LastBand` reports the last plan's best band, and a negative one for "nothing to report."** An idle fleet's real value is

@@ -41,6 +41,9 @@ import (
 	"time"
 )
 
+// DefaultWeight is the weight of a flow that sets none, and what a weight the draw cannot use is read as.
+const DefaultWeight = 1000
+
 // Tally is one fairness key's aggregate on one shard at one due band: how many due steps the key has
 // there, the age of its OLDEST one, and its weight. A key with due work at two bands reports two Tallies.
 //
@@ -169,7 +172,7 @@ func (p *Planner) Reset() {
 // caller has: the previous tally stands until something replaces or clears it.
 //
 // The tallies slice is HANDED OVER, not copied: it is retained, and normalized in place (a non-positive
-// weight is rewritten to 1 - see below). So a caller must neither mutate nor reuse a slice it has passed,
+// weight is rewritten to the default - see below). So a caller must neither mutate nor reuse a slice it has passed,
 // and in particular must not pass the same backing array twice: the second call's normalization would
 // write into an array a snapshot of the first is still handing out to an unlocked Plan. Every producer
 // today allocates a fresh slice per cycle, which is what the contract asks for.
@@ -182,7 +185,7 @@ func (p *Planner) Tally(shard int, tallies []Tally) {
 			// forever - silent starvation - and NaN or an infinity poisons the draw for every key at the band.
 			// Normalize here, where the invariant belongs, rather than trusting every producer.
 			if w := tallies[i].Weight; !(w > 0) || math.IsInf(w, 0) {
-				tallies[i].Weight = 1
+				tallies[i].Weight = DefaultWeight
 			}
 			st.byKey[Slot{Band: tallies[i].Band, Key: tallies[i].Key}] = i
 		}

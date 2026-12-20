@@ -3728,7 +3728,7 @@ The schema carries `priority`, `fairness_key`, `fairness_weight` on **both** `dw
 split used for `time_budget_ms`/`baggage`.
 
 `resolveFlowOptions` resolves a caller's `*workflow.FlowOptions` against the engine defaults: priority falls back to the
-midpoint of `1..max` (`SetMaxPriority`), the fairness key to `""`, the weight to `1`, and the time budget to
+midpoint of `1..max` (`SetMaxPriority`), the fairness key to `""`, the weight to `1000` (`defaultFairnessWeight`), and the time budget to
 `SetTimeBudget` (no ceiling; see "Time Budgets"). These values are immutable for the flow's life (switching a flow's
 fairness key mid-run would be a self-promotion abuse vector). This is the **genesis** path (`Create`/`Run`); the
 **derived** operations inherit instead - `createSubgraphFlow` from the parent (so a high-priority parent never

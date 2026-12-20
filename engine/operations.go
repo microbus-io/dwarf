@@ -37,6 +37,7 @@ import (
 	"github.com/microbus-io/dwarf/internal/keys"
 	"github.com/microbus-io/dwarf/internal/latch"
 	"github.com/microbus-io/dwarf/internal/migrations"
+	"github.com/microbus-io/dwarf/internal/planner"
 	"github.com/microbus-io/dwarf/internal/staterefs"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/errors"
@@ -1597,12 +1598,12 @@ func (e *Engine) continueFlow(ctx context.Context, flowKey string, additionalSta
 // maxFairnessKeyLen is the width of the fairness_key column.
 const maxFairnessKeyLen = 256
 
-// defaultFairnessWeight is the weight of a flow whose options set none.
-const defaultFairnessWeight = 1
+// defaultFairnessWeight is the weight of a flow whose options set none: the geometric middle of the range, so a key can
+// be given as much less than the default share as more.
+const defaultFairnessWeight = planner.DefaultWeight
 
 // maxFairnessWeight bounds a flow's fairness weight. The planner takes only the ratios of the weights at a band, so
-// with the default at 1 the bound is how far above the default a key can go. An integer column on every dialect
-// holds it with room to spare.
+// the bound is how far above the default a key can go. An integer column on every dialect holds it with room to spare.
 const maxFairnessWeight = 1_000_000
 
 // validFairnessKey reports whether key is a fairness key Create accepts: empty, or up to maxFairnessKeyLen ASCII
