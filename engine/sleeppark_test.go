@@ -332,7 +332,8 @@ func TestSleepPark_TheWakeReadsTheSleeperIndex(t *testing.T) {
 					rows.Close()
 					return err
 				}
-				plan.WriteString(fmt.Sprint(vals...) + "\n")
+				plan.WriteString(fmt.Sprint(vals...))
+				plan.WriteString("\n")
 			}
 			rows.Close()
 			plans[name] = plan.String()
@@ -393,7 +394,8 @@ func TestSleepPark_TheUnparkCannotUseAPartialIndex(t *testing.T) {
 				if err := rows.Scan(&line); err != nil {
 					return "", err
 				}
-				plan.WriteString(line + "\n")
+				plan.WriteString(line)
+				plan.WriteString("\n")
 			}
 			return plan.String(), rows.Err()
 		}
