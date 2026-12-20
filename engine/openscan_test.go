@@ -238,7 +238,8 @@ func openScanExplain(t *testing.T, db *sequel.DB, label string, query string, ar
 	for rows.Next() {
 		var line string
 		assert.NoError(rows.Scan(&line))
-		b.WriteString("\n    " + line)
+		b.WriteString("\n    ")
+		b.WriteString(line)
 	}
 	t.Logf("%s:%s", label, b.String())
 }
