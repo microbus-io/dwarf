@@ -338,8 +338,8 @@ func killChild(t *testing.T, dsn, point, runLog string) (flowKey string) {
 	cmd.Process.Kill() // an error is a child that already exited, told below
 	cmd.Wait()
 	if flowKey == "" || cmd.ProcessState.ExitCode() != -1 {
-		t.Fatalf("the child was not killed at %s (exit code %d):\n%s\n%s", point, cmd.ProcessState.ExitCode(),
-			strings.Join(output, "\n"), stderr.String())
+		t.Fatalf("the child was not killed at %s (exit code %d, reading its output: %v):\n%s\n%s", point, cmd.ProcessState.ExitCode(),
+			scanner.Err(), strings.Join(output, "\n"), stderr.String())
 	}
 	return flowKey
 }

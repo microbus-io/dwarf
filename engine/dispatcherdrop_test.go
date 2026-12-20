@@ -656,8 +656,8 @@ func dropChild(t *testing.T, dsn, keysPath string) (archived, deleted int64, fai
 	cmd.Process.Kill() // an error is a child that already exited, told below
 	cmd.Wait()
 	if !ready || cmd.ProcessState.ExitCode() != -1 {
-		t.Fatalf("the child was not killed ready (exit code %d):\n%s\n%s", cmd.ProcessState.ExitCode(),
-			strings.Join(output, "\n"), stderr.String())
+		t.Fatalf("the child was not killed ready (exit code %d, reading its output: %v):\n%s\n%s", cmd.ProcessState.ExitCode(),
+			scanner.Err(), strings.Join(output, "\n"), stderr.String())
 	}
 	return archived, deleted, failed
 }
