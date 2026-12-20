@@ -150,7 +150,7 @@ func (f *RawFlow) GotoRequested() string {
 }
 
 // RetryRequested returns the backoff parameters (initialDelay, multiplier, maxDelay) and true if Retry
-// was called.
+// was called. With a jitter, initialDelay is the delay drawn for the next attempt, and multiplier is 1.
 func (f *RawFlow) RetryRequested() (initialDelay time.Duration, multiplier float64, maxDelay time.Duration, ok bool) {
 	if !f.retry {
 		return 0, 0, 0, false
@@ -159,8 +159,8 @@ func (f *RawFlow) RetryRequested() (initialDelay time.Duration, multiplier float
 }
 
 // RetryDelay returns the backoff before the next attempt of a step that called Retry on the given attempt
-// (0-based): min(initialDelay * multiplier^attempt, maxDelay), or zero if Retry was not called. It is the same
-// delay Retry's give-up decision assumes.
+// (0-based): min(initialDelay * multiplier^attempt, maxDelay), or zero if Retry was not called. The parameters are
+// RetryRequested's.
 func (f *RawFlow) RetryDelay(attempt int) time.Duration {
 	if !f.retry {
 		return 0
@@ -169,7 +169,7 @@ func (f *RawFlow) RetryDelay(attempt int) time.Duration {
 }
 
 // RedeliverRequested returns the backoff parameters (initialDelay, multiplier, maxDelay) and true if Redeliver was
-// called.
+// called. With a jitter, initialDelay is the delay drawn for the next run, and multiplier is 1.
 func (f *RawFlow) RedeliverRequested() (initialDelay time.Duration, multiplier float64, maxDelay time.Duration, ok bool) {
 	if !f.redeliver {
 		return 0, 0, 0, false
@@ -178,8 +178,8 @@ func (f *RawFlow) RedeliverRequested() (initialDelay time.Duration, multiplier f
 }
 
 // RedeliverDelay returns the backoff before the next run of a step that called Redeliver after the given number of
-// redeliveries: min(initialDelay * multiplier^redeliveries, maxDelay), or zero if Redeliver was not called. It is the
-// same delay Redeliver's give-up decision assumes.
+// redeliveries: min(initialDelay * multiplier^redeliveries, maxDelay), or zero if Redeliver was not called. The
+// parameters are RedeliverRequested's.
 func (f *RawFlow) RedeliverDelay(redeliveries int) time.Duration {
 	if !f.redeliver {
 		return 0

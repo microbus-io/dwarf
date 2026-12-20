@@ -154,7 +154,7 @@ func TestTelemetry_CarriesNoKeyToken(t *testing.T) {
 	mux.HandleTask("tk/branch", func(ctx context.Context, f *workflow.Flow) error {
 		record(f)
 		if f.Attempt() == 0 {
-			if yield, err := f.Retry(time.Millisecond, 1, time.Millisecond, time.Minute); yield || err != nil {
+			if yield, err := f.Retry(time.Millisecond, 1, time.Millisecond, 0, time.Minute); yield || err != nil {
 				return err
 			}
 		}

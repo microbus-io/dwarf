@@ -37,7 +37,7 @@ func (h redeliveringHost) ExecuteTask(ctx context.Context, taskURL string, f *wo
 		return err
 	}
 	if delay, ok := h.redeliver(taskURL, f); ok {
-		_, err := f.Redeliver(delay, 1, 0, 0)
+		_, err := f.Redeliver(delay, 1, 0, 0, 0)
 		return err
 	}
 	return nil

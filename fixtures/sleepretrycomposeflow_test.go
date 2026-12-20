@@ -65,7 +65,7 @@ func TestSleepRetryComposeflow(t *testing.T) {
 		}
 		// Sleep is the floor; Retry adds a constant backoff on top (multiplier 1.0).
 		f.Sleep(sleep)
-		f.Retry(backoff, 1.0, time.Second, 0)
+		f.Retry(backoff, 1.0, time.Second, 0, 0)
 		return nil
 	})
 

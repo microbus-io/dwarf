@@ -74,7 +74,7 @@ func TestFanInNoCohort_FailsInsteadOfHotLooping(t *testing.T) {
 			// lineage_id is read at CLAIM time, so the forged value only takes effect on a re-claim.
 			// A retry rewinds this step in place (preserving lineage_id) and re-dispatches it, which is
 			// the cheapest way to make the next attempt read the cohort-less row.
-			f.Retry(10*time.Millisecond, 1, 10*time.Millisecond, time.Minute)
+			f.Retry(10*time.Millisecond, 1, 10*time.Millisecond, 0, time.Minute)
 			return nil
 		}
 		return nil // second attempt: transitions to the fan-in with lineage_id=0 - no cohort to arrive at

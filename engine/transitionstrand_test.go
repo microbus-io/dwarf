@@ -498,7 +498,7 @@ func TestOrphanSweep_RecoversLostTransitionBesideLiveSibling(t *testing.T) {
 						return err
 					}
 				} else if f.Attempt() == 0 {
-					if yield, err := f.Retry(24*time.Hour, 1, 24*time.Hour, 0); yield || err != nil {
+					if yield, err := f.Retry(24*time.Hour, 1, 24*time.Hour, 0, 0); yield || err != nil {
 						return err
 					}
 				}

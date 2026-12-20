@@ -79,7 +79,7 @@ func TestDocextractionflow(t *testing.T) {
 		f.Set("page", nil)
 		time.Sleep(time.Duration(50+rand.IntN(100)) * time.Millisecond)
 		if rand.Float64() < 0.05 {
-			f.Retry(500*time.Millisecond, 1.0, 500*time.Millisecond, 0)
+			f.Retry(500*time.Millisecond, 1.0, 500*time.Millisecond, 0, 0)
 			return nil
 		}
 		wordCount := 8 + rand.IntN(13)

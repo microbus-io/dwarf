@@ -66,7 +66,7 @@ func TestRetryCancelRaceflow(t *testing.T) {
 		<-release // hold the step in `running` until the test has terminated the flow
 		// Arm a retry with a long backoff: without the guard the terminated step would be flipped to
 		// `pending` with a not_before ~10s out, which the assertion window below would observe.
-		f.Retry(10*time.Second, 2, 30*time.Second, time.Hour)
+		f.Retry(10*time.Second, 2, 30*time.Second, 0, time.Hour)
 		return nil
 	})
 

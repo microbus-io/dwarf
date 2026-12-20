@@ -115,7 +115,7 @@ func TestArrayrefsflow(t *testing.T) {
 					return err
 				}
 				if f.Attempt() == 0 {
-					if yield, err := f.Retry(time.Millisecond, 1, time.Millisecond, 0); yield || err != nil {
+					if yield, err := f.Retry(time.Millisecond, 1, time.Millisecond, 0, 0); yield || err != nil {
 						return err
 					}
 				}

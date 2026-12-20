@@ -683,7 +683,7 @@ func TestRetryRewindVsTerminate_Deterministic(t *testing.T) {
 	mux.HandleGraph("rrc/g", g)
 	mux.HandleTask("rrc/a", func(ctx context.Context, f *workflow.Flow) error {
 		aRuns++
-		f.Retry(0, 1.0, 0, time.Hour) // arm a retry so processStep reaches the rewind
+		f.Retry(0, 1.0, 0, 0, time.Hour) // arm a retry so processStep reaches the rewind
 		return nil
 	})
 

@@ -112,18 +112,18 @@ func TestCarrierGolden(t *testing.T) {
 		}},
 		{"goto", func(f *RawFlow) error { f.Goto("Review"); return nil }},
 		{"retry", func(f *RawFlow) error {
-			f.Retry(250*time.Millisecond, 2.0, 5*time.Second, 0)
+			f.Retry(250*time.Millisecond, 2.0, 5*time.Second, 0, 0)
 			return nil
 		}},
 		{"redeliver", func(f *RawFlow) error {
 			f.SetRedeliveries(2) // the engine's count of the step's earlier redeliveries
-			f.Redeliver(250*time.Millisecond, 2.0, 5*time.Second, 0)
+			f.Redeliver(250*time.Millisecond, 2.0, 5*time.Second, 0, 0)
 			return nil
 		}},
 		{"cancelled", func(f *RawFlow) error {
 			// The engine runs the step after its flow was cancelled: a Redeliver returns the cancellation and arms nothing.
 			f.SetCancellation(errors.New("flow cancelled: maintenance", "dwarf_type", "cancelled"))
-			_, err := f.Redeliver(250*time.Millisecond, 2.0, 5*time.Second, 0)
+			_, err := f.Redeliver(250*time.Millisecond, 2.0, 5*time.Second, 0, 0)
 			return f.Set("stopping", IsCancelled(err))
 		}},
 		{"sleep", func(f *RawFlow) error {
@@ -346,7 +346,7 @@ func TestCarriers_EachDirectionAppliesOnlyItsFields(t *testing.T) {
 	sent := dispatchedFlow(t)
 	assert.NoError(sent.Set("greeting", "hello"))
 	sent.Goto("Review")
-	sent.Redeliver(time.Second, 1, 0, 0)
+	sent.Redeliver(time.Second, 1, 0, 0, 0)
 	sent.SetRedeliveries(3)
 	body, err := json.Marshal(&sent.Flow)
 	if !assert.NoError(err) {
@@ -441,8 +441,8 @@ func TestCarriers_DurationsAreWholeMilliseconds(t *testing.T) {
 	assert := testarossa.For(t)
 
 	f := NewFlow()
-	f.Sleep(2*time.Second + 999*time.Microsecond)                      // truncated, as the engine truncates it
-	f.Retry(time.Millisecond+time.Microsecond, 1.5, 90*time.Second, 0) // rounded up
+	f.Sleep(2*time.Second + 999*time.Microsecond)                         // truncated, as the engine truncates it
+	f.Retry(time.Millisecond+time.Microsecond, 1.5, 90*time.Second, 0, 0) // rounded up
 	data, err := json.Marshal(ResultCarrier(f))
 	if !assert.NoError(err) {
 		return
@@ -456,7 +456,7 @@ func TestCarriers_DurationsAreWholeMilliseconds(t *testing.T) {
 
 	// A backoff under 1ms arrives as 1ms, not 0, so its multiplier still grows it.
 	sub := NewFlow()
-	sub.Retry(500*time.Microsecond, 2, time.Minute, 0)
+	sub.Retry(500*time.Microsecond, 2, time.Minute, 0, 0)
 	data, err = json.Marshal(ResultCarrier(sub))
 	if assert.NoError(err) {
 		var got RawFlow

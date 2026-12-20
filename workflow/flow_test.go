@@ -319,7 +319,7 @@ func TestFlow_Retry(t *testing.T) {
 	rf := NewRawFlow()
 	f := &rf.Flow
 	f.stepCreatedAt = time.Now()
-	ok := yieldOf(f.Retry(time.Second, 2.0, 10*time.Second, time.Hour))
+	ok := yieldOf(f.Retry(time.Second, 2.0, 10*time.Second, 0, time.Hour))
 	assert.True(ok)
 	assert.True(f.retry)
 	initialDelay, multiplier, maxDelay, requested := rf.RetryRequested()
@@ -331,7 +331,7 @@ func TestFlow_Retry(t *testing.T) {
 	// giveUpAfter <= 0 means unlimited: retries regardless of how old the step is.
 	f2 := NewFlow()
 	f2.stepCreatedAt = time.Now().Add(-72 * time.Hour)
-	ok = yieldOf(f2.Retry(time.Second, 2.0, 10*time.Second, 0))
+	ok = yieldOf(f2.Retry(time.Second, 2.0, 10*time.Second, 0, 0))
 	assert.True(ok)
 	assert.True(f2.retry)
 
@@ -341,28 +341,28 @@ func TestFlow_Retry(t *testing.T) {
 	f3 := NewFlow()
 	f3.stepCreatedAt = time.Now().Add(-2 * time.Hour)
 	f3.attempt = 0
-	assert.True(yieldOf(f3.Retry(time.Second, 2.0, 10*time.Second, time.Hour)), "the clock does not count")
+	assert.True(yieldOf(f3.Retry(time.Second, 2.0, 10*time.Second, 0, time.Hour)), "the clock does not count")
 	f3.attempt = 361
-	assert.True(yieldOf(f3.Retry(time.Second, 2.0, 10*time.Second, time.Hour)))
+	assert.True(yieldOf(f3.Retry(time.Second, 2.0, 10*time.Second, 0, time.Hour)))
 	f3.attempt = 362
-	assert.False(yieldOf(f3.Retry(time.Second, 2.0, 10*time.Second, time.Hour)))
+	assert.False(yieldOf(f3.Retry(time.Second, 2.0, 10*time.Second, 0, time.Hour)))
 	assert.False(f3.retry)
 
 	// The next delay alone overshoots the bound: give up now rather than park a doomed wait.
 	f4 := NewFlow()
-	ok = yieldOf(f4.Retry(time.Hour, 1.0, 0, time.Minute))
+	ok = yieldOf(f4.Retry(time.Hour, 1.0, 0, 0, time.Minute))
 	assert.False(ok)
 	assert.False(f4.retry)
 
 	// A zero initialDelay never adds to the total, so it never reaches the bound.
 	f4b := NewFlow()
 	f4b.attempt = 1_000_000
-	assert.True(yieldOf(f4b.Retry(0, 2.0, 0, time.Minute)))
+	assert.True(yieldOf(f4b.Retry(0, 2.0, 0, 0, time.Minute)))
 
 	// A delay that saturates still gives up: added to the running total, it would overflow to a negative.
 	f5 := NewFlow()
 	f5.attempt = 1
-	ok = yieldOf(f5.Retry(time.Second, 1e10, 0, time.Hour))
+	ok = yieldOf(f5.Retry(time.Second, 1e10, 0, 0, time.Hour))
 	assert.False(ok)
 	assert.False(f5.retry)
 
@@ -379,11 +379,111 @@ func TestFlow_Retry(t *testing.T) {
 		{time.Second, math.Inf(1), 0},
 	} {
 		f6 := NewFlow()
-		yield, err := f6.Retry(args.initialDelay, args.multiplier, args.maxDelay, 0)
+		yield, err := f6.Retry(args.initialDelay, args.multiplier, args.maxDelay, 0, 0)
 		assert.False(yield, args)
 		assert.Equal(http.StatusBadRequest, errors.StatusCode(err), args)
 		assert.Contains(err.Error(), "Retry: ", args)
 		assert.False(f6.retry, args)
+	}
+}
+
+// TestFlow_BackoffJitter pins what jitter does to a Retry and a Redeliver alike: the delay of the run at hand is
+// shortened at random by at most that share and never lengthened, as the engine reads it and as it reads it after a trip
+// through a carrier, and none of it reaches the give-up decision, which is the same on every call.
+func TestFlow_BackoffJitter(t *testing.T) {
+	t.Parallel()
+	signals := map[string]struct {
+		call      func(f *RawFlow, initial, maxDelay time.Duration, jitter float64, giveUpAfter time.Duration) (bool, error)
+		requested func(f *RawFlow) (time.Duration, float64, time.Duration, bool)
+		delay     func(f *RawFlow, n int) time.Duration
+		setCount  func(f *RawFlow, n int)
+	}{
+		"Retry": {
+			func(f *RawFlow, initial, maxDelay time.Duration, jitter float64, giveUpAfter time.Duration) (bool, error) {
+				return f.Retry(initial, 2, maxDelay, jitter, giveUpAfter)
+			}, (*RawFlow).RetryRequested, (*RawFlow).RetryDelay, (*RawFlow).SetAttempt,
+		},
+		"Redeliver": {
+			func(f *RawFlow, initial, maxDelay time.Duration, jitter float64, giveUpAfter time.Duration) (bool, error) {
+				return f.Redeliver(initial, 2, maxDelay, jitter, giveUpAfter)
+			}, (*RawFlow).RedeliverRequested, (*RawFlow).RedeliverDelay, (*RawFlow).SetRedeliveries,
+		},
+	}
+	for name, sig := range signals {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			assert := testarossa.For(t)
+
+			for _, tc := range []struct {
+				initial, maxDelay time.Duration
+				n                 int
+				full              time.Duration // the delay before jitter
+			}{
+				{time.Second, 30 * time.Second, 0, time.Second},
+				{time.Second, 30 * time.Second, 4, 16 * time.Second},
+				{time.Second, 30 * time.Second, 9, 30 * time.Second}, // capped
+				// A short initial delay grown long: rounded to whole milliseconds before it grew, it would have no jitter,
+				// and cut to nothing it would not grow.
+				{time.Millisecond, 0, 12, 4096 * time.Millisecond},
+				{time.Nanosecond, 0, 30, 1 << 30},
+			} {
+				for _, jitter := range []float64{0, 0.2, 1} {
+					shortest, longest := time.Duration(math.MaxInt64), time.Duration(0)
+					wireShortest, wireLongest := shortest, longest
+					for range 1000 {
+						f := NewRawFlow()
+						sig.setCount(f, tc.n)
+						assert.True(yieldOf(sig.call(f, tc.initial, tc.maxDelay, jitter, 0)))
+						d := sig.delay(f, tc.n)
+						shortest, longest = min(shortest, d), max(longest, d)
+
+						b, err := json.Marshal(ResultCarrier(&f.Flow))
+						assert.NoError(err)
+						back := NewRawFlow()
+						assert.NoError(json.Unmarshal(b, ResultCarrier(&back.Flow)))
+						d = sig.delay(back, tc.n)
+						wireShortest, wireLongest = min(wireShortest, d), max(wireLongest, d)
+					}
+					// The draws stay in the range and fill it: the twentieth at either end is missed by 1000 draws once
+					// in 10^22. A carrier rounds up to a whole millisecond, the undrawn delay included.
+					random := time.Duration(jitter * float64(tc.full))
+					assert.True(shortest >= tc.full-random-1 && shortest <= tc.full-random+random/20, "%+v, jitter %v: shortest %v", tc, jitter, shortest)
+					assert.True(longest <= tc.full && longest >= tc.full-random/20, "%+v, jitter %v: longest %v", tc, jitter, longest)
+					if jitter > 0 {
+						assert.True(wireShortest >= tc.full-random-1 && wireShortest <= tc.full-random+random/20+time.Millisecond, "%+v, jitter %v: shortest over the wire %v", tc, jitter, wireShortest)
+						assert.True(wireLongest <= tc.full+time.Millisecond && wireLongest >= tc.full-random/20, "%+v, jitter %v: longest over the wire %v", tc, jitter, wireLongest)
+					}
+				}
+			}
+
+			// The delays of 1s, 2s, 4s, 8s before jitter sum to 15s, whatever was drawn.
+			for range 200 {
+				f := NewRawFlow()
+				sig.setCount(f, 3)
+				assert.True(yieldOf(sig.call(f, time.Second, 0, 1, 15*time.Second)))
+				assert.False(yieldOf(sig.call(f, time.Second, 0, 1, 15*time.Second-1)))
+			}
+
+			// The largest Duration does not overflow, and no delay stays none.
+			for range 200 {
+				f := NewRawFlow()
+				sig.setCount(f, 5)
+				assert.True(yieldOf(sig.call(f, math.MaxInt64, 0, 0.001, 0)))
+				assert.True(sig.delay(f, 5) > math.MaxInt64/2, "%v", sig.delay(f, 5))
+				assert.True(yieldOf(sig.call(f, 0, 0, 1, 0)))
+				assert.Equal(time.Duration(0), sig.delay(f, 5))
+			}
+
+			for _, jitter := range []float64{-0.1, 1.1, math.NaN(), math.Inf(1), math.Inf(-1)} {
+				f := NewRawFlow()
+				yield, err := sig.call(f, time.Second, 0, jitter, 0)
+				assert.False(yield, jitter)
+				assert.Equal(http.StatusBadRequest, errors.StatusCode(err), jitter)
+				assert.Contains(err.Error(), name+": jitter", jitter)
+				_, _, _, ok := sig.requested(f)
+				assert.False(ok, jitter)
+			}
+		})
 	}
 }
 
@@ -393,7 +493,7 @@ func TestFlow_Redeliver(t *testing.T) {
 	assert := testarossa.For(t)
 
 	rf := NewRawFlow()
-	assert.True(yieldOf(rf.Redeliver(time.Second, 2.0, 10*time.Second, time.Hour)))
+	assert.True(yieldOf(rf.Redeliver(time.Second, 2.0, 10*time.Second, 0, time.Hour)))
 	initialDelay, multiplier, maxDelay, requested := rf.RedeliverRequested()
 	assert.True(requested)
 	assert.Equal(time.Second, initialDelay)
@@ -406,28 +506,28 @@ func TestFlow_Redeliver(t *testing.T) {
 	// 3595s at 361 and 3605s at 362. A step on its thousandth attempt starts with the whole bound.
 	f := NewFlow()
 	f.attempt = 1000
-	assert.True(yieldOf(f.Redeliver(time.Second, 2.0, 10*time.Second, time.Hour)), "the task's retries spend none of it")
+	assert.True(yieldOf(f.Redeliver(time.Second, 2.0, 10*time.Second, 0, time.Hour)), "the task's retries spend none of it")
 	f.redeliveries = 361
-	assert.True(yieldOf(f.Redeliver(time.Second, 2.0, 10*time.Second, time.Hour)))
+	assert.True(yieldOf(f.Redeliver(time.Second, 2.0, 10*time.Second, 0, time.Hour)))
 	f.redeliveries = 362
-	assert.False(yieldOf(f.Redeliver(time.Second, 2.0, 10*time.Second, time.Hour)))
+	assert.False(yieldOf(f.Redeliver(time.Second, 2.0, 10*time.Second, 0, time.Hour)))
 	assert.False(f.redeliver)
 
 	// And Retry's bound never counts Redeliveries.
 	f = NewFlow()
 	f.redeliveries = 1000
-	assert.True(yieldOf(f.Retry(time.Second, 2.0, 10*time.Second, time.Minute)))
+	assert.True(yieldOf(f.Retry(time.Second, 2.0, 10*time.Second, 0, time.Minute)))
 
 	// Arguments outside the allowed values arm nothing, as for Retry, and leave an armed Retry's backoff alone.
 	f = NewFlow()
-	assert.True(yieldOf(f.Retry(time.Second, 2, 0, 0)))
-	yield, err := f.Redeliver(-time.Second, 2, 0, 0)
+	assert.True(yieldOf(f.Retry(time.Second, 2, 0, 0, 0)))
+	yield, err := f.Redeliver(-time.Second, 2, 0, 0, 0)
 	assert.False(yield)
 	assert.Equal(http.StatusBadRequest, errors.StatusCode(err))
 	assert.Contains(err.Error(), "Redeliver: initialDelay")
 	assert.False(f.redeliver)
 	assert.Equal(time.Second, f.backoffInitialDelay)
-	yield, err = f.Redeliver(time.Second, math.NaN(), 0, 0)
+	yield, err = f.Redeliver(time.Second, math.NaN(), 0, 0, 0)
 	assert.False(yield)
 	assert.Contains(err.Error(), "delayMultiplier NaN")
 	assert.False(f.redeliver)
@@ -440,12 +540,12 @@ func TestValidateResult(t *testing.T) {
 
 	f := NewFlow()
 	assert.NoError(ValidateResult(f))
-	assert.True(yieldOf(f.Retry(time.Second, 2, 0, 0)))
+	assert.True(yieldOf(f.Retry(time.Second, 2, 0, 0, 0)))
 	f.Sleep(time.Second)
 	assert.NoError(ValidateResult(f), "a task's own signals pass")
 
 	f = NewFlow()
-	assert.True(yieldOf(f.Redeliver(time.Second, 2, 0, 0)))
+	assert.True(yieldOf(f.Redeliver(time.Second, 2, 0, 0, 0)))
 	err := ValidateResult(f)
 	assert.Error(err)
 	assert.Equal(http.StatusBadRequest, errors.StatusCode(err))
@@ -472,9 +572,9 @@ func TestFlow_RetryAndRedeliverReturnTheCancellation(t *testing.T) {
 		var yield bool
 		var err error
 		if signal == "Retry" {
-			yield, err = rf.Retry(time.Second, 2, 0, time.Hour)
+			yield, err = rf.Retry(time.Second, 2, 0, 0, time.Hour)
 		} else {
-			yield, err = rf.Redeliver(time.Second, 2, 0, time.Hour)
+			yield, err = rf.Redeliver(time.Second, 2, 0, 0, time.Hour)
 		}
 		assert.False(yield, signal)
 		assert.True(IsCancelled(err), signal)
@@ -500,7 +600,7 @@ func TestFlow_MarshalUnmarshal(t *testing.T) {
 	original := NewFlow()
 	original.Set("name", "Alice")
 	original.Goto("next")
-	original.Retry(time.Second, 2.0, 30*time.Second, 0)
+	original.Retry(time.Second, 2.0, 30*time.Second, 0, 0)
 	original.Sleep(5 * time.Second)
 	original.Interrupt(map[string]any{"request": "ssn"}, nil)
 	original.attempt = 2
@@ -748,11 +848,11 @@ func TestFlow_RetryHorizonIgnoresSleep(t *testing.T) {
 
 	before := NewRawFlow()
 	before.Sleep(time.Hour)
-	assert.True(yieldOf(before.Retry(time.Millisecond, 1, 0, time.Minute)))
+	assert.True(yieldOf(before.Retry(time.Millisecond, 1, 0, 0, time.Minute)))
 	assert.Equal(time.Hour, before.SleepRequested())
 
 	after := NewRawFlow()
-	assert.True(yieldOf(after.Retry(time.Millisecond, 1, 0, time.Minute)))
+	assert.True(yieldOf(after.Retry(time.Millisecond, 1, 0, 0, time.Minute)))
 	after.Sleep(time.Hour)
 	_, _, _, requested := after.RetryRequested()
 	assert.True(requested, "a Sleep after Retry does not withdraw the retry")
@@ -780,10 +880,10 @@ func TestFlow_RetryBudgetBoundaries(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := NewRawFlow()
 			f.SetAttempt(tc.attempt)
-			if !yieldOf(f.Retry(tc.initial, tc.multiplier, tc.cap, tc.total)) {
+			if !yieldOf(f.Retry(tc.initial, tc.multiplier, tc.cap, 0, tc.total)) {
 				t.Fatal("retry refused at the exact cumulative budget")
 			}
-			if yieldOf(f.Retry(tc.initial, tc.multiplier, tc.cap, tc.total-time.Nanosecond)) {
+			if yieldOf(f.Retry(tc.initial, tc.multiplier, tc.cap, 0, tc.total-time.Nanosecond)) {
 				t.Fatal("retry accepted one nanosecond beyond the cumulative budget")
 			}
 		})
@@ -791,14 +891,14 @@ func TestFlow_RetryBudgetBoundaries(t *testing.T) {
 
 	f := NewRawFlow()
 	f.SetAttempt(math.MaxInt)
-	if !yieldOf(f.Retry(0, 2, 0, time.Nanosecond)) {
+	if !yieldOf(f.Retry(0, 2, 0, 0, time.Nanosecond)) {
 		t.Fatal("zero delay spent a positive budget")
 	}
-	if yieldOf(f.Retry(time.Nanosecond, 1, 0, time.Duration(math.MaxInt))) {
+	if yieldOf(f.Retry(time.Nanosecond, 1, 0, 0, time.Duration(math.MaxInt))) {
 		t.Fatal("attempt count overflow admitted a retry beyond the budget")
 	}
 	f.SetAttempt(1)
-	if yieldOf(f.Retry(time.Second, 1e300, 0, time.Duration(math.MaxInt64))) {
+	if yieldOf(f.Retry(time.Second, 1e300, 0, 0, time.Duration(math.MaxInt64))) {
 		t.Fatal("saturated delay overflow admitted a retry beyond the budget")
 	}
 }

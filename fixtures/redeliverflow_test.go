@@ -166,7 +166,7 @@ func TestRedeliverflow(t *testing.T) {
 		mux.HandleGraph("redeliverflow.verify:428/count-graph", g)
 		mux.HandleTask("redeliverflow.verify:428/count", func(ctx context.Context, f *workflow.Flow) error {
 			if f.Attempt() == 0 {
-				f.Retry(time.Millisecond, 1, 0, 0)
+				f.Retry(time.Millisecond, 1, 0, 0, 0)
 			}
 			return nil
 		})
@@ -205,7 +205,7 @@ func TestRedeliverflow(t *testing.T) {
 				return nil
 			}
 			if f.Attempt() < 3 {
-				f.Retry(time.Millisecond, 1, 0, 0)
+				f.Retry(time.Millisecond, 1, 0, 0, 0)
 			}
 			return nil
 		})
@@ -347,7 +347,7 @@ func TestRedeliverflow(t *testing.T) {
 					return false, nil // the spawn
 				}
 				runs.Add(1)
-				yield, err := f.Redeliver(10*time.Millisecond, 1, 0, 0)
+				yield, err := f.Redeliver(10*time.Millisecond, 1, 0, 0, 0)
 				if workflow.IsCancelled(err) {
 					sawCancel.Store(true)
 				}
@@ -419,7 +419,7 @@ func TestRedeliverflow(t *testing.T) {
 			case !cancelled:
 				// Out of reach until the flow is cancelled, so the caller waits holding its child's result.
 				waits.Add(1)
-				yield, err := f.Redeliver(10*time.Millisecond, 1, 0, 0)
+				yield, err := f.Redeliver(10*time.Millisecond, 1, 0, 0, 0)
 				return yield || err != nil, err
 			}
 			reply := `{"v":1,"redeliver":true,"backoffInitialDelayMillis":10,"backoffDelayMultiplier":1}`
@@ -471,7 +471,7 @@ func TestRedeliverflow(t *testing.T) {
 				ran.Add(1)
 				f.SetBool("written", true)
 				// A short bound, so a host that let the call through fails the assertions below, not the test's timeout.
-				yield, err := f.Redeliver(time.Millisecond, 1, 0, 10*time.Millisecond)
+				yield, err := f.Redeliver(time.Millisecond, 1, 0, 0, 10*time.Millisecond)
 				if yield || err != nil {
 					return err
 				}
@@ -501,8 +501,8 @@ func TestRedeliverflow(t *testing.T) {
 		mux.HandleGraph("redeliverflow.verify:428/both-graph", g)
 		// A host that arms both signals, unchecked: the engine refuses the pair.
 		host.reach("redeliverflow.verify:428/both", func(n int, f *workflow.Flow) (bool, error) {
-			f.Retry(time.Millisecond, 1, 0, 0)
-			f.Redeliver(time.Millisecond, 1, 0, 0)
+			f.Retry(time.Millisecond, 1, 0, 0, 0)
+			f.Redeliver(time.Millisecond, 1, 0, 0, 0)
 			return true, nil
 		})
 
@@ -557,7 +557,7 @@ func redeliverWhen(missed func(n int, f *workflow.Flow) bool, initialDelay time.
 		if !missed(n, f) {
 			return false, nil
 		}
-		if yield, err := f.Redeliver(initialDelay, multiplier, 0, giveUpAfter); yield || err != nil {
+		if yield, err := f.Redeliver(initialDelay, multiplier, 0, 0, giveUpAfter); yield || err != nil {
 			return true, err
 		}
 		return true, errors.New("no worker for the task", http.StatusServiceUnavailable)

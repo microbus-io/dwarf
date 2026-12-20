@@ -59,7 +59,7 @@ func TestLostbranchflow(t *testing.T) {
 		"retried": func(ctx context.Context, f *workflow.Flow) error {
 			if f.Attempt() == 0 {
 				f.Set("trail", []string{"L attempt 0"})
-				f.Retry(0, 1, 0, 0)
+				f.Retry(0, 1, 0, 0, 0)
 				return nil
 			}
 			f.Set("trail", []string{"L attempt 1"})

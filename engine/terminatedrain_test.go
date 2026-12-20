@@ -146,7 +146,7 @@ func TestTerminateDrain_ATreeWaitingEverywhereCloses(t *testing.T) {
 	mux.HandleTask("drain/Nap", func(ctx context.Context, f *workflow.Flow) error { f.Sleep(time.Hour); return nil })
 	mux.HandleTask("drain/NapAfter", count("NapAfter", noop))
 	mux.HandleTask("drain/Backoff", count("Backoff", func(ctx context.Context, f *workflow.Flow) error {
-		yield, err := f.Retry(time.Hour, 1, 0, 0)
+		yield, err := f.Retry(time.Hour, 1, 0, 0, 0)
 		if yield || err != nil {
 			return err
 		}

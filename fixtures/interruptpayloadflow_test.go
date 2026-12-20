@@ -117,7 +117,7 @@ func TestInterruptpayloadflow_AskAgain(t *testing.T) {
 			return err
 		}
 		if f.Attempt() == 0 {
-			f.Retry(0, 1, 0, 0) // ask again, on the same step row
+			f.Retry(0, 1, 0, 0, 0) // ask again, on the same step row
 		}
 		return nil
 	})

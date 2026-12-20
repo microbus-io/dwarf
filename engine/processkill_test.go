@@ -143,7 +143,7 @@ func newKillHost(child bool, point, runLog string) *killHost {
 	mux.HandleTask("kill/retrier", func(ctx context.Context, f *workflow.Flow) error {
 		if f.Attempt() == 0 {
 			k.log("Retrier", f, "retry-at", time.Now().Add(killWait).UnixMilli())
-			f.Retry(killWait, 1, 0, 0)
+			f.Retry(killWait, 1, 0, 0, 0)
 			return nil
 		}
 		k.log("Retrier", f, "run", 0)

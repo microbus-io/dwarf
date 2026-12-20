@@ -145,7 +145,7 @@ func registerCarrierWire(mux *hosts.Mux) {
 	mux.HandleTask(p+"/B", func(ctx context.Context, f *workflow.Flow) error {
 		if f.Attempt() < 2 {
 			extendLog(f, "retry")
-			f.Retry(time.Millisecond, 1, time.Millisecond, 0)
+			f.Retry(time.Millisecond, 1, time.Millisecond, 0, 0)
 			return nil
 		}
 		extendLog(f, "b")

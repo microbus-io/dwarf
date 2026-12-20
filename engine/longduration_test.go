@@ -60,7 +60,7 @@ func TestLongDuration_SleepAndRetryBackoff(t *testing.T) {
 	retry.AddTransition("A", workflow.End)
 	mux.HandleGraph("longretry/g", retry)
 	mux.HandleTask("longretry/a", func(ctx context.Context, f *workflow.Flow) error {
-		f.Retry(month, 1, 0, 0) // no giveUpAfter, so it always arms
+		f.Retry(month, 1, 0, 0, 0) // no giveUpAfter, so it always arms
 		return nil
 	})
 

@@ -69,7 +69,7 @@ type Host interface {
 	//
 	// A host that cannot reach the task's worker may wait for it with flow.Redeliver, up to a horizon of its own:
 	//
-	//	if yield, err := flow.Redeliver(time.Second, 2, 30*time.Second, horizon); yield || err != nil {
+	//	if yield, err := flow.Redeliver(time.Second, 2, 30*time.Second, 0.2, horizon); yield || err != nil {
 	//		return err // nil while it waits; the flow's cancellation, which the host must return as it is
 	//	}
 	//	return errors.New("no worker for %s", taskURL, http.StatusServiceUnavailable)

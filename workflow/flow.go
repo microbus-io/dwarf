@@ -18,6 +18,7 @@ package workflow
 
 import (
 	"math"
+	"math/rand/v2"
 	"net/http"
 	"slices"
 	"time"
@@ -453,7 +454,7 @@ flow.Retry runs the task again, and its next Subgraph call starts a new child.
 	    return nil // parked, child running
 	}
 	if errors.StatusCode(err) == http.StatusServiceUnavailable {
-	    if yield, retryErr := flow.Retry(time.Second, 2.0, 30*time.Second, time.Hour); yield || retryErr != nil {
+	    if yield, retryErr := flow.Retry(time.Second, 2.0, 30*time.Second, 0.2, time.Hour); yield || retryErr != nil {
 	        return retryErr // nil: spawn the child again later
 	    }
 	}
@@ -513,7 +514,7 @@ task decides is retryable. Keeping the condition explicit at the call site avoid
 
 	result, err := callExternalAPI(ctx)
 	if isTransient(err) {
-	    if yield, retryErr := flow.Retry(1*time.Second, 2.0, 30*time.Second, 1*time.Hour); yield || retryErr != nil {
+	    if yield, retryErr := flow.Retry(1*time.Second, 2.0, 30*time.Second, 0.2, 1*time.Hour); yield || retryErr != nil {
 	        return retryErr // nil: the retry is scheduled
 	    }
 	}
@@ -527,8 +528,8 @@ It returns yield=false and a nil err once the bound is reached; the task returns
 returns an error in two cases, and the task returns that error:
   - The step runs after its flow was cancelled: the cancellation, which IsCancelled recognizes, so the step's onError
     handler receives it or the step ends cancelled.
-  - An argument is invalid, with status 400: initialDelay and maxIntervalDelay must not be negative, and
-    delayMultiplier must be a finite number that is not negative.
+  - An argument is invalid, with status 400: initialDelay and maxIntervalDelay must not be negative,
+    delayMultiplier must be a finite number that is not negative, and jitter must be between 0 and 1.
 
 giveUpAfter bounds the total backoff: yield is true while the backoff delays of every attempt so far, the next one
 included, add up to at most giveUpAfter. Pass giveUpAfter <= 0 for unlimited retry. The bound counts only the
@@ -537,19 +538,23 @@ promise when an attempt runs, and time a step spends queued behind higher-priori
 up its retries. A Sleep is the task's own wait, whichever is called first, and is not counted either; a task that
 wants its sleeps bounded keeps its own budget, for example in a state field, and gates Retry on it. With a zero
 initialDelay the total stays zero and never reaches the bound, so bound immediate retries by Attempt: pass
-giveUpAfter 0 and check flow.Attempt() at the call site.
+giveUpAfter 0 and check flow.Attempt() at the call site. The delays are counted before jitter shortens them, so the
+number of attempts does not depend on chance. The earlier attempts' delays are recomputed from this call's arguments:
+pass the same arguments on every call, and carry a wait that varies in a Sleep.
 
 The delay before attempt N is min(initialDelay * delayMultiplier^N, maxIntervalDelay); pass a zero initialDelay for
-immediate retries, and a zero maxIntervalDelay for no per-interval cap. To hold the delay constant (e.g. honoring a
-provider's Retry-After carried in initialDelay), pass delayMultiplier 1.0. Sleep, if also set, is added on top as a
-floor.
+immediate retries, a zero maxIntervalDelay for no per-interval cap, and a delayMultiplier of 1.0 to hold the delay
+constant. Sleep, if also set, is added on top as a floor: to honor a provider's Retry-After, Sleep for it and Retry with
+a jitter, so the step waits at least that long and the steps told to wait together still spread out after it.
 
-The engine adds no jitter. Steps that fail in the same moment - a downstream's outage - share a schedule and come due
-together on every attempt. To spread them, scale initialDelay and maxIntervalDelay by one random factor on each call,
-say between 0.8 and 1.2: the bound is computed from the same arguments, so it still holds.
+jitter is the share of each delay that is random, from 0 to 1. Steps that fail in the same moment - a downstream's
+outage - share a schedule and come due together on every attempt; jitter spreads them. A delay d becomes a random one
+between (1-jitter)*d and d: with 0 it is d itself, with 0.2 at least 80% of it, with 1 anything up to d. Jitter only
+shortens a delay, so maxIntervalDelay and giveUpAfter stay upper limits, and never a Sleep. Carry a wait that must not
+be cut short in a Sleep, or pass 0.
 */
-func (f *Flow) Retry(initialDelay time.Duration, delayMultiplier float64, maxIntervalDelay time.Duration, giveUpAfter time.Duration) (yield bool, err error) {
-	yield, err = f.backoff("Retry", initialDelay, delayMultiplier, maxIntervalDelay, giveUpAfter, f.attempt)
+func (f *Flow) Retry(initialDelay time.Duration, delayMultiplier float64, maxIntervalDelay time.Duration, jitter float64, giveUpAfter time.Duration) (yield bool, err error) {
+	yield, err = f.backoff("Retry", initialDelay, delayMultiplier, maxIntervalDelay, jitter, giveUpAfter, f.attempt)
 	f.retry = yield
 	return yield, err
 }
@@ -563,7 +568,7 @@ kept.
 
 	err := send(ctx, taskURL, flow)
 	if isUnreachable(err) {
-	    if yield, redeliverErr := flow.Redeliver(1*time.Second, 2.0, 30*time.Second, 10*time.Minute); yield || redeliverErr != nil {
+	    if yield, redeliverErr := flow.Redeliver(1*time.Second, 2.0, 30*time.Second, 0.2, 10*time.Minute); yield || redeliverErr != nil {
 	        return redeliverErr // nil: sent again later
 	    }
 	    return errors.New("worker unreachable", http.StatusServiceUnavailable)
@@ -572,8 +577,8 @@ kept.
 Its results, arguments, backoff and bound are Retry's, the bound counted by Redeliveries instead of Attempt: yield is
 true while the backoff delays of every redelivery so far, the next one included, add up to at most giveUpAfter. A
 Retry resets Redeliveries, and so does the step resolving an Interrupt or a Subgraph. A step that runs after its flow
-was cancelled is not redelivered: Redeliver returns the cancellation, which the host returns. Spread its delays as
-Retry's are, if steps redelivered together should not come due together.
+was cancelled is not redelivered: Redeliver returns the cancellation, which the host returns. Pass a jitter if many steps
+can wait on one worker, or they all come due at once when it returns.
 
 giveUpAfter is a backoff budget, not a deadline: time the step spends waiting on the engine - behind other work, or
 after a Shutdown - does not use it up. Choose it for how long a worker may stay unreachable, not from the task's time
@@ -587,8 +592,8 @@ running, owns the overlap: a backoff shorter than the time the task can still ru
 engine's Shutdown cancelled, the engine lengthens the wait if it must: the step runs again no sooner than the call's
 deadline plus 30 seconds, or after the backoff if that is later. The Redeliver counts as any other.
 */
-func (f *Flow) Redeliver(initialDelay time.Duration, delayMultiplier float64, maxIntervalDelay time.Duration, giveUpAfter time.Duration) (yield bool, err error) {
-	yield, err = f.backoff("Redeliver", initialDelay, delayMultiplier, maxIntervalDelay, giveUpAfter, f.redeliveries)
+func (f *Flow) Redeliver(initialDelay time.Duration, delayMultiplier float64, maxIntervalDelay time.Duration, jitter float64, giveUpAfter time.Duration) (yield bool, err error) {
+	yield, err = f.backoff("Redeliver", initialDelay, delayMultiplier, maxIntervalDelay, jitter, giveUpAfter, f.redeliveries)
 	f.redeliver = yield
 	return yield, err
 }
@@ -611,7 +616,12 @@ func ValidateResult(f *Flow) error {
 // backoff records the backoff of a Retry or a Redeliver, named by signal, whose n earlier runs have backed off, and
 // reports whether it is within giveUpAfter. A cancelled flow or an invalid argument records nothing and returns the
 // error.
-func (f *Flow) backoff(signal string, initialDelay time.Duration, delayMultiplier float64, maxIntervalDelay time.Duration, giveUpAfter time.Duration, n int) (yield bool, err error) {
+//
+// The bound is checked on the delays before jitter: checked after, one draw would rescale the delays of all the earlier
+// runs, which are recomputed from this call's arguments. With jitter, what is recorded is the one delay drawn for this
+// run, as a constant backoff. Do not shorten the initial delay instead: a carrier rounds it to whole milliseconds, and
+// the multiplier then grows the rounding along with it, until a short initial delay has no jitter left.
+func (f *Flow) backoff(signal string, initialDelay time.Duration, delayMultiplier float64, maxIntervalDelay time.Duration, jitter float64, giveUpAfter time.Duration, n int) (yield bool, err error) {
 	if f.cancelledErr != nil {
 		// A copy, so a task that traces or annotates the error leaves the carrier's as delivered.
 		delivered := *f.cancelledErr
@@ -624,14 +634,29 @@ func (f *Flow) backoff(signal string, initialDelay time.Duration, delayMultiplie
 		return false, errors.New("%s: maxIntervalDelay %v is negative", signal, maxIntervalDelay, http.StatusBadRequest)
 	case !(delayMultiplier >= 0) || math.IsInf(delayMultiplier, 1):
 		return false, errors.New("%s: delayMultiplier %v is not a finite number that is not negative", signal, delayMultiplier, http.StatusBadRequest)
+	case !(jitter >= 0 && jitter <= 1):
+		return false, errors.New("%s: jitter %v is not between 0 and 1", signal, jitter, http.StatusBadRequest)
 	}
 	if giveUpAfter > 0 && !backoffFits(initialDelay, delayMultiplier, maxIntervalDelay, n, giveUpAfter) {
 		return false, nil
+	}
+	if jitter > 0 {
+		delay := backoffDelay(initialDelay, delayMultiplier, maxIntervalDelay, n)
+		initialDelay, delayMultiplier = shorten(delay, 1-jitter*rand.Float64()), 1
 	}
 	f.backoffInitialDelay = initialDelay
 	f.backoffDelayMultiplier = delayMultiplier
 	f.backoffMaxDelay = maxIntervalDelay
 	return true, nil
+}
+
+// shorten returns d scaled by a factor of at most 1, never longer than d: the largest Duration rounds up as a float64,
+// to one that does not convert back.
+func shorten(d time.Duration, factor float64) time.Duration {
+	if scaled := float64(d) * factor; scaled < float64(d) {
+		return time.Duration(scaled)
+	}
+	return d
 }
 
 // Sleep tells the orchestrator to wait for the given duration before the next execution. A non-positive

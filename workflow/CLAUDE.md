@@ -482,14 +482,14 @@ in another language reads the same files.
 
 Tasks signal the engine via control methods on the `Flow` carrier (distinct from the operations above):
 
-- **`flow.Retry(initialDelay, delayMultiplier, maxIntervalDelay, giveUpAfter) (yield bool, err error)`** - re-execute
+- **`flow.Retry(initialDelay, delayMultiplier, maxIntervalDelay, jitter, giveUpAfter) (yield bool, err error)`** - re-execute
   this task with exponential backoff: `yield` true (task returns `nil`) while the retry is within its bound, else
   `yield` false and a nil `err` (task returns its own error). It has `Interrupt`'s and `Subgraph`'s shape on purpose, so
   every signal that hands control back reads `if yield, err := ...; yield || err != nil { return err }`. The check is
-  made client-side in `Retry`; the engine only consumes the backoff shape. `Retry` refuses a negative delay or cap
-  and a negative, NaN or infinite multiplier with a 400 naming the argument, never a bare `false`: a `false` sends the
-  task to return its downstream's error, hiding the bug in its arguments. A remote host's carrier is not
-  bound by that, so the engine fails a step whose retry delay comes out negative
+  made client-side in `Retry`; the engine only consumes the backoff shape. `Retry` refuses a negative delay or cap,
+  a negative, NaN or infinite multiplier, and a jitter outside 0 to 1 with a 400 naming the argument, never a bare
+  `false`: a `false` sends the task to return its downstream's error, hiding the bug in its arguments. A remote host's
+  carrier is not bound by that, so the engine fails a step whose retry delay comes out negative
   (`TestRetry_NegativeDelayFailsTheStep`), and `backoffDelay` saturates at the largest `Duration`.
   - **`giveUpAfter` bounds the TOTAL BACKOFF - the delays `Retry` itself asks for - and nothing else. This is a
     design decision; do not move it onto the clock.** `Retry` stops yielding once the delays of attempts
@@ -503,6 +503,12 @@ Tasks signal the engine via control methods on the `Flow` carrier (distinct from
       bound is for the retry. Do not count it, and do not fail a step whose Sleep plus backoff passes the bound.
     - A task that wants its sleeps, or wall time, bounded too keeps its own budget (a state field) and gates
       `Retry` on it.
+    - *Do not store the total of the delays already asked for* (a column on the step, checked in place of recomputing
+      it). It would serve only a caller whose arguments vary between calls, such as one passing a provider's
+      `Retry-After` as `initialDelay`, for whom the recomputed total is wrong: a long one after several short ones
+      counts as if every wait had been long. Such a wait belongs in a `Sleep`, which is added to the backoff and not
+      counted, so the arguments stay the same; the godoc says so. A column would add two counters with reset points of
+      their own, as `attempt` and `redeliveries` have, to every step.
     - Consequence: a zero `initialDelay` never adds to the total, so immediate retries are bounded only by
       `Attempt()`. The public docs say so.
     - Compute the budget with one unrounded running product (`backoffFits`), folding constant and capped tails
@@ -547,7 +553,7 @@ Tasks signal the engine via control methods on the `Flow` carrier (distinct from
   that must not repeat them does the work that may need retrying in the next step. **Do not give the task a way to
   keep a resolved answer across its own `Retry`** (a keeping `Retry`, an `Unpark`, a task-side `Redeliver`): it makes
   `Retry` mean two things by what the step had resolved.
-- **`flow.Redeliver(initialDelay, delayMultiplier, maxIntervalDelay, giveUpAfter) (yield bool, err error)`** - the
+- **`flow.Redeliver(initialDelay, delayMultiplier, maxIntervalDelay, jitter, giveUpAfter) (yield bool, err error)`** - the
   HOST's, never a task's: send the step again later, as it stands, because the host could not deliver it (an absent
   worker, a lost reply). `Retry`'s arguments, backoff and client-side bound, counted by `Redeliveries()` instead of
   `Attempt()` (`Flow.backoff` is the one shared body). Where `Retry` starts the step over, `Redeliver` keeps what it
@@ -589,13 +595,22 @@ Tasks signal the engine via control methods on the `Flow` carrier (distinct from
   Redeliver re-pends the step as it stands"). Pinned by `TestFlow_RetryAndRedeliverReturnTheCancellation`, the `cancelled` golden files and
   `redeliverflow_test.go`'s `a_cancelled_caller_stops_redelivering` (a host that returns the cancellation, one that
   ignores it and runs the task, and one whose caller routes it to `onError`; each fails with the carrier left unset).
-- **No jitter in the engine's backoff.** Jitter belongs where the backoff is chosen: a task's `Retry`, a host's
-  `Redeliver`, by scaling `initialDelay` and `maxIntervalDelay` by one random factor per call - the bound is computed
-  from the call's own arguments, so it holds, and the godoc says how. In the engine it would be a policy knob on every
-  backoff and a random term in the bound's arithmetic, and the engine owns no backpressure policy ("Backpressure is
-  the task's or host's job" in `engine/CLAUDE.md`). The crew bounds each replica's concurrency, not the fleet's, so
-  steps failed in the same moment by a downstream's outage come due together on every round; the bundled
-  `hosts.Remote` spreads its own `Redeliver` by 20% either way (`retryJitter`, `TestRemote_SpreadsItsRedeliveries`).
+- **`jitter` is applied in the carrier, after the bound, and only shortens.** `Flow.backoff` checks `giveUpAfter` on the
+  delays as asked for, then computes the delay of the run at hand, draws a shorter one, and records that as a constant
+  backoff (multiplier 1). The engine and the wire format know nothing of it: the engine owns no backpressure policy
+  ("Backpressure is the task's or host's job" in `engine/CLAUDE.md`), and a task server in another language draws its
+  own. Steps failed in the same moment by a downstream's outage come due together on every round without it, as the crew
+  bounds each replica's concurrency, not the fleet's. Three rules:
+  - **Do not check the bound on the shortened delays.** The earlier runs' delays are recomputed from this call's
+    arguments, so one draw would rescale them all and the last draw would decide when the step gives up.
+  - **Do not shorten the initial delay and leave the growth to the engine.** A carrier rounds delays up to whole
+    milliseconds, and the multiplier grows the rounding too: at an initial 1 ms every run came back with no jitter, and
+    an initial delay cut to nothing never grows.
+  - **Do not lengthen a delay.** The cap and `giveUpAfter` are upper limits. A range below the delay spreads as well as
+    one around it - the width does the spreading - and a caller who wants the mean back raises the delay.
+
+  Pinned by `TestFlow_BackoffJitter`, in process and through a carrier. `hosts.Remote` passes 0.2 (`retryJitter`,
+  `TestRemote_SpreadsItsRedeliveries`).
 - **`flow.Sleep(duration)`** - delay the *next* step's execution by setting its `not_before`. There is no timer:
   the step is invisible to selection until `not_before` passes, and the next scheduling cycle after that picks it
   up. In fan-out, only the last sibling's sleep affects the fan-in point.

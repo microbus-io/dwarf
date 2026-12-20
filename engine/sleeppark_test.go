@@ -164,7 +164,7 @@ func TestSleepPark_EveryWaitPastTheLeadIsParked(t *testing.T) {
 	linear("Long", func(ctx context.Context, f *workflow.Flow) error { f.Sleep(3 * time.Hour); return nil })
 	linear("Short", func(ctx context.Context, f *workflow.Flow) error { f.Sleep(30 * time.Second); return nil })
 	linear("Retry", func(ctx context.Context, f *workflow.Flow) error {
-		yield, err := f.Retry(3*time.Hour, 1, 0, 0)
+		yield, err := f.Retry(3*time.Hour, 1, 0, 0, 0)
 		if yield || err != nil {
 			return err
 		}

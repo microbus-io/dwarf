@@ -253,7 +253,7 @@ func TestSubgraphSpawnFailFlow(t *testing.T) {
 			if err != nil {
 				attempts.Add(1)
 				if errors.StatusCode(err) == http.StatusServiceUnavailable {
-					if yield, err := f.Retry(10*time.Millisecond, 1, 10*time.Millisecond, time.Minute); yield || err != nil {
+					if yield, err := f.Retry(10*time.Millisecond, 1, 10*time.Millisecond, 0, time.Minute); yield || err != nil {
 						return err
 					}
 				}

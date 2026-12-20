@@ -313,7 +313,7 @@ func (r *hRunner) handler(task string) func(ctx context.Context, f *workflow.Flo
 		case hSleep:
 			f.Sleep(hSleepFor)
 		case hRetry:
-			yield, err := f.Retry(0, 1, 0, 0)
+			yield, err := f.Retry(0, 1, 0, 0, 0)
 			if workflow.IsCancelled(err) {
 				return err // its flow was cancelled before this run's claim
 			}

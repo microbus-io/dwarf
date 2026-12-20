@@ -800,7 +800,7 @@ func heldCallerAtItsRoute(t *testing.T, returns string, handled bool) (e *Engine
 		f.SetBool("sawChild", err == nil)
 		switch returns {
 		case "retry":
-			_, err := f.Retry(0, 1, 0, 0)
+			_, err := f.Retry(0, 1, 0, 0, 0)
 			return err
 		case "error":
 			return errors.New("the caller's own error")

@@ -175,7 +175,7 @@ func TestSubgraphRevive_StaleChildDoesNotSettleNewPark(t *testing.T) {
 			return err
 		}
 		if f.Attempt() == 0 {
-			f.Retry(0, 1, 0, 0)
+			f.Retry(0, 1, 0, 0, 0)
 			return nil
 		}
 		return f.Set("answer", out.Answer)
@@ -544,7 +544,7 @@ func staleResumeOfAReinterruptedLeaf(t *testing.T, freeze string, sibling bool) 
 			return err
 		}
 		if f.Attempt() == 0 {
-			f.Retry(0, 1, 0, 0) // ask again, on the same step row
+			f.Retry(0, 1, 0, 0, 0) // ask again, on the same step row
 			return nil
 		}
 		f.SetString("accepted", r.Answer)
@@ -696,7 +696,7 @@ func TestResume_AChainIsSelectedFromOneRead(t *testing.T) {
 			return err
 		}
 		if f.Attempt() == 0 {
-			f.Retry(0, 1, 0, 0) // ask again, on the same step row
+			f.Retry(0, 1, 0, 0, 0) // ask again, on the same step row
 		}
 		return nil
 	})

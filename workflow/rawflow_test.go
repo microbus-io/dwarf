@@ -38,11 +38,11 @@ func TestRawFlow_RedeliverDelay(t *testing.T) {
 	assert := testarossa.For(t)
 
 	rf := NewRawFlow()
-	assert.True(yieldOf(rf.Retry(time.Second, 2, 5*time.Second, 0)))
+	assert.True(yieldOf(rf.Retry(time.Second, 2, 5*time.Second, 0, 0)))
 	assert.Equal(time.Duration(0), rf.RedeliverDelay(3))
 
 	rf = NewRawFlow()
-	assert.True(yieldOf(rf.Redeliver(time.Second, 2, 5*time.Second, 0)))
+	assert.True(yieldOf(rf.Redeliver(time.Second, 2, 5*time.Second, 0, 0)))
 	assert.Equal(time.Duration(0), rf.RetryDelay(0))
 	assert.Equal(time.Second, rf.RedeliverDelay(0))
 	assert.Equal(4*time.Second, rf.RedeliverDelay(2))
@@ -56,7 +56,7 @@ func TestRawFlow_RetryDelay(t *testing.T) {
 
 	rf := NewRawFlow()
 	assert.Equal(time.Duration(0), rf.RetryDelay(3))
-	assert.True(yieldOf(rf.Retry(time.Second, 2, 5*time.Second, 0)))
+	assert.True(yieldOf(rf.Retry(time.Second, 2, 5*time.Second, 0, 0)))
 	assert.Equal(time.Second, rf.RetryDelay(0))
 	assert.Equal(4*time.Second, rf.RetryDelay(2))
 	assert.Equal(5*time.Second, rf.RetryDelay(3))
@@ -65,7 +65,7 @@ func TestRawFlow_RetryDelay(t *testing.T) {
 	// A multiplier below 1 decays a delay that starts above the cap: min(10s x 0.1^N, 1s). Stopping at the cap returned
 	// 1s at every attempt.
 	rf = NewRawFlow()
-	assert.True(yieldOf(rf.Retry(10*time.Second, 0.1, time.Second, 0)))
+	assert.True(yieldOf(rf.Retry(10*time.Second, 0.1, time.Second, 0, 0)))
 	assert.Equal(time.Second, rf.RetryDelay(0))
 	assert.Equal(time.Second, rf.RetryDelay(1))
 	assert.Equal(100*time.Millisecond, rf.RetryDelay(2))

@@ -83,7 +83,7 @@ func TestPayloadBytes_EveryWriterCountsWhatItWrites(t *testing.T) {
 	mux.HandleTask("bytes/start", func(ctx context.Context, f *workflow.Flow) error {
 		f.Set("attempt", f.Attempt())
 		if f.Attempt() == 0 {
-			if yield, err := f.Retry(time.Millisecond, 1, time.Millisecond, 0); yield || err != nil {
+			if yield, err := f.Retry(time.Millisecond, 1, time.Millisecond, 0, 0); yield || err != nil {
 				return err
 			}
 		}
@@ -115,7 +115,7 @@ func TestPayloadBytes_EveryWriterCountsWhatItWrites(t *testing.T) {
 	mux.HandleTask("bytes/wait", func(ctx context.Context, f *workflow.Flow) error {
 		f.Set("waited", f.GetString("how"))
 		if f.GetString("how") == "retry" {
-			f.Retry(time.Hour, 1, 0, 0)
+			f.Retry(time.Hour, 1, 0, 0, 0)
 		}
 		return nil
 	})

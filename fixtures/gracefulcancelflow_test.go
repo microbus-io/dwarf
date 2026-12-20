@@ -353,7 +353,7 @@ func TestGracefulCancelFlow(t *testing.T) {
 			close(running)
 			<-release
 			f.SetBool("gWorked", true)
-			f.Retry(10*time.Millisecond, 1.0, 0, 0)
+			f.Retry(10*time.Millisecond, 1.0, 0, 0, 0)
 			return nil
 		})
 		mux.HandleTask("gracefulcancelflow.verify:428/rtp-handler", recordCancellation)
@@ -686,7 +686,7 @@ func TestGracefulCancelFlow(t *testing.T) {
 				return errors.New("a boom")
 			}
 			if f.GetString("item") == "b" && !f.GetBool("fixed") {
-				_, err := f.Retry(10*time.Millisecond, 1, 0, 0)
+				_, err := f.Retry(10*time.Millisecond, 1, 0, 0, 0)
 				return err
 			}
 			return nil

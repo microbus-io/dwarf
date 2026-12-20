@@ -466,11 +466,11 @@ func TestLeaseFence_RetryRewindFenced(t *testing.T) {
 			// rewind must be fenced by the stale lease_seq.
 			aStarted <- struct{}{}
 			<-aRelease
-			f.Retry(0, 1.0, 0, 0)
+			f.Retry(0, 1.0, 0, 0, 0)
 			return nil
 		case 2:
 			// The peer (current owner) drives a real, immediate retry, rewinding the step and re-dispatching.
-			f.Retry(0, 1.0, 0, 0)
+			f.Retry(0, 1.0, 0, 0, 0)
 			return nil
 		default:
 			return nil // the re-dispatch after the real retry completes the flow

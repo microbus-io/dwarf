@@ -397,7 +397,7 @@ func TestChanges_ErrorRouteReplacesEarlierWrites(t *testing.T) {
 	mux.HandleTask("changeserr/work", func(ctx context.Context, f *workflow.Flow) error {
 		if f.Attempt() == 0 {
 			f.Set("onErr", "first")
-			f.Retry(time.Millisecond, 1, time.Millisecond, 0)
+			f.Retry(time.Millisecond, 1, time.Millisecond, 0, 0)
 			return nil
 		}
 		return errors.New("second")

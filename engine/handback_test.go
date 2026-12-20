@@ -41,7 +41,7 @@ type redeliverOnCancel struct {
 func (h redeliverOnCancel) ExecuteTask(ctx context.Context, taskURL string, f *workflow.Flow) error {
 	err := h.Mux.ExecuteTask(ctx, taskURL, f)
 	if ctx.Err() != nil {
-		f.Redeliver(h.delay, 1, h.delay, 0)
+		f.Redeliver(h.delay, 1, h.delay, 0, 0)
 		return nil
 	}
 	return err

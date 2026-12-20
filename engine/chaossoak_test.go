@@ -310,7 +310,7 @@ func registerChaosGraphs(t *testing.T, mux *hosts.Mux) {
 			return nil
 		}
 		if f.Attempt() == 0 { // mode 1: retry exactly once
-			f.Retry(20*time.Millisecond, 2, time.Second, time.Minute)
+			f.Retry(20*time.Millisecond, 2, time.Second, 0, time.Minute)
 			return nil
 		}
 		return nil

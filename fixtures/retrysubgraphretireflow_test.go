@@ -107,7 +107,7 @@ func TestRetrySubgraphRetireflow(t *testing.T) {
 			f.Set("innerResult", r)
 		}
 		if f.Attempt() < 1 {
-			f.Retry(0, 0, 0, 0)
+			f.Retry(0, 0, 0, 0, 0)
 		}
 		return nil
 	})

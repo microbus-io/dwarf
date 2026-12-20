@@ -558,7 +558,7 @@ func TestFaultSite_RetryRewindErr(t *testing.T) {
 	var calls atomic.Int32
 	mux.HandleTask("ftbretry/work", func(ctx context.Context, f *workflow.Flow) error {
 		if calls.Add(1) == 1 {
-			if yield, err := f.Retry(0, 1, 0, 0); yield || err != nil {
+			if yield, err := f.Retry(0, 1, 0, 0, 0); yield || err != nil {
 				return err
 			}
 		}

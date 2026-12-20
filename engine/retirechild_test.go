@@ -81,7 +81,7 @@ func TestRetire_ARetriedCallersChildLeavesItsTree(t *testing.T) {
 			return err
 		}
 		if f.Attempt() < 1 {
-			f.Retry(0, 0, 0, 0)
+			f.Retry(0, 0, 0, 0, 0)
 		}
 		return nil
 	})

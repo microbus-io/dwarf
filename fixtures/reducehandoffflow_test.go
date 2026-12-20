@@ -144,7 +144,7 @@ func TestReducehandoffflow(t *testing.T) {
 			"Attempt": func(f *workflow.Flow) error {
 				appendMessage(f, "attempt")
 				if f.Attempt() < 2 {
-					f.Retry(0, 0, 0, 0)
+					f.Retry(0, 0, 0, 0, 0)
 				}
 				return nil
 			},

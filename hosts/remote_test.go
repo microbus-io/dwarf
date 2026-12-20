@@ -133,7 +133,7 @@ func TestRemote_RunsAFlowOverHTTP(t *testing.T) {
 	mux.HandleGraph(srv.URL+"/graph", graph)
 	mux.HandleTask(srv.URL+"/greet", func(ctx context.Context, f *workflow.Flow) error {
 		if f.Attempt() == 0 {
-			if yield, err := f.Retry(time.Millisecond, 1, time.Millisecond, time.Minute); yield || err != nil {
+			if yield, err := f.Retry(time.Millisecond, 1, time.Millisecond, 0, time.Minute); yield || err != nil {
 				return err // a control signal the task asks for crosses the wire
 			}
 		}
@@ -200,7 +200,7 @@ func TestRemote_AStatusIsTheTasksAnswer(t *testing.T) {
 	// A task server that wants the step run again later says so with a Retry of its own.
 	mux.HandleTask(srv.URL+"/patient", func(ctx context.Context, f *workflow.Flow) error {
 		if f.Attempt() < 2 {
-			if yield, err := f.Retry(10*time.Millisecond, 1, 0, time.Minute); yield || err != nil {
+			if yield, err := f.Retry(10*time.Millisecond, 1, 0, 0, time.Minute); yield || err != nil {
 				return err
 			}
 		}
@@ -319,7 +319,7 @@ func TestRemote_ACancelledCallerStopsRetrying(t *testing.T) {
 		}
 		// The child returned: retry without a bound, which only the cancellation can end.
 		runs.Add(1)
-		if yield, err := f.Retry(10*time.Millisecond, 1, 0, 0); yield || err != nil {
+		if yield, err := f.Retry(10*time.Millisecond, 1, 0, 0, 0); yield || err != nil {
 			return err
 		}
 		return nil
@@ -887,10 +887,10 @@ func TestRemote_MapsReplies(t *testing.T) {
 		assert.NoError(down.ExecuteTask(ctx, "http://down.verify:428/task", &flow.Flow))
 		delay, multiplier, maxDelay, ok := flow.RedeliverRequested()
 		if assert.True(ok, "a refused connection defers the step") {
-			// Spread by up to 20% either way, the delay and its cap by the same factor.
-			assert.True(delay >= 800*time.Millisecond && delay <= 1200*time.Millisecond, "delay %v", delay)
-			assert.Equal(2.0, multiplier)
-			assert.True((30*delay-maxDelay).Abs() < time.Microsecond, "the cap %v is not spread by the delay's factor (%v)", maxDelay, delay)
+			// The delay drawn for this redelivery, shortened by up to 20%.
+			assert.True(delay >= 800*time.Millisecond && delay <= time.Second, "delay %v", delay)
+			assert.Equal(1.0, multiplier)
+			assert.Equal(30*time.Second, maxDelay)
 		}
 
 		// A dial still hanging when the budget runs out never reached the server: the step waits, not fails.
@@ -1012,7 +1012,8 @@ func (timedOutReads) Read([]byte) (int, error) {
 }
 
 // TestRemote_SpreadsItsRedeliveries pins the jitter on a redelivery's backoff: the steps a server's outage left waiting
-// share a schedule, and each redelivery's delay is spread so they do not reach the server together as it comes back.
+// share a schedule, and each redelivery's delay is shortened at random so they do not reach the server together as it
+// comes back.
 func TestRemote_SpreadsItsRedeliveries(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
@@ -1023,7 +1024,7 @@ func TestRemote_SpreadsItsRedeliveries(t *testing.T) {
 		assert.NoError(down.ExecuteTask(t.Context(), "http://down.verify:428/task", &flow.Flow))
 		delay, _, _, ok := flow.RedeliverRequested()
 		if assert.True(ok, "a refused connection defers the step") {
-			assert.True(delay >= 800*time.Millisecond && delay <= 1200*time.Millisecond, "delay %v", delay)
+			assert.True(delay >= 800*time.Millisecond && delay <= time.Second, "delay %v", delay)
 			delays[delay] = true
 		}
 	}
