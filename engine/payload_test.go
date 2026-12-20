@@ -147,6 +147,19 @@ func TestPayloadSize_CreateRejectsWithoutInserting(t *testing.T) {
 	flows, err := enginetest.ListAll(ctx, e, workflow.Query{})
 	assert.NoError(err)
 	assert.Len(flows, 0, "a rejected Create must insert nothing")
+
+	// Continue and Fork hold the baggage of their own options to the same limit.
+	flowKey, _, err := e.Run(ctx, "ps/create/wf", nil, nil)
+	assert.MustNoError(err)
+	history, err := e.History(ctx, flowKey)
+	assert.MustNoError(err)
+	_, err = e.Continue(ctx, flowKey, nil, &workflow.FlowOptions{Baggage: big})
+	assert.Equal(http.StatusRequestEntityTooLarge, errors.StatusCode(err), "%v", err)
+	_, err = e.Fork(ctx, history[0].StepKey, nil, &workflow.FlowOptions{Baggage: big})
+	assert.Equal(http.StatusRequestEntityTooLarge, errors.StatusCode(err), "%v", err)
+	flows, err = enginetest.ListAll(ctx, e, workflow.Query{})
+	assert.NoError(err)
+	assert.Len(flows, 1, "only the flow they were refused for")
 }
 
 // TestPayloadSize_RefsCarryStateTheFinalStateCannotHold pins what the limit means for a flow. Mid-flow, each
@@ -474,12 +487,12 @@ func TestPayloadText_ContinueForkAndInterruptRefuseUnstorableText(t *testing.T) 
 	flowKey, outcome, err := e.Run(ctx, "pt/later/wf", nil, nil)
 	assert.MustNoError(err)
 	assert.Must(assert.Equal(workflow.StatusCompleted, outcome.Status, outcome.Error))
-	_, err = e.Continue(ctx, flowKey, map[string]any{"doc": json.RawMessage("\"a\xffb\"")})
+	_, err = e.Continue(ctx, flowKey, map[string]any{"doc": json.RawMessage("\"a\xffb\"")}, nil)
 	assert.Equal(http.StatusBadRequest, errors.StatusCode(err), "Continue: %v", err)
 	history, err := e.History(ctx, flowKey)
 	assert.MustNoError(err)
 	assert.Must(assert.True(len(history) > 0))
-	_, err = e.Fork(ctx, history[0].StepKey, map[string]any{"doc": json.RawMessage("\"a\xffb\"")})
+	_, err = e.Fork(ctx, history[0].StepKey, map[string]any{"doc": json.RawMessage("\"a\xffb\"")}, nil)
 	assert.Equal(http.StatusBadRequest, errors.StatusCode(err), "Fork: %v", err)
 
 	_, outcome, err = e.Run(ctx, "pt/later/park", nil, nil)

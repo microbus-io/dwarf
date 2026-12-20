@@ -85,7 +85,7 @@ func TestForkConcurrentflow(t *testing.T) {
 	for _, stepKey := range forkAt {
 		forks.Go(func() {
 			for range 5 {
-				forkKey, err := eng.Fork(ctx, stepKey, nil)
+				forkKey, err := eng.Fork(ctx, stepKey, nil, nil)
 				if err != nil {
 					failed.Add(1)
 					t.Logf("fork: %v", err)

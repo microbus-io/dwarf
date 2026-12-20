@@ -231,7 +231,7 @@ func TestContinue_ReducerErrorIs400(t *testing.T) {
 	}
 	assert.Equal(workflow.StatusCompleted, outcome.Status)
 
-	nextKey, err := eng.Continue(ctx, flowKey, map[string]any{"total": "not a number"})
+	nextKey, err := eng.Continue(ctx, flowKey, map[string]any{"total": "not a number"}, nil)
 	assert.Error(err)
 	assert.Equal("", nextKey)
 	assert.Equal(http.StatusBadRequest, errors.StatusCode(err))

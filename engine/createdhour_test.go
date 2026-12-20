@@ -129,7 +129,7 @@ func TestCreatedHour_EveryRowCarriesItsFlowsHour(t *testing.T) {
 	if !assert.NoError(err) || !assert.Equal(workflow.StatusCompleted, outcome.Status, outcome.Error) {
 		return
 	}
-	turnKey, err := e.Continue(ctx, rootKey, nil)
+	turnKey, err := e.Continue(ctx, rootKey, nil, nil)
 	if !assert.NoError(err) {
 		return
 	}
@@ -156,7 +156,7 @@ func TestCreatedHour_EveryRowCarriesItsFlowsHour(t *testing.T) {
 	if !assert.NotEqual("", leafKey) {
 		return
 	}
-	forkKey, err := e.Fork(ctx, leafKey, nil)
+	forkKey, err := e.Fork(ctx, leafKey, nil, nil)
 	if !assert.NoError(err) {
 		return
 	}
@@ -317,9 +317,9 @@ func TestCreatedHour_WrongHourIsNotFound(t *testing.T) {
 	notFound("History", err)
 	_, err = e.Step(ctx, wrongStep)
 	notFound("Step", err)
-	_, err = e.Fork(ctx, wrongStep, nil)
+	_, err = e.Fork(ctx, wrongStep, nil, nil)
 	notFound("Fork", err)
-	_, err = e.Continue(ctx, wrongDone, nil)
+	_, err = e.Continue(ctx, wrongDone, nil, nil)
 	notFound("Continue", err)
 	err = e.Delete(ctx, wrongDone)
 	notFound("Delete", err)

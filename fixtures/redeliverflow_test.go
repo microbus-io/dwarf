@@ -224,7 +224,7 @@ func TestRedeliverflow(t *testing.T) {
 		assert.Equal(1, wait.Redeliveries, "the task's retries spent none of the bound")
 
 		// A fork re-runs the step from the start: both counts start over.
-		forkKey, err := eng.Fork(ctx, wait.StepKey, map[string]any{"forked": true})
+		forkKey, err := eng.Fork(ctx, wait.StepKey, map[string]any{"forked": true}, nil)
 		assert.MustNoError(err)
 		outcome, err = eng.Await(ctx, forkKey)
 		assert.MustNoError(err)

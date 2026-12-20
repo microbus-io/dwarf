@@ -17,10 +17,11 @@ limitations under the License.
 /*
 The opaque baggage set in FlowOptions.Baggage at Create is stored on the flow row and delivered, via
 the dispatch context, to every LoadGraph and ExecuteTask call for the flow's lifetime - including
-subgraph flows, which inherit the parent's baggage, and Continue turns, which inherit the continued flow's.
+subgraph flows, which inherit the parent's baggage, and Continue turns and forks, which inherit their source's
+unless their own options set one.
 The engine never interprets it; the host reads it with workflow.BaggageFrom(ctx). This wires capturing
 loader/executor shims to assert baggage reaches every call site identically, across a subgraph boundary
-and a Continue.
+a Continue and a Fork.
 */
 package fixtures
 
@@ -176,7 +177,7 @@ func TestBaggageflow(t *testing.T) {
 		mu.Unlock()
 
 		// Turn 2 (Continue) must inherit turn 1's baggage even though the caller passes none.
-		nextKey, err := eng.Continue(ctx, flowKey, nil)
+		nextKey, err := eng.Continue(ctx, flowKey, nil, nil)
 		if !assert.NoError(err) {
 			return
 		}
@@ -205,6 +206,73 @@ func TestBaggageflow(t *testing.T) {
 			}
 			assert.Equal("bob", got["actor"], "continued task %s", task)
 			assert.Equal("s2", got["scope"], "continued task %s", task)
+		}
+	})
+
+	// A continued flow and a fork run every task with the baggage their own options set, and none of the source's: the
+	// subgraph the continued flow spawns, and the caller above a step forked inside a subgraph. An empty object leaves
+	// them with none, which is how a host runs them for a caller with no identity.
+	t.Run("baggage_replaced_by_continue_and_fork", func(t *testing.T) {
+		assert := testarossa.For(t)
+
+		sourceKey, outcome, err := eng.Run(ctx, "baggageflow.verify:428/parent", nil, &workflow.FlowOptions{
+			Baggage: map[string]any{"actor": "admin", "scope": "all"},
+		})
+		assert.MustNoError(err)
+		assert.Equal(workflow.StatusCompleted, outcome.Status, outcome.Error)
+		history, err := eng.History(ctx, sourceKey)
+		assert.MustNoError(err)
+		var innerStepKey string
+		for _, step := range history {
+			if step.Subgraph && len(step.SubHistory) == 1 {
+				innerStepKey = step.SubHistory[0].StepKey
+			}
+		}
+		if !assert.NotEqual("", innerStepKey) {
+			return
+		}
+
+		for name, replacement := range map[string]map[string]any{
+			"replaced": {"actor": "carol"},
+			"cleared":  {},
+		} {
+			opts := &workflow.FlowOptions{Baggage: replacement}
+			for op, tc := range map[string]struct {
+				start func() (string, error)
+				tasks []string
+			}{
+				"continue": {
+					start: func() (string, error) { return eng.Continue(ctx, sourceKey, nil, opts) },
+					tasks: []string{"baggageflow.verify:428/task-a", "baggageflow.verify:428/run-inner", "baggageflow.verify:428/task-x"},
+				},
+				"fork": {
+					start: func() (string, error) { return eng.Fork(ctx, innerStepKey, nil, opts) },
+					tasks: []string{"baggageflow.verify:428/run-inner", "baggageflow.verify:428/task-x"},
+				},
+			} {
+				mu.Lock()
+				seenLoad = map[string]map[string]any{}
+				seenTask = map[string]map[string]any{}
+				mu.Unlock()
+				newKey, err := tc.start()
+				assert.MustNoError(err)
+				outcome, err := eng.Await(ctx, newKey)
+				assert.MustNoError(err)
+				assert.Equal(workflow.StatusCompleted, outcome.Status, outcome.Error)
+
+				mu.Lock()
+				assert.Equal(len(tc.tasks), len(seenTask), "%s, %s", op, name)
+				for _, task := range tc.tasks {
+					got, ran := seenTask[task]
+					assert.True(ran, "%s, %s: task %s", op, name, task)
+					assert.Equal(len(replacement), len(got), "%s, %s: task %s got %v", op, name, task, got)
+					assert.Equal(replacement["actor"], got["actor"], "%s, %s: task %s", op, name, task)
+				}
+				if op == "continue" {
+					assert.Equal(replacement["actor"], seenLoad["baggageflow.verify:428/inner"]["actor"], name)
+				}
+				mu.Unlock()
+			}
 		}
 	})
 

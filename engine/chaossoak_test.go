@@ -150,7 +150,7 @@ func TestChaosSoak(t *testing.T) {
 						recordSteps(k)
 					case 4:
 						if sk := randStep(); sk != "" {
-							if fk, err := eng.Fork(ctx, sk, nil); err == nil {
+							if fk, err := eng.Fork(ctx, sk, nil, nil); err == nil {
 								addFlow(fk)
 							}
 						}
@@ -487,7 +487,7 @@ func TestChaosSoak_Faults(t *testing.T) {
 						recordSteps(k)
 					case 4:
 						if sk := randStep(); sk != "" {
-							if fk, err := eng.Fork(opCtx, sk, nil); err == nil {
+							if fk, err := eng.Fork(opCtx, sk, nil, nil); err == nil {
 								addFlow(fk)
 							}
 						}

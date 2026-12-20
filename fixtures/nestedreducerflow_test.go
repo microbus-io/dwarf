@@ -271,7 +271,7 @@ func TestNestedreducerflow(t *testing.T) {
 			"tags":     map[string]any{"over": "ride"},
 			"total":    0,
 			"last":     "over",
-		})
+		}, nil)
 		if !assert.NoError(err) {
 			return
 		}
@@ -330,7 +330,7 @@ func TestNestedreducerflow(t *testing.T) {
 		if !assert.NotEqual("", failedKey) {
 			return
 		}
-		forkKey, err := eng.Fork(ctx, failedKey, map[string]any{"failAt": ""})
+		forkKey, err := eng.Fork(ctx, failedKey, map[string]any{"failAt": ""}, nil)
 		if !assert.NoError(err) {
 			return
 		}

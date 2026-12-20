@@ -89,7 +89,7 @@ func TestDeleteguardsflow_ForkRejectsADoomedFlow(t *testing.T) {
 		if !assert.NotEqual("", bStepKey) {
 			return
 		}
-		_, err = eng.Fork(ctx, bStepKey, nil)
+		_, err = eng.Fork(ctx, bStepKey, nil, nil)
 		if assert.Error(err, "Fork must refuse a flow marked DeleteOnCompletion") {
 			assert.Equal(http.StatusConflict, errors.StatusCode(err))
 		}
@@ -111,7 +111,7 @@ func TestDeleteguardsflow_ForkRejectsADoomedFlow(t *testing.T) {
 		}
 
 		// The control: while healthy, this exact step forks cleanly.
-		forkKey, err := eng.Fork(ctx, stepKey, nil)
+		forkKey, err := eng.Fork(ctx, stepKey, nil, nil)
 		if !assert.NoError(err, "the step must be forkable before the flow is doomed") {
 			return
 		}
@@ -124,7 +124,7 @@ func TestDeleteguardsflow_ForkRejectsADoomedFlow(t *testing.T) {
 			return
 		}
 
-		_, err = eng.Fork(ctx, stepKey, nil)
+		_, err = eng.Fork(ctx, stepKey, nil, nil)
 		if assert.Error(err, "Fork must refuse a flow scheduled for deletion") {
 			assert.Equal(http.StatusConflict, errors.StatusCode(err))
 		}
@@ -162,7 +162,7 @@ func TestDeleteguardsflow_ContinueRejectsADoomedFlow(t *testing.T) {
 		return
 	}
 
-	_, err = eng.Continue(ctx, flowKey, nil)
+	_, err = eng.Continue(ctx, flowKey, nil, nil)
 	if assert.Error(err) {
 		assert.Equal(http.StatusConflict, errors.StatusCode(err), "%v", err)
 	}

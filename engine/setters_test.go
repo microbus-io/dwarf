@@ -114,12 +114,12 @@ func TestOperations_UnmarshalableInputIs400(t *testing.T) {
 	const key = "1-0-1-0123456789abcdef"
 	const stepKey = "1-0-1-1-0123456789abcdef"
 	assert.Equal(http.StatusNotFound, errors.StatusCode(e.Resume(t.Context(), key, nil)))
-	_, err := e.Fork(t.Context(), stepKey, nil)
+	_, err := e.Fork(t.Context(), stepKey, nil, nil)
 	assert.Equal(http.StatusNotFound, errors.StatusCode(err))
 
 	bad := map[string]any{"ch": make(chan int)}
 	assert.Equal(http.StatusBadRequest, errors.StatusCode(e.Resume(t.Context(), key, bad)))
-	_, err = e.Fork(t.Context(), stepKey, bad)
+	_, err = e.Fork(t.Context(), stepKey, bad, nil)
 	assert.Equal(http.StatusBadRequest, errors.StatusCode(err))
 }
 

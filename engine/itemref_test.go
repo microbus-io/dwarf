@@ -125,7 +125,7 @@ func TestItemRefs_BranchPointsIntoTheArray(t *testing.T) {
 			break
 		}
 	}
-	forked, err := e.Fork(ctx, checkKey, nil)
+	forked, err := e.Fork(ctx, checkKey, nil, nil)
 	assert.NoError(err)
 	forkOutcome, err := e.Await(ctx, forked)
 	assert.NoError(err)

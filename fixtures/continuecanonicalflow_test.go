@@ -75,7 +75,7 @@ func TestContinuecanonicalflow(t *testing.T) {
 
 	// Turn 2 re-contributes the SAME element, but as a struct - the byte-different spelling. The union
 	// reducer must recognize it as the element already present, not append a duplicate.
-	nextKey, err := eng.Continue(ctx, flowKey, map[string]any{"tags": []tagStruct{{Z: "1", A: "2"}}})
+	nextKey, err := eng.Continue(ctx, flowKey, map[string]any{"tags": []tagStruct{{Z: "1", A: "2"}}}, nil)
 	if !assert.NoError(err) {
 		return
 	}
@@ -92,7 +92,7 @@ func TestContinuecanonicalflow(t *testing.T) {
 	assert.Equal(1, len(tags), "the same element in a different spelling must dedupe, got %#v", tags)
 
 	// And a genuinely new element still unions in.
-	thirdKey, err := eng.Continue(ctx, nextKey, map[string]any{"tags": []tagStruct{{Z: "9", A: "8"}}})
+	thirdKey, err := eng.Continue(ctx, nextKey, map[string]any{"tags": []tagStruct{{Z: "9", A: "8"}}}, nil)
 	if !assert.NoError(err) {
 		return
 	}

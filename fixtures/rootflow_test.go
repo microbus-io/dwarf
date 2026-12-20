@@ -140,7 +140,7 @@ func TestRootFlowID_ForkIsItsOwnRoot(t *testing.T) {
 	if !assert.NoError(err) || !assert.True(len(steps) > 0) {
 		return
 	}
-	forkKey, err := e.Fork(ctx, steps[0].StepKey, nil)
+	forkKey, err := e.Fork(ctx, steps[0].StepKey, nil, nil)
 	if !assert.NoError(err) {
 		return
 	}
@@ -184,7 +184,7 @@ func TestRootFlowID_ContinueStartsFreshRoot(t *testing.T) {
 	}
 	assert.Equal(workflow.StatusCompleted, out.Status)
 
-	nextKey, err := e.Continue(ctx, firstKey, nil)
+	nextKey, err := e.Continue(ctx, firstKey, nil, nil)
 	if !assert.NoError(err) {
 		return
 	}

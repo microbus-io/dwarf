@@ -730,7 +730,7 @@ func TestGracefulCancelFlow(t *testing.T) {
 		if !assert.NotEqual("", aKey) {
 			return
 		}
-		forkKey, err := eng.Fork(ctx, aKey, map[string]any{"fixed": true})
+		forkKey, err := eng.Fork(ctx, aKey, map[string]any{"fixed": true}, nil)
 		if !assert.NoError(err) {
 			return
 		}

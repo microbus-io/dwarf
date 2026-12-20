@@ -155,7 +155,7 @@ func TestArchiveVisibility_AMarkedTreeIsHidden(t *testing.T) {
 	assert.Zero(closedListed(t, e))
 	assertHidden(t, e, rootKey, rootStep, "a marked root")
 	assertHidden(t, e, childKey, childStep, "a child of a marked root")
-	_, err = e.Fork(ctx, rootStep, nil)
+	_, err = e.Fork(ctx, rootStep, nil, nil)
 	assert.Equal(http.StatusNotFound, errors.StatusCode(err), "a tree marked for deletion is deleted, so not forked")
 
 	// Found through the directory - a tree archived two or more days after its creation - the answer is the same.
@@ -163,7 +163,7 @@ func TestArchiveVisibility_AMarkedTreeIsHidden(t *testing.T) {
 		migrations.FlowsTable(today), today)
 	assert.MustNoError(err)
 	for _, step := range []string{rootStep, childStep} {
-		_, err = e.Fork(ctx, step, nil)
+		_, err = e.Fork(ctx, step, nil, nil)
 		assert.Equal(http.StatusNotFound, errors.StatusCode(err), "through the directory, too")
 	}
 }

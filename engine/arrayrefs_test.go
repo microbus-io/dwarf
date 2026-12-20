@@ -274,7 +274,7 @@ func TestArrayRefs_ForkAndContinueMidLoop(t *testing.T) {
 			mid = step.StepKey
 		}
 	}
-	forked, err := e.Fork(ctx, mid, nil)
+	forked, err := e.Fork(ctx, mid, nil, nil)
 	assert.NoError(err)
 	awaitLoop(t, e, forked, steps)
 	_, _, forkedFlowID, _, err := keys.ParseFlowKey(forked)
@@ -293,7 +293,7 @@ func TestArrayRefs_ForkAndContinueMidLoop(t *testing.T) {
 		}
 	}
 
-	next, err := e.Continue(ctx, fk, nil)
+	next, err := e.Continue(ctx, fk, nil, nil)
 	assert.NoError(err)
 	awaitLoop(t, e, next, 2*steps)
 }

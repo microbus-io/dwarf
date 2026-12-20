@@ -159,7 +159,7 @@ func TestStaterefsflow(t *testing.T) {
 		assert.NoError(err)
 		assert.Equal(workflow.StatusCompleted, outcome.Status)
 
-		next, err := eng.Continue(ctx, flowKey, map[string]any{"pages": []string{"q1", "q2"}})
+		next, err := eng.Continue(ctx, flowKey, map[string]any{"pages": []string{"q1", "q2"}}, nil)
 		assert.NoError(err)
 		turn2, err := eng.Await(ctx, next)
 		assert.NoError(err)
@@ -191,7 +191,7 @@ func TestStaterefsflow(t *testing.T) {
 		}
 		assert.NotEqual("", branchKey)
 
-		forked, err := eng.Fork(ctx, branchKey, nil)
+		forked, err := eng.Fork(ctx, branchKey, nil, nil)
 		assert.NoError(err)
 		forkOutcome, err := eng.Await(ctx, forked)
 		assert.NoError(err)

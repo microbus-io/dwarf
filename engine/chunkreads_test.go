@@ -90,7 +90,7 @@ func TestChunkedDeletion_APartlyDeletedTreeReadsAsDeleted(t *testing.T) {
 	_, _, err = e.Fingerprint(ctx, fk)
 	assert.NoError(err, "Fingerprint serves what Snapshot does")
 	assert.NoError(e.Delete(ctx, fk), "a repeated Delete of a tree in deletion is success")
-	_, err = e.Fork(ctx, rootStep, nil)
+	_, err = e.Fork(ctx, rootStep, nil, nil)
 	assert.Equal(http.StatusConflict, errors.StatusCode(err), "a tree marked for deletion is not forked")
 
 	e.diags.Seams().Resume(diagnostics.CheckpointReapChunkDone)

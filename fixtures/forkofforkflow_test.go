@@ -98,7 +98,7 @@ func TestForkOfForkflow(t *testing.T) {
 	if !assert.NotEqual("", xKey) {
 		return
 	}
-	fork1Key, err := eng.Fork(ctx, xKey, nil)
+	fork1Key, err := eng.Fork(ctx, xKey, nil, nil)
 	if !assert.NoError(err) {
 		return
 	}
@@ -119,7 +119,7 @@ func TestForkOfForkflow(t *testing.T) {
 	if !assert.NotEqual("", yKey) {
 		return
 	}
-	fork2Key, err := eng.Fork(ctx, yKey, nil)
+	fork2Key, err := eng.Fork(ctx, yKey, nil, nil)
 	if !assert.NoError(err) {
 		return
 	}

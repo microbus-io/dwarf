@@ -321,7 +321,7 @@ func TestDelete_AnArchivedTreeWaitsForAForkOfIt(t *testing.T) {
 	}
 	forked := make(chan result, 1)
 	go func() {
-		fk, err := e.Fork(ctx, history[0].StepKey, nil)
+		fk, err := e.Fork(ctx, history[0].StepKey, nil, nil)
 		forked <- result{fk, err}
 	}()
 	assert.True(e.diags.Seams().WaitTimeout(ctx, diagnostics.CheckpointForkRootLocked, 10*time.Second))

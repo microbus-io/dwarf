@@ -132,7 +132,7 @@ func TestForkInterruptedCohortFlow(t *testing.T) {
 		if !assert.NotEqual("", aKey) {
 			return
 		}
-		forkKey, err := eng.Fork(ctx, aKey, nil)
+		forkKey, err := eng.Fork(ctx, aKey, nil, nil)
 		assert.Error(err)
 		assert.Equal("", forkKey)
 		assert.Equal(http.StatusConflict, errors.StatusCode(err))

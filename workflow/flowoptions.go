@@ -23,27 +23,30 @@ import (
 	"github.com/microbus-io/errors"
 )
 
-// FlowOptions sets a flow's policy at genesis - Create or Run only. Derived operations (Continue, Fork)
-// do not take FlowOptions; they inherit policy from their source, so the operation is the
-// inherit-vs-default selector. A nil *FlowOptions, or any zero field, uses the engine's defaults.
+// FlowOptions sets a new flow's policy. In Create and Run a nil *FlowOptions, or any zero field, uses the engine's
+// defaults. In Continue and Fork it inherits from the flow continued or forked, and a field that is set replaces the
+// inherited value. DeleteOnCompletion is never inherited.
 type FlowOptions struct {
 	// Priority orders flows competing for workers: between 1 and the engine's maximum
-	// priority (5 by default), lower runs first. Zero means "unset" and takes the
-	// midpoint of the range (3 by default). Create rejects a value outside the range.
+	// priority (5 by default), lower runs first. Zero means "unset": in Create and Run it takes the
+	// midpoint of the range (3 by default), and in Continue and Fork it inherits. A value outside the range is refused.
 	Priority int `json:"priority,omitzero"`
 	// FairnessKey groups flows for fair scheduling, typically a tenant.
 	// Empty uses the "" bucket. A key is at most 256 ASCII letters, digits, '-', '_'
-	// and '.'; Create rejects any other.
+	// and '.'; Create rejects any other. Continue and Fork cannot move a flow back to the "" bucket, since an empty
+	// key inherits.
 	FairnessKey string `json:"fairnessKey,omitzero"`
 	// FairnessWeight is the relative dispatch share of the fairness key, a whole number from 1 to
 	// 1,000,000: a key at weight 4 gets about 4x the share of a key at weight 1. Zero uses a weight
-	// of 1. Create rejects a negative weight and one above 1,000,000.
+	// of 1. Create rejects a negative weight and one above 1,000,000. In Continue and Fork a zero weight inherits,
+	// unless FairnessKey names a different key: the weight is then the default, as in Create.
 	FairnessWeight int `json:"fairnessWeight,omitzero"`
 	// TimeBudget overrides the engine's default per-task time budget for this flow, bounding every
 	// ExecuteTask call's context deadline. Subgraph descendants inherit it. Zero uses the engine's
-	// SetTimeBudget default. Frozen at Create and immutable for the flow's life; a per-task default, not a
-	// flow-wide deadline. It runs from when a replica takes the step up, so the engine's own reads before the
-	// call count against it; a budget spent before the call fails the task as a timeout without calling it.
+	// SetTimeBudget default in Create and Run, and inherits in Continue and Fork. Frozen when the flow is made
+	// and immutable for the flow's life; a per-task default, not a flow-wide deadline. It runs from when a
+	// replica takes the step up, so the engine's own reads before the call count against it; a budget spent
+	// before the call fails the task as a timeout without calling it.
 	//
 	// Create rejects a negative value, or a positive one below 1ms - the budget is persisted in
 	// milliseconds, so a sub-millisecond value would truncate to zero and dispatch every task with a
@@ -61,9 +64,15 @@ type FlowOptions struct {
 	DeleteOnCompletion bool `json:"deleteOnCompletion,omitzero"`
 	// Baggage is opaque, host-defined context (identity/claims, tenant, locale, ...) carried with the
 	// flow. The engine never interprets it: it is set once here, stored on the flow, inherited by
-	// subgraphs and Continue, and delivered to every Host LoadGraph/ExecuteTask call via the dispatch
+	// subgraphs, Continue and Fork, and delivered to every Host LoadGraph/ExecuteTask call via the dispatch
 	// context - read it with BaggageFrom(ctx). Any JSON-marshalable object (a struct or map); the host
-	// receives it back as a workflow.State, exactly like flow state. A non-object value is delivered as an empty State.
+	// receives it back as a workflow.State, exactly like flow state. Any other JSON value - a string, an array - fails
+	// the flow's tasks.
+	//
+	// In Continue and Fork, Baggage that is set replaces the inherited baggage whole, and a nil one inherits it. A host
+	// that carries its caller's identity here must therefore set it for a caller that has none: pass an empty object,
+	// such as map[string]any{}, which clears it. A nil map or pointer clears it too. In JSON an absent or null "baggage"
+	// inherits, so a client that writes the JSON itself sends {} to clear it.
 	Baggage any `json:"baggage,omitzero"`
 }
 
@@ -76,8 +85,21 @@ type flowOptionsJSON struct {
 // flowOptionsFields is FlowOptions without its methods, so the JSON form can embed it without recursing.
 type flowOptionsFields FlowOptions
 
-// MarshalJSON encodes the options, TimeBudget as "timeBudgetMillis".
+// MarshalJSON encodes the options, TimeBudget as "timeBudgetMillis". Baggage that is set is never encoded as null, which
+// reads back as not set: a nil map or pointer is encoded as an empty object.
 func (o FlowOptions) MarshalJSON() ([]byte, error) {
+	if o.Baggage != nil {
+		baggage, err := json.Marshal(o.Baggage)
+		if err != nil {
+			return nil, errors.Trace(err)
+		}
+		// A nil map or pointer in the interface is how a caller says "no identity". Sent as null it would decode to a nil
+		// Baggage, and a Continue or Fork would then run as its source's identity.
+		if string(baggage) == "null" {
+			baggage = []byte("{}")
+		}
+		o.Baggage = json.RawMessage(baggage)
+	}
 	w := flowOptionsJSON{flowOptionsFields: (*flowOptionsFields)(&o)}
 	if o.TimeBudget != 0 {
 		ms := millisRoundedUp(o.TimeBudget)

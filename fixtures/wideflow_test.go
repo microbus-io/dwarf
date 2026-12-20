@@ -64,7 +64,7 @@ func TestWideflow(t *testing.T) {
 				seedKey = step.StepKey
 			}
 		}
-		forkKey, err := eng.Fork(ctx, seedKey, nil)
+		forkKey, err := eng.Fork(ctx, seedKey, nil, nil)
 		if !assert.NoError(err) {
 			return
 		}

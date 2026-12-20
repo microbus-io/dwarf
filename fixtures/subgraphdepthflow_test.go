@@ -137,7 +137,7 @@ func TestSubgraphDepthFlow(t *testing.T) {
 		// Forked at the deepest step, the clone runs it again at depth 64, where its spawn is refused again. Cloned
 		// at depth 0, it would nest 64 levels further.
 		_, stepKey := deepestOf(t, rootKey)
-		forkKey, err := eng.Fork(ctx, stepKey, nil)
+		forkKey, err := eng.Fork(ctx, stepKey, nil, nil)
 		assert.MustNoError(err)
 		outcome, err := eng.Await(ctx, forkKey)
 		assert.MustNoError(err)

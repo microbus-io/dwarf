@@ -272,7 +272,7 @@ func runForkChain(ctx context.Context, eng *engine.Engine) error {
 	if len(hist) == 0 {
 		return fmt.Errorf("fork source has empty history")
 	}
-	fkey, err := eng.Fork(cctx, hist[len(hist)/2].StepKey, map[string]any{"forked": true})
+	fkey, err := eng.Fork(cctx, hist[len(hist)/2].StepKey, map[string]any{"forked": true}, nil)
 	if err != nil {
 		return err
 	}
@@ -343,7 +343,7 @@ func runContinueChain(ctx context.Context, eng *engine.Engine) error {
 		return err
 	}
 	for turn := range 2 {
-		nk, err := eng.Continue(cctx, key, map[string]any{"turn": turn})
+		nk, err := eng.Continue(cctx, key, map[string]any{"turn": turn}, nil)
 		if err != nil {
 			return err
 		}

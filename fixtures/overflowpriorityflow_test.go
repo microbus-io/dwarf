@@ -152,13 +152,13 @@ func TestOverflowPriorityflow(t *testing.T) {
 	assert.Equal(4, ranAt("out"))
 
 	// Continue and Fork on the dispatcher, whose own Create would refuse priority 8, inherit it.
-	cont, err := eng.Continue(ctx, outs[0], nil)
+	cont, err := eng.Continue(ctx, outs[0], nil, nil)
 	assert.NoError(err)
 	history, err := eng.History(ctx, outs[1])
 	assert.NoError(err)
 	var fork string
 	if assert.True(len(history) > 0) {
-		fork, err = eng.Fork(ctx, history[0].StepKey, nil)
+		fork, err = eng.Fork(ctx, history[0].StepKey, nil, nil)
 		assert.NoError(err)
 	}
 	turn() // in case a doorbell found no room; the derived flows' steps are then the plan's

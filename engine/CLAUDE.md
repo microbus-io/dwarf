@@ -324,13 +324,27 @@ Create held in `LoadGraph` ended by Shutdown, a `LoadGraph` that ignores its ctx
 Await, a Poll, a Run's await and a ShardInfo ended with a 503, and the count recorded while the call is still
 counted in.
 
-**Policy is set once at genesis and inherited by derivation; the operation is the inherit-vs-default selector.**
-A flow's policy (priority, fairness, time budget, baggage) is authored
-explicitly via `FlowOptions` only at **genesis** - `Create`/`Run`. **Derived** operations carry policy from
-their source rather than taking `FlowOptions`: `Continue` inherits the policy of the flow it continues, `Fork`
-inherits the origin flow's, and subgraph children inherit the parent's. So there is no `opts` on
-`Continue`/`Fork`; choosing one of those operations *is* choosing "inherit." The explicit-policy escape hatch for
-a continuation is `Create` with the previous flow's final state (from `Snapshot`).
+**Policy is set once, when a flow is made: an option left unset means the default in `Create`/`Run`, and inherit in
+`Continue`/`Fork`.** A flow's policy is its priority, fairness, time budget and baggage. All four operations take
+`FlowOptions` and check them the same way (`checkFlowOptions`); `Create` resolves an unset one to the engine's default
+(`resolveFlowOptions`), `Continue` and `Fork` keep the source's (`flowScheduling.override`, `derivedBaggage`), and a
+subgraph child always inherits its parent's. Four rules of the override:
+- **Only a nil `Baggage` inherits; an empty object clears it**, and what is set replaces the source's whole, never
+  merged into it. The source's baggage is usually an identity, so a host that leaves it nil for a caller without one
+  runs that caller's flow as the source's. The engine cannot tell the two apart, so the godoc says it. A nil map or
+  pointer is set, and clears: `FlowOptions.MarshalJSON` encodes it as `{}`, since a null reads back as not set and would
+  turn "no identity" into the source's on the way through a host's transport
+  (`TestFlowOptions_JSONKeepsSetBaggageSet`).
+- **A key other than the source's does not take the source's weight**, but the default unless one is set. A key runs at
+  the lowest weight among its due steps, so one flow carrying another key's low weight would slow all that key has
+  queued. The same key keeps the source's weight, since a host may pass its tenant on every call.
+- **`DeleteOnCompletion` is never inherited**: unset is off.
+- **The graphs are the source's, never reloaded**, so new baggage reaches `LoadGraph` only for the subgraphs spawned
+  afterwards. A host that authorizes in `LoadGraph` checks the caller before it calls either operation.
+
+Pinned by `TestDerivedOptions_OverrideWhatTheySet` (every flow and step row of the new tree, from a live source and an
+archived one), `TestDerivedOptions_DeleteOnCompletionIsNotInherited`,
+`TestDerivedOptions_Refused`, `TestDerivedOptions_DeleteOnCompletion` and `fixtures/baggageflow_test.go`.
 
 **Create** - Creates a flow **and runs it**. Calls `LoadGraph` to fetch the graph, **validates it**
 (`graph.Validate()` after a nil check), then inserts the flow row (already `running`) and its entry-point
@@ -822,8 +836,7 @@ that ran across it (`historymodel_test.go`'s `drain`).
 **Fork** - The sole recovery/exploration operation, given closed-flow immutability. `Fork(stepKey,
 stateOverrides)` copies what re-running a chosen step of a closed flow needs into a brand-new, self-contained
 **root** flow, then re-runs from that step (optionally with `stateOverrides` applied onto its input). The original is
-never mutated. It takes no `FlowOptions` - as a derived operation it inherits the origin flow's scheduling and
-baggage. The fork point may be **any recorded step** - in the root flow or deep inside a subgraph (so an
+never mutated. It inherits the origin flow's scheduling and baggage, but for what its `FlowOptions` set. The fork point may be **any recorded step** - in the root flow or deep inside a subgraph (so an
 execution-DAG UI can fork from any clickable node). Returns the new flow's key.
 
 *Fork duplicates; it never merges, replays a fold or reasons about outcomes* (user, 2026-12-02). A step's `state` is
@@ -925,11 +938,12 @@ opt-in). So the widest frame a fork can copy within its deadline shrinks with th
 large fails. **Do not refuse a fork by size**: the engine does not know how fast the user's database is.
 
 *Scheduling and identity.* Scheduling (priority/fairness/time-budget) is inherited from the **root's frozen
-values**, resolved once and applied **uniformly to every copied flow and step**, because the original tree is
-uniform (subgraph children inherit the parent's scheduling) and a deep-subgraph fork's re-running leaf lives in a
-descendant, so it must carry the same values. The new root mints a fresh detached trace (like `Continue`), sets
-`forked_from_step` to the *original* fork step's id (provenance), and does **not** notify or auto-delete. Each copied
-flow copies its origin's `cancel_reason`, but NOT its `cancel_watermark` (see **Cancel**).
+values**, overridden by the caller's options, resolved once and applied **uniformly to every copied flow and step**,
+because the original tree is uniform (subgraph children inherit the parent's scheduling) and a deep-subgraph fork's re-running leaf lives in a
+descendant, so it must carry the same values. Baggage the options set replaces that of **every** copied flow, the
+callers above the cut step among them, or they would re-run with the source's. The new root mints a fresh detached
+trace (like `Continue`), sets `forked_from_step` to the *original* fork step's id (provenance), and is deleted on
+completion only if the caller's options ask for it, whatever the source was. Each copied flow copies its origin's `cancel_reason`, but NOT its `cancel_watermark` (see **Cancel**).
 
 *Caveat:* a copied row keeps the **origin's** timestamps (`created_at`/`started_at`/`updated_at`); only the chain
 steps are stamped fork-time (`NOW_UTC()`), the cut step's creation and start included. Every copied step carries the
@@ -966,8 +980,8 @@ always targets roots only (deleting a subgraph child directly would strand its p
 flow runs the same stored graph (its bytes and `graph_hash` copied, never reloaded) and is returned **`running`**
 (like `Create`). The prior flow's `final_state` passes through unfiltered as the new flow's initial state; a
 workflow author wanting narrower carryover scrubs with an entry adapter task using `flow.Del`. As a **derived**
-operation `Continue` takes no `FlowOptions`: it **inherits the source's policy** (priority/fairness/budget/
-baggage); a caller wanting different policy uses `Create` with the source's final state (from `Snapshot`).
+operation `Continue` **inherits the source's policy** (priority/fairness/budget/baggage), but for what its
+`FlowOptions` set.
 
 *The engine keeps no chain.* Continue builds on exactly the flow it is given, so the caller holds the latest key,
 and continuing one flow twice gives two successors (`TestContinue_BuildsOnTheNamedFlow`). **Do not add a chain
@@ -2386,7 +2400,7 @@ wants a tighter per-task bound enforces it inside its `ExecuteTask` (or the task
 narrowing the deadline at dispatch is always allowed. The engine's budget is the outer ceiling.
 
 It is immutable for the flow's life, like `priority`, and **inherited by subgraph children** (`createSubgraphFlow` reads the parent's `time_budget_ms` alongside priority/fairness) and by
-`Continue` (from the flow it continues, since it takes no `FlowOptions`). A later `SetTimeBudget` change does not
+`Continue` and `Fork`, unless their options set one. A later `SetTimeBudget` change does not
 retro-edit existing flows; it only seeds flows created afterward. On a subgraph spawn the child's `LoadGraph` is
 bounded by the caller flow's budget; the create-time `LoadGraph` runs on the caller's own request context instead.
 
@@ -2934,13 +2948,11 @@ dispatch **context** to every `LoadGraph` and `ExecuteTask` call for the flow's 
 long after creation - the host reads it with `workflow.BaggageFrom(ctx)`. The engine never interprets it; a host
 uses it to carry the original caller's identity (e.g. mint a fresh token inside its `ExecuteTask`). It is
 **inherited** by subgraph flows (`createSubgraphFlow` copies the parent's `baggage`) and by `Continue` (the next
-turn reads the prior flow's `baggage` column and carries it forward - `Continue` takes no options, so the
-baggage always flows on), so a multi-turn conversation keeps the caller's identity across turns. A turn wanting
-narrower context scrubs it in an entry adapter task, or starts a fresh flow with `Create` and its own
-`FlowOptions.Baggage`.
+turn reads the prior flow's `baggage` column and carries it forward) and `Fork`, so a multi-turn conversation keeps
+the caller's identity across turns. A `Continue` or `Fork` for another caller sets its own `FlowOptions.Baggage`.
 
 **Delivery is context, authoring is `FlowOptions`.** Baggage is *set* explicitly and visibly (a typed
-`FlowOptions` field on `Create`/`Run`) but *read* ambiently (off ctx), so the value the engine never
+`FlowOptions` field) but *read* ambiently (off ctx), so the value the engine never
 interprets is not a parameter on every callback and task handler. The engine injects it into the ctx it hands the
 callbacks (in `processStep` for the per-step executor, and at the create-time `LoadGraph` call); the
 `ContextWithBaggage`/`BaggageFrom` helpers live in the `workflow` package so task-defining code reads baggage
@@ -3720,8 +3732,8 @@ midpoint of `1..max` (`SetMaxPriority`), the fairness key to `""`, the weight to
 `SetTimeBudget` (no ceiling; see "Time Budgets"). These values are immutable for the flow's life (switching a flow's
 fairness key mid-run would be a self-promotion abuse vector). This is the **genesis** path (`Create`/`Run`); the
 **derived** operations inherit instead - `createSubgraphFlow` from the parent (so a high-priority parent never
-silently spawns default-priority descendants), `Continue` from the flow it continues, `Fork` from the origin. See
-"Policy is set once at genesis" under Engine Operations.
+silently spawns default-priority descendants), `Continue` from the flow it continues, `Fork` from the origin, the
+latter two but for what their options set. See "Policy is set once" under Engine Operations.
 
 Propagation onto step rows: where the resolved values are in hand (the entry step), they are literal bind parameters;
 in the deep `processStep` paths (fan-out and the two fan-in inserts), the values - including the flow's frozen

@@ -180,7 +180,7 @@ func TestPayloadBytes_EveryWriterCountsWhatItWrites(t *testing.T) {
 		}
 	}
 	assert.Must(assert.NotEqual("", workKey, "the child's step"))
-	forked, err := e.Fork(ctx, workKey, map[string]any{"n": 2})
+	forked, err := e.Fork(ctx, workKey, map[string]any{"n": 2}, nil)
 	assert.MustNoError(err)
 	enginetest.AwaitFlowStatus(t, e, forked, workflow.StatusCompleted, timeout)
 

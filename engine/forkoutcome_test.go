@@ -108,7 +108,7 @@ func TestFork_CopiesOnlyTheChain(t *testing.T) {
 	assert.Equal(workflow.StatusFailed, origBad.Status)
 	assert.Contains(origBad.Error, "child diagnostic")
 
-	forkKey, err := e.Fork(ctx, doneKey, nil)
+	forkKey, err := e.Fork(ctx, doneKey, nil, nil)
 	assert.MustNoError(err)
 	forked, err := e.Await(ctx, forkKey)
 	assert.MustNoError(err)

@@ -343,13 +343,13 @@ func TestFaultSite_ForkCommit(t *testing.T) {
 
 	// The clone transaction fails once: Fork errors, the origin is byte-identical, and no clone rows exist.
 	e.diags.Seams().Inject(diagnostics.FaultForkCommit)
-	_, err = e.Fork(ctx, forkStepKey, nil)
+	_, err = e.Fork(ctx, forkStepKey, nil, nil)
 	assert.Error(err)
 	assert.Equal(originFS, readFinalState(t, e, originKey), "origin final_state mutated by a rolled-back Fork")
 	assert.Equal(flowsBefore, shardFlowCount(t, e, shard), "a rolled-back Fork left partial clone rows")
 
 	// Retry (fault consumed): Fork succeeds and the new flow runs to completion.
-	forkKey, err := e.Fork(ctx, forkStepKey, nil)
+	forkKey, err := e.Fork(ctx, forkStepKey, nil, nil)
 	assert.NoError(err)
 	assert.Equal(flowsBefore+1, shardFlowCount(t, e, shard))
 	forkOut, err := e.Await(ctx, forkKey)

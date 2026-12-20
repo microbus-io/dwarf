@@ -118,7 +118,7 @@ func TestForkflow_LinearWithOverride(t *testing.T) {
 	bKey := stepKeyByTask(t, eng, originKey, "B")
 	assert.NotEqual("", bKey)
 
-	forkKey, err := eng.Fork(ctx, bKey, map[string]any{"seed": "forked"})
+	forkKey, err := eng.Fork(ctx, bKey, map[string]any{"seed": "forked"}, nil)
 	assert.NoError(err)
 	assert.NotEqual(originKey, forkKey)
 
@@ -178,7 +178,7 @@ func TestForkflow_RecoverFailedStep(t *testing.T) {
 	bKey := stepKeyByTask(t, eng, originKey, "B")
 	assert.NotEqual("", bKey)
 
-	forkKey, err := eng.Fork(ctx, bKey, map[string]any{"ok": true})
+	forkKey, err := eng.Fork(ctx, bKey, map[string]any{"ok": true}, nil)
 	assert.NoError(err)
 
 	forkOutcome, err := eng.Await(ctx, forkKey)
@@ -225,7 +225,7 @@ func TestForkflow_ContinueBuildsOnTheNamedFlow(t *testing.T) {
 
 	// Fork the origin at B with a distinct override.
 	bKey := stepKeyByTask(t, eng, originKey, "B")
-	forkKey, err := eng.Fork(ctx, bKey, map[string]any{"seed": "forked"})
+	forkKey, err := eng.Fork(ctx, bKey, map[string]any{"seed": "forked"}, nil)
 	assert.NoError(err)
 	forkOutcome, err := eng.Await(ctx, forkKey)
 	assert.NoError(err)
@@ -235,7 +235,7 @@ func TestForkflow_ContinueBuildsOnTheNamedFlow(t *testing.T) {
 	// Continuing the origin builds on the origin (tag=origin), continuing the fork on the fork (tag=forked): B
 	// re-runs in each continuation reading the seed carried over from the final state it continues.
 	for key, want := range map[string]string{originKey: "origin", forkKey: "forked"} {
-		contKey, err := eng.Continue(ctx, key, map[string]any{})
+		contKey, err := eng.Continue(ctx, key, map[string]any{}, nil)
 		assert.NoError(err)
 		contOutcome, err := eng.Await(ctx, contKey)
 		assert.NoError(err)
@@ -299,7 +299,7 @@ func TestForkflow_FanoutForkOfFork(t *testing.T) {
 	// no orphan/limbo): when the rewound branch re-arrives, arrivals==size && failures>0 -> failed.
 	cell0 := failedCellKeyByIndex(t, eng, originKey, 0)
 	assert.NotEqual("", cell0)
-	fork1, err := eng.Fork(ctx, cell0, map[string]any{"fix": true})
+	fork1, err := eng.Fork(ctx, cell0, map[string]any{"fix": true}, nil)
 	assert.NoError(err)
 	fork1Outcome, err := eng.Await(ctx, fork1)
 	assert.NoError(err)
@@ -308,7 +308,7 @@ func TestForkflow_FanoutForkOfFork(t *testing.T) {
 	// Fork the FIRST fork at its still-failed branch 2 with a fix -> both branches good -> Join -> completed.
 	cell2 := failedCellKeyByIndex(t, eng, fork1, 2)
 	assert.NotEqual("", cell2)
-	fork2, err := eng.Fork(ctx, cell2, map[string]any{"fix": true})
+	fork2, err := eng.Fork(ctx, cell2, map[string]any{"fix": true}, nil)
 	assert.NoError(err)
 	fork2Outcome, err := eng.Await(ctx, fork2)
 	assert.NoError(err)
@@ -386,7 +386,7 @@ func TestForkflow_AtSubgraphCaller(t *testing.T) {
 	runSubKey := stepKeyByTask(t, eng, originKey, "RunSub")
 	assert.NotEqual("", runSubKey)
 
-	forkKey, err := eng.Fork(ctx, runSubKey, map[string]any{"seed": "forked"})
+	forkKey, err := eng.Fork(ctx, runSubKey, map[string]any{"seed": "forked"}, nil)
 	assert.NoError(err)
 	forkOutcome, err := eng.Await(ctx, forkKey)
 	assert.NoError(err)
@@ -449,7 +449,7 @@ func TestForkflow_InsideSubgraph(t *testing.T) {
 	}
 	assert.NotEqual("", innerXKey)
 
-	forkKey, err := eng.Fork(ctx, innerXKey, map[string]any{"seed": "forked"})
+	forkKey, err := eng.Fork(ctx, innerXKey, map[string]any{"seed": "forked"}, nil)
 	assert.NoError(err)
 	forkOutcome, err := eng.Await(ctx, forkKey)
 	assert.NoError(err)
@@ -588,7 +588,7 @@ func nestedSubgraphMux(rec *budgetRec) *hosts.Mux {
 }
 
 // TestForkflow_NestedSubgraphBudgetInherited forks at the deepest step (C, inside Inner inside Middle).
-// All three flow levels are cloned, and the inherited budget (Fork takes no FlowOptions) must reach the
+// All three flow levels are cloned, and the inherited budget (the Fork is given no options) must reach the
 // re-running step at every nesting level - including the deepest, which lives in a descendant flow.
 func TestForkflow_NestedSubgraphBudgetInherited(t *testing.T) {
 	t.Parallel()
@@ -617,7 +617,7 @@ func TestForkflow_NestedSubgraphBudgetInherited(t *testing.T) {
 	assert.NotEqual("", cKey)
 
 	// Fork (no opts) inherits the origin's 75s budget; it must reach every re-run step at every level.
-	forkKey, err := eng.Fork(ctx, cKey, nil)
+	forkKey, err := eng.Fork(ctx, cKey, nil, nil)
 	assert.NoError(err)
 	forkOutcome, err := eng.Await(ctx, forkKey)
 	assert.NoError(err)
@@ -702,7 +702,7 @@ func TestForkflow_InsideSubgraphCallerFoldsOnce(t *testing.T) {
 	xKey := findStepKeyDeep(hist, "X")
 	assert.NotEqual("", xKey)
 
-	forkKey, err := eng.Fork(ctx, xKey, map[string]any{"seed": "two"})
+	forkKey, err := eng.Fork(ctx, xKey, map[string]any{"seed": "two"}, nil)
 	assert.NoError(err)
 	forkOutcome, err := eng.Await(ctx, forkKey)
 	assert.NoError(err)

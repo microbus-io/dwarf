@@ -809,7 +809,7 @@ func TestLostCommit_Fork(t *testing.T) {
 	fault := diagnostics.Join(diagnostics.FaultForkCommitLost, strconv.Itoa(flowID))
 	e.diags.Seams().Inject(fault)
 	committed := enginetest.CaptureOutcomes(t, e) // the source's: a Fork never changes it
-	_, err = e.Fork(ctx, stepB, nil)
+	_, err = e.Fork(ctx, stepB, nil, nil)
 	assertTripped(t, e, fault)
 	assert.True(sequel.IsConnectionError(err), "a lost acknowledgement reads as a lost connection: %v", err)
 

@@ -33,7 +33,7 @@ func TestPublished_ContinueRacingLiveCleanup(t *testing.T) {
 	e.diags.Seams().Break(diagnostics.CheckpointContinuePublished)
 	defer e.diags.Seams().Resume(diagnostics.CheckpointContinuePublished)
 	done := make(chan error, 1)
-	go func() { _, err := e.Continue(ctx, root, nil); done <- err }()
+	go func() { _, err := e.Continue(ctx, root, nil, nil); done <- err }()
 	if !e.diags.Seams().WaitTimeout(ctx, diagnostics.CheckpointContinuePublished, 10*time.Second) {
 		t.Fatal("checkpoint not reached")
 	}
@@ -63,7 +63,7 @@ func TestPublished_ForkRacingLiveCleanup(t *testing.T) {
 	e.diags.Seams().Break(diagnostics.CheckpointForkPublished)
 	defer e.diags.Seams().Resume(diagnostics.CheckpointForkPublished)
 	done := make(chan error, 1)
-	go func() { _, err := e.Fork(ctx, step, nil); done <- err }()
+	go func() { _, err := e.Fork(ctx, step, nil, nil); done <- err }()
 	if !e.diags.Seams().WaitTimeout(ctx, diagnostics.CheckpointForkPublished, 10*time.Second) {
 		t.Fatal("checkpoint not reached")
 	}

@@ -48,34 +48,8 @@ func (e *Engine) create(ctx context.Context, workflowURL string, initialState an
 	if !workflow.IsValidURL(workflowURL) {
 		return "", errors.New("invalid workflow URL %q", workflowURL, http.StatusBadRequest)
 	}
-	// Reject a negative priority/weight/budget rather than silently coercing it to the default
-	// (resolveFlowOptions treats <=0 as "unset"): a negative value is a caller bug, and swallowing it hides
-	// it. 0 stays "use the engine default" for all three, so this only rejects genuinely-invalid input.
-	// Genesis-only (Create/Run); derived ops (Continue/Fork/subgraph) inherit already-validated values and
-	// take no FlowOptions.
-	if opts != nil {
-		if opts.Priority < 0 {
-			return "", errors.New("priority must be >= 0", http.StatusBadRequest)
-		}
-		// The range is the contract callers configure: a priority beyond it would run, but only as the selection
-		// scan's overflow, after every level in the range.
-		if opts.Priority > e.maxPriority {
-			return "", errors.New("priority must be at most the maximum priority %d", e.maxPriority, http.StatusBadRequest)
-		}
-		if opts.FairnessWeight < 0 || opts.FairnessWeight > maxFairnessWeight {
-			return "", errors.New("fairness weight must be between 0 and %d", maxFairnessWeight, http.StatusBadRequest)
-		}
-		if !validFairnessKey(opts.FairnessKey) {
-			return "", errors.New("fairness key must be at most %d letters, digits, '-', '_' or '.'", maxFairnessKeyLen, http.StatusBadRequest)
-		}
-		// 0 means "use the engine default"; anything else must survive the millisecond persistence, or the
-		// step is stamped with a 0 budget and its task's deadline has already passed when it is dispatched.
-		if opts.TimeBudget < 0 || (opts.TimeBudget > 0 && opts.TimeBudget < time.Millisecond) {
-			return "", errors.New("time budget must be 0 (engine default) or at least 1ms", http.StatusBadRequest)
-		}
-		if opts.TimeBudget > maxTimeBudget {
-			return "", errors.New("time budget must be at most %v", maxTimeBudget, http.StatusBadRequest)
-		}
+	if err := e.checkFlowOptions(opts); err != nil {
+		return "", errors.Trace(err)
 	}
 	// Normalize the caller's initialState (a struct, map, or nil) into a State at the door, before the host is called. A nil yields
 	// empty state (NewState's nil case), so a marshaled "null" never reaches the strict object parser.
@@ -138,6 +112,91 @@ func (e *Engine) create(ctx context.Context, workflowURL string, initialState an
 	defer endDeadline(&err)
 	flowKey, err = e.createWithGraph(ctx, shardNum, workflowURL, graph, state, "", opts, 0, 0, 0, 0, 0, nil)
 	return flowKey, errors.Trace(err)
+}
+
+// checkFlowOptions refuses the options a caller may not set, with a 400. A negative value is a caller bug: the zero
+// value is "unset", and a negative one taken for it would hide the bug.
+func (e *Engine) checkFlowOptions(opts *workflow.FlowOptions) error {
+	if opts == nil {
+		return nil
+	}
+	if opts.Priority < 0 {
+		return errors.New("priority must be >= 0", http.StatusBadRequest)
+	}
+	// The range is the contract callers configure: a priority beyond it would run, but only as the selection
+	// scan's overflow, after every level in the range.
+	if opts.Priority > e.maxPriority {
+		return errors.New("priority must be at most the maximum priority %d", e.maxPriority, http.StatusBadRequest)
+	}
+	if opts.FairnessWeight < 0 || opts.FairnessWeight > maxFairnessWeight {
+		return errors.New("fairness weight must be between 0 and %d", maxFairnessWeight, http.StatusBadRequest)
+	}
+	if !validFairnessKey(opts.FairnessKey) {
+		return errors.New("fairness key must be at most %d letters, digits, '-', '_' or '.'", maxFairnessKeyLen, http.StatusBadRequest)
+	}
+	// 0 means unset; anything else must survive the millisecond persistence, or the step is stamped with a 0 budget
+	// and its task's deadline has already passed when it is dispatched.
+	if opts.TimeBudget < 0 || (opts.TimeBudget > 0 && opts.TimeBudget < time.Millisecond) {
+		return errors.New("time budget must be 0 (unset) or at least 1ms", http.StatusBadRequest)
+	}
+	if opts.TimeBudget > maxTimeBudget {
+		return errors.New("time budget must be at most %v", maxTimeBudget, http.StatusBadRequest)
+	}
+	return nil
+}
+
+// marshalBaggage returns the JSON a flow's baggage is stored as. Baggage that does not marshal - a NaN, a channel - is
+// the caller's input, hence a 400.
+func (e *Engine) marshalBaggage(baggage any) ([]byte, error) {
+	baggageJSON, err := json.Marshal(baggage)
+	if err != nil {
+		return nil, errors.New("baggage is not JSON-marshalable: %v", err, http.StatusBadRequest)
+	}
+	if err := e.checkPayload("baggage", baggageJSON); err != nil {
+		return nil, err
+	}
+	return baggageJSON, nil
+}
+
+// flowScheduling is the scheduling a flow derived from another starts with: its source's, but for what the caller's
+// options override.
+type flowScheduling struct {
+	priority, fairnessWeight int
+	fairnessKey              string
+	timeBudgetMs             int
+}
+
+// override replaces what opts sets; a zero option leaves the source's value. A weight belongs to its key, and a key
+// runs at the lowest weight among its due steps, so the source's weight carried to another key could slow everything
+// that key has queued: a key other than the source's takes the default weight unless opts sets one, as in a Create.
+func (s *flowScheduling) override(opts *workflow.FlowOptions) {
+	if opts == nil {
+		return
+	}
+	if opts.Priority > 0 {
+		s.priority = opts.Priority
+	}
+	if opts.FairnessKey != "" && opts.FairnessKey != s.fairnessKey {
+		s.fairnessKey, s.fairnessWeight = opts.FairnessKey, defaultFairnessWeight
+	}
+	if opts.FairnessWeight > 0 {
+		s.fairnessWeight = opts.FairnessWeight
+	}
+	if opts.TimeBudget > 0 {
+		s.timeBudgetMs = int(opts.TimeBudget.Milliseconds())
+	}
+}
+
+// derivedBaggage checks the options of a flow derived from another and returns the baggage they set, as stored, or nil
+// when the flow inherits its source's. Only a nil Baggage inherits: an empty object, or a nil map, clears it.
+func (e *Engine) derivedBaggage(opts *workflow.FlowOptions) ([]byte, error) {
+	if err := e.checkFlowOptions(opts); err != nil {
+		return nil, err
+	}
+	if opts == nil || opts.Baggage == nil {
+		return nil, nil
+	}
+	return e.marshalBaggage(opts.Baggage)
 }
 
 // flowSeed carries the precomputed, retry-stable values for inserting one new flow plus its entry step.
@@ -297,12 +356,6 @@ func (e *Engine) createWithGraph(ctx context.Context, shardNum int, workflowURL 
 	// the alternative is a second write to fill trace_parent in after the commit.
 	traceParent := e.mintWorkflowSpan(ctx, workflowURL, parentTraceParent)
 
-	// A non-marshalable host-supplied value (a NaN/Inf/channel in Baggage or a map initialState, which
-	// NewState copies through without marshaling) surfaces here as a 400 - it is caller input.
-	baggageJSON, err := json.Marshal(opts.Baggage)
-	if err != nil {
-		return "", errors.New("baggage is not JSON-marshalable: %v", err, http.StatusBadRequest)
-	}
 	graphJSON, err := json.Marshal(graph)
 	if err != nil {
 		return "", errors.Trace(err)
@@ -310,6 +363,8 @@ func (e *Engine) createWithGraph(ctx context.Context, shardNum int, workflowURL 
 	if initialState.IsZero() {
 		initialState, _ = workflow.NewState()
 	}
+	// A non-marshalable value in a map initialState, which NewState copies through without marshaling, surfaces here as
+	// a 400: it is caller input.
 	stateJSON, err := json.Marshal(initialState)
 	if err != nil {
 		return "", errors.New("initial state is not JSON-marshalable: %v", err, http.StatusBadRequest)
@@ -318,7 +373,8 @@ func (e *Engine) createWithGraph(ctx context.Context, shardNum int, workflowURL 
 	if err := e.checkPayload("initial state", stateJSON); err != nil {
 		return "", err
 	}
-	if err := e.checkPayload("baggage", baggageJSON); err != nil {
+	baggageJSON, err := e.marshalBaggage(opts.Baggage)
+	if err != nil {
 		return "", err
 	}
 
@@ -1367,7 +1423,7 @@ func (e *Engine) resume(ctx context.Context, flowKey string, data any) (err erro
 	return nil
 }
 
-func (e *Engine) continueFlow(ctx context.Context, flowKey string, additionalState any) (nextKey string, err error) {
+func (e *Engine) continueFlow(ctx context.Context, flowKey string, additionalState any, opts *workflow.FlowOptions) (nextKey string, err error) {
 	shardNum, flowHour, flowID, flowToken, err := keys.ParseFlowKey(flowKey)
 	if err != nil {
 		return "", errors.Trace(err)
@@ -1389,6 +1445,10 @@ func (e *Engine) continueFlow(ctx context.Context, flowKey string, additionalSta
 	if err := checkFieldNames(additional); err != nil {
 		return "", errors.Trace(err)
 	}
+	newBaggage, err := e.derivedBaggage(opts)
+	if err != nil {
+		return "", errors.Trace(err)
+	}
 
 	// One turn for this operation's whole database interaction, taken at the entry point so nothing it
 	// calls has to know about turns. Its age is stamped here, so it queues behind work already running
@@ -1403,17 +1463,17 @@ func (e *Engine) continueFlow(ctx context.Context, flowKey string, additionalSta
 	// a deletion or a move racing this read leaves the copy valid. Its payload_ver is not checked: it reads no step
 	// payload column, only the final_state that crosses flows as plain JSON, and the graph, which the version does not
 	// cover. A check would make an older replica in a rolling upgrade refuse a Continue it can serve.
-	var flowStatus, workflowURL, fairnessKey, graphHash string
+	var flowStatus, workflowURL, graphHash string
 	var finalStateJSON, graphJSON, baggageJSON []byte
-	var surgraphFlowID, unparkAfterMs, priority, timeBudgetMs int
-	var fairnessWeight int
+	var surgraphFlowID, unparkAfterMs int
+	var sched flowScheduling
 	found, err := e.queryLiveOrArchive(ctx, db, shardNum, flowID, flowHour, closeNone, func(t flowTables) (bool, error) {
 		publication, args := publicationColumn(db.DriverName(), t)
 		var published int
 		err := db.QueryRowContext(ctx,
 			"SELECT "+publication+", status, surgraph_flow_id, unpark_after_ms, final_state, graph, graph_hash, workflow_url, baggage, priority, fairness_key, fairness_weight, time_budget_ms FROM "+t.flows+" WHERE flow_id=? AND flow_token=? AND created_hour=?",
 			append(args, flowID, flowToken, flowHour)...,
-		).Scan(&published, &flowStatus, &surgraphFlowID, &unparkAfterMs, &finalStateJSON, &graphJSON, &graphHash, &workflowURL, &baggageJSON, &priority, &fairnessKey, &fairnessWeight, &timeBudgetMs)
+		).Scan(&published, &flowStatus, &surgraphFlowID, &unparkAfterMs, &finalStateJSON, &graphJSON, &graphHash, &workflowURL, &baggageJSON, &sched.priority, &sched.fairnessKey, &sched.fairnessWeight, &sched.timeBudgetMs)
 		if err == sql.ErrNoRows {
 			return false, nil
 		}
@@ -1470,37 +1530,45 @@ func (e *Engine) continueFlow(ctx context.Context, flowKey string, additionalSta
 		return "", err
 	}
 
-	// Inherit the source's baggage; DeleteOnCompletion is forced off (a disposable flow deletes itself, so it
-	// could never have been a Continue source). A flow wanting different policy is made with Create instead.
-	inheritedBaggage, _ := workflow.NewState(baggageJSON)
-	baggageOut, err := json.Marshal(inheritedBaggage)
-	if err != nil {
-		return "", errors.Trace(err)
+	// The source's policy, but for what the caller's options override. DeleteOnCompletion is the options' alone: a
+	// disposable flow deletes itself, so the source was never one.
+	baggageOut := newBaggage
+	if baggageOut == nil {
+		inheritedBaggage, _ := workflow.NewState(baggageJSON)
+		baggageOut, err = json.Marshal(inheritedBaggage)
+		if err != nil {
+			return "", errors.Trace(err)
+		}
 	}
-	timeBudget := time.Duration(timeBudgetMs) * time.Millisecond
-	if timeBudget <= 0 {
-		timeBudget = e.taskTimeBudget()
+	sched.override(opts)
+	if sched.timeBudgetMs <= 0 {
+		sched.timeBudgetMs = int(e.taskTimeBudget().Milliseconds())
+	}
+	deleteOnCompletion := 0
+	if opts != nil && opts.DeleteOnCompletion {
+		deleteOnCompletion = 1
 	}
 
 	// The new flow starts its own trace (fresh detached root span, empty parent) and is its own root.
 	newFlowToken := keys.RandomIdentifier(16)
 	seed := flowSeed{
-		workflowURL:    workflowURL,
-		workflowName:   graph.Name(),
-		graphJSON:      graphJSON,
-		graphHash:      graphHash,
-		baggageJSON:    baggageOut,
-		stateJSON:      mergedStateJSON,
-		traceParent:    e.mintWorkflowSpan(ctx, workflowURL, ""),
-		flowToken:      newFlowToken,
-		stepToken:      keys.RandomIdentifier(16),
-		entryPoint:     entryPoint,
-		entryURL:       dispatchURLOf(&graph, entryPoint),
-		timeBudgetMs:   timeBudget.Milliseconds(),
-		priority:       priority,
-		fairnessKey:    fairnessKey,
-		fairnessWeight: fairnessWeight,
-		engineID:       e.engineID,
+		workflowURL:        workflowURL,
+		workflowName:       graph.Name(),
+		graphJSON:          graphJSON,
+		graphHash:          graphHash,
+		baggageJSON:        baggageOut,
+		stateJSON:          mergedStateJSON,
+		traceParent:        e.mintWorkflowSpan(ctx, workflowURL, ""),
+		flowToken:          newFlowToken,
+		stepToken:          keys.RandomIdentifier(16),
+		entryPoint:         entryPoint,
+		entryURL:           dispatchURLOf(&graph, entryPoint),
+		timeBudgetMs:       int64(sched.timeBudgetMs),
+		deleteOnCompletion: deleteOnCompletion,
+		priority:           sched.priority,
+		fairnessKey:        sched.fairnessKey,
+		fairnessWeight:     sched.fairnessWeight,
+		engineID:           e.engineID,
 	}
 	var newFlowID, newStepID int64
 	var newFlowHour int
@@ -1519,15 +1587,18 @@ func (e *Engine) continueFlow(ctx context.Context, flowKey string, additionalSta
 
 	nextKey = keys.NewFlowKey(shardNum, newFlowHour, int(newFlowID), newFlowToken)
 	e.diags.Logger().DebugContext(ctx, "Flow continued and started", "workflow", workflowURL)
-	e.metricFlowStarted(ctx, priority, shardNum)
+	e.metricFlowStarted(ctx, sched.priority, shardNum)
 	// Ring the local doorbell so this replica claims the entry step without waiting for a refiller scan. The
 	// entry step is due now and its priority is in hand, so no lookup is needed.
-	e.enqueueStepDue(ctx, shardNum, int(newStepID), 0, priority)
+	e.enqueueStepDue(ctx, shardNum, int(newStepID), 0, sched.priority)
 	return nextKey, nil
 }
 
 // maxFairnessKeyLen is the width of the fairness_key column.
 const maxFairnessKeyLen = 256
+
+// defaultFairnessWeight is the weight of a flow whose options set none.
+const defaultFairnessWeight = 1
 
 // maxFairnessWeight bounds a flow's fairness weight. The planner takes only the ratios of the weights at a band, so
 // with the default at 1 the bound is how far above the default a key can go. An integer column on every dialect

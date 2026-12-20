@@ -803,7 +803,7 @@ func TestMetrics_ForkCountsAsStarted(t *testing.T) {
 	if !assert.NoError(err) || !assert.True(len(hist) > 0, "the origin has a step to fork from") {
 		return
 	}
-	forkKey, err := eng.Fork(ctx, hist[0].StepKey, nil)
+	forkKey, err := eng.Fork(ctx, hist[0].StepKey, nil, nil)
 	if !assert.NoError(err) {
 		return
 	}
@@ -1214,7 +1214,7 @@ func TestMetrics_StartedAndClosedBalanceAcrossTrees(t *testing.T) {
 		if !assert.NoError(err) || !assert.Len(steps, 1) || !assert.Len(steps[0].SubHistory, 1) {
 			return
 		}
-		forkKey, err := eng.Fork(ctx, steps[0].SubHistory[0].StepKey, nil)
+		forkKey, err := eng.Fork(ctx, steps[0].SubHistory[0].StepKey, nil, nil)
 		if !assert.NoError(err) {
 			return
 		}
@@ -1334,9 +1334,9 @@ func TestMetrics_ShardOperationSeconds(t *testing.T) {
 	assert.NoError(err)
 	_, _, err = eng.Fingerprint(ctx, flowKey)
 	assert.NoError(err)
-	_, err = eng.Fork(ctx, hist[0].StepKey, nil)
+	_, err = eng.Fork(ctx, hist[0].StepKey, nil, nil)
 	assert.NoError(err)
-	_, err = eng.Continue(ctx, flowKey, nil)
+	_, err = eng.Continue(ctx, flowKey, nil, nil)
 	assert.NoError(err)
 	_, err = eng.ListOpen(ctx, enginetest.Recent(workflow.Query{}))
 	assert.NoError(err)
@@ -1592,10 +1592,10 @@ func TestMetrics_IngressOperations(t *testing.T) {
 	_, err = e.Poll(ctx, flowKey)
 	assert.NoError(err)
 	called("poll", 200)
-	_, err = e.Fork(ctx, hist[0].StepKey, nil)
+	_, err = e.Fork(ctx, hist[0].StepKey, nil, nil)
 	assert.NoError(err)
 	called("fork", 200)
-	_, err = e.Continue(ctx, flowKey, nil)
+	_, err = e.Continue(ctx, flowKey, nil, nil)
 	assert.NoError(err)
 	called("continue", 200)
 	_, err = e.ListOpen(ctx, enginetest.Recent(workflow.Query{}))

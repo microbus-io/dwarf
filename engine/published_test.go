@@ -128,11 +128,11 @@ func TestPublished_ReadsGoToTheArchiveWhileTheLiveCopyIsDeleted(t *testing.T) {
 	assert.NoError(err)
 	assert.Len(recent, 0, "and not as closed recently")
 
-	forked, err := e.Fork(ctx, rootStep, nil)
+	forked, err := e.Fork(ctx, rootStep, nil, nil)
 	if assert.NoError(err, "the archive's copy is Fork's source") {
 		enginetest.AwaitFlowStatus(t, e, forked, workflow.StatusCompleted, time.Minute)
 	}
-	_, err = e.Continue(ctx, rootKey, nil)
+	_, err = e.Continue(ctx, rootKey, nil, nil)
 	assert.NoError(err, "and Continue's")
 }
 
@@ -383,7 +383,7 @@ func TestStaged_ATreeArchivedInStagesReadsAsOne(t *testing.T) {
 	assert.NoError(err)
 	_, err = e.Summary(ctx, childKey)
 	assert.NoError(err)
-	forkKey, err := e.Fork(ctx, rootStep, nil)
+	forkKey, err := e.Fork(ctx, rootStep, nil, nil)
 	assert.NoError(err, "Fork of a tree mid-copy")
 	if err == nil {
 		_, err = e.Await(ctx, forkKey)
@@ -405,7 +405,7 @@ func TestStaged_ATreeArchivedInStagesReadsAsOne(t *testing.T) {
 		if assert.NoError(err, "Snapshot: %s", when) {
 			assert.Equal(workflow.StatusCompleted, outcome.Status)
 		}
-		forkKey, err := e.Fork(ctx, rootStep, nil)
+		forkKey, err := e.Fork(ctx, rootStep, nil, nil)
 		assert.NoError(err, "Fork: %s", when)
 		if err == nil {
 			_, err = e.Await(ctx, forkKey)

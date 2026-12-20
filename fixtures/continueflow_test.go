@@ -68,7 +68,7 @@ func TestContinueflow(t *testing.T) {
 		assert.Equal(1.0, stateVal(outcome.State, "counter")) // JSON round-trip: int -> float64
 
 		// Turn 2: continue turn 1, no additional state.
-		flowKey2, err := eng.Continue(ctx, flowKey, map[string]any{})
+		flowKey2, err := eng.Continue(ctx, flowKey, map[string]any{}, nil)
 		if !assert.NoError(err) {
 			return
 		}
@@ -127,7 +127,7 @@ func TestContinue_FoldsOnlyFieldsGivenAValue(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			assert := testarossa.For(t)
-			next, err := eng.Continue(ctx, key, tc.additional)
+			next, err := eng.Continue(ctx, key, tc.additional, nil)
 			assert.MustNoError(err)
 			outcome, err := eng.Await(ctx, next)
 			assert.MustNoError(err)
@@ -139,7 +139,7 @@ func TestContinue_FoldsOnlyFieldsGivenAValue(t *testing.T) {
 	}
 }
 
-// TestContinueInheritsPolicy verifies a flow made by Continue (which takes no FlowOptions) inherits the policy of
+// TestContinueInheritsPolicy verifies a flow made by Continue given no options inherits the policy of
 // the flow it continues: scheduling priority (not reset to the engine default).
 func TestContinueInheritsPolicy(t *testing.T) {
 	t.Parallel()
@@ -166,7 +166,7 @@ func TestContinueInheritsPolicy(t *testing.T) {
 	assert.NoError(err)
 
 	// Turn 2 via Continue (no opts) inherits turn 1's policy.
-	turn2, err := eng.Continue(ctx, turn1, map[string]any{})
+	turn2, err := eng.Continue(ctx, turn1, map[string]any{}, nil)
 	assert.NoError(err)
 	_, err = eng.Await(ctx, turn2)
 	assert.NoError(err)
@@ -232,21 +232,21 @@ func TestContinue_BuildsOnTheNamedFlow(t *testing.T) {
 	assert.Equal("one", stateVal(outcome.State, "label"))
 
 	// Two successors of turn 1, each built on it: Continue does not look for a later flow.
-	turn2a, err := eng.Continue(ctx, turn1, map[string]any{"next": "two-a"})
+	turn2a, err := eng.Continue(ctx, turn1, map[string]any{"next": "two-a"}, nil)
 	outcome = run(turn2a, err)
 	assert.Equal("one", stateVal(outcome.State, "builtOn"))
-	turn2b, err := eng.Continue(ctx, turn1, map[string]any{"next": "two-b"})
+	turn2b, err := eng.Continue(ctx, turn1, map[string]any{"next": "two-b"}, nil)
 	outcome = run(turn2b, err)
 	assert.Equal("one", stateVal(outcome.State, "builtOn"))
 	assert.NotEqual(turn2a, turn2b)
 
 	// Continuing a successor builds on that successor.
-	turn3, err := eng.Continue(ctx, turn2a, map[string]any{"next": "three"})
+	turn3, err := eng.Continue(ctx, turn2a, map[string]any{"next": "three"}, nil)
 	outcome = run(turn3, err)
 	assert.Equal("two-a", stateVal(outcome.State, "builtOn"))
 
 	conflict := func(name, key string) {
-		_, err := eng.Continue(ctx, key, nil)
+		_, err := eng.Continue(ctx, key, nil, nil)
 		if assert.Error(err, name) {
 			assert.Equal(http.StatusConflict, errors.StatusCode(err), "%s: %v", name, err)
 		}
@@ -266,7 +266,7 @@ func TestContinue_BuildsOnTheNamedFlow(t *testing.T) {
 	_, err = eng.Await(ctx, running)
 	assert.NoError(err)
 
-	_, err = eng.Continue(ctx, "1-0-99999-0000000000000000", nil)
+	_, err = eng.Continue(ctx, "1-0-99999-0000000000000000", nil, nil)
 	if assert.Error(err) {
 		assert.Equal(http.StatusNotFound, errors.StatusCode(err))
 	}

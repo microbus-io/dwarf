@@ -98,7 +98,7 @@ func TestStaterefs_CarriedRefAcrossFanInWhenSpawnOnlyCarries(t *testing.T) {
 
 		// Continue carries the (materialized) final_state into the next turn, which re-anchors it at the new
 		// entry step - the pre-spawn anchor shape again on turn 2.
-		next, err := eng.Continue(ctx, flowKey, map[string]any{"pages": []string{"q1", "q2"}})
+		next, err := eng.Continue(ctx, flowKey, map[string]any{"pages": []string{"q1", "q2"}}, nil)
 		assert.NoError(err)
 		turn2, err := eng.Await(ctx, next)
 		assert.NoError(err)
@@ -116,7 +116,7 @@ func TestStaterefs_CarriedRefAcrossFanInWhenSpawnOnlyCarries(t *testing.T) {
 			}
 		}
 		assert.NotEqual("", branchKey)
-		forked, err := eng.Fork(ctx, branchKey, nil)
+		forked, err := eng.Fork(ctx, branchKey, nil, nil)
 		assert.NoError(err)
 		forkOutcome, err := eng.Await(ctx, forked)
 		assert.NoError(err)

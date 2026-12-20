@@ -100,25 +100,25 @@ func TestFieldNameFlow(t *testing.T) {
 			return
 		}
 		for _, name := range badNames {
-			nextKey, err := eng.Continue(ctx, flowKey, map[string]any{name: 1})
+			nextKey, err := eng.Continue(ctx, flowKey, map[string]any{name: 1}, nil)
 			assert.Error(err, name)
 			assert.Equal(http.StatusBadRequest, errors.StatusCode(err), name)
 			assert.Equal("", nextKey, name)
 
-			forkKey, err := eng.Fork(ctx, history[0].StepKey, map[string]any{name: 1})
+			forkKey, err := eng.Fork(ctx, history[0].StepKey, map[string]any{name: 1}, nil)
 			assert.Error(err, name)
 			assert.Equal(http.StatusBadRequest, errors.StatusCode(err), name)
 			assert.Equal("", forkKey, name)
 		}
 		// A valid name is accepted by both.
-		nextKey, err := eng.Continue(ctx, flowKey, map[string]any{"line-item": 2})
+		nextKey, err := eng.Continue(ctx, flowKey, map[string]any{"line-item": 2}, nil)
 		if assert.NoError(err) {
 			out, err := enginetest.BoundedAwait(t, eng, nextKey)
 			if assert.NoError(err) {
 				assert.Equal(float64(2), stateVal(out.State, "line-item-out"))
 			}
 		}
-		forkKey, err := eng.Fork(ctx, history[0].StepKey, map[string]any{"line-item": 3})
+		forkKey, err := eng.Fork(ctx, history[0].StepKey, map[string]any{"line-item": 3}, nil)
 		if assert.NoError(err) {
 			out, err := enginetest.BoundedAwait(t, eng, forkKey)
 			if assert.NoError(err) {

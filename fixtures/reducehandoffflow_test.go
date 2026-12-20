@@ -294,7 +294,7 @@ func TestReducehandoffflow(t *testing.T) {
 			return
 		}
 		assert.Equal([]any{"a", "turn"}, stateVal(outcome.State, "tags"))
-		next, err := eng.Continue(ctx, key, map[string]any{"tags": []string{"a", "b"}})
+		next, err := eng.Continue(ctx, key, map[string]any{"tags": []string{"a", "b"}}, nil)
 		if !assert.NoError(err) {
 			return
 		}
@@ -305,7 +305,7 @@ func TestReducehandoffflow(t *testing.T) {
 		}
 
 		// A null in additionalState is no value: the reduced field keeps what the source closed with.
-		next, err = eng.Continue(ctx, key, map[string]any{"tags": nil})
+		next, err = eng.Continue(ctx, key, map[string]any{"tags": nil}, nil)
 		if !assert.NoError(err) {
 			return
 		}
@@ -351,7 +351,7 @@ func TestReducehandoffflow(t *testing.T) {
 		assert.Equal([]any{"a", "b"}, stateVal(outcome.State, "readSaw"))
 
 		readKey := stepKeyByTask(t, eng, originKey, "Read")
-		forkKey, err := eng.Fork(ctx, readKey, map[string]any{"messages": []string{"forked"}})
+		forkKey, err := eng.Fork(ctx, readKey, map[string]any{"messages": []string{"forked"}}, nil)
 		if !assert.NoError(err) {
 			return
 		}

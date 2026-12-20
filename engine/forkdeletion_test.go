@@ -95,7 +95,7 @@ func TestFork_DeletedBeforeItsLock(t *testing.T) {
 			e.diags.Seams().Break(diagnostics.CheckpointForkBeforeClone)
 			forked := make(chan error, 1)
 			go func() {
-				_, err := e.Fork(ctx, steps[0].StepKey, nil)
+				_, err := e.Fork(ctx, steps[0].StepKey, nil, nil)
 				forked <- err
 			}()
 			assert.True(e.diags.Seams().WaitTimeout(ctx, diagnostics.CheckpointForkBeforeClone, 10*time.Second*enginetest.TimeoutScale()),

@@ -40,7 +40,7 @@ import (
 // overrides, in one transaction. The fork point may be any recorded step - in the root flow or deep inside a
 // subgraph. The fork copies only what re-running the step needs: the line of callers from the root to it, and the
 // fan-outs it runs inside (forkPlan). The original is never mutated.
-func (e *Engine) forkFlow(ctx context.Context, stepKey string, stateOverrides any) (_ string, err error) {
+func (e *Engine) forkFlow(ctx context.Context, stepKey string, stateOverrides any, opts *workflow.FlowOptions) (_ string, err error) {
 	shardNum, forkStepHour, forkFlowID, forkStepID, forkStepToken, err := keys.ParseStepKey(stepKey)
 	if err != nil {
 		return "", errors.Trace(err)
@@ -50,6 +50,10 @@ func (e *Engine) forkFlow(ctx context.Context, stepKey string, stateOverrides an
 		return "", errors.Trace(err, http.StatusBadRequest)
 	}
 	if err := checkFieldNames(overrides); err != nil {
+		return "", errors.Trace(err)
+	}
+	newBaggage, err := e.derivedBaggage(opts)
+	if err != nil {
 		return "", errors.Trace(err)
 	}
 	sh, err := e.db.Shard(shardNum)
@@ -73,7 +77,7 @@ func (e *Engine) forkFlow(ctx context.Context, stepKey string, stateOverrides an
 	// whichever pass first gets that far.
 	e.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointForkBeforeClone)
 	var traceParent string
-	flowKey, err := e.forkFrom(ctx, db, liveTables, shardNum, forkFlowID, forkStepID, forkStepToken, forkStepHour, overrides, &traceParent)
+	flowKey, err := e.forkFrom(ctx, db, liveTables, shardNum, forkFlowID, forkStepID, forkStepToken, forkStepHour, overrides, opts, newBaggage, &traceParent)
 	if !errors.Is(err, errForkSourceNotHere) {
 		return flowKey, errors.Trace(err)
 	}
@@ -89,7 +93,7 @@ func (e *Engine) forkFlow(ctx context.Context, stepKey string, stateOverrides an
 		return "", errors.Trace(err)
 	}
 	src := flowTables{flows: migrations.FlowsTable(day), steps: migrations.StepsTable(day)}
-	flowKey, err = e.forkFrom(ctx, db, src, shardNum, forkFlowID, forkStepID, forkStepToken, forkStepHour, overrides, &traceParent)
+	flowKey, err = e.forkFrom(ctx, db, src, shardNum, forkFlowID, forkStepID, forkStepToken, forkStepHour, overrides, opts, newBaggage, &traceParent)
 	// A day dropped since the locate, or a directory row outliving its day, fails on its missing table: the source is
 	// gone.
 	if errors.Is(err, errForkSourceNotHere) || sequel.IsUndefinedTableError(err) {
@@ -105,7 +109,7 @@ var errForkSourceNotHere = errors.New("fork source not in these tables")
 // new tree in the live tables, in one transaction. It returns errForkSourceNotHere when src does not hold the step's
 // flow. traceParent holds the fork's root span once minted.
 func (e *Engine) forkFrom(ctx context.Context, db *sequel.DB, src flowTables, shardNum, forkFlowID, forkStepID int,
-	forkStepToken string, forkStepHour int, overrides workflow.State, traceParent *string) (string, error) {
+	forkStepToken string, forkStepHour int, overrides workflow.State, opts *workflow.FlowOptions, newBaggage []byte, traceParent *string) (string, error) {
 	var fk *forkCopy
 	reachedCommit := false
 	err := db.Transact(ctx, func(tx *sequel.Tx) error {
@@ -124,7 +128,7 @@ func (e *Engine) forkFrom(ctx context.Context, db *sequel.DB, src flowTables, sh
 		// the source while it is read. An archived source is locked in its day's table by the same statement: on
 		// SQLite and SQL Server it flips the archived root's touch, the one write an archived row takes.
 		var cerr error
-		fk, cerr = e.forkSource(ctx, tx, src, shardNum, forkFlowID, forkStepID, forkStepToken, forkStepHour, overrides, traceParent)
+		fk, cerr = e.forkSource(ctx, tx, src, shardNum, forkFlowID, forkStepID, forkStepToken, forkStepHour, overrides, opts, newBaggage, traceParent)
 		if cerr != nil {
 			return errors.Trace(cerr)
 		}
@@ -166,7 +170,7 @@ func (e *Engine) forkFrom(ctx context.Context, db *sequel.DB, src flowTables, sh
 // plan: the fork step, the chain of flows above it, and the root's scheduling, with the leaf's state materialized and
 // overridden. It returns errForkSourceNotHere when src holds no flow the key names.
 func (e *Engine) forkSource(ctx context.Context, tx *sequel.Tx, src flowTables, shardNum, forkFlowID, forkStepID int,
-	forkStepToken string, forkStepHour int, overrides workflow.State, traceParent *string) (*forkCopy, error) {
+	forkStepToken string, forkStepHour int, overrides workflow.State, opts *workflow.FlowOptions, newBaggage []byte, traceParent *string) (*forkCopy, error) {
 	// The root is locked only if it has closed and is not marked for deletion, tested on the row the lock takes: that is
 	// the row as it stands once the lock is granted. A root not closed is not locked at all, so a Fork refused for it
 	// crosses no lock order with Terminate. The root is named through the fork step and its token, so a key with a
@@ -242,7 +246,7 @@ func (e *Engine) forkSource(ctx context.Context, tx *sequel.Tx, src flowTables, 
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
-	fk := &forkCopy{src: src, shard: shardNum, leafStepID: forkStepID}
+	fk := &forkCopy{src: src, shard: shardNum, leafStepID: forkStepID, newBaggage: newBaggage}
 	for i := len(chainFlowIDs) - 1; i >= 0; i-- {
 		fl := &forkFlowCopy{sourceID: chainFlowIDs[i].(int), chainStep: forkStep{id: forkStepID}}
 		if i > 0 {
@@ -251,7 +255,8 @@ func (e *Engine) forkSource(ctx context.Context, tx *sequel.Tx, src flowTables, 
 		fk.flows = append(fk.flows, fl)
 	}
 
-	// The fork inherits the source root's scheduling, applied uniformly to every flow and step it writes.
+	// The fork takes the source root's scheduling, but for what the caller's options override, applied uniformly to
+	// every flow and step it writes.
 	var rootWorkflowURL string
 	err = tx.QueryRowContext(ctx,
 		"SELECT workflow_url, priority, fairness_key, fairness_weight, time_budget_ms FROM "+src.flows+" WHERE flow_id=?",
@@ -259,6 +264,10 @@ func (e *Engine) forkSource(ctx context.Context, tx *sequel.Tx, src flowTables, 
 	).Scan(&rootWorkflowURL, &fk.priority, &fk.fairnessKey, &fk.fairnessWeight, &fk.timeBudgetMs)
 	if err != nil {
 		return nil, errors.Trace(err)
+	}
+	fk.override(opts)
+	if opts != nil && opts.DeleteOnCompletion {
+		fk.deleteOnCompletion = 1
 	}
 
 	// The fork's leaf step is written with fully MATERIALIZED state (and no state refs): the caller's overrides merge
@@ -298,9 +307,9 @@ type forkCopy struct {
 	mergedLeafState, leafLineage []byte
 	rootFlowToken                string
 	rootTraceParent              string
-	priority, fairnessWeight     int
-	fairnessKey                  string
-	timeBudgetMs                 int
+	flowScheduling                               // of every flow and step of the fork
+	newBaggage                   []byte          // the baggage of every flow of the fork, or nil for each source flow's own
+	deleteOnCompletion           int             // of the fork's root
 	flows                        []*forkFlowCopy // the chain, root first
 	newLeafStepID                int
 }
@@ -499,6 +508,9 @@ func (e *Engine) forkPlan(ctx context.Context, tx *sequel.Tx, fk *forkCopy) erro
 		}
 		if err != nil {
 			return errors.Trace(err)
+		}
+		if fk.newBaggage != nil {
+			fl.baggageJSON = fk.newBaggage
 		}
 		var chainStateJSON []byte
 		err = tx.QueryRowContext(ctx, "SELECT "+forkStepMeta+", state FROM "+src.steps+" WHERE step_id=?", fl.chainStep.id).
@@ -731,7 +743,7 @@ func (e *Engine) forkWriteFlow(ctx context.Context, tx *sequel.Tx, fk *forkCopy,
 	flowToken, trace, forkedFromStep, deleteOnCompletion := keys.RandomIdentifier(16), fl.traceParent, 0, fl.deleteOnCompletion
 	surgFlow, surgStep := 0, 0
 	if isRoot {
-		flowToken, trace, forkedFromStep, deleteOnCompletion = fk.rootFlowToken, fk.rootTraceParent, fk.leafStepID, 0
+		flowToken, trace, forkedFromStep, deleteOnCompletion = fk.rootFlowToken, fk.rootTraceParent, fk.leafStepID, fk.deleteOnCompletion
 	} else {
 		surgFlow, surgStep = parent.newID, parent.newChainStep
 	}

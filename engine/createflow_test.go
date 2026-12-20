@@ -115,7 +115,7 @@ func TestInsertFlowTx_SelfColumnsInTheInsert(t *testing.T) {
 	if !assert.NoError(err) || !assert.Equal(workflow.StatusCompleted, outcome.Status) {
 		return
 	}
-	turnKey, err := e.Continue(ctx, rootKey, nil)
+	turnKey, err := e.Continue(ctx, rootKey, nil, nil)
 	if !assert.NoError(err) {
 		return
 	}
@@ -138,7 +138,7 @@ func TestInsertFlowTx_SelfColumnsInTheInsert(t *testing.T) {
 	if !assert.NoError(err) || !assert.Len(childSteps, 1) {
 		return
 	}
-	forkKey, err := e.Fork(ctx, childSteps[0].StepKey, nil)
+	forkKey, err := e.Fork(ctx, childSteps[0].StepKey, nil, nil)
 	if !assert.NoError(err) {
 		return
 	}

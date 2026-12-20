@@ -160,7 +160,7 @@ func TestArrayrefsflow(t *testing.T) {
 			assert.Equal("from child of 3", out.State.GetString("reply"))
 
 			// The next turn starts from the whole history.
-			next, err := eng.Continue(ctx, fk, nil)
+			next, err := eng.Continue(ctx, fk, nil, nil)
 			assert.NoError(err)
 			out, err = eng.Await(ctx, next)
 			assert.NoError(err)

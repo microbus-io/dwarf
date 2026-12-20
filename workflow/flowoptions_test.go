@@ -24,6 +24,40 @@ import (
 	"github.com/microbus-io/testarossa"
 )
 
+// TestFlowOptions_JSONKeepsSetBaggageSet pins that Baggage that is set is still set after a round trip through JSON. Sent
+// as null, a nil map or pointer would come back as a nil Baggage, which in a Continue or Fork inherits the source's.
+func TestFlowOptions_JSONKeepsSetBaggageSet(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+
+	type claims struct {
+		Actor string `json:"actor"`
+	}
+	for name, tc := range map[string]struct {
+		baggage any
+		want    string
+	}{
+		"not set":     {nil, `{}`},
+		"nil map":     {map[string]any(nil), `{"baggage":{}}`},
+		"nil pointer": {(*claims)(nil), `{"baggage":{}}`},
+		"raw null":    {json.RawMessage("null"), `{"baggage":{}}`},
+		"zero state":  {State{}, `{"baggage":{}}`},
+		"empty map":   {map[string]any{}, `{"baggage":{}}`},
+		"struct":      {claims{Actor: "a<b"}, `{"baggage":{"actor":"a\u003cb"}}`},
+	} {
+		opts := FlowOptions{Baggage: tc.baggage}
+		b, err := json.Marshal(opts)
+		assert.NoError(err, name)
+		assert.Equal(tc.want, string(b), name)
+		var back FlowOptions
+		assert.NoError(json.Unmarshal(b, &back), name)
+		assert.Equal(tc.baggage != nil, back.Baggage != nil, name)
+		assert.True(opts.Baggage != nil == (tc.baggage != nil), "%s: the caller's options are left alone", name)
+	}
+	_, err := json.Marshal(FlowOptions{Baggage: make(chan int)})
+	assert.Error(err)
+}
+
 // TestFlowOptions_JSONTimeBudgetIsMilliseconds pins FlowOptions' JSON: TimeBudget is "timeBudgetMillis", whole
 // milliseconds with a positive fraction rounded up so it never reads back as the default, and every other field
 // keeps its own key.

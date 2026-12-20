@@ -268,7 +268,7 @@ func TestRoundTrips_ForkFrame(t *testing.T) {
 		}
 		db.SimulateRTT(rtt)
 		start := time.Now()
-		forkKey, err := e.Fork(ctx, cellKey, map[string]any{"fixed": true})
+		forkKey, err := e.Fork(ctx, cellKey, map[string]any{"fixed": true}, nil)
 		elapsed := time.Since(start)
 		db.SimulateRTT(0)
 		assert.MustNoError(err)

@@ -97,7 +97,7 @@ func TestForkCohort_MultiStepBranchCountsBranchesNotMembers(t *testing.T) {
 	if !assert.NotEqual("", failedCell) {
 		return
 	}
-	forkKey, err := eng.Fork(ctx, failedCell, map[string]any{"fixed": true})
+	forkKey, err := eng.Fork(ctx, failedCell, map[string]any{"fixed": true}, nil)
 	if !assert.NoError(err) {
 		return
 	}
@@ -188,7 +188,7 @@ func TestForkCohort_RewindMidBranchExcludesWholeBranch(t *testing.T) {
 	if !assert.NotEqual("", enrichKey) {
 		return
 	}
-	forkKey, err := eng.Fork(ctx, enrichKey, map[string]any{"suffix": "?"})
+	forkKey, err := eng.Fork(ctx, enrichKey, map[string]any{"suffix": "?"}, nil)
 	if !assert.NoError(err) {
 		return
 	}
@@ -318,7 +318,7 @@ func TestForkCohort_NestedRewindExcludesTheWholeOuterBranch(t *testing.T) {
 	if !assert.NotEqual("", chunkKey) {
 		return
 	}
-	forkKey, err := eng.Fork(ctx, chunkKey, nil)
+	forkKey, err := eng.Fork(ctx, chunkKey, nil, nil)
 	if !assert.NoError(err) {
 		return
 	}
@@ -378,7 +378,7 @@ func TestForkCohort_NestedFailureInAKeptBranchStillFailsTheFork(t *testing.T) {
 	if !assert.NotEqual("", otherChunk) {
 		return
 	}
-	forkKey, err := eng.Fork(ctx, otherChunk, nil)
+	forkKey, err := eng.Fork(ctx, otherChunk, nil, nil)
 	if !assert.NoError(err) {
 		return
 	}
@@ -439,7 +439,7 @@ func TestForkCohort_SourceEdgeIntoItsOwnFanIn(t *testing.T) {
 
 	workKey := stepKeyByTask(t, eng, originKey, "Work")
 	assert.NotEqual("", workKey)
-	forkKey, err := eng.Fork(ctx, workKey, map[string]any{"fixed": true})
+	forkKey, err := eng.Fork(ctx, workKey, map[string]any{"fixed": true}, nil)
 	if !assert.NoError(err) {
 		return
 	}
@@ -546,7 +546,7 @@ func TestForkCohort_TerminatedBranchIsALoss(t *testing.T) {
 	}
 
 	// Forked at a c1 Line, c2's branch stays terminated: a loss, so the fork fails rather than completing short.
-	forkKey, err := e.Fork(ctx, stepAt("Line", "c1", "p1", "l1"), nil)
+	forkKey, err := e.Fork(ctx, stepAt("Line", "c1", "p1", "l1"), nil, nil)
 	if !assert.NoError(err) {
 		return
 	}
@@ -557,7 +557,7 @@ func TestForkCohort_TerminatedBranchIsALoss(t *testing.T) {
 	}
 
 	// Forked at Chapter c2, the fan-out the Terminate interrupted, every unfinished branch re-runs.
-	forkKey, err = e.Fork(ctx, stepAt("Chapter", "c2", "", ""), nil)
+	forkKey, err = e.Fork(ctx, stepAt("Chapter", "c2", "", ""), nil, nil)
 	if !assert.NoError(err) {
 		return
 	}

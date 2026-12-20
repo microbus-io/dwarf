@@ -111,7 +111,7 @@ func TestSubflowGuardflow(t *testing.T) {
 		assert.Error(err)
 		assert.Equal(http.StatusBadRequest, errors.StatusCode(err))
 
-		_, err = eng.Continue(ctx, child, nil)
+		_, err = eng.Continue(ctx, child, nil, nil)
 		assert.Error(err)
 		assert.Equal(http.StatusBadRequest, errors.StatusCode(err))
 	})

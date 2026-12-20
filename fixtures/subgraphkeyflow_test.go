@@ -100,6 +100,6 @@ func TestSubgraphKeyflow(t *testing.T) {
 	assert.Equal(http.StatusBadRequest, errors.StatusCode(eng.Terminate(ctx, caller.SubgraphKey, "no")))
 	assert.Equal(http.StatusBadRequest, errors.StatusCode(eng.Cancel(ctx, caller.SubgraphKey, "no")))
 	assert.Equal(http.StatusBadRequest, errors.StatusCode(eng.Delete(ctx, caller.SubgraphKey)))
-	_, err = eng.Continue(ctx, caller.SubgraphKey, nil)
+	_, err = eng.Continue(ctx, caller.SubgraphKey, nil, nil)
 	assert.Equal(http.StatusBadRequest, errors.StatusCode(err))
 }

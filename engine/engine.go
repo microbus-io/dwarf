@@ -1396,7 +1396,7 @@ func (e *Engine) taskTimeBudget() time.Duration {
 func (e *Engine) resolveFlowOptions(opts *workflow.FlowOptions) *workflow.FlowOptions {
 	resolved := &workflow.FlowOptions{
 		Priority:       e.defaultPriority(),
-		FairnessWeight: 1,
+		FairnessWeight: defaultFairnessWeight,
 		TimeBudget:     e.taskTimeBudget(),
 	}
 	if opts != nil {
@@ -1555,8 +1555,13 @@ func (e *Engine) Cancel(ctx context.Context, flowKey string, reason string) (err
 
 // Fork starts a new, self-contained running flow that re-executes the given step of a closed flow, with optional
 // stateOverrides applied to its input; an override replaces the field it names, and a nil one deletes it. The step may
-// be any recorded step, in the flow or inside one of its subgraphs. The original flow is never modified. The fork
-// inherits the original's scheduling and baggage (it does not take FlowOptions). Returns the new flow's key.
+// be any recorded step, in the flow or inside one of its subgraphs. The original flow is never modified. Returns the
+// new flow's key.
+//
+// The fork inherits the original's policy: nil opts, or an option left unset, keeps the original's value, and one that
+// is set replaces it in the whole fork, the subgraphs the step runs inside included (see workflow.FlowOptions). The fork
+// runs the graphs stored with the original, so LoadGraph is not called for them with new Baggage: a host that
+// authorizes in LoadGraph checks the caller before it calls Fork.
 //
 // The fork holds only what re-executing the step needs: the step, the subgraph calls it runs inside, and the
 // fan-outs it runs inside, each with every other branch as the original ended it. Its History starts there; the
@@ -1565,15 +1570,16 @@ func (e *Engine) Cancel(ctx context.Context, flowKey string, reason string) (err
 // the fan-in: fork the fork at that branch to re-run it as well, or fork at the fan-out step to re-run every branch.
 // An override at a step inside a branch counts as that branch's own write at the fan-in.
 //
-// A flow that is not closed, or is scheduled for deletion, is a 409. A 504 means the database did not confirm the
-// commit in time: the fork may exist, and a retry may make a second.
-func (e *Engine) Fork(ctx context.Context, stepKey string, stateOverrides any) (flowKey string, err error) {
+// An option out of range is a 400, and Baggage over the size limit a 413. A flow that is not closed, or is scheduled
+// for deletion, is a 409. A 504 means the database did not confirm the commit in time: the fork may exist, and a retry
+// may make a second.
+func (e *Engine) Fork(ctx context.Context, stepKey string, stateOverrides any, opts *workflow.FlowOptions) (flowKey string, err error) {
 	ctx, release, err := e.admitIngress(ctx, "fork")
 	if err != nil {
 		return "", errors.Trace(err)
 	}
 	defer release(&err)
-	return e.forkFlow(ctx, stepKey, stateOverrides)
+	return e.forkFlow(ctx, stepKey, stateOverrides, opts)
 }
 
 // History returns a flow's steps, ordered by depth, each with its key, task, status, error, timing and links to
@@ -1833,19 +1839,24 @@ func (e *Engine) Run(ctx context.Context, workflowURL string, initialState any, 
 // Continue creates and runs a new flow from the completed root flow flowKey names: the new flow starts from that
 // flow's final state with additionalState folded in as a fan-in folds one branch's value - a field it gives a value
 // through the field's reducer, the final state's value first, while a field it leaves out, or sets to nil under a
-// reducer, keeps its value - runs the same graph, and inherits its policy (scheduling, baggage); it does not take
-// FlowOptions. For a next flow with different policy, use Create with the final state from Snapshot.
+// reducer, keeps its value - and runs the same graph.
+//
+// The new flow inherits the policy of the one it continues: nil opts, or an option left unset, keeps that flow's value,
+// and one that is set replaces it (see workflow.FlowOptions). The graph is the one stored with that flow, so LoadGraph
+// is not called for it with new Baggage: a host that authorizes in LoadGraph checks the caller before it calls Continue.
 //
 // Continue builds on the flow it is given, so continuing one flow twice makes two successors; a caller that
 // chains flows continues the key each Continue returns. Like Create, it is not idempotent: a Continue retried
-// after a lost response makes a second flow, and a 504 means the database did not confirm its commit in time. It returns 404 for an unknown key, 400 for a subgraph child's
-// key or additionalState holding an invalid field name (workflow.IsValidFieldName) or text the database cannot
-// store, and 409 for a flow that is not completed or is scheduled for deletion.
-func (e *Engine) Continue(ctx context.Context, flowKey string, additionalState any) (nextKey string, err error) {
+// after a lost response makes a second flow, and a 504 means the database did not confirm its commit in time.
+//
+// It returns 404 for an unknown key, 400 for a subgraph child's key, an option out of range, or additionalState holding
+// an invalid field name (workflow.IsValidFieldName) or text the database cannot store, 413 for a state or Baggage over
+// the size limit, and 409 for a flow that is not completed or is scheduled for deletion.
+func (e *Engine) Continue(ctx context.Context, flowKey string, additionalState any, opts *workflow.FlowOptions) (nextKey string, err error) {
 	ctx, release, err := e.admitIngress(ctx, "continue")
 	if err != nil {
 		return "", errors.Trace(err)
 	}
 	defer release(&err)
-	return e.continueFlow(ctx, flowKey, additionalState)
+	return e.continueFlow(ctx, flowKey, additionalState, opts)
 }

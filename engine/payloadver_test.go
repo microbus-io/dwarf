@@ -248,7 +248,7 @@ func TestPayloadVer_ContinueReadsANewerSource(t *testing.T) {
 	db, flowID, _ := flowRows(t, e, fk)
 	setFlowPayloadVer(t, db, flowID, payloadVer+1)
 
-	next, err := e.Continue(ctx, fk, map[string]any{"added": 2})
+	next, err := e.Continue(ctx, fk, map[string]any{"added": 2}, nil)
 	assert.MustNoError(err)
 	out, err = e.Await(ctx, next)
 	assert.NoError(err)
@@ -293,7 +293,7 @@ func TestPayloadVer_ForkRefusesANewerFlow(t *testing.T) {
 	_, err = db.ExecContext(ctx, "UPDATE dwarf_steps SET state_refs=? WHERE step_id=?", []byte(`{"doc":{"v":9}}`), stepID)
 	assert.NoError(err)
 
-	_, err = e.Fork(ctx, keys.NewStepKey(shard, hour, flowID, stepID, stepToken), nil)
+	_, err = e.Fork(ctx, keys.NewStepKey(shard, hour, flowID, stepID, stepToken), nil, nil)
 	if assert.Error(err) {
 		assert.Contains(err.Error(), "payload is in format")
 	}
@@ -350,13 +350,13 @@ func TestPayloadVer_ForkRefusesANewerChainFlow(t *testing.T) {
 
 	// A newer child off the chain of a fork at Done is not read.
 	setFlowPayloadVer(t, db, childID, payloadVer+1)
-	_, err = e.Fork(ctx, keys.NewStepKey(shard, hour, flowID, doneID, doneToken), nil)
+	_, err = e.Fork(ctx, keys.NewStepKey(shard, hour, flowID, doneID, doneToken), nil, nil)
 	assert.NoError(err)
 
 	// A fork at the child's X copies the root as its caller's flow: a newer root is refused.
 	setFlowPayloadVer(t, db, childID, payloadVer)
 	setFlowPayloadVer(t, db, flowID, payloadVer+1)
-	_, err = e.Fork(ctx, keys.NewStepKey(shard, childHour, childID, xID, xToken), nil)
+	_, err = e.Fork(ctx, keys.NewStepKey(shard, childHour, childID, xID, xToken), nil, nil)
 	if assert.Error(err) {
 		assert.Contains(err.Error(), "payload is in format")
 	}
@@ -394,7 +394,7 @@ func TestPayloadVer_CreateStampsForkCopies(t *testing.T) {
 	setFlowPayloadVer(t, db, flowID, 0)
 	var stepToken string
 	assert.NoError(db.QueryRowContext(ctx, "SELECT step_token FROM dwarf_steps WHERE step_id=?", stepID).Scan(&stepToken))
-	forkKey, err := e.Fork(ctx, keys.NewStepKey(shard, hour, flowID, stepID, stepToken), nil)
+	forkKey, err := e.Fork(ctx, keys.NewStepKey(shard, hour, flowID, stepID, stepToken), nil, nil)
 	assert.NoError(err)
 	_, _, forkID, _, err := keys.ParseFlowKey(forkKey)
 	assert.NoError(err)

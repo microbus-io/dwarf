@@ -72,7 +72,7 @@ func TestFork_TransactionOpensWithAWrite(t *testing.T) {
 	}
 
 	forkCtx, forkSpan := tp.Tracer("test").Start(ctx, "fork")
-	_, err = e.Fork(forkCtx, steps[1].StepKey, nil)
+	_, err = e.Fork(forkCtx, steps[1].StepKey, nil, nil)
 	forkSpan.End()
 	if !assert.NoError(err) {
 		return

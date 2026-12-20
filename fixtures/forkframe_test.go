@@ -90,7 +90,7 @@ func TestForkFrame_AnOverrideInABranchReachesTheFanIn(t *testing.T) {
 	assert.MustNoError(err)
 	assert.Equal(workflow.StatusFailed, outcome.Status)
 
-	forkKey, err := eng.Fork(ctx, failedStepKey(t, eng, originKey, "Cell"), map[string]any{"fixed": true, "tag": "patched"})
+	forkKey, err := eng.Fork(ctx, failedStepKey(t, eng, originKey, "Cell"), map[string]any{"fixed": true, "tag": "patched"}, nil)
 	assert.MustNoError(err)
 	forkOutcome, err := eng.Await(ctx, forkKey)
 	assert.MustNoError(err)
@@ -147,7 +147,7 @@ func TestForkFrame_WhatTheBranchWroteBeforeTheCutReachesTheFanIn(t *testing.T) {
 	assert.MustNoError(err)
 	assert.Equal(workflow.StatusFailed, outcome.Status)
 
-	forkKey, err := eng.Fork(ctx, failedStepKey(t, eng, originKey, "Enrich"), map[string]any{"fixed": true})
+	forkKey, err := eng.Fork(ctx, failedStepKey(t, eng, originKey, "Enrich"), map[string]any{"fixed": true}, nil)
 	assert.MustNoError(err)
 	forkOutcome, err := eng.Await(ctx, forkKey)
 	assert.MustNoError(err)
@@ -215,7 +215,7 @@ func TestForkFrame_RefsStayInTheFork(t *testing.T) {
 	assert.MustNoError(err)
 	assert.Equal(workflow.StatusFailed, outcome.Status)
 
-	forkKey, err := eng.Fork(ctx, failedStepKey(t, eng, originKey, "Enrich"), map[string]any{"fixed": true})
+	forkKey, err := eng.Fork(ctx, failedStepKey(t, eng, originKey, "Enrich"), map[string]any{"fixed": true}, nil)
 	assert.MustNoError(err)
 	forkOutcome, err := eng.Await(ctx, forkKey)
 	assert.MustNoError(err)
@@ -366,7 +366,7 @@ func TestForkFrame_AnInnerFrameLeadsToItsBranches(t *testing.T) {
 	defer eng.Shutdown(ctx)
 	originKey := innerFrameRun(t, eng, "fif", "")
 
-	forkKey, err := eng.Fork(ctx, failedStepKey(t, eng, originKey, "Chunk"), map[string]any{"fixed": true})
+	forkKey, err := eng.Fork(ctx, failedStepKey(t, eng, originKey, "Chunk"), map[string]any{"fixed": true}, nil)
 	assert.MustNoError(err)
 	accessors.DrainJanitorKinds(eng, ctx, janitor.JobOrphanRepair)
 	out, err := eng.Await(ctx, forkKey)
@@ -386,7 +386,7 @@ func TestForkFrame_AnInnerFrameLeadsToItsBranches(t *testing.T) {
 		}
 	}
 	assert.Must(assert.NotEqual("", a1))
-	again, err := eng.Fork(ctx, a1, nil)
+	again, err := eng.Fork(ctx, a1, nil, nil)
 	assert.MustNoError(err)
 	out, err = eng.Await(ctx, again)
 	assert.MustNoError(err)
@@ -405,7 +405,7 @@ func TestForkFrame_AnInnerFrameInAFailedForkFoldsOnce(t *testing.T) {
 	defer eng.Shutdown(ctx)
 	originKey := innerFrameRun(t, eng, "fiff", "c")
 
-	forkKey, err := eng.Fork(ctx, failedStepKey(t, eng, originKey, "Chunk"), map[string]any{"fixed": true})
+	forkKey, err := eng.Fork(ctx, failedStepKey(t, eng, originKey, "Chunk"), map[string]any{"fixed": true}, nil)
 	assert.MustNoError(err)
 	accessors.DrainJanitorKinds(eng, ctx, janitor.JobOrphanRepair)
 	out, err := eng.Await(ctx, forkKey)
@@ -446,7 +446,7 @@ func TestFork_AReRaisedPromptIsTheForks(t *testing.T) {
 	assert.MustNoError(eng.Terminate(ctx, flowKey, "stop"))
 	enginetest.AwaitDrained(t, eng, flowKey, workflow.StatusTerminated, 10*time.Second)
 
-	forkKey, err := eng.Fork(ctx, stepKeyByTask(t, eng, flowKey, "Ask"), map[string]any{"question": "second"})
+	forkKey, err := eng.Fork(ctx, stepKeyByTask(t, eng, flowKey, "Ask"), map[string]any{"question": "second"}, nil)
 	assert.MustNoError(err)
 	enginetest.AwaitFlowStatus(t, eng, forkKey, workflow.StatusInterrupted, 10*time.Second)
 	out, err := eng.Snapshot(ctx, forkKey)
@@ -512,7 +512,7 @@ func TestForkFrame_ACutInTheSecondOfTwoInnerFanOuts(t *testing.T) {
 	originKey, outcome, err := eng.Run(ctx, "fsf/g", input("b-y2"), nil)
 	assert.MustNoError(err)
 	assert.Equal(workflow.StatusFailed, outcome.Status)
-	forkKey, err := eng.Fork(ctx, failedStepKey(t, eng, originKey, "Y"), map[string]any{"fail": ""})
+	forkKey, err := eng.Fork(ctx, failedStepKey(t, eng, originKey, "Y"), map[string]any{"fail": ""}, nil)
 	assert.MustNoError(err)
 	out, err := eng.Await(ctx, forkKey)
 	assert.MustNoError(err)

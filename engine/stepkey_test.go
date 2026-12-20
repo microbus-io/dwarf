@@ -85,7 +85,7 @@ func TestStepKey_NamesItsFlow(t *testing.T) {
 			other := keys.NewStepKey(shard, hour, flowID+1, stepID, token)
 			_, err = e.Step(ctx, other)
 			assert.Equal(http.StatusNotFound, errors.StatusCode(err), other)
-			_, err = e.Fork(context.Background(), other, nil)
+			_, err = e.Fork(context.Background(), other, nil, nil)
 			assert.Equal(http.StatusNotFound, errors.StatusCode(err), other)
 			check(s.SubHistory)
 		}

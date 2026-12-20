@@ -307,7 +307,7 @@ func TestFork_ReconnectsCompletedSiblingWithFencedArrival(t *testing.T) {
 		}
 	}
 	assert.Must(assert.NotEqual("", xKey))
-	forkKey, err := r.e.Fork(ctx, xKey, nil)
+	forkKey, err := r.e.Fork(ctx, xKey, nil, nil)
 	assert.MustNoError(err)
 	// Y is copied with its fenced transition and its lease expired: the orphan repair replays it, and its arrival
 	// resolves the fan-in.
@@ -415,7 +415,7 @@ func TestFork_ReplaysAFencedArrivalInAnInnerCohort(t *testing.T) {
 		}
 	}
 	assert.Must(assert.NotEqual("", rerunKey))
-	forkKey, err := e.Fork(ctx, rerunKey, nil)
+	forkKey, err := e.Fork(ctx, rerunKey, nil, nil)
 	assert.MustNoError(err)
 	e.drainJanitorKinds(ctx, janitor.JobOrphanRepair)
 	out, err := e.Await(ctx, forkKey)
@@ -517,7 +517,7 @@ func forkAtFencedSibling(t *testing.T, prefix string, branch func(g *workflow.Gr
 		}
 	}
 	assert.Must(assert.NotEqual("", rerunKey))
-	forkKey, err := e.Fork(ctx, rerunKey, nil)
+	forkKey, err := e.Fork(ctx, rerunKey, nil, nil)
 	assert.MustNoError(err)
 	e.drainJanitorKinds(ctx, janitor.JobOrphanRepair)
 	return e, forkKey

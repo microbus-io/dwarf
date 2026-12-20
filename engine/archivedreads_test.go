@@ -608,7 +608,7 @@ func TestArchivedReads_ContinueFromAnArchivedFlow(t *testing.T) {
 	flows, _ := treeCount(t, e, "dwarf_flows", "dwarf_steps", rootID)
 	assert.Zero(flows, "archived")
 
-	next, err := e.Continue(ctx, fk, map[string]any{"more": 1})
+	next, err := e.Continue(ctx, fk, map[string]any{"more": 1}, nil)
 	assert.NoError(err)
 	out, err := e.Await(ctx, next)
 	if assert.NoError(err) {
@@ -646,7 +646,7 @@ func TestArchivedReads_ADirectoryDayDroppedIsNotFound(t *testing.T) {
 
 	_, err = e.Snapshot(ctx, fk)
 	assert.Equal(http.StatusNotFound, merrors.StatusCode(err), "Snapshot: %v", err)
-	_, err = e.Continue(ctx, fk, nil)
+	_, err = e.Continue(ctx, fk, nil, nil)
 	assert.Equal(http.StatusNotFound, merrors.StatusCode(err), "Continue: %v", err)
 	_, err = e.History(ctx, fk)
 	assert.Equal(http.StatusNotFound, merrors.StatusCode(err), "History: %v", err)
@@ -809,7 +809,7 @@ func nestedMux() *hosts.Mux {
 func forkOutcome(t *testing.T, e *Engine, stepKey string, overrides any) (*workflow.FlowOutcome, []string) {
 	t.Helper()
 	assert := testarossa.For(t)
-	fk, err := e.Fork(t.Context(), stepKey, overrides)
+	fk, err := e.Fork(t.Context(), stepKey, overrides, nil)
 	if !assert.NoError(err, stepKey) {
 		return nil, nil
 	}
@@ -969,7 +969,7 @@ func TestArchivedReads_ForkWhoseSourceIsArchivedMeanwhile(t *testing.T) {
 		use := history[1].StepKey
 		want, wantNames := forkOutcome(t, e, use, nil)
 
-		forked, err := held(t, e, func() { e.drainJanitors(ctx) }, func() (string, error) { return e.Fork(ctx, use, nil) })
+		forked, err := held(t, e, func() { e.drainJanitors(ctx) }, func() (string, error) { return e.Fork(ctx, use, nil, nil) })
 		if !assert.NoError(err) {
 			return
 		}
@@ -1001,7 +1001,7 @@ func TestArchivedReads_ForkWhoseSourceIsArchivedMeanwhile(t *testing.T) {
 			for _, table := range []string{tables.flows, tables.steps} {
 				assert.NoError(renameTable(ctx, db, table, table+"_away"))
 			}
-		}, func() (string, error) { return e.Fork(ctx, history[1].StepKey, nil) })
+		}, func() (string, error) { return e.Fork(ctx, history[1].StepKey, nil, nil) })
 		assert.Equal(http.StatusNotFound, merrors.StatusCode(err), err)
 	})
 	t.Run("directory_day_gone", func(t *testing.T) {
@@ -1028,7 +1028,7 @@ func TestArchivedReads_ForkWhoseSourceIsArchivedMeanwhile(t *testing.T) {
 		assert.NoError(err)
 		_, err = db.ExecContext(ctx, "INSERT INTO "+archiver.DirectoryTable+" (flow_id, day) VALUES (?, 1)", rootID)
 		assert.NoError(err)
-		_, err = e.Fork(ctx, history[1].StepKey, nil)
+		_, err = e.Fork(ctx, history[1].StepKey, nil, nil)
 		assert.Equal(http.StatusNotFound, merrors.StatusCode(err), err)
 	})
 }
@@ -1140,7 +1140,7 @@ func TestArchivedReads_ForkHoldsTheReaperOffItsSource(t *testing.T) {
 	}
 	forked := make(chan result, 1)
 	go func() {
-		fk, err := e.Fork(ctx, use, nil)
+		fk, err := e.Fork(ctx, use, nil, nil)
 		forked <- result{fk, err}
 	}()
 	assert.True(e.diags.Seams().WaitTimeout(ctx, diagnostics.CheckpointForkRootLocked, 10*time.Second))
@@ -1234,7 +1234,7 @@ func TestArchivedReads_ForkWaitingOnTheMoveForksFromTheArchive(t *testing.T) {
 	forked := make(chan result, 1)
 	cloning := e.diags.Seams().Waiter(diagnostics.CheckpointForkBeforeClone)
 	go func() {
-		fk, err := e.Fork(ctx, history[1].StepKey, nil)
+		fk, err := e.Fork(ctx, history[1].StepKey, nil, nil)
 		forked <- result{fk, err}
 	}()
 	select {

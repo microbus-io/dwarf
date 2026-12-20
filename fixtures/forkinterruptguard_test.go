@@ -98,7 +98,7 @@ func TestFork_RejectsInterruptedKeptStep(t *testing.T) {
 	if !assert.NotEqual("", bKey) {
 		return
 	}
-	forkKey, err := e.Fork(ctx, bKey, nil)
+	forkKey, err := e.Fork(ctx, bKey, nil, nil)
 	assert.Error(err)
 	assert.Equal("", forkKey)
 	assert.Equal(http.StatusConflict, errors.StatusCode(err))
