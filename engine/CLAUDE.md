@@ -328,13 +328,20 @@ counted in.
 `Continue`/`Fork`.** A flow's policy is its priority, fairness, time budget and baggage. All four operations take
 `FlowOptions` and check them the same way (`checkFlowOptions`); `Create` resolves an unset one to the engine's default
 (`resolveFlowOptions`), `Continue` and `Fork` keep the source's (`flowScheduling.override`, `derivedBaggage`), and a
-subgraph child always inherits its parent's. Four rules of the override:
+subgraph child always inherits its parent's. The rules:
 - **Only a nil `Baggage` inherits; an empty object clears it**, and what is set replaces the source's whole, never
   merged into it. The source's baggage is usually an identity, so a host that leaves it nil for a caller without one
   runs that caller's flow as the source's. The engine cannot tell the two apart, so the godoc says it. A nil map or
   pointer is set, and clears: `FlowOptions.MarshalJSON` encodes it as `{}`, since a null reads back as not set and would
   turn "no identity" into the source's on the way through a host's transport
   (`TestFlowOptions_JSONKeepsSetBaggageSet`).
+- **Baggage that is not a JSON object is a 400 in all four operations** (`baggageObject`), as every dispatch reads it as
+  an object and would fail the step. `Create` checks it **before** `LoadGraph`: a host that authorizes there must not be
+  shown unreadable baggage as none. Pinned by `TestCreate_RefusesBaggageThatIsNotAnObject`. **What is stored is the
+  JSON checked, never the `State` handed to `LoadGraph`**, whose map the host can write to
+  (`TestCreate_StoresTheBaggageItChecked`). Inherited baggage is copied as stored and not checked: should it be
+  unreadable, the new flow's first step fails, where dropping it would run the flow with no identity
+  (`TestDerivedOptions_UnreadableInheritedBaggageIsNotDropped`).
 - **A key other than the source's does not take the source's weight**, but the default unless one is set. A key runs at
   the lowest weight among its due steps, so one flow carrying another key's low weight would slow all that key has
   queued. The same key keeps the source's weight, since a host may pass its tenant on every call.
@@ -2958,7 +2965,7 @@ callbacks (in `processStep` for the per-step executor, and at the create-time `L
 `ContextWithBaggage`/`BaggageFrom` helpers live in the `workflow` package so task-defining code reads baggage
 without importing `engine`; both are typed on `workflow.State` (delivery and read), while the *set* value
 (`FlowOptions.Baggage`) stays an `any` the host fills with a struct or map. The create-time injection is
-`workflow.NewState(opts.Baggage)`, which marshals the value once and keeps each field's raw JSON, so the loader
+the `State` of the marshalled value (`baggageObject`), each field's raw JSON kept, so the loader
 sees the same `State` every dispatch will; the dispatch and inherit paths read the `baggage` column the same way,
 via `workflow.NewState`.
 

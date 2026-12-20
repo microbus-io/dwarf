@@ -66,8 +66,8 @@ type FlowOptions struct {
 	// flow. The engine never interprets it: it is set once here, stored on the flow, inherited by
 	// subgraphs, Continue and Fork, and delivered to every Host LoadGraph/ExecuteTask call via the dispatch
 	// context - read it with BaggageFrom(ctx). Any JSON-marshalable object (a struct or map); the host
-	// receives it back as a workflow.State, exactly like flow state. Any other JSON value - a string, an array - fails
-	// the flow's tasks.
+	// receives it back as a workflow.State, exactly like flow state. Any other value - a string, an array, a []byte -
+	// is refused.
 	//
 	// In Continue and Fork, Baggage that is set replaces the inherited baggage whole, and a nil one inherits it. A host
 	// that carries its caller's identity here must therefore set it for a caller that has none: pass an empty object,

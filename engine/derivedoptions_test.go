@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -276,6 +277,60 @@ func TestDerivedOptions_DeleteOnCompletionIsNotInherited(t *testing.T) {
 	assert.NoError(err, "the fork is not scheduled for deletion")
 }
 
+// TestDerivedOptions_UnreadableInheritedBaggageIsNotDropped pins that a flow that inherits baggage no task can read fails
+// before its task runs, rather than running with none, and that baggage of its own replaces it.
+func TestDerivedOptions_UnreadableInheritedBaggageIsNotDropped(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx := context.Background()
+	var runs atomic.Int32
+	mux := hosts.NewMux()
+	g := workflow.NewGraph("Solo")
+	g.SetURL("A", "dopt/counted")
+	g.AddTransition("A", workflow.End)
+	mux.HandleGraph("dopt/solo", g)
+	mux.HandleTask("dopt/counted", func(ctx context.Context, f *workflow.Flow) error {
+		runs.Add(1)
+		return nil
+	})
+	e := NewEngineUnderTest(t.Name())
+	defer e.Shutdown(ctx)
+	assert.NoError(e.SetHost(mux))
+	assert.MustNoError(e.Startup(t.Context()))
+
+	sourceKey, _, err := e.Run(ctx, "dopt/solo", nil, nil)
+	assert.MustNoError(err)
+	steps, err := e.History(ctx, sourceKey)
+	assert.MustNoError(err)
+	shard, _, flowID, _, err := keys.ParseFlowKey(sourceKey)
+	assert.MustNoError(err)
+	sh, err := e.db.Shard(shard)
+	assert.MustNoError(err)
+	_, err = sh.DB().ExecContext(ctx, "UPDATE dwarf_flows SET baggage=? WHERE flow_id=?", []byte(`["admin"]`), flowID)
+	assert.MustNoError(err)
+
+	for name, op := range map[string]func(opts *workflow.FlowOptions) (string, error){
+		"continue": func(opts *workflow.FlowOptions) (string, error) { return e.Continue(ctx, sourceKey, nil, opts) },
+		"fork":     func(opts *workflow.FlowOptions) (string, error) { return e.Fork(ctx, steps[0].StepKey, nil, opts) },
+	} {
+		runs.Store(0)
+		key, err := op(nil)
+		assert.MustNoError(err, name)
+		outcome, err := e.Await(ctx, key)
+		assert.MustNoError(err, name)
+		assert.Equal(workflow.StatusFailed, outcome.Status, name)
+		assert.Contains(outcome.Error, "unreadable baggage", name)
+		assert.Equal(int32(0), runs.Load(), name)
+
+		key, err = op(&workflow.FlowOptions{Baggage: map[string]any{}})
+		assert.MustNoError(err, name)
+		outcome, err = e.Await(ctx, key)
+		assert.MustNoError(err, name)
+		assert.Equal(workflow.StatusCompleted, outcome.Status, "%s: %s", name, outcome.Error)
+		assert.Equal(int32(1), runs.Load(), name)
+	}
+}
+
 // TestDerivedOptions_Refused pins that Continue and Fork refuse the options Create refuses, and make no flow.
 func TestDerivedOptions_Refused(t *testing.T) {
 	t.Parallel()
@@ -301,6 +356,10 @@ func TestDerivedOptions_Refused(t *testing.T) {
 		"budget under 1ms":          {TimeBudget: 500 * time.Microsecond},
 		"budget over the maximum":   {TimeBudget: maxTimeBudget + time.Millisecond},
 		"baggage that is no JSON":   {Baggage: map[string]any{"n": math.NaN()}},
+		"baggage that is a string":  {Baggage: "ada"},
+		"baggage that is an array":  {Baggage: []string{"ada"}},
+		"baggage that is a number":  {Baggage: 7},
+		"baggage that is raw bytes": {Baggage: []byte(`{"actor":"ada"}`)},
 		"baggage not storable":      {Baggage: map[string]any{"s": json.RawMessage("\"a\xffb\"")}},
 	} {
 		_, err := e.Continue(ctx, sourceKey, nil, opts)

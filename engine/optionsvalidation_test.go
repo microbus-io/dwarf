@@ -113,6 +113,103 @@ func TestCreate_RejectsNegativeOptions(t *testing.T) {
 	assert.NoError(err)
 }
 
+// TestCreate_RefusesBaggageThatIsNotAnObject pins that Create and Run refuse baggage no task could read, before the host
+// is asked for the graph: a LoadGraph that authorizes the caller would be shown such baggage as none. What counts as an
+// object is the JSON it marshals to, so a nil map is an empty one and a []byte, which marshals to a string, is not.
+func TestCreate_RefusesBaggageThatIsNotAnObject(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx := context.Background()
+	mux := hosts.NewMux()
+	g := workflow.NewGraph("Solo")
+	g.SetURL("A", "bagobj/a")
+	g.AddTransition("A", workflow.End)
+	mux.HandleGraph("bagobj/g", g)
+	mux.HandleTask("bagobj/a", func(ctx context.Context, f *workflow.Flow) error {
+		return f.Set("actor", workflow.BaggageFrom(ctx).GetString("actor"))
+	})
+	host := &countingHost{Mux: mux, loaded: map[string]int{}}
+	e := NewEngineUnderTest(t.Name())
+	defer e.Shutdown(ctx)
+	assert.NoError(e.SetHost(host))
+	assert.MustNoError(e.Startup(t.Context()))
+
+	for name, baggage := range map[string]any{
+		"string": "ada", "empty string": "", "number": 7, "bool": true, "array": []string{"ada"}, "nil slice in a slice": [][]string{nil},
+		"raw string": json.RawMessage(`"ada"`), "raw array": json.RawMessage(`[1]`), "bytes": []byte(`{"actor":"ada"}`),
+		"not marshalable": make(chan int),
+	} {
+		_, err := e.Create(ctx, "bagobj/g", nil, &workflow.FlowOptions{Baggage: baggage})
+		assert.Equal(http.StatusBadRequest, errors.StatusCode(err), "create, %s: %v", name, err)
+		_, _, err = e.Run(ctx, "bagobj/g", nil, &workflow.FlowOptions{Baggage: baggage})
+		assert.Equal(http.StatusBadRequest, errors.StatusCode(err), "run, %s: %v", name, err)
+	}
+	assert.Equal(0, host.loaded["bagobj/g"], "the host was not asked for the graph")
+	flows, err := enginetest.ListAll(ctx, e, workflow.Query{})
+	assert.NoError(err)
+	assert.Len(flows, 0)
+
+	type claims struct {
+		Actor string `json:"actor"`
+	}
+	for name, tc := range map[string]struct {
+		baggage any
+		actor   string
+	}{
+		"nil": {nil, ""}, "nil map": {map[string]any(nil), ""}, "nil pointer": {(*claims)(nil), ""}, "empty map": {map[string]any{}, ""},
+		"map": {map[string]any{"actor": "ada"}, "ada"}, "struct": {claims{"ada"}, "ada"}, "pointer": {&claims{"ada"}, "ada"},
+		"raw object": {json.RawMessage(`{"actor":"ada"}`), "ada"},
+	} {
+		opts := &workflow.FlowOptions{Baggage: tc.baggage}
+		_, outcome, err := e.Run(ctx, "bagobj/g", nil, opts)
+		assert.MustNoError(err, name)
+		assert.Equal(workflow.StatusCompleted, outcome.Status, "%s: %s", name, outcome.Error)
+		assert.Equal(tc.actor, outcome.State.GetString("actor"), name)
+		assert.Equal(tc.baggage == nil, opts.Baggage == nil, "%s: the caller's options are left alone", name)
+	}
+}
+
+// baggageSettingHost sets a field of the baggage it is handed in LoadGraph.
+type baggageSettingHost struct {
+	*hosts.Mux
+}
+
+func (h *baggageSettingHost) LoadGraph(ctx context.Context, workflowURL string) (*workflow.Graph, error) {
+	if err := workflow.BaggageFrom(ctx).Set("actor", "changed"); err != nil {
+		return nil, err
+	}
+	return h.Mux.LoadGraph(ctx, workflowURL)
+}
+
+// TestCreate_StoresTheBaggageItChecked pins that a flow's baggage is what the caller gave: a host that sets a field of the
+// State it reads in LoadGraph changes neither what is stored nor the caller's own map.
+func TestCreate_StoresTheBaggageItChecked(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx := context.Background()
+	mux := hosts.NewMux()
+	g := workflow.NewGraph("Solo")
+	g.SetURL("A", "bagset/a")
+	g.AddTransition("A", workflow.End)
+	mux.HandleGraph("bagset/g", g)
+	mux.HandleTask("bagset/a", func(ctx context.Context, f *workflow.Flow) error {
+		return f.Set("actor", workflow.BaggageFrom(ctx).GetString("actor"))
+	})
+	e := NewEngineUnderTest(t.Name())
+	defer e.Shutdown(ctx)
+	assert.NoError(e.SetHost(&baggageSettingHost{Mux: mux}))
+	assert.MustNoError(e.Startup(t.Context()))
+
+	state, err := workflow.NewState("actor", "ada")
+	assert.MustNoError(err)
+	for name, baggage := range map[string]any{"map": map[string]any{"actor": "ada"}, "state": state} {
+		_, outcome, err := e.Run(ctx, "bagset/g", nil, &workflow.FlowOptions{Baggage: baggage})
+		assert.MustNoError(err, name)
+		assert.Equal("ada", outcome.State.GetString("actor"), name)
+	}
+	assert.Equal("ada", state.GetString("actor"), "the caller's state is left alone")
+}
+
 // SetTimeBudget is the engine-wide default, so 0 cannot mean "unset" the way it does on FlowOptions - this
 // setter IS the default. A non-positive (or sub-millisecond, hence truncating-to-zero) value would hand
 // EVERY new flow a task deadline that has already passed, silently and engine-wide, so it is rejected.

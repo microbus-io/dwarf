@@ -1425,8 +1425,9 @@ func (e *Engine) resolveFlowOptions(opts *workflow.FlowOptions) *workflow.FlowOp
 //
 // An error from the host's LoadGraph is returned with its own status code, so a 503 (the graph's source
 // unreachable) tells the caller to try again; nothing is created. A workflowURL that is not valid
-// (workflow.IsValidURL) is a 400. A 504 means the database did not confirm the commit in time: the flow may exist,
-// and a retry may create a second.
+// (workflow.IsValidURL), an option out of range, or Baggage that is not a JSON object is a 400, and the host is not
+// called. A 504 means the database did not confirm the commit in time: the flow may exist, and a retry may create a
+// second.
 func (e *Engine) Create(ctx context.Context, workflowURL string, initialState any, opts *workflow.FlowOptions) (flowKey string, err error) {
 	ctx, release, err := e.admitIngress(ctx, "create")
 	if err != nil {
@@ -1570,9 +1571,9 @@ func (e *Engine) Cancel(ctx context.Context, flowKey string, reason string) (err
 // the fan-in: fork the fork at that branch to re-run it as well, or fork at the fan-out step to re-run every branch.
 // An override at a step inside a branch counts as that branch's own write at the fan-in.
 //
-// An option out of range is a 400, and Baggage over the size limit a 413. A flow that is not closed, or is scheduled
-// for deletion, is a 409. A 504 means the database did not confirm the commit in time: the fork may exist, and a retry
-// may make a second.
+// An option out of range, or Baggage that is not a JSON object, is a 400, and Baggage over the size limit a 413. A flow
+// that is not closed, or is scheduled for deletion, is a 409. A 504 means the database did not confirm the commit in
+// time: the fork may exist, and a retry may make a second.
 func (e *Engine) Fork(ctx context.Context, stepKey string, stateOverrides any, opts *workflow.FlowOptions) (flowKey string, err error) {
 	ctx, release, err := e.admitIngress(ctx, "fork")
 	if err != nil {
@@ -1849,9 +1850,10 @@ func (e *Engine) Run(ctx context.Context, workflowURL string, initialState any, 
 // chains flows continues the key each Continue returns. Like Create, it is not idempotent: a Continue retried
 // after a lost response makes a second flow, and a 504 means the database did not confirm its commit in time.
 //
-// It returns 404 for an unknown key, 400 for a subgraph child's key, an option out of range, or additionalState holding
-// an invalid field name (workflow.IsValidFieldName) or text the database cannot store, 413 for a state or Baggage over
-// the size limit, and 409 for a flow that is not completed or is scheduled for deletion.
+// It returns 404 for an unknown key, 400 for a subgraph child's key, an option out of range, Baggage that is not a JSON
+// object, or additionalState holding an invalid field name (workflow.IsValidFieldName) or text the database cannot
+// store, 413 for a state or Baggage over the size limit, and 409 for a flow that is not completed or is scheduled for
+// deletion.
 func (e *Engine) Continue(ctx context.Context, flowKey string, additionalState any, opts *workflow.FlowOptions) (nextKey string, err error) {
 	ctx, release, err := e.admitIngress(ctx, "continue")
 	if err != nil {

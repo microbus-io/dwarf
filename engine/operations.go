@@ -62,10 +62,15 @@ func (e *Engine) create(ctx context.Context, workflowURL string, initialState an
 		return "", errors.Trace(err)
 	}
 	opts = e.resolveFlowOptions(opts)
-	// The create-time LoadGraph sees the baggage on ctx in the same shape every dispatch will: a State built by
-	// NewState, which marshals the host's Go value to per-field JSON as a dispatch's read of the column does.
-	loaderBaggage, _ := workflow.NewState(opts.Baggage)
-	loaderCtx := workflow.ContextWithBaggage(ctx, loaderBaggage)
+	// The baggage is checked before the host is called: a host may authorize the caller in LoadGraph, and must not see
+	// baggage it cannot read as none. The create-time LoadGraph sees it on ctx in the same shape every dispatch will.
+	// What is stored is the JSON checked here, not the State the host is handed, whose fields it can set.
+	baggage, baggageJSON, err := e.baggageObject(opts.Baggage)
+	if err != nil {
+		return "", errors.Trace(err)
+	}
+	opts.Baggage = json.RawMessage(baggageJSON)
+	loaderCtx := workflow.ContextWithBaggage(ctx, baggage)
 	var graph *workflow.Graph
 	err = errors.CatchPanic(func() error {
 		var lerr error
@@ -159,6 +164,21 @@ func (e *Engine) marshalBaggage(baggage any) ([]byte, error) {
 	return baggageJSON, nil
 }
 
+// baggageObject returns the baggage a caller's options give, as a dispatch reads it back and as it is stored. Every task
+// of a flow reads its baggage as a JSON object, so any other value is refused here, with a 400: stored, it would fail
+// each of them. What is tested is the JSON that is stored, not the Go value: a []byte marshals to a string.
+func (e *Engine) baggageObject(baggage any) (workflow.State, []byte, error) {
+	baggageJSON, err := e.marshalBaggage(baggage)
+	if err != nil {
+		return workflow.State{}, nil, err
+	}
+	state, err := workflow.NewState(json.RawMessage(baggageJSON))
+	if err != nil {
+		return workflow.State{}, nil, errors.New("baggage must be a JSON object, such as a map or a struct: %v", err, http.StatusBadRequest)
+	}
+	return state, baggageJSON, nil
+}
+
 // flowScheduling is the scheduling a flow derived from another starts with: its source's, but for what the caller's
 // options override.
 type flowScheduling struct {
@@ -197,7 +217,8 @@ func (e *Engine) derivedBaggage(opts *workflow.FlowOptions) ([]byte, error) {
 	if opts == nil || opts.Baggage == nil {
 		return nil, nil
 	}
-	return e.marshalBaggage(opts.Baggage)
+	_, baggageJSON, err := e.baggageObject(opts.Baggage)
+	return baggageJSON, err
 }
 
 // flowSeed carries the precomputed, retry-stable values for inserting one new flow plus its entry step.
@@ -1533,13 +1554,10 @@ func (e *Engine) continueFlow(ctx context.Context, flowKey string, additionalSta
 
 	// The source's policy, but for what the caller's options override. DeleteOnCompletion is the options' alone: a
 	// disposable flow deletes itself, so the source was never one.
-	baggageOut := newBaggage
-	if baggageOut == nil {
-		inheritedBaggage, _ := workflow.NewState(baggageJSON)
-		baggageOut, err = json.Marshal(inheritedBaggage)
-		if err != nil {
-			return "", errors.Trace(err)
-		}
+	// Inherited baggage is copied as stored, as Fork copies it: baggage that cannot be read then fails the new flow's
+	// first step, where read here and dropped it would run the flow with no identity.
+	if newBaggage != nil {
+		baggageJSON = newBaggage
 	}
 	sched.override(opts)
 	if sched.timeBudgetMs <= 0 {
@@ -1557,7 +1575,7 @@ func (e *Engine) continueFlow(ctx context.Context, flowKey string, additionalSta
 		workflowName:       graph.Name(),
 		graphJSON:          graphJSON,
 		graphHash:          graphHash,
-		baggageJSON:        baggageOut,
+		baggageJSON:        baggageJSON,
 		stateJSON:          mergedStateJSON,
 		traceParent:        e.mintWorkflowSpan(ctx, workflowURL, ""),
 		flowToken:          newFlowToken,
