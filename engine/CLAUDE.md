@@ -83,12 +83,11 @@ fixed depth: no task URL, no observed rate, no error signal. That is the axis th
 for a downstream, and it has it here. Anything new of the kind must meet the same bar: the engine's own resource,
 read directly, a fuse rather than a loop on what it actuates.
 
-### Host-supplied payloads are NOT precision-checked (a KNOWN, backlogged punt)
+### Host-supplied payloads are NOT precision-checked
 
-Integers beyond ±2^53 are the root landmine's deliberate punt; `workflow/CLAUDE.md` holds the rationale, the
-workaround and the shape any future guard must take. On the engine side: no ingress (`Create`/`Run`, `Resume`,
-`Fork`'s overrides, `Continue`'s `additionalState`) returns a 400 for one, and `workflow.NewState` normalizes each
-input without range-checking it. Text is checked: see "What one column can store" below.
+Integers beyond ±2^53 are not supported (`workflow/CLAUDE.md`), and nothing checks for one: no ingress
+(`Create`/`Run`, `Resume`, `Fork`'s overrides, `Continue`'s `additionalState`) returns a 400 for one, and
+`workflow.NewState` normalizes each input without range-checking it. Text is checked: see "What one column can store" below.
 
 ### Size and count limits are the host's job, not the engine's - nesting depth and fan-out width apart
 

@@ -156,9 +156,9 @@ func arrayLen(value jsontext.Value) (int, bool) {
 // compare: a task that decodes and re-encodes its history spells it as the engine handed it over. Any other rewrite
 // goes to the slow pass, which counts both arrays first: one with no more elements than its input extends nothing,
 // however either is spelled. Only a longer rewrite that spells the input differently - a task whose encoder escapes
-// non-ASCII characters, say - has both arrays split and compared element by element (sameElement). That misses only a
-// number spelled two ways, and a miss costs the addition, never the value. The slow pass runs inside slow, which the
-// caller uses to hand back its database turn while it runs.
+// non-ASCII characters, say - has both arrays split and compared element by element (sameElement). That misses a number
+// spelled two ways, and a miss costs the addition, never the value. The slow pass runs inside slow, which the caller
+// uses to hand back its database turn while it runs.
 func recordAdditions(c workflow.Changes, input workflow.State, slow func(func())) {
 	contributed := c.Writes()
 	var undecided []string
@@ -220,8 +220,8 @@ func addedElements(base, value jsontext.Value) (jsontext.Value, bool) {
 }
 
 // sameElement reports whether two JSON values are equal: by bytes, else by their canonical form, which makes key order,
-// spacing and escaping irrelevant. A number is compared as written: canonicalized to a float64, two that differ past
-// its precision would pass for one, and the task's value be lost to the one it was handed.
+// spacing and escaping irrelevant. A number is compared as written: the element a match keeps is the one the task was
+// handed, and a task that rewrote 1.0 as 1 would have its successor fail to read the 1.0 into an int.
 func sameElement(a, b jsontext.Value) bool {
 	if bytes.Equal(a, b) {
 		return true

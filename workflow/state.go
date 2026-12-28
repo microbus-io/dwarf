@@ -48,8 +48,8 @@ import (
 // The price is that the Go TYPE is not preserved across a store: JSON has one number type, so a value stored
 // as an int and read into an any comes back a float64. Read through a typed getter (GetInt, GetString, ...)
 // or through Get with a typed target and you get the type you asked for; only an untyped read is
-// float64-domain. An integer that exceeds 2^53 is stored exactly; carry it as a string only if it must survive an
-// untyped read.
+// float64-domain. Integers beyond ±2^53 are not supported and may be rounded: hold a large
+// number, such as a 64-bit ID, as a string.
 //
 // A zero State is empty and safe to read (Get, Has, Len, Names, MarshalJSON all work on it), but the
 // mutating methods do not allocate, so one must be initialized via NewState or UnmarshalJSON before
@@ -67,9 +67,9 @@ type State struct {
 // State is already normalized, so it is shallow-copied. Any other value - a map, a struct, or any
 // JSON-marshalable value - is marshalled once and split into its top-level fields, each held as JSON just as
 // Set would hold it; it must marshal to a JSON object. This is the normalizer for a caller-supplied value at
-// an API boundary: wrap it in NewState. It does NOT validate value ranges: an integer beyond ±2^53 reads back
-// inexact through an untyped reader (carry it as a string instead), and the engine refuses a NUL character in a
-// string, which the database cannot store (base64-encode binary data instead).
+// an API boundary: wrap it in NewState. It does NOT validate value ranges: an integer beyond ±2^53 may be
+// rounded (hold it as a string instead), and the engine refuses a NUL character in a string, which the database
+// cannot store (base64-encode binary data instead).
 //
 // Two or more arguments are variadic name/value pairs, e.g. NewState("count", 3, "name", "abc"); each value
 // is stored through Set. An odd count, or a non-string in a name position, is an error.

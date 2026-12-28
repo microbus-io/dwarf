@@ -294,18 +294,18 @@ func TestLinker_ResolveNestedItem(t *testing.T) {
 	}
 }
 
-// TestLinker_ResolveItemIsExact pins a fidelity property of resolving from the array's stored bytes: an
-// integer beyond 2^53 comes back exactly, where a value decoded into an any and re-encoded would round.
-func TestLinker_ResolveItemIsExact(t *testing.T) {
+// TestLinker_ResolveItemKeepsItsBytes pins that an item resolved from the array's stored bytes is not decoded: it comes
+// back as it was written.
+func TestLinker_ResolveItemKeepsItsBytes(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
 
 	anchors := &fakeAnchors{rows: map[int]Anchor{
-		7: {Changes: map[string]jsontext.Value{"ids": jsontext.Value(`[1,9007199254740993]`)}},
+		7: {Changes: map[string]jsontext.Value{"prices": jsontext.Value(`[1,2.50]`)}},
 	}}
-	flat, err := New(1, NewCache(testCacheBytes)).Flatten(context.Background(), testFlow, []byte(`{}`), Refs{"id": {Anchor: 7, Field: "ids", Path: []int{1}}}, anchors.load)
+	flat, err := New(1, NewCache(testCacheBytes)).Flatten(context.Background(), testFlow, []byte(`{}`), Refs{"price": {Anchor: 7, Field: "prices", Path: []int{1}}}, anchors.load)
 	assert.NoError(err)
-	assert.Equal(`{"id":9007199254740993}`, string(flat))
+	assert.Equal(`{"price":2.50}`, string(flat))
 }
 
 // TestSplitArray checks the splitter against encoding/json on the shapes that trip a hand-written scanner:

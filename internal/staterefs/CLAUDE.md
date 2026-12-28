@@ -77,8 +77,8 @@ input for large elements, `D/(1+D)` for mid-size ones. Task outputs (`changes`) 
 - **An element keeps its bytes however it is stored.** Resolving an item ref returns the element's bytes from
   the array's stored bytes; an element stored INLINE (below `minItem`, or from an inline array) carries the bytes
   transition evaluation split out of the array, once per cohort, into `jsontext.Value` elements. Neither path
-  decodes an element to a Go value, which would round an integer beyond 2^53 through float64. Pinned by
-  `TestLinker_ResolveItemIsExact` (ref) and `fixtures/foreachexactflow_test.go` (inline).
+  decodes an element to a Go value. Pinned by `TestLinker_ResolveItemKeepsItsBytes` (ref) and
+  `TestEvaluateTransitions_ForEachKeepsItsElementsBytes` (inline).
 - **Pinned by** `TestRef_WireFormat`, `TestLinker_MintItem`, `TestLinker_ResolveItem`,
   `TestLinker_ResolveNestedItem`, `TestSplitArray`, and against a real database `engine/itemref_test.go`
   (storage shape at every branch step, nested and 2D fan-outs, a failed fan-out, `Fork`, the shared-`as` strip).

@@ -165,8 +165,8 @@ a growing list each step stores each element once. Applying the Changes onto tha
 - **It reaches a task only on a re-run** (retry, resume, subgraph return), in the earlier runs' changes the carrier
   is seeded with; the task's own `Set` replaces it. Elements compare by bytes, else by canonical form (the
   engine's `sameElement`), since another writer orders, spaces and escapes what it encodes in its own way; a number
-  spelled two ways, or a task that does not round-trip elements faithfully, gets no addition, and nothing depends on getting one. Pinned by `TestRecordAdditions`
-  (engine) and `TestChanges_AdditionsApplyAndCompose`.
+  spelled two ways, or a task that does not round-trip elements faithfully, gets no addition, and nothing depends on getting one.
+  Pinned by `TestRecordAdditions` (engine) and `TestChanges_AdditionsApplyAndCompose`.
 
 `Graph.Validate` rejects a reducer name that is not one of the `Reducer` constants, so a misspelled reducer fails
 at `Create` rather than at the first fold.
@@ -247,9 +247,9 @@ explicit; `Parse` into a `map[string]any` is the escape hatch, visible at the ca
    contributions and folds them once at the end; it never folds per member, where a growing list or object would be
    rebuilt for each - quadratic in a wide fan-in, inside its transaction. The replace path (the default, and the
    overwhelming majority of fields) moves bytes.
-   **No fold decodes into an `any`, and none may:** that rounds an integer past 2^53, and costs time and allocation in
-   proportion to the accumulated history on every fold. `append` and `concat` splice bytes (`appendRaw`, also an
-   addition's extend, and `concatRaw`); `union` and `merge` split one level and keep each element's or entry's literals;
+   **No fold decodes into an `any`, and none may:** that costs time and allocation in proportion to the
+   accumulated history on every fold. `append` and `concat` splice bytes (`appendRaw`, also an addition's extend, and
+   `concatRaw`); `union` and `merge` split one level and keep each element's or entry's literals;
    `add`, `min` and `max` read number literals, `and` and `or` the literals `true` and `false`. `BenchmarkFold_*`
    measures them. Pinned by `TestAppendRaw_EqualsTheDecodingFold` and `TestConcatRaw_EqualsTheDecodingFold` (every
    input shape, escapes and another encoder's whitespace included), `TestUnion_ComparesElementsByValue` and
@@ -275,9 +275,9 @@ explicit; `Parse` into a `map[string]any` is the escape hatch, visible at the ca
 `jsontext.Value` and `SetJSON` keep the caller's bytes as given, and a remote host's changes keep its encoder's
 spelling. A comparison canonicalizes a copy of both sides just in time (`jsontext.Value.Canonicalize`, which rewrites
 its receiver's bytes in place, so never a stored slice): `union` by `unionKeyRaw`, and the engine's `sameElement`. The
-two differ on numbers on purpose: `union` compares them by value, while `sameElement` compares them as written, since
-there a false match would replace what the task wrote. Both pass `CanonicalizeRawInts(false)`; without it an integer
-past 2^53 is rounded and two ids match.
+two differ on numbers on purpose. `union` compares them by value. **`sameElement` compares them as written, and must**: a
+match keeps the element the task was handed and drops the one it wrote, so with `1.0` taken for `1` a task that rewrote
+`[1.0]` as `[1,2]` stores `[1.0,2]`, which no longer reads into an `[]int`.
 
 **A blob payload cannot measure any of this.** A JSON string decodes to a Go string of about the same size,
 so an opaque payload expands ~1x and a measurement taken with one reads flat however state is represented.
@@ -285,59 +285,28 @@ Structured data is where the expansion lives: 800 small records (50.3KB of JSON)
 **6.8x** - because every element costs an interface, a boxed float64 and a map entry. Element count drives
 it, not byte count. See the carry payload's comment in `bench/workloads.go`.
 
-### Untyped reads are float64-domain; integers beyond 2^53 are a KNOWN, UNGUARDED punt
+### Integers beyond 2^53 are not supported
 
-**Invariant: an untyped reader sees every number as a `float64`; storage keeps the literal.** State, baggage
-and payloads are `State` values held as JSON, and the decoder reads a JSON number into a **`float64`**
-whenever the target is an `any` - exact for integers only up to **2^53**. So every untyped reader - `Get` into an
-`any`, `Parse` into a map - treats numbers as `float64` without qualification, while the stored bytes keep the
-literal that was written (see "Storage is exact" below). That includes a value dwarf derives: an `add` fold of
-integers is exact at any magnitude, so a sum past 2^53 is stored exactly and reads rounded through an untyped
-reader (exactly through `GetInt`, within int64). Do **not** "fix"
-the read side with a decode that keeps the literal: it changes the Go type every state-map reader sees
-(`outcome.State["x"].(float64)` stops matching for an integral value; JSON has one number type, so no scheme
-preserves the writer's Go type through the database), needs a reflect-walker for caller-supplied targets, and
-buys exactness for a value an author can carry losslessly as a string anyway.
+**A number in state is a `float64`, by decision, and a number that can pass ±2^53 is held as a string** (the `id_str`
+pattern 64-bit-id APIs publish). An untyped read (`Get` into an `any`, `Parse` into a map) decodes one into a `float64`,
+`add`, `min` and `max` fold in `float64` (`numberApply`), `union` compares by `float64` value, and so does a `when`
+expression, where a literal of 2^53 or more is an error (`boolexp`). Two ids past 2^53 can therefore pass for one,
+silently: a `union` keeps only the first. `union` likewise takes a number past the `float64` range, such as `1e400`, for
+the largest `float64`, to which canonicalizing clamps it; finding one takes a scan of every element. Do not add a guard
+on writes, a decode that keeps the literal, arbitrary-precision arithmetic, or an exact comparison: each is complexity
+for a value a string holds losslessly.
 
-**One *external/authored* value is NOT guarded - a deliberate, backlogged punt.** Nothing on the write side
-checks it: not `Flow.Set`/`set`/`Interrupt`/`Subgraph`, and not the engine's `Create`/`Continue`/`Fork`/`resume`
-ingress. It fails *silently*, which is why the punt is a real exposure to revisit, not a non-issue:
+**What is not computed keeps its bytes**, as a consequence of storing JSON and not as a promise about large integers: a
+carried field, a forEach's element, the entries and elements `merge`, `append` and `union` keep, the winning literal of
+`min` and `max`. **Do not decode carried fields at dispatch**: the cost is what "stored as JSON" exists to avoid.
 
-- **Integer beyond ±2^53.** A read into an `any` comes back **rounded** (`1234567890123456789` ->
-  `1234567890123456800`), so a task that reads one acts on the wrong number and nothing errors. Only
-  **integer-shaped** literals are affected - a fractional/exponent number is float64-domain at any magnitude
-  (`1e300` is fine). **Workaround: carry a large id as a string** (the `id_str` pattern 64-bit-id APIs
-  already publish).
+**`union` compares numbers by value, never by literal** (`unionKeyRaw`, the element's canonical JSON): writers spell a
+number differently - Go writes `1e-7`, Python `1e-07` - so the same value from two writers would land twice. Pinned by
+`TestState_FoldsNumbers`.
 
-  **Storage is exact, carried and folded alike.** Raw field storage means a carried field is never decoded, so it
-  round-trips exactly into the next step's `state`, `final_state`, a `Fork` and a `Continue`; a read does not
-  memoize, so even reading one leaves storage exact; and every dialect stores the bytes as written
-  (`internal/migrations/CLAUDE.md`). A JSON column type would not: MySQL's `JSON` stores an integer outside its
-  64-bit range as a double (`12345678901234567890123` -> `1.2345678901234568e22`). **Do not decode carried fields at
-  dispatch:** that stores `...800` from the first hop onward. A forEach decodes nothing either: it splits its source
-  into raw elements (`engine/transitions.go`). A fold keeps it too: `add`/`min`/`max` fold integer literals in
-  arbitrary precision (`numberApply`; a fraction or exponent folds in float64, as an untyped reader sees it),
-  `min`/`max` keep the winning literal, and the other reducers keep each element's bytes. **`union` compares numbers
-  by value, never by literal** (`unionKeyRaw`, the element's canonical JSON): writers spell a number differently -
-  Go writes `1e-7`, Python `1e-07` - so the same value from two writers would land twice. `1`, `1.0` and `1e0` are
-  one element, while an integer literal keeps its digits, so two ids past 2^53 stay two. The cost of keeping them:
-  an integer written in full at 1e21 or above does not match its exponent form. **Canonicalizing clamps a number
-  past the float64 range**, so an element holding one is keyed with its numbers as written; without that `1e400` and
-  `1e500` are one element, and one is lost. Pinned by `TestState_FoldsKeepNumbersExact`.
-
-  Two consequences worth holding. **The rounding is per-READER, not per-field**: a plain `Get` into an `any`
-  (and `Parse` into a map) rounds, while `GetInt` does not - it unmarshals
-  straight into an `int`, which is exact at any int64 magnitude - and neither does a `when` expression: it
-  compares a >2^53 id as an integer rather than through a float64 (`boolexp` v1.2+ normalizes a JSON
-  integer literal to an exact `int64` instead of decoding it through `float64`).
-- **Not part of the punt: what a strict JSON encoder refuses.** Invalid UTF-8, a lone surrogate's escape and a
-  duplicate member name fail the `Set`, and so the task, with the field's name (`marshalField`), and any that
-  `SetJSON` let through fails the engine's own encode (`engine/CLAUDE.md`, "What one column can store"). A `\u0000`
-  escape is stored as written.
-
-If a 2^53 guard is ever added, it must run on the RAW marshaled bytes *before* the decode (the decode rounds
-a >2^53 integer to `float64`, so checking the decoded value is too late) and must NOT re-check the engine's own
-derived sums (a legitimate `ReducerAdd` result past 2^53 marshals integer-shaped and would be falsely rejected).
+**What a strict JSON encoder refuses is refused.** Invalid UTF-8, a lone surrogate's escape and a duplicate member name
+fail the `Set`, and so the task, with the field's name (`marshalField`), and any that `SetJSON` let through fails the
+engine's own encode (`engine/CLAUDE.md`, "What one column can store"). A `\u0000` escape is stored as written.
 
 ### The typed getters panic on a type mismatch (and that is the safe option here)
 

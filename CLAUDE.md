@@ -178,16 +178,17 @@ matching one before working there:**
   MySQL's `JSON`, nor a cast through either, which hand back the database's own spelling. Comparing one to `'{}'`
   takes `0x7B7D` on SQL Server and `CAST(... AS TEXT)` on SQLite. (`internal/migrations/CLAUDE.md`)
 - **Stored JSON bytes are not canonical, and nothing compares them as they are.** A comparison canonicalizes a copy of
-  both sides just in time (`union`, `sameElement`), with `CanonicalizeRawInts(false)`, or an integer past 2^53 rounds;
-  `Fingerprint` hashes status, lifecycle flags, and step aggregates. (`workflow/CLAUDE.md`)
+  both sides just in time (`union`, `sameElement`); `Fingerprint` hashes status, lifecycle flags, and step
+  aggregates. (`workflow/CLAUDE.md`)
 - **A step's `changes` is `workflow.Changes`: each write under its field's name, a delete as a null, and an addition
   (the elements a list gained, recorded by the engine) under the name with a `+` suffix.** Decode a `changes`
   column with `changesOf` / `Changes.UnmarshalJSON`, never as a plain `State`. A stored null is a delete; folded at a
   fan-in or `Continue`, a null is no value, so `isCleared` must recognize both null spellings. (`workflow/CLAUDE.md`)
-- **Integers beyond ±2^53 are unguarded, by decision.** An untyped read rounds one. Do not add a write-side guard or a
-  read-side exact-number decode without revisiting the punt. Engine code never decodes a stored value into an `any`: a
-  fold works on the JSON's own literals and stays exact, and a new fold site must too, and code that passes stored
-  values on (a forEach's elements) moves their bytes. (`workflow/CLAUDE.md`)
+- **Integers beyond ±2^53 are not supported, by decision.** A number in state is a `float64`, so a larger integer may
+  round, silently, and the guidance to users is to hold a large number in the state as a string. Do not add a guard, an
+  exact decode, exact arithmetic or an exact comparison for one. Engine code still never decodes a stored value into an
+  `any`, for its cost: a fold works on the JSON itself, and code that passes stored values on (a forEach's elements)
+  moves their bytes. (`workflow/CLAUDE.md`)
 - **What a database or a later read refuses is refused on every dialect.** A payload is encoded by `marshalPayload`,
   on `encoding/json/v2` with nothing relaxed, and an encoding's error is never dropped: invalid UTF-8, a raw NUL, a
   `\u` escape of a lone surrogate or an object with a duplicate member name is a 400. PostgreSQL and MySQL refuse

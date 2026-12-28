@@ -400,9 +400,9 @@ func TestArrayRefs_ReplaceLoopStoresOnlyWhatEachStepAdds(t *testing.T) {
 
 // TestRecordAdditions pins when a write is stored as what it gained: its new value is an array that begins with the
 // whole array the field held, whatever the field's reducer. A byte prefix is decided at once; anything else goes to the
-// slow pass, which the engine runs with its database turn handed back. Elements there compare by bytes, else decoded
-// and re-encoded, so an input reordered and respaced still matches; a number spelled two ways does not, and that costs
-// only the addition.
+// slow pass, which the engine runs with its database turn handed back. Elements there compare by bytes, else by
+// their canonical form, so an input reordered and respaced still matches; a number spelled two ways does not, and
+// the write is stored whole.
 func TestRecordAdditions(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
@@ -433,6 +433,9 @@ func TestRecordAdditions(t *testing.T) {
 	c = record(`[{"a": 1, "b": "x"}, {"a": 2, "b": "y"}]`, `[{"a":1,"b":"x"},{"a":2,"b":"y"},3]`)
 	assert.Equal(`[3]`, string(c.Additions().GetJSON("f")), "an input spelled longer than the value extending it - a database's spacing - still yields the addition")
 	assert.Equal(2, slowPasses)
+
+	c = record(`[1.0]`, `[1,2]`)
+	assert.Equal(`[1,2]`, string(c.Writes().GetJSON("f")), "a task's spelling of a number is kept: 1.0 does not read into an int")
 
 	for _, tc := range []struct{ name, input, value string }{
 		{"different prefix", `[1,2]`, `[1,3,4]`},

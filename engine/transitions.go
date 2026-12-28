@@ -81,8 +81,7 @@ func evaluateTransitions(graph *workflow.Graph, conditions graphcache.Conditions
 			continue
 		}
 		// A forEach has to see the elements to spawn one branch each, but not their values: each element is split
-		// out as the JSON it is stored as and handed to its branch as those bytes. Decoded into Go values it would
-		// come back through float64, rounding an integer past 2^53 - a pair of ids would reach their branches as one.
+		// out as the JSON it is stored as and handed to its branch as those bytes, never decoded into a Go value.
 		var items []jsontext.Value
 		if _, err := state.Get(tr.ForEach, &items); err != nil {
 			return nil, errors.New("forEach field '%s' is not an array", tr.ForEach)

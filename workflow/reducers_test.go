@@ -187,11 +187,6 @@ func TestAppendRaw_EqualsTheDecodingFold(t *testing.T) {
 	spliced, err := appendRaw(jsontext.Value(`"x"`), []jsontext.Value{jsontext.Value(`[1]`)}, true)
 	assert.NoError(err)
 	assert.Equal(`["x",1]`, string(spliced))
-
-	// The bytes are kept as given, so an integer beyond 2^53 survives exactly.
-	spliced, err = appendRaw(jsontext.Value(`[1234567890123456789]`), []jsontext.Value{jsontext.Value(`9007199254740993`)}, false)
-	assert.NoError(err)
-	assert.Equal(`[1234567890123456789,9007199254740993]`, string(spliced))
 }
 
 // TestConcatRaw_EqualsTheDecodingFold pins that splicing a concat as bytes yields the same string as decoding the

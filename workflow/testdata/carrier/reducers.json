@@ -40,14 +40,6 @@
     "result": -0.5
   },
   {
-    "reducer": "add",
-    "base": 9007199254740993,
-    "contributions": [
-      1
-    ],
-    "result": 9007199254740994
-  },
-  {
     "reducer": "min",
     "base": 5,
     "contributions": [

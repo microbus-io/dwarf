@@ -24,8 +24,7 @@ import (
 )
 
 // TestEvaluateTransitions_WhenReadsTheFieldsValue pins what a when expression makes of a field's value: an empty
-// list or object is false on its own, as a null field is, and two integers past 2^53 that round to the same float64
-// are told apart.
+// list or object is false on its own, as a null field is.
 func TestEvaluateTransitions_WhenReadsTheFieldsValue(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -40,9 +39,6 @@ func TestEvaluateTransitions_WhenReadsTheFieldsValue(t *testing.T) {
 		{`null`, "v", false},
 		{`[0]`, "v", true},
 		{`{"a":null}`, "v", true},
-		{`856049323422744577`, "v==856049323422744577", true},
-		{`856049323422744577`, "v==856049323422744578", false},
-		{`856049323422744577`, "v<856049323422744578", true},
 	} {
 		t.Run(tc.value+" "+tc.when, func(t *testing.T) {
 			assert := testarossa.For(t)
@@ -57,5 +53,23 @@ func TestEvaluateTransitions_WhenReadsTheFieldsValue(t *testing.T) {
 				assert.Equal(tc.taken, next[0].taskName == "B", "goes to %s", next[0].taskName)
 			}
 		})
+	}
+}
+
+// TestEvaluateTransitions_ForEachKeepsItsElementsBytes pins that a forEach hands each branch its element as the bytes the
+// array holds, not decoded and encoded again: a number's spelling and an object's key order and spacing survive.
+func TestEvaluateTransitions_ForEachKeepsItsElementsBytes(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	g := workflow.NewGraph("ForEach")
+	g.AddTransitionForEach("A", "B", "items", "item")
+	state, err := workflow.NewState([]byte(`{"items":[2.50,1.0,{"b": 1e2, "a":[1]}]}`))
+	assert.MustNoError(err)
+	next, err := evaluateTransitions(g, nil, "A", workflow.NewRawFlow(), state, maxFanOutWidth)
+	assert.MustNoError(err)
+	if assert.Len(next, 3) {
+		assert.Equal(`2.50`, string(next[0].item))
+		assert.Equal(`1.0`, string(next[1].item))
+		assert.Equal(`{"b": 1e2, "a":[1]}`, string(next[2].item))
 	}
 }

@@ -21,16 +21,14 @@ import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"maps"
-	"math/big"
 	"strconv"
 
 	"github.com/microbus-io/errors"
 )
 
 // foldRaw folds the contributions to a field, in order, onto its stored value with a combining reducer. It works on
-// the JSON itself and never decodes a value into an any, so every number a fold does not compute keeps the literal it
-// was written with. A base that is absent or null is the reducer's identity; no
-// contribution is null.
+// the JSON itself and never decodes a value into an any, which would cost time and memory in proportion to the whole
+// value. A base that is absent or null is the reducer's identity; no contribution is null.
 func foldRaw(r Reducer, base jsontext.Value, incoming []jsontext.Value) (jsontext.Value, error) {
 	switch r {
 	case ReducerAppend:
@@ -76,27 +74,8 @@ func numericRaw(r Reducer, base jsontext.Value, incoming []jsontext.Value) (json
 	return jsontext.Value(acc), nil
 }
 
-// numberApply folds two JSON numbers. Integers fold exactly, in arbitrary precision. Anything else folds in
-// float64, as a reader decoding it into any would see it. min and max return the winning literal itself.
+// numberApply folds two JSON numbers as float64s. min and max return the winning literal itself.
 func numberApply(r Reducer, a, b string) (string, error) {
-	x, xInt := new(big.Int).SetString(a, 10)
-	y, yInt := new(big.Int).SetString(b, 10)
-	if xInt && yInt {
-		switch r {
-		case ReducerAdd:
-			return x.Add(x, y).String(), nil
-		case ReducerMin:
-			if y.Cmp(x) < 0 {
-				return b, nil
-			}
-			return a, nil
-		default:
-			if y.Cmp(x) > 0 {
-				return b, nil
-			}
-			return a, nil
-		}
-	}
 	fa, err := strconv.ParseFloat(a, 64)
 	if err != nil {
 		return "", errors.Trace(err)
@@ -232,38 +211,13 @@ func unionRaw(base jsontext.Value, incoming []jsontext.Value) (jsontext.Value, e
 }
 
 // unionKeyRaw is what union compares an element by, its canonical JSON: names sorted, strings unescaped, and numbers
-// by value, so 1, 1.0 and 1e0 are one element. An integer literal keeps its digits, so two ids past 2^53 that round to
-// the same float64 stay two. Canonicalizing clamps a number past the float64 range to the largest float64, so an
-// element holding one is keyed with its numbers as written instead: 1e400 and 1e500 stay two.
+// by their float64 value, so 1, 1.0 and 1e0 are one element.
 func unionKeyRaw(elem jsontext.Value) (string, error) {
 	v := jsontext.Value(bytes.Clone(elem)) // Canonicalize rewrites the bytes in place
-	if err := v.Canonicalize(jsontext.CanonicalizeRawInts(false)); err != nil {
+	if err := v.Canonicalize(); err != nil {
 		return "", errors.Trace(err)
 	}
-	// The scan runs only for a key that holds the largest float64, which a clamped number always leaves in it.
-	if bytes.Contains(v, []byte("1.7976931348623157e+308")) && holdsOverflow(elem) {
-		v = jsontext.Value(bytes.Clone(elem))
-		if err := v.Canonicalize(jsontext.CanonicalizeRawInts(false), jsontext.CanonicalizeRawFloats(false)); err != nil {
-			return "", errors.Trace(err)
-		}
-	}
 	return string(v), nil
-}
-
-// holdsOverflow reports whether a JSON value holds a number past the float64 range, at any depth.
-func holdsOverflow(value jsontext.Value) bool {
-	dec := jsontext.NewDecoder(bytes.NewReader(value))
-	for {
-		tok, err := dec.ReadToken()
-		if err != nil {
-			return false // the end of the value
-		}
-		if tok.Kind() == jsontext.KindNumber {
-			if _, err := strconv.ParseFloat(tok.String(), 64); err != nil {
-				return true
-			}
-		}
-	}
 }
 
 // joinList is the JSON list of the elements, or runs of elements, in parts.

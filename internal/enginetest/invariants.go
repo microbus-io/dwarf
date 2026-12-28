@@ -383,7 +383,8 @@ func AssertOutcomesKept(t *testing.T, e Engine, before Outcomes) (removed []stri
 }
 
 // sameJSON reports whether two stored JSON values are equal by value. Stored bytes are not canonical - one value can
-// be spelled by different encoders - so they are canonicalized first, numbers kept as written to stay exact.
+// be spelled by different encoders - so they are canonicalized first, numbers kept as written: a typed read
+// tells 1.0 from 1.
 func sameJSON(a, b []byte) bool {
 	if bytes.Equal(a, b) {
 		return true

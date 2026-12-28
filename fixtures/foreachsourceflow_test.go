@@ -27,28 +27,27 @@ import (
 	"github.com/microbus-io/testarossa"
 )
 
-// TestForEachExactFlow pins that a forEach hands each branch its element exactly. The source array was decoded
-// through float64, so two ids past 2^53 reached their branches as one rounded id, and a union of what the branches
-// saw held one wrong id where there were two right ones. A source that is not an array still fails the step.
-func TestForEachExactFlow(t *testing.T) {
+// TestForEachSourceFlow pins that a forEach hands each branch its element of the source array, and that a source that is
+// not an array fails the step.
+func TestForEachSourceFlow(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	assert := testarossa.For(t)
 
 	mux := hosts.NewMux()
-	g := workflow.NewGraph("ForEachExact")
-	g.SetURL("Split", "foreachexact/split")
-	g.SetURL("Work", "foreachexact/work")
-	g.SetURL("Join", "foreachexact/join")
+	g := workflow.NewGraph("ForEachSource")
+	g.SetURL("Split", "foreachsource/split")
+	g.SetURL("Work", "foreachsource/work")
+	g.SetURL("Join", "foreachsource/join")
 	g.SetFanIn("Join")
 	g.SetReducer("seen", workflow.ReducerUnion)
 	g.AddTransitionForEach("Split", "Work", "ids", "id")
 	g.AddTransitionChain("Work", "Join", workflow.End)
-	mux.HandleGraph("foreachexact/g", g)
+	mux.HandleGraph("foreachsource/g", g)
 	nop := func(ctx context.Context, f *workflow.Flow) error { return nil }
-	mux.HandleTask("foreachexact/split", nop)
-	mux.HandleTask("foreachexact/join", nop)
-	mux.HandleTask("foreachexact/work", func(ctx context.Context, f *workflow.Flow) error {
+	mux.HandleTask("foreachsource/split", nop)
+	mux.HandleTask("foreachsource/join", nop)
+	mux.HandleTask("foreachsource/work", func(ctx context.Context, f *workflow.Flow) error {
 		return f.Set("seen", []int64{int64(f.GetInt("id"))})
 	})
 
@@ -57,10 +56,10 @@ func TestForEachExactFlow(t *testing.T) {
 	e.SetHost(mux)
 	assert.MustNoError(e.Startup(t.Context()))
 
-	t.Run("elements_are_exact", func(t *testing.T) {
+	t.Run("each_branch_gets_its_element", func(t *testing.T) {
 		assert := testarossa.For(t)
-		ids := []int64{1234567890123456789, 1234567890123456791} // 2 apart, and 2^53 is far below
-		flowKey, err := e.Create(ctx, "foreachexact/g", map[string]any{"ids": ids}, nil)
+		ids := []int64{7, 9}
+		flowKey, err := e.Create(ctx, "foreachsource/g", map[string]any{"ids": ids}, nil)
 		if !assert.NoError(err) {
 			return
 		}
@@ -71,12 +70,12 @@ func TestForEachExactFlow(t *testing.T) {
 		var seen []int64
 		_, err = out.State.Get("seen", &seen)
 		assert.NoError(err)
-		assert.Equal(ids, seen, "each branch saw its own id, exactly")
+		assert.Equal(ids, seen, "each branch saw its own id")
 	})
 
 	t.Run("non_array_source_fails", func(t *testing.T) {
 		assert := testarossa.For(t)
-		flowKey, err := e.Create(ctx, "foreachexact/g", map[string]any{"ids": "not a list"}, nil)
+		flowKey, err := e.Create(ctx, "foreachsource/g", map[string]any{"ids": "not a list"}, nil)
 		if !assert.NoError(err) {
 			return
 		}

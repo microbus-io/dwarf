@@ -25,8 +25,8 @@ import (
 )
 
 // Everything a float64 carries exactly round-trips through state, including the 2^53 boundary itself and
-// any float. State number precision beyond ±2^53 is not enforced (a large id is carried as a string);
-// this pins the values that do go through cleanly.
+// any float. An integer beyond ±2^53 may be rounded (a large id is carried as a string); this pins
+// the values that do go through cleanly.
 func TestFlow_SetAcceptsWhatFloat64CarriesExactly(t *testing.T) {
 	assert := testarossa.For(t)
 	f := NewFlow()
@@ -40,7 +40,7 @@ func TestFlow_SetAcceptsWhatFloat64CarriesExactly(t *testing.T) {
 	f.SetFloat("huge", 1e300) // float-domain: exact round trip at any magnitude
 	assert.Equal(1e300, f.GetFloat("huge"))
 
-	f.SetString("orderID", "1234567890123456789") // the prescribed workaround for a >2^53 id
+	f.SetString("orderID", "1234567890123456789") // how a >2^53 id is carried
 	assert.Equal("1234567890123456789", f.GetString("orderID"))
 
 	assert.NoError(f.Set("order", map[string]any{"total": 19.99, "lines": []int{1, 2, 3}}))
@@ -115,10 +115,10 @@ func TestState_FoldRejectsTrailingData(t *testing.T) {
 	assert.Error(base.ApplyAll([]Changes{ChangesOf(bad)}, reducers), "a contribution with trailing data")
 }
 
-// TestState_FoldsKeepNumbersExact pins that a reduced field's fold writes back every number it did not compute
-// as the literal it read, and computes integers exactly, so an id past 2^53 survives every hand-off. Each case
-// runs through all three fold paths: Apply, ApplyAll over two contributions, and two writes in one task.
-func TestState_FoldsKeepNumbersExact(t *testing.T) {
+// TestState_FoldsNumbers pins that a reduced field's fold computes numbers as float64s and writes back every number it
+// did not compute as the literal it read. Each case runs through all three fold paths: Apply, ApplyAll over two
+// contributions, and two writes in one task.
+func TestState_FoldsNumbers(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {
@@ -129,25 +129,18 @@ func TestState_FoldsKeepNumbersExact(t *testing.T) {
 		second  string
 		want    string
 	}{
-		{"merge keeps a carried key's bytes", ReducerMerge, `{"a":{"id":1234567890123456789}}`, `{"b":1}`, `{"c":{"id":1234567890123456791}}`, `{"a":{"id":1234567890123456789},"b":1,"c":{"id":1234567890123456791}}`},
-		{"union keeps distinct large ids", ReducerUnion, `[9007199254740993]`, `[9007199254740992]`, `[9007199254740995]`, `[9007199254740993,9007199254740992,9007199254740995]`},
-		{"union dedupes an equal large id", ReducerUnion, `[9007199254740993]`, `[9007199254740993]`, `[{"id":1234567890123456789}]`, `[9007199254740993,{"id":1234567890123456789}]`},
+		{"merge keeps a carried key's bytes", ReducerMerge, `{"a":{"n":1.50}}`, `{"b":1}`, `{"c":{"n":2e0}}`, `{"a":{"n":1.50},"b":1,"c":{"n":2e0}}`},
 		{"union matches a number another writer respelled", ReducerUnion, `[0.0000001]`, `[1e-7]`, `[{"n":1e+21}]`, `[0.0000001,{"n":1e+21}]`},
 		{"union matches a respelled exponent", ReducerUnion, `[1e23]`, `[1e+23]`, `[1.2345678901234567e19]`, `[1e23,1.2345678901234567e19]`},
-		{"union keeps an integer past 1e21 apart from its exponent form", ReducerUnion, `[1e23]`, `[100000000000000000000000]`, `[1E23]`, `[1e23,100000000000000000000000]`},
 		{"union matches a whole float under 1e21 another writer respelled", ReducerUnion, `[1.2345678901234567e19]`, `[12345678901234567000]`, `[1e23]`, `[1.2345678901234567e19,1e23]`},
 		{"union matches equal numbers however spelled", ReducerUnion, `[0,1]`, `[1.0,-0.0]`, `[-0]`, `[0,1]`},
-		{"union keeps numbers past the float64 range apart", ReducerUnion, `[1.7976931348623157e308]`, `[1e400,1e500]`, `[{"n":1e400},{"n":-1e400},{"n":-1e500},1e400]`, `[1.7976931348623157e308,1e400,1e500,{"n":1e400},{"n":-1e400},{"n":-1e500}]`},
 		{"union keeps a string apart from a number", ReducerUnion, `[1]`, `["1"]`, `[1e0]`, `[1,"1"]`},
-		{"add sums integers exactly", ReducerAdd, `9007199254740993`, `1`, `1`, `9007199254740995`},
-		{"add keeps two integers apart that round alike", ReducerAdd, `856049323422744577`, `0`, `1`, `856049323422744578`},
-		{"min tells apart integers that round alike", ReducerMin, `856049323422744578`, `856049323422744577`, `856049323422744578`, `856049323422744577`},
-		{"max tells apart integers that round alike", ReducerMax, `856049323422744577`, `856049323422744578`, `856049323422744577`, `856049323422744578`},
-		{"append keeps integers that round alike", ReducerAppend, `[856049323422744577]`, `[856049323422744578]`, `[856049323422744577]`, `[856049323422744577,856049323422744578,856049323422744577]`},
+		{"add sums integers", ReducerAdd, `40`, `1`, `1`, `42`},
+		{"union matches an integer and its exponent form", ReducerUnion, `[1e23]`, `[100000000000000000000000]`, `[1E23]`, `[1e23]`},
 		{"add sums floats as float64", ReducerAdd, `0.1`, `0.2`, `0`, `0.30000000000000004`},
 		{"add mixes an integer and a float", ReducerAdd, `1`, `0.5`, `1`, `2.5`},
-		{"max keeps the larger literal", ReducerMax, `1234567890123456789`, `1`, `1234567890123456788`, `1234567890123456789`},
-		{"min keeps the smaller literal", ReducerMin, `1234567890123456790`, `1234567890123456789`, `1234567890123456791`, `1234567890123456789`},
+		{"max keeps the larger literal", ReducerMax, `2.50`, `1`, `2e0`, `2.50`},
+		{"min keeps the smaller literal", ReducerMin, `3`, `2e0`, `2.50`, `2e0`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
