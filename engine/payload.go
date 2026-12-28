@@ -19,6 +19,7 @@ package engine
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"maps"
 	"net/http"
 	"slices"
@@ -40,7 +41,7 @@ what is measured.
 const maxPayloadBytes = 256_000_000
 
 // checkPayload refuses a payload the engine must not write into a payload column, naming what it is: one over the
-// size limit, with its size, its largest field and the limit (a 413), or one holding text unstorableText names, with
+// size limit, with its size, its largest field and the limit (a 413), or one holding what unstorableJSON names, with
 // the field that holds it (a 400). The error is a permanentError: either verdict is a pure function of the data, so
 // persist must not retry it and settlePersist fails the step without counting a write the database refused.
 func (e *Engine) checkPayload(what string, payload []byte) error {
@@ -54,17 +55,43 @@ func (e *Engine) checkPayload(what string, payload []byte) error {
 		}
 		return errors.Trace(&permanentError{errors.New(msg, args...)}, http.StatusRequestEntityTooLarge)
 	}
-	if problem := unstorableText(payload); problem != "" {
+	if problem := unstorableJSON(payload); problem != "" {
 		msg := "%s holds %s"
 		args := []any{what, problem}
-		if name := fieldHolding(payload, func(v []byte) bool { return unstorableText(v) != "" }); name != "" {
+		if name := fieldHolding(payload, func(v []byte) bool { return unstorableJSON(v) != "" }); name != "" {
 			msg += " in field %q"
 			args = append(args, name)
 		}
-		msg += ", which cannot be stored; carry binary data base64-encoded"
+		msg += ", which cannot be stored"
+		if problem != duplicateName {
+			msg += "; carry binary data base64-encoded"
+		}
 		return errors.Trace(&permanentError{errors.New(msg, args...)}, http.StatusBadRequest)
 	}
 	return nil
+}
+
+// duplicateName is what unstorableJSON calls an object that holds two members of one name.
+const duplicateName = "a duplicate member name"
+
+// unstorableJSON names what in a JSON payload must not be stored, or returns "" if nothing is: what unstorableText
+// names, and what a strict JSON decoder refuses in a well-formed document, an unpaired surrogate escape or an object
+// with two members of one name. Stored, either would fail the first strict read of the state that holds it, such as
+// any when expression's, whatever field it reads. Malformed JSON is not named: marshalling refuses it.
+func unstorableJSON(payload []byte) string {
+	if problem := unstorableText(payload); problem != "" {
+		return problem
+	}
+	v := jsontext.Value(payload)
+	switch {
+	case v.IsValid():
+		return ""
+	case v.IsValid(jsontext.AllowInvalidUTF8(true)):
+		return "an unpaired surrogate escape"
+	case v.IsValid(jsontext.AllowInvalidUTF8(true), jsontext.AllowDuplicateNames(true)):
+		return duplicateName
+	}
+	return ""
 }
 
 // unstorableText names what in a payload a dialect refuses to store, or returns "" if nothing is: invalid UTF-8, which

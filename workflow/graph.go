@@ -217,7 +217,8 @@ func (g *Graph) AddTransition(from, to string) {
 }
 
 // AddTransitionWhen adds a conditional transition between two tasks: the edge is taken when the 'when'
-// expression evaluates true against the flow's state.
+// expression evaluates true against the flow's state. A field on its own is true unless it is absent, null,
+// false, zero, or an empty string, list or object.
 //
 // Every When transition from a task is evaluated INDEPENDENTLY, so two of them are a conditional
 // PARALLEL FAN-OUT, not an if/else - if both conditions hold, both branches run. Even when they are

@@ -341,10 +341,30 @@ func TestPayloadText_NamesWhatADialectRefuses(t *testing.T) {
 	}
 }
 
+// TestPayloadText_NamesWhatAStrictDecoderRefuses pins unstorableJSON's verdicts beside unstorableText's.
+func TestPayloadText_NamesWhatAStrictDecoderRefuses(t *testing.T) {
+	assert := testarossa.For(t)
+
+	for payload, want := range map[string]string{
+		`{}`:                       "",
+		`{"a":"\u0000"}`:           "",
+		`{"a":"\ud83d\ude00"}`:     "",
+		`{"a":[{"x":1},{"x":2}]}`:  "",
+		`{"a":"\ud800"}`:           "an unpaired surrogate escape",
+		`{"a":"\ude00"}`:           "an unpaired surrogate escape",
+		`{"\ud800":1}`:             "an unpaired surrogate escape",
+		`{"a":{"x":1,"x":2}}`:      duplicateName,
+		`{"a":{"x":1,"\u0078":2}}`: duplicateName,
+		`{"a":"x` + "\xff" + `"}`:  "invalid UTF-8",
+	} {
+		assert.Equal(want, unstorableJSON([]byte(payload)), "%s", payload)
+	}
+}
+
 // TestPayloadText_CreateAndResumeRefuseUnstorableText pins the check at the door on every dialect: initial state,
-// baggage or resume data holding invalid UTF-8 is a 400 naming the field, and a refused Create inserts nothing -
-// PostgreSQL and MySQL refuse such a value, SQLite and SQL Server store it. A NUL and an unpaired surrogate are
-// written as escapes, which every dialect stores as written, so they pass and reach the task.
+// baggage or resume data holding invalid UTF-8, an unpaired surrogate escape or a duplicate member name is a 400 naming
+// the field, and a refused Create inserts nothing. A NUL is written as an escape, which every dialect stores as
+// written, so it passes and reaches the task.
 func TestPayloadText_CreateAndResumeRefuseUnstorableText(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -376,11 +396,17 @@ func TestPayloadText_CreateAndResumeRefuseUnstorableText(t *testing.T) {
 	assert.Contains(errors.Convert(err).Error(), `field "doc"`)
 	_, err = e.Create(ctx, "pt/door/wf", nil, &workflow.FlowOptions{Baggage: map[string]any{"doc": unstorable}})
 	assert.Equal(http.StatusBadRequest, errors.StatusCode(err), "baggage: %v", err)
+	for problem, value := range map[string]string{"an unpaired surrogate escape": `"\ud800"`, duplicateName: `{"x":1,"x":2}`} {
+		_, err = e.Create(ctx, "pt/door/wf", map[string]any{"doc": json.RawMessage(value)}, nil)
+		assert.Equal(http.StatusBadRequest, errors.StatusCode(err), "%v", err)
+		assert.Contains(errors.Convert(err).Error(), "initial state holds "+problem)
+		assert.Contains(errors.Convert(err).Error(), `field "doc"`)
+	}
 	flows, err := enginetest.ListAll(ctx, e, workflow.Query{})
 	assert.NoError(err)
 	assert.Len(flows, 0, "a refused Create must insert nothing")
 
-	escaped := map[string]any{"nul": "a\x00b", "surrogate": json.RawMessage(`"\ud800"`)}
+	escaped := map[string]any{"nul": "a\x00b"}
 	flowKey, err := e.Create(ctx, "pt/door/wf", escaped, &workflow.FlowOptions{Baggage: escaped})
 	assert.MustNoError(err)
 	outcome, err := e.Await(ctx, flowKey)
@@ -400,9 +426,9 @@ func TestPayloadText_CreateAndResumeRefuseUnstorableText(t *testing.T) {
 	}
 }
 
-// TestPayloadText_UnstorableChangesFailTheStepOnce pins the check on a task's changes: invalid UTF-8, which
-// PostgreSQL and MySQL refuse, fails the step at once on every dialect, naming the field, and the task is not run
-// again. A NUL and an unpaired surrogate, written as escapes, are stored.
+// TestPayloadText_UnstorableChangesFailTheStepOnce pins the check on a task's changes: invalid UTF-8, an unpaired
+// surrogate escape or a duplicate member name fails the step at once on every dialect, naming the field, and the task
+// is not run again. A NUL, written as an escape, is stored.
 func TestPayloadText_UnstorableChangesFailTheStepOnce(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -415,7 +441,8 @@ func TestPayloadText_UnstorableChangesFailTheStepOnce(t *testing.T) {
 	}{
 		{"utf8", json.RawMessage("\"a\xffb\""), "invalid UTF-8"},
 		{"nul", "a\x00b", ""},
-		{"surrogate", json.RawMessage(`"\ud800"`), ""},
+		{"surrogate", json.RawMessage(`"\ud800"`), "an unpaired surrogate escape"},
+		{"duplicate", json.RawMessage(`[{"x":1,"x":2}]`), duplicateName},
 	}
 	runs := make([]atomic.Int32, len(cases))
 	mux := hosts.NewMux()

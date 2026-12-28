@@ -122,3 +122,25 @@ func TestSubgraphError_ReachesTheCallerWhole(t *testing.T) {
 		}
 	})
 }
+
+// TestSubgraphErrorOf_KeepsAnErrorWithNoMessage pins that a child's error whose message is empty reaches the caller as
+// itself, its status code and properties kept, and not as the text of its JSON.
+func TestSubgraphErrorOf_KeepsAnErrorWithNoMessage(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+
+	e := &Engine{maxPayloadBytes: maxPayloadBytes}
+	col, err := e.encodeSubgraphError(errors.New("%s", "", http.StatusTeapot, "detail", "small"))
+	assert.MustNoError(err)
+	got := subgraphErrorOf(col)
+	if assert.Error(got) {
+		assert.Equal("", got.Error())
+		assert.Equal(http.StatusTeapot, errors.StatusCode(got))
+		assert.Equal("small", errors.Convert(got).Properties["detail"])
+	}
+	bare := subgraphErrorOf([]byte("50% done"))
+	if assert.Error(bare) {
+		assert.Equal("50% done", bare.Error())
+	}
+	assert.NoError(subgraphErrorOf([]byte("{}")))
+}

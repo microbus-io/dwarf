@@ -109,7 +109,7 @@ func (t *Tallier) Cycle(ctx context.Context) TallyResult {
 	r.Tallying = time.Since(start)
 	if err != nil {
 		t.planner.Clear(t.shard)
-		r.Err = errors.New("tallying", err)
+		r.Err = errors.New("tallying: %w", err)
 	} else {
 		r.Band = band
 		t.planner.Tally(t.shard, tallies)

@@ -605,11 +605,17 @@ func TestRemote_MapsReplies(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnprocessableEntity)
 			_, _ = w.Write([]byte(`{"error":"validation failed","statusCode":"422","field":"name","faultCode":7}`))
+		case "/nomessage":
+			w.WriteHeader(http.StatusTeapot)
+			_, _ = w.Write([]byte(`{"error":"","detail":"small"}`))
+		case "/nullmessage":
+			w.WriteHeader(http.StatusTeapot)
+			_, _ = w.Write([]byte(`{"error":null,"detail":"small"}`))
 		case "/fault":
-			// An error with a fault code and a property.
+			// An error with a fault code, a severity and a property.
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusConflict)
-			_, _ = w.Write([]byte(`{"error":"taken","statusCode":409,"faultCode":"seat_taken","seat":"4C"}`))
+			_, _ = w.Write([]byte(`{"error":"taken","statusCode":409,"faultCode":"seat_taken","severity":"WARN","seat":"4C"}`))
 		case "/redeliver":
 			// A raw reply, not a hosts.Mux's: a task server whose task armed the host's Redeliver.
 			_, _ = io.Copy(io.Discard, r.Body)
@@ -726,7 +732,18 @@ func TestRemote_MapsReplies(t *testing.T) {
 		err = remote.ExecuteTask(ctx, srv.URL+"/fault", workflow.NewFlow())
 		assert.Equal(http.StatusConflict, errors.StatusCode(err))
 		assert.Equal("seat_taken", errors.FaultCode(err))
-		assert.Equal(map[string]any{"seat": "4C"}, errors.Convert(err).Properties, "the fault code is not a property")
+		assert.Equal("WARN", errors.Severity(err))
+		assert.Equal(map[string]any{"seat": "4C"}, errors.Convert(err).Properties, "the fault code and the severity are not properties")
+		err = remote.ExecuteTask(ctx, srv.URL+"/nomessage", workflow.NewFlow())
+		if assert.Error(err) {
+			assert.Equal("", err.Error(), "an error with no message is not its JSON")
+			assert.Equal(http.StatusTeapot, errors.StatusCode(err))
+			assert.Equal("small", errors.Convert(err).Properties["detail"])
+		}
+		err = remote.ExecuteTask(ctx, srv.URL+"/nullmessage", workflow.NewFlow())
+		if assert.Error(err) {
+			assert.Equal(`{"error":null,"detail":"small"}`, err.Error(), "a null is no message, so the body is")
+		}
 		err = remote.ExecuteTask(ctx, srv.URL+"/cancelled", workflow.NewFlow())
 		assert.True(workflow.IsCancelled(err), "the cancellation's marker crosses the wire")
 		assert.Equal("flow cancelled: stop", err.Error())
@@ -919,7 +936,7 @@ func TestRemote_MapsReplies(t *testing.T) {
 		flow = workflow.NewRawFlow()
 		err := noWait.ExecuteTask(ctx, "http://down.verify:428/task", &flow.Flow)
 		assert.Equal(http.StatusServiceUnavailable, errors.StatusCode(err), "no horizon fails at once")
-		assert.Contains(err.Error(), "cannot be reached")
+		assert.Contains(err.Error(), "cannot be reached: ", "the message names the cause")
 		_, _, _, ok = flow.RedeliverRequested()
 		assert.False(ok)
 
@@ -938,6 +955,7 @@ func TestRemote_MapsReplies(t *testing.T) {
 		flow := workflow.NewRawFlow()
 		err := remote.ExecuteTask(ctx, tlsSrv.URL+"/task", &flow.Flow)
 		assert.Equal(http.StatusBadGateway, errors.StatusCode(err))
+		assert.Contains(err.Error(), "refused: ", "the message names the cause")
 		_, _, _, ok := flow.RedeliverRequested()
 		assert.False(ok, "a certificate the client refuses is not waited for")
 	})

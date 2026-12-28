@@ -316,7 +316,7 @@ func (e *Engine) startArchives(ctx context.Context) error {
 			err = a.MigrateDays(ctx, e.retentionDays)
 		}
 		if err != nil {
-			return errors.New("shard %d", shard, err)
+			return errors.New("shard %d: %w", shard, err)
 		}
 		return nil
 	}))

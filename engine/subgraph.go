@@ -509,15 +509,16 @@ func (e *Engine) encodeSubgraphError(err error) ([]byte, error) {
 
 // subgraphErrorOf is what a subgraph_error column delivers to flow.Subgraph: the child's error decoded from its
 // TracedError JSON, so its status code and properties - a cancellation marker among them - survive the hop, or
-// nil for none, which the column holds as {}. A value that is not such JSON is taken as a bare message, passed as
-// an argument rather than as the pattern, which would read any % in it as a format verb.
+// nil for none, which the column holds as {}. The error may have no message of its own. A value that is not such JSON is
+// taken as a bare message, passed as an argument rather than as the pattern, which would read any % in it as a format
+// verb.
 func subgraphErrorOf(col []byte) error {
 	s := strings.TrimSpace(string(col))
 	if s == "" || s == "{}" {
 		return nil
 	}
 	var te errors.TracedError
-	if json.Unmarshal([]byte(s), &te) == nil && te.Err != nil && te.Error() != "" {
+	if json.Unmarshal([]byte(s), &te) == nil {
 		return &te
 	}
 	return errors.New("%s", s)

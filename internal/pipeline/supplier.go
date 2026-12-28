@@ -154,7 +154,7 @@ func (s *Supplier) run(ctx context.Context, r *SupplyResult) {
 	steps, lineages, err := s.source.FetchSteps(ctx, s.shard, plan.Fetches)
 	r.Fetching = time.Since(t)
 	if err != nil {
-		r.Err = errors.New("fetching", err)
+		r.Err = errors.New("fetching: %w", err)
 		return
 	}
 

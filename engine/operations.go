@@ -1291,7 +1291,7 @@ func (e *Engine) awaitStopped(ctx context.Context, flowKey string) (*workflow.Fl
 		return nil, err
 	}
 	if !outcome.Stopped() {
-		return nil, errors.New("timed out awaiting flow", cmp.Or(ctx.Err(), context.DeadlineExceeded), http.StatusRequestTimeout)
+		return nil, errors.New("timed out awaiting flow: %w", cmp.Or(ctx.Err(), context.DeadlineExceeded), http.StatusRequestTimeout)
 	}
 	return outcome, nil
 }

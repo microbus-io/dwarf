@@ -121,20 +121,22 @@ as empty (`TestPayloadBytes_EveryWriterCountsWhatItWrites`).
 
 **`checkPayload` also refuses text a dialect refuses, on every dialect** (`unstorableText`, a 400): invalid UTF-8,
 which PostgreSQL's `TEXT` and MySQL's `utf8mb4` columns refuse, and a NUL byte, which PostgreSQL refuses. SQLite and
-SQL Server store both, so without the check a flow carrying one passes the SQLite suite and fails on PostgreSQL at
-the step's completion UPDATE. **An escape is text:** every payload column stores its bytes as written, so a
-`\u0000`, or a `\u` escape of a lone surrogate (which Go decodes to U+FFFD), is stored like any other characters -
-do not refuse one. The check runs on the marshalled bytes, where a Go string's invalid UTF-8 is already U+FFFD
-(`encoding/json`'s replacement) and its NUL the escape `\u0000`, so both arrive only in bytes passed through as given
-- a `json.RawMessage` given to `Set`, a remote host's `changes` - which the `append`/`concat` splice would carry
-forward. The derived payloads (successor, fan-in and final state) are built from checked inputs and are checked
-anyway: the scan is linear and cheap beside the write, and one call at every write leaves none to forget. Pinned
-by `TestPayloadText_NamesWhatADialectRefuses`, `TestPayloadText_CreateAndResumeRefuseUnstorableText` and
-`TestPayloadText_UnstorableChangesFailTheStepOnce` (each also stores the escapes). A Terminate or Cancel reason is held to the same text rule
+SQL Server store both, so without the check a flow carrying one passes the SQLite suite and fails on PostgreSQL at the
+step's completion UPDATE. **It also refuses what a strict JSON decoder refuses** (`unstorableJSON`): a `\u` escape of
+a lone surrogate, and an object with two members of one name. Every dialect stores both, but a `when` normalizes the
+whole state strictly, so one stored fails the step at the next condition, whatever field that reads. A `\u0000` escape
+is text, stored as written - do not refuse it. The check runs on the marshalled bytes, where a Go string's invalid
+UTF-8 is already U+FFFD (`encoding/json`'s replacement) and its NUL the escape `\u0000`, so both arrive only in bytes
+passed through as given - a `json.RawMessage` given to `Set`, a remote host's `changes` - which the `append`/`concat`
+splice would carry forward. The derived payloads (successor, fan-in and final state) are built from checked inputs and
+are checked anyway: the scan is linear and cheap beside the write, and one call at every write leaves none to forget.
+Pinned by `TestPayloadText_NamesWhatADialectRefuses`, `TestPayloadText_CreateAndResumeRefuseUnstorableText` and
+`TestPayloadText_UnstorableChangesFailTheStepOnce` (each also stores the `\u0000`), and
+`TestPayloadText_NamesWhatAStrictDecoderRefuses`. A Terminate or Cancel reason is held to the same text rule
 (`checkReason`), a list or Purge text filter likewise (`queryClauses`), and a workflow URL and a Goto target to the
-rule `Graph.Validate` holds names and task URLs to (`workflow.IsValidURL`, `workflow.IsValidName`). An error the engine stores for a task to read -
-an `onErr`, a `subgraph_error` - is made storable instead of refused (`deliveredError`): refusing it would lose the
-error itself.
+rule `Graph.Validate` holds names and task URLs to (`workflow.IsValidURL`, `workflow.IsValidName`). An error the
+engine stores for a task to read - an `onErr`, a `subgraph_error` - is made storable instead of refused
+(`deliveredError`): refusing it would lose the error itself.
 
 **Subgraph nesting is bounded at 64 levels below the root** (`maxDepth`), one of the two counts the engine holds. It is
 not a workload size the host can judge: depth is structure, like a call stack, and the legitimate deep shape -

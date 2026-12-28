@@ -193,7 +193,8 @@ matching one before working there:**
 - **Text a dialect refuses is refused on every dialect.** A payload holding invalid UTF-8 or a NUL byte fails
   `checkPayload` (a 400), which every payload column write calls: PostgreSQL refuses both and MySQL invalid UTF-8,
   while SQLite and SQL Server store both, so without the check a flow that passes the SQLite suite fails on
-  PostgreSQL. An escape is text: a `\u0000`, or a `\u` escape of a lone surrogate, is stored as written.
+  PostgreSQL. A `\u` escape of a lone surrogate and an object with a duplicate member name are refused with them, since
+  a strict JSON read of the state fails on either; a `\u0000` escape is stored as written.
   Names are held to more: a graph name and task name pass `workflow.IsValidName`, a task URL and workflow URL
   `workflow.IsValidURL` - 1 to 512 printable ASCII characters (the columns' width), not padded with a space.
   (`engine/CLAUDE.md`)

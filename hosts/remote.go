@@ -207,7 +207,7 @@ func (r *Remote) LoadGraph(ctx context.Context, workflowURL string) (graph *work
 	}
 	graph = &workflow.Graph{}
 	if err := json.Unmarshal(body, graph); err != nil {
-		return nil, errors.New("graph from %s cannot be decoded", workflowURL, err, http.StatusBadGateway)
+		return nil, errors.New("graph from %s cannot be decoded: %w", workflowURL, err, http.StatusBadGateway)
 	}
 	return graph, nil
 }
@@ -250,7 +250,7 @@ func (r *Remote) ExecuteTask(ctx context.Context, taskURL string, flow *workflow
 		return r.taskFailure(ctx, taskURL, flow, err, p)
 	}
 	if err := json.Unmarshal(reply, workflow.ResultCarrier(flow)); err != nil {
-		return errors.New("reply from %s cannot be decoded", taskURL, err, http.StatusBadGateway)
+		return errors.New("reply from %s cannot be decoded: %w", taskURL, err, http.StatusBadGateway)
 	}
 	err = workflow.ValidateResult(flow)
 	return errors.Trace(err)
@@ -260,21 +260,21 @@ func (r *Remote) ExecuteTask(ctx context.Context, taskURL string, flow *workflow
 func (r *Remote) taskFailure(ctx context.Context, taskURL string, flow *workflow.Flow, err error, p *progress) error {
 	switch p.classify(ctx, err) {
 	case failInvalid:
-		return errors.New("request to %s cannot be sent", taskURL, err, http.StatusBadRequest)
+		return errors.New("request to %s cannot be sent: %w", taskURL, err, http.StatusBadRequest)
 	case failCertificate:
-		return errors.New("certificate of %s refused", taskURL, err, http.StatusBadGateway)
+		return errors.New("certificate of %s refused: %w", taskURL, err, http.StatusBadGateway)
 	case failRedirects:
 		return errors.New("task %s redirects more than %d times", taskURL, maxRedirects, http.StatusBadGateway)
 	case failUnfollowable:
-		return errors.New("task %s replied with a redirect that cannot be followed", taskURL, err, http.StatusBadGateway)
+		return errors.New("task %s replied with a redirect that cannot be followed: %w", taskURL, err, http.StatusBadGateway)
 	case failCancelled:
 		return errors.Trace(ctx.Err())
 	case failTimedOut:
 		return errors.New("task %s did not reply within its time budget", taskURL, http.StatusRequestTimeout)
 	case failAbsent:
-		return r.wait(flow, errors.New("task server for %s cannot be reached", taskURL, err))
+		return r.wait(flow, errors.New("task server for %s cannot be reached: %w", taskURL, err))
 	default:
-		return r.wait(flow, errors.New("reply from %s was lost", taskURL, err))
+		return r.wait(flow, errors.New("reply from %s was lost: %w", taskURL, err))
 	}
 }
 
@@ -282,17 +282,17 @@ func (r *Remote) taskFailure(ctx context.Context, taskURL string, flow *workflow
 func graphFailure(ctx context.Context, workflowURL string, err error, p *progress) error {
 	switch p.classify(ctx, err) {
 	case failInvalid:
-		return errors.New("request to %s cannot be sent", workflowURL, err, http.StatusBadRequest)
+		return errors.New("request to %s cannot be sent: %w", workflowURL, err, http.StatusBadRequest)
 	case failCertificate:
-		return errors.New("certificate of %s refused", workflowURL, err, http.StatusBadGateway)
+		return errors.New("certificate of %s refused: %w", workflowURL, err, http.StatusBadGateway)
 	case failRedirects:
 		return errors.New("graph %s redirects more than %d times", workflowURL, maxRedirects, http.StatusBadGateway)
 	case failUnfollowable:
-		return errors.New("graph server for %s replied with a redirect that cannot be followed", workflowURL, err, http.StatusBadGateway)
+		return errors.New("graph server for %s replied with a redirect that cannot be followed: %w", workflowURL, err, http.StatusBadGateway)
 	case failCancelled:
 		return errors.Trace(ctx.Err())
 	default:
-		return errors.New("graph server for %s cannot be reached", workflowURL, err, http.StatusServiceUnavailable)
+		return errors.New("graph server for %s cannot be reached: %w", workflowURL, err, http.StatusServiceUnavailable)
 	}
 }
 
@@ -545,23 +545,26 @@ func asciiJSON(b []byte) string {
 }
 
 // replyError is the error a reply other than a 2xx carries: its status, and the body as its message - the "error"
-// field of a JSON object, else the body's text, else the status line. A JSON object's other fields are the error's
-// properties, as the errors package encodes them, so the cancellation flow.Retry returns keeps its
-// marker across the wire. Each field is read on its own, so one of an unexpected type costs only itself. The errors
-// package's own fields are not properties: the reply's status stands over statusCode, stack and trace are dropped,
-// and faultCode is the error's fault code.
+// field of a JSON object, an empty string included, else the body's text, else the status line. A JSON object's other
+// fields are the error's properties, as the errors package encodes them, so the cancellation flow.Retry returns keeps
+// its marker across the wire. Each field is read on its own, so one of an unexpected type costs only itself. The
+// errors package's own fields are not properties: the reply's status stands over statusCode, stack and trace are
+// dropped, and faultCode and severity are the error's own.
 func replyError(resp *http.Response) error {
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
 	var fields map[string]json.RawMessage
-	var msg string
-	if json.Unmarshal(body, &fields) == nil && json.Unmarshal(fields["error"], &msg) == nil && msg != "" {
-		traced := &errors.TracedError{Err: fmt.Errorf("%s", truncated(msg)), StatusCode: resp.StatusCode}
+	var msg *string // nil for an "error" that is absent, null or not a string
+	if json.Unmarshal(body, &fields) == nil && json.Unmarshal(fields["error"], &msg) == nil && msg != nil {
+		traced := &errors.TracedError{Err: fmt.Errorf("%s", truncated(*msg)), StatusCode: resp.StatusCode}
 		for name, raw := range fields {
 			switch name {
 			case "error", "statusCode", "stack", "trace":
 				continue
 			case "faultCode":
 				_ = json.Unmarshal(raw, &traced.FaultCode)
+				continue
+			case "severity":
+				_ = json.Unmarshal(raw, &traced.Severity)
 				continue
 			}
 			var v any
@@ -574,11 +577,11 @@ func replyError(resp *http.Response) error {
 		}
 		return traced
 	}
-	msg = strings.TrimSpace(string(body))
-	if msg == "" {
-		msg = resp.Status
+	text := strings.TrimSpace(string(body))
+	if text == "" {
+		text = resp.Status
 	}
-	return errors.New("%s", truncated(msg), resp.StatusCode)
+	return errors.New("%s", truncated(text), resp.StatusCode)
 }
 
 // truncated cuts a message to maxErrorMessage bytes, on a character boundary.

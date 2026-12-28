@@ -347,9 +347,10 @@ ingress. It fails *silently*, which is why the punt is a real exposure to revisi
   straight into an `int`, which is exact at any int64 magnitude - and neither does a `when` expression: it
   compares a >2^53 id as an integer rather than through a float64 (`boolexp` v1.2+ normalizes a JSON
   integer literal to an exact `int64` instead of decoding it through `float64`).
-- **Not part of the punt: text a dialect refuses.** Invalid UTF-8 and a NUL byte ARE refused, on every dialect,
-  at every payload write (`checkPayload`; `engine/CLAUDE.md`, "What one column can store"); an escape - `\u0000`, a
-  lone surrogate's - is stored as written. The `Flow` writers do not check: a task's writes reach the engine's check as its `changes`.
+- **Not part of the punt: text a dialect refuses.** Invalid UTF-8 and a NUL byte ARE refused, on every dialect, at
+  every payload write (`checkPayload`; `engine/CLAUDE.md`, "What one column can store"), as are a lone surrogate's
+  escape and a duplicate member name; a `\u0000` escape is stored as written. The `Flow` writers do not check: a
+  task's writes reach the engine's check as its `changes`.
 
 If a 2^53 guard is ever added, it must run on the RAW marshaled bytes *before* the decode (the decode rounds
 a >2^53 integer to `float64`, so checking the decoded value is too late) and must NOT re-check the engine's own

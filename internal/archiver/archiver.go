@@ -293,7 +293,7 @@ func (a *Archive) migrateExisting(ctx context.Context, day int) error {
 	if listErr == nil && !slices.Contains(whole, day) {
 		return nil
 	}
-	return errors.New("migrating the archive tables of day %d", day, err)
+	return errors.New("migrating the archive tables of day %d: %w", day, err)
 }
 
 // Maintain makes sure the tables of today and of the days ahead of it exist, and drops every day that ended at least
@@ -350,7 +350,7 @@ func (a *Archive) dropDays(ctx context.Context, drop func(day int) bool) (int, e
 		// A day that cannot be dropped now, its lock held, does not hold back the days after it.
 		err = a.dropDay(ctx, day)
 		if err != nil {
-			errs = errors.Join(errs, errors.New("dropping the archive tables of day %d", day, err))
+			errs = errors.Join(errs, errors.New("dropping the archive tables of day %d: %w", day, err))
 			continue
 		}
 		a.forget(day)
