@@ -521,3 +521,54 @@ func TestArrayLen(t *testing.T) {
 		assert.False(ok, s)
 	}
 }
+
+// TestRecordAdditions_KeepsLargeIntegersExact pins that a list a task respells and extends is stored as the elements it
+// gained, integers past 2^53 exact, and that one whose element changed past a float64's precision is stored whole.
+func TestRecordAdditions_KeepsLargeIntegersExact(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	input, err := workflow.NewState([]byte(`{"ids":[856049323422744577]}`))
+	assert.MustNoError(err)
+	record := func(value string) workflow.Changes {
+		c := workflow.NewChanges()
+		assert.MustNoError(c.Set("ids", json.RawMessage(value)))
+		recordAdditions(c, input, func(pass func()) { pass() })
+		return c
+	}
+
+	c := record(`[ 856049323422744577, 856049323422744578 ]`)
+	assert.Equal(`[856049323422744578]`, string(c.Additions().GetJSON("ids")))
+	assert.False(c.Writes().Has("ids"))
+
+	c = record(`[ 856049323422744578, 856049323422744577 ]`)
+	assert.False(c.Additions().Has("ids"))
+	assert.Equal(`[ 856049323422744578, 856049323422744577 ]`, string(c.Writes().GetJSON("ids")))
+}
+
+// TestSameElement_ComparesByCanonicalForm pins what recordAdditions takes for the element a task was handed: key order,
+// spacing and escaping do not matter, while a number is compared as written, so two that round to one float64 stay
+// apart and the element the task wrote is kept. Neither value's bytes change.
+func TestSameElement_ComparesByCanonicalForm(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	for _, tc := range []struct {
+		a, b string
+		same bool
+	}{
+		{`{"a":1,"b":[true,null]}`, `{ "b": [true, null], "a": 1 }`, true},
+		{`"caf\u00e9 \u003c"`, `"café <"`, true},
+		{`856049323422744577`, `856049323422744578`, false},
+		{`{"id":9007199254740993}`, `{ "id": 9007199254740993 }`, true},
+		{`{"id":9007199254740993}`, `{ "id": 9007199254740992 }`, false},
+		{`[0.12345678901234567891]`, `[ 0.12345678901234567892 ]`, false},
+		{`[1e400]`, `[ 1e500 ]`, false},
+		{`1.0`, `1`, false},
+		{`1`, `"1"`, false},
+		{`[1,2]`, `[2,1]`, false},
+	} {
+		a, b := json.RawMessage(tc.a), json.RawMessage(tc.b)
+		assert.Equal(tc.same, sameElement(a, b), "%s and %s", tc.a, tc.b)
+		assert.Equal(tc.a, string(a))
+		assert.Equal(tc.b, string(b))
+	}
+}

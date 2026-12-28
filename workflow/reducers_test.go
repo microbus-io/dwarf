@@ -102,7 +102,7 @@ func TestApply_ErrorPropagates(t *testing.T) {
 	base, _ := NewState("items", "not a list")
 	err := base.ApplyAll([]Changes{ChangesOf(st("items", 3))}, map[string]Reducer{"items": ReducerAppend})
 	assert.Error(err)
-	assert.Contains(err.Error(), "must be a slice or array")
+	assert.Contains(err.Error(), "must be a list")
 
 	// And the confirmation that the other branch is dead in production: a normalized []any base takes a
 	// string element without complaint.
@@ -455,7 +455,7 @@ func TestAppendRaw_EqualsTheDecodingFold(t *testing.T) {
 				for i, s := range incs {
 					raws[i] = json.RawMessage(s)
 				}
-				spliced, err := appendRaw("f", json.RawMessage(base), raws, false)
+				spliced, err := appendRaw(json.RawMessage(base), raws, false)
 				if !assert.NoError(err, "%q + %v", base, incs) {
 					continue
 				}
@@ -469,14 +469,14 @@ func TestAppendRaw_EqualsTheDecodingFold(t *testing.T) {
 	}
 
 	// A bare base is an error, unless it stands for a one-element list.
-	_, err := appendRaw("f", json.RawMessage(`"x"`), []json.RawMessage{json.RawMessage(`[1]`)}, false)
+	_, err := appendRaw(json.RawMessage(`"x"`), []json.RawMessage{json.RawMessage(`[1]`)}, false)
 	assert.Error(err)
-	spliced, err := appendRaw("f", json.RawMessage(`"x"`), []json.RawMessage{json.RawMessage(`[1]`)}, true)
+	spliced, err := appendRaw(json.RawMessage(`"x"`), []json.RawMessage{json.RawMessage(`[1]`)}, true)
 	assert.NoError(err)
 	assert.Equal(`["x",1]`, string(spliced))
 
 	// The bytes are kept as given, so an integer beyond 2^53 survives exactly.
-	spliced, err = appendRaw("f", json.RawMessage(`[1234567890123456789]`), []json.RawMessage{json.RawMessage(`9007199254740993`)}, false)
+	spliced, err = appendRaw(json.RawMessage(`[1234567890123456789]`), []json.RawMessage{json.RawMessage(`9007199254740993`)}, false)
 	assert.NoError(err)
 	assert.Equal(`[1234567890123456789,9007199254740993]`, string(spliced))
 }
@@ -504,7 +504,7 @@ func TestConcatRaw_EqualsTheDecodingFold(t *testing.T) {
 					assert.NoError(json.Unmarshal([]byte(s), &v))
 					want += v
 				}
-				spliced, err := concatRaw("f", json.RawMessage(base), raws)
+				spliced, err := concatRaw(json.RawMessage(base), raws)
 				if !assert.NoError(err, "%q + %v", base, incs) {
 					continue
 				}
@@ -515,8 +515,20 @@ func TestConcatRaw_EqualsTheDecodingFold(t *testing.T) {
 			}
 		}
 	}
-	_, err := concatRaw("f", json.RawMessage(`5`), []json.RawMessage{json.RawMessage(`"x"`)})
+	_, err := concatRaw(json.RawMessage(`5`), []json.RawMessage{json.RawMessage(`"x"`)})
 	assert.Error(err)
-	_, err = concatRaw("f", json.RawMessage(`"a"`), []json.RawMessage{json.RawMessage(`["x"]`)})
+	_, err = concatRaw(json.RawMessage(`"a"`), []json.RawMessage{json.RawMessage(`["x"]`)})
 	assert.Error(err)
+}
+
+// TestReducerFn_UnionComparesGoValues pins that Reduce's union compares Go values, not their JSON: a []byte is not the
+// string its base64 spells, and a value JSON cannot hold still folds.
+func TestReducerFn_UnionComparesGoValues(t *testing.T) {
+	assert := testarossa.For(t)
+	result, err := ReducerUnion.Reduce([]any{[]byte("x")}, []any{"eA==", []byte("x")})
+	assert.NoError(err)
+	assert.Equal([]any{[]byte("x"), "eA=="}, result)
+	result, err = ReducerUnion.Reduce([]complex128{1i}, []complex128{1i, 2i})
+	assert.NoError(err)
+	assert.Equal([]complex128{1i, 2i}, result)
 }

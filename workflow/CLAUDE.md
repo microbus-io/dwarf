@@ -228,18 +228,12 @@ explicit; `Parse` into a `map[string]any` is the escape hatch, visible at the ca
 
 ### The constraints that hold this up
 
-1. **JSON storage normalizes the Go TYPE - not byte order.** `Set` stores a value as its `json.Marshal`
-   output, so a struct contributed by a caller comes back from any untyped read as `map[string]any`/`float64`,
-   exactly as a column read does (and from `decodeValue`, which feeds the reducers, with numbers as
-   `json.Number`). That matters
-   because `union` dedupes with `reflect.DeepEqual` (on `unionKey`, which changes only numbers), and `DeepEqual`
-   between a struct and its decoded twin is
-   **false** - the mechanism behind the `Continue`-`additionalState` bug. Key ORDER is not part of it: a
-   deliberately unsorted spelling dedupes correctly against a sorted one. Pinned by
-   `TestState_SetNormalizesGoType`. Any value path that hands a reducer a caller's Go value without going
-   through stored JSON reopens it. `NewState` holds every field as JSON too: its variadic pairs go through
-   `Set`, and a single map/struct argument is marshalled once and split shallowly into fields, each kept as
-   the encoder wrote it.
+1. **JSON storage normalizes the Go TYPE - not byte order.** `Set` stores a value as its JSON, so a struct contributed
+   by a caller comes back from any untyped read as `map[string]any`/`float64`, exactly as a column read does, and a
+   fold sees one element whether a caller's struct or a stored object holds it. Key ORDER is not part of it: `union`
+   canonicalizes what it compares. Pinned by `TestState_SetNormalizesGoType`. `NewState` holds every field as JSON
+   too: its variadic pairs go through `Set`, and a single map/struct argument is marshalled once and split shallowly
+   into fields, each kept as the encoder wrote it.
 2. **`[]byte` and `json.RawMessage` are distinguished by TYPE, not by method name.** `Set` stores a
    `[]byte` base64-encoded (right for binary) and a `json.RawMessage` as JSON. `SetJSON`/`GetJSON` are the
    explicit pair, typed on `json.RawMessage` so the compiler keeps a call site honest. `SetJSON` does not
@@ -248,36 +242,26 @@ explicit; `Parse` into a `map[string]any` is the escape hatch, visible at the ca
    caller's slice.** A stored value is shared by `Clone` and every fan-out branch on the strength of being
    immutable, so a caller reusing its buffer after `Set` must not be able to rewrite it (pinned by
    `TestState_SetCopiesRawMessage`); `SetJSON` is for bytes the caller hands over for good.
-3. **A combining reducer decodes and re-encodes, so a cohort folds in ONE pass.** `ApplyAll`, not
-   `Apply` per member: the accumulator grows as it folds, so re-encoding it per member is quadratic in
-   accumulated bytes - roughly 500x the element encodes at width 1,000. The replace path (the default, and
-   the overwhelming majority of fields) moves bytes and pays none of this.
-   **`append` and `concat` are not decoded at all: they splice bytes** (`appendRaw`/`concatRaw`, used by
-   `ApplyAll`, and by an addition's extend). They are the reducers a long history or transcript sits under, and a
-   wide fan-in folds every branch's share of it. **Do not fold
-   them by decoding:** a decoding fold costs time and allocation in proportion to the accumulated history on
-   every fold, while the splice costs a fixed handful of allocations whatever the size (`BenchmarkFold_*`
-   measures both). `ApplyAll` collects the pieces and joins them once, so a wide fan-in stays linear. The
-   splice keeps every element's bytes as given. Pinned by `TestAppendRaw_EqualsTheDecodingFold` and
-   `TestConcatRaw_EqualsTheDecodingFold` (every input shape, escapes and another encoder's whitespace
-   included). `concat` splices between the quotes, which is exact because JSON escapes are self-contained -
-   except a UTF-16 surrogate pair escaped across two writes, which a decoding fold turns into two U+FFFD and
-   the splice reunites; Go's encoder never escapes that way. **The splice trusts its input to be well-formed**
-   (`SetJSON`'s contract, stated on `ApplyAll`): a malformed base such as `[1] [2]` splices into malformed JSON
-   with no error. Do not add `json.Valid` on this path, and do not settle for a first/last-byte check - `[1] [2]`
-   passes it; only a full scan catches it. `union` must compare decoded values, so it
-   decodes - and `ApplyAll` carries its list and the set of its elements' keys across the whole fold
-   (`unionFold`, keyed by `unionKeyString`, the same equality as `unionKey` under `DeepEqual`), so each element is
-   compared once. **Do not fold a union member by member through `doUnion`**: each call copies the list and
-   compares against every element, quadratic in a fan-in's width inside its transaction (`BenchmarkFold_UnionFanIn`:
-   4,000 one-element branches 8.2s that way, 16ms carried). `doUnion` stays the reducer of record, and
-   `TestUnionFold_MatchesTheReducer` pins the two byte for byte. `merge` decodes only its top level, into
-   `json.RawMessage` entries.
-   `Apply` is `ApplyAll` of one member, so there is one fold to keep correct. Pinned by
-   `TestState_ApplyAllMatchesPerMember`, which asserts the one-pass and per-member results are
-   byte-identical, so the optimization can never quietly change a fan-in outcome. **On a reducer error the
-   receiver is left partly merged and must be discarded** - every caller propagates the error and drops the
-   state, so nothing restores a consistent partial result.
+3. **A combining reducer folds the JSON itself, a cohort in ONE pass** (`foldRaw`). `ApplyAll` collects each field's
+   contributions and folds them once at the end; it never folds per member, where a growing list or object would be
+   rebuilt for each - quadratic in a wide fan-in, inside its transaction. The replace path (the default, and the
+   overwhelming majority of fields) moves bytes.
+   **No fold decodes into an `any`, and none may:** that rounds an integer past 2^53, and costs time and allocation in
+   proportion to the accumulated history on every fold. `append` and `concat` splice bytes (`appendRaw`, also an
+   addition's extend, and `concatRaw`); `union` and `merge` split one level and keep each element's or entry's bytes;
+   `add`, `min` and `max` read number literals, `and` and `or` the literals `true` and `false`. `BenchmarkFold_*`
+   measures them. Pinned by `TestAppendRaw_EqualsTheDecodingFold` and `TestConcatRaw_EqualsTheDecodingFold` (every
+   input shape, escapes and another encoder's whitespace included), `TestUnion_ComparesElementsByValue` and
+   `TestFoldRaw_TakesOnlyOneValueOfItsKind`. **The splices trust their input to be well-formed** (`SetJSON`'s
+   contract, stated on `ApplyAll`): a malformed base such as `[1] [2]` splices into malformed JSON with no error. Do
+   not add a validity check on this path, and do not settle for a first/last-byte check - `[1] [2]` passes it; only a
+   full scan catches it.
+   `Reduce`, the public fold on Go values, is not on this path, and its `union` compares Go values (`unionKey`).
+   `Apply` is `ApplyAll` of one member with no reducers, so there is one fold to keep correct. Pinned by
+   `TestState_ApplyAllMatchesPerMember`, which asserts the one-pass and per-member results are byte-identical, so
+   the optimization can never quietly change a fan-in outcome. **On a reducer error the receiver is left partly
+   merged and must be discarded** - every caller propagates the error and drops the state, so nothing restores a
+   consistent partial result.
 4. **Reads do not memoize.** Decoding on read and writing the result back would make a READ a map write, and
    a `State` is read concurrently in at least one place (baggage on a context), where that is an
    unrecoverable runtime **throw** `errors.CatchPanic` cannot contain. Two reads of a field therefore yield
@@ -287,13 +271,13 @@ explicit; `Parse` into a `map[string]any` is the escape hatch, visible at the ca
    `Changes.Mentions` - a write or an addition, a delete included - which is what the state-refs mint needs; `Has`
    alone would carry a deleted field's ref forward.
 
-**Stored bytes are NOT canonical, and nothing compares them.** `Set` keeps what `json.Marshal` writes (a
-map's keys sorted, a struct's in declaration order), a `json.RawMessage` and `SetJSON` keep the caller's
-bytes as given, and a remote host's changes keep its encoder's spelling. Every comparison that exists decodes
-first - `union` over decoded values, with every number compared by value (`unionKey`), since another encoder
-spells numbers its own way too. A byte-comparing `union` (raw elements
-compared instead of decoded ones) therefore cannot assume canonical input: it must canonicalize what it
-compares, or every write path above must be made canonical first.
+**Stored bytes are NOT canonical, and nothing compares them as they are.** `Set` keeps what the encoder writes, a
+`json.RawMessage` and `SetJSON` keep the caller's bytes as given, and a remote host's changes keep its encoder's
+spelling. A comparison canonicalizes a copy of both sides just in time (`jsontext.Value.Canonicalize`, which rewrites
+its receiver's bytes in place, so never a stored slice): `union` by `unionKeyRaw`, and the engine's `sameElement`. The
+two differ on numbers on purpose: `union` compares them by value, while `sameElement` compares them as written, since
+there a false match would replace what the task wrote. Both pass `CanonicalizeRawInts(false)`; without it an integer
+past 2^53 is rounded and two ids match.
 
 **A blob payload cannot measure any of this.** A JSON string decodes to a Go string of about the same size,
 so an opaque payload expands ~1x and a measurement taken with one reads flat however state is represented.
@@ -331,16 +315,15 @@ ingress. It fails *silently*, which is why the punt is a real exposure to revisi
   (`internal/migrations/CLAUDE.md`). A JSON column type would not: MySQL's `JSON` stores an integer outside its
   64-bit range as a double (`12345678901234567890123` -> `1.2345678901234568e22`). **Do not decode carried fields at
   dispatch:** that stores `...800` from the first hop onward. A forEach decodes nothing either: it splits its source
-  into raw elements (`engine/transitions.go`). A fold is the one place that decodes and writes
-  back, so it decodes numbers as `json.Number` (`decodeValue`) and never reaches a reader: `add`/`min`/`max` fold integers in arbitrary precision
-  (`numberApply`; a fraction or exponent folds in float64, as an untyped reader sees it), `min`/`max` keep the
-  winning literal, and `merge` keeps each entry's bytes. **`union` compares numbers by value, never by literal**
-  (`unionKey`): an integer literal by its exact integer, any other number by its float64 in Go's shortest decimal,
-  so `1`, `1.0` and `1e0` are one element while two ids past 2^53 stay two. Do not key a whole float by its exact
-  binary integer: past 2^53 that is not the decimal any writer spells (`1e23` is `99999999999999991611392`), so
-  `1e+23` from Go and `100000000000000000000000` from another writer would land twice. Do not compare literals:
-  writers spell a number differently - Go writes `1e-7`, Python `1e-07` - so the same value arriving from two
-  writers would land twice. Pinned by `TestState_FoldsKeepNumbersExact`.
+  into raw elements (`engine/transitions.go`). A fold keeps it too: `add`/`min`/`max` fold integer literals in
+  arbitrary precision (`numberApply`; a fraction or exponent folds in float64, as an untyped reader sees it),
+  `min`/`max` keep the winning literal, and the other reducers keep each element's bytes. **`union` compares numbers
+  by value, never by literal** (`unionKeyRaw`, the element's canonical JSON): writers spell a number differently -
+  Go writes `1e-7`, Python `1e-07` - so the same value from two writers would land twice. `1`, `1.0` and `1e0` are
+  one element, while an integer literal keeps its digits, so two ids past 2^53 stay two. The cost of keeping them:
+  an integer written in full at 1e21 or above does not match its exponent form. **Canonicalizing clamps a number
+  past the float64 range**, so an element holding one is keyed with its numbers as written; without that `1e400` and
+  `1e500` are one element, and one is lost. Pinned by `TestState_FoldsKeepNumbersExact`.
 
   Two consequences worth holding. **The rounding is per-READER, not per-field**: a plain `Get` into an `any`
   (and `Parse` into a map) rounds, while `GetInt` does not - it unmarshals

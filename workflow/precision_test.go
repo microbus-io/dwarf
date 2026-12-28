@@ -94,8 +94,7 @@ func TestFlow_PayloadIsValidatedCopiedAndUniform(t *testing.T) {
 }
 
 // TestState_FoldRejectsTrailingData pins that a fold rejects a value with more JSON after it. SetJSON does not
-// validate, and a fold decodes with a Decoder, which stops after the first value: without the check, a base or
-// a contribution of `[1] [2]` would fold as `[1]` and hide the bad bytes.
+// validate, so a base or a contribution of `[1] [2]` reaches the fold.
 func TestState_FoldRejectsTrailingData(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
@@ -133,13 +132,18 @@ func TestState_FoldsKeepNumbersExact(t *testing.T) {
 		{"merge keeps a carried key's bytes", ReducerMerge, `{"a":{"id":1234567890123456789}}`, `{"b":1}`, `{"c":{"id":1234567890123456791}}`, `{"a":{"id":1234567890123456789},"b":1,"c":{"id":1234567890123456791}}`},
 		{"union keeps distinct large ids", ReducerUnion, `[9007199254740993]`, `[9007199254740992]`, `[9007199254740995]`, `[9007199254740993,9007199254740992,9007199254740995]`},
 		{"union dedupes an equal large id", ReducerUnion, `[9007199254740993]`, `[9007199254740993]`, `[{"id":1234567890123456789}]`, `[9007199254740993,{"id":1234567890123456789}]`},
-		{"union matches a number another writer respelled", ReducerUnion, `[0.0000001,1000000000000000000000]`, `[1e-7]`, `[{"n":1e+21}]`, `[0.0000001,1000000000000000000000,{"n":1e+21}]`},
-		{"union matches a whole float past 2^53 another writer respelled", ReducerUnion, `[100000000000000000000000]`, `[1e+23]`, `[{"n":1e23}]`, `[100000000000000000000000,{"n":1e23}]`},
-		{"union matches a respelled whole float the other way", ReducerUnion, `[1e23]`, `[100000000000000000000000]`, `[1.2345678901234567e19]`, `[1e23,1.2345678901234567e19]`},
+		{"union matches a number another writer respelled", ReducerUnion, `[0.0000001]`, `[1e-7]`, `[{"n":1e+21}]`, `[0.0000001,{"n":1e+21}]`},
+		{"union matches a respelled exponent", ReducerUnion, `[1e23]`, `[1e+23]`, `[1.2345678901234567e19]`, `[1e23,1.2345678901234567e19]`},
+		{"union keeps an integer past 1e21 apart from its exponent form", ReducerUnion, `[1e23]`, `[100000000000000000000000]`, `[1E23]`, `[1e23,100000000000000000000000]`},
 		{"union matches a whole float under 1e21 another writer respelled", ReducerUnion, `[1.2345678901234567e19]`, `[12345678901234567000]`, `[1e23]`, `[1.2345678901234567e19,1e23]`},
-		{"union matches equal numbers however spelled", ReducerUnion, `[0,1]`, `[1.0,1e0]`, `[-0]`, `[0,1]`},
+		{"union matches equal numbers however spelled", ReducerUnion, `[0,1]`, `[1.0,-0.0]`, `[-0]`, `[0,1]`},
+		{"union keeps numbers past the float64 range apart", ReducerUnion, `[1.7976931348623157e308]`, `[1e400,1e500]`, `[{"n":1e400},{"n":-1e400},{"n":-1e500},1e400]`, `[1.7976931348623157e308,1e400,1e500,{"n":1e400},{"n":-1e400},{"n":-1e500}]`},
 		{"union keeps a string apart from a number", ReducerUnion, `[1]`, `["1"]`, `[1e0]`, `[1,"1"]`},
 		{"add sums integers exactly", ReducerAdd, `9007199254740993`, `1`, `1`, `9007199254740995`},
+		{"add keeps two integers apart that round alike", ReducerAdd, `856049323422744577`, `0`, `1`, `856049323422744578`},
+		{"min tells apart integers that round alike", ReducerMin, `856049323422744578`, `856049323422744577`, `856049323422744578`, `856049323422744577`},
+		{"max tells apart integers that round alike", ReducerMax, `856049323422744577`, `856049323422744578`, `856049323422744577`, `856049323422744578`},
+		{"append keeps integers that round alike", ReducerAppend, `[856049323422744577]`, `[856049323422744578]`, `[856049323422744577]`, `[856049323422744577,856049323422744578,856049323422744577]`},
 		{"add sums floats as float64", ReducerAdd, `0.1`, `0.2`, `0`, `0.30000000000000004`},
 		{"add mixes an integer and a float", ReducerAdd, `1`, `0.5`, `1`, `2.5`},
 		{"max keeps the larger literal", ReducerMax, `1234567890123456789`, `1`, `1234567890123456788`, `1234567890123456789`},

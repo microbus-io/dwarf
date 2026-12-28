@@ -25,7 +25,7 @@ A check excludes a legitimate shape by naming it, never by loosening the predica
 
 `CaptureOutcomes` and `AssertOutcomesKept` check what a snapshot cannot: that a closed outcome does not move. They
 record every closed flow's status, final state, error and cancel reason, and every terminal step of a closed flow or
-completed with `advancing=0`, then compare a later moment by value (stored JSON is decoded, numbers as `json.Number`).
+completed with `advancing=0`, then compare a later moment by value (stored JSON is canonicalized, numbers as written).
 One kind of terminal step is deliberately not recorded, because a repair legitimately rewinds it: a completed step
 still `advancing` on an open flow, which the orphan sweep replays. A flow gone from the live
 tables is returned rather than failed, for the test to account for: a Delete, a Purge, or a move to the archive.

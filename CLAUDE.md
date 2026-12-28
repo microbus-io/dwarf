@@ -177,19 +177,17 @@ matching one before working there:**
 - **Payload columns keep the bytes as written:** `TEXT` on PostgreSQL, `LONGTEXT` on MySQL/MariaDB - never `JSONB` or
   MySQL's `JSON`, nor a cast through either, which hand back the database's own spelling. Comparing one to `'{}'`
   takes `0x7B7D` on SQL Server and `CAST(... AS TEXT)` on SQLite. (`internal/migrations/CLAUDE.md`)
-- **Stored JSON bytes are not canonical, and nothing compares them.** Every comparison decodes first (`union`
-  dedupes decoded values, numbers by value; `Fingerprint` hashes status, lifecycle flags, and step aggregates). What JSON storage buys is Go
-  TYPE normalization, so never hand a reducer a caller's Go value that has not been marshalled.
-  (`workflow/CLAUDE.md`)
+- **Stored JSON bytes are not canonical, and nothing compares them as they are.** A comparison canonicalizes a copy of
+  both sides just in time (`union`, `sameElement`), with `CanonicalizeRawInts(false)`, or an integer past 2^53 rounds;
+  `Fingerprint` hashes status, lifecycle flags, and step aggregates. (`workflow/CLAUDE.md`)
 - **A step's `changes` is `workflow.Changes`: each write under its field's name, a delete as a null, and an addition
   (the elements a list gained, recorded by the engine) under the name with a `+` suffix.** Decode a `changes`
   column with `changesOf` / `Changes.UnmarshalJSON`, never as a plain `State`. A stored null is a delete; folded at a
   fan-in or `Continue`, a null is no value, so `isCleared` must recognize both null spellings. (`workflow/CLAUDE.md`)
-- **Integers beyond ±2^53 are unguarded, by decision.** An untyped read rounds one. Do not add a write-side guard
-  or a read-side `UseNumber` without revisiting the punt. A fold's decode is internal - its Go values never leave
-  the reducer and go back out as JSON - so it decodes numbers as `json.Number` and stays exact; a new fold site
-  must too. Engine code that passes stored values on (a forEach's elements) moves their bytes, never decoded
-  values. (`workflow/CLAUDE.md`)
+- **Integers beyond ±2^53 are unguarded, by decision.** An untyped read rounds one. Do not add a write-side guard or a
+  read-side exact-number decode without revisiting the punt. Engine code never decodes a stored value into an `any`: a
+  fold works on the JSON's own literals and stays exact, and a new fold site must too, and code that passes stored
+  values on (a forEach's elements) moves their bytes. (`workflow/CLAUDE.md`)
 - **Text a dialect refuses is refused on every dialect.** A payload holding invalid UTF-8 or a NUL byte fails
   `checkPayload` (a 400), which every payload column write calls: PostgreSQL refuses both and MySQL invalid UTF-8,
   while SQLite and SQL Server store both, so without the check a flow that passes the SQLite suite fails on

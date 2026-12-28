@@ -18,11 +18,9 @@ package workflow
 
 import (
 	"encoding/json"
-	"maps"
 	"math"
 	"math/big"
 	"reflect"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -63,20 +61,18 @@ func (r Reducer) isKnown() bool {
 	return false
 }
 
-// The reducer functions below are the Go-native fold implementations selected by the Reducer string type
-// (the vocabulary the graph produces and State.Apply consumes). They are unexported: a caller names
-// a reducer with a Reducer constant, never by calling the function directly. Each operates on the Go
-// values (no JSON round trip) and treats a nil base - an absent field on the accumulating State - as
-// "seed from incoming", letting the field appear for the first time. None mutates its arguments; results
-// are freshly allocated.
+// The reducer functions below are Reduce's, the folds on Go values; a State folds its fields as JSON (foldRaw). They
+// are unexported: a caller names a reducer with a Reducer constant, never by calling the function directly. Each
+// treats a nil base - an absent field on the accumulating State - as "seed from incoming", letting the field appear
+// for the first time. None mutates its arguments; results are freshly allocated.
 //
-// Replace (and the empty Reducer) is handled by State.Apply itself, not here: it needs no base, and a null
+// Replace (and the empty Reducer) is handled by State.ApplyAll itself, not here: it needs no base, and a null
 // incoming there is a delete, which Reduce has no way to express.
 
-// Reduce folds incoming onto base using the strategy named by r, on Go values. State.Apply folds stored JSON
-// fields to the same result as Reduce over their decoded values ([]any, map[string]any, json.Number, string,
-// bool; a merge's maps hold json.RawMessage values).
-// Over other Go types the two can differ: under append, a typed slice such as []int added to a []any base is
+// Reduce folds incoming onto base using the strategy named by r, on Go values. State.ApplyAll folds stored JSON
+// fields to the same result as Reduce over their decoded values ([]any, map[string]any, json.Number, string, bool).
+// A union can differ on an integer of 1e21 or more: here it matches the same number written with an exponent, and in
+// stored JSON it does not. Over other Go types the two can differ too: under append, a typed slice such as []int added to a []any base is
 // one element, where a JSON array is spread. The empty and Replace reducers return incoming.
 func (r Reducer) Reduce(base any, incoming any) (result any, err error) {
 	switch r {
@@ -214,7 +210,7 @@ func appendInto(name string, base any, incoming any, dedupe bool) (any, error) {
 type unionNumber string
 
 // unionKey is what union compares an element by: the element with every number in it, at any depth, replaced by
-// its value. A fold decodes numbers as json.Number, and comparing those by literal would let two writers'
+// its value. A caller can hold numbers as json.Number, and comparing those by literal would let two writers'
 // spellings split one value in two - Python writes 1e-7 as 1e-07, and a writer can spell 1e+21 in full - while Go
 // writes a float64 past 1e21 or under 1e-6 in exponent form. Other values compare as decoded.
 func unionKey(v any) any {
@@ -237,122 +233,6 @@ func unionKey(v any) any {
 		return out
 	}
 	return v
-}
-
-// unionFold is ReducerUnion carried across a whole ApplyAll: one accumulated list and the set of its elements'
-// keys, so each incoming element costs one lookup. Folding member by member through doUnion instead copies the
-// whole list and compares against every element on every member - quadratic in a wide fan-in, inside its
-// transaction (measured: 4,000 one-element branches took 8.2s). doUnion stays the reducer of record; the two
-// agree element for element, and a value unionKeyString cannot key sends the field back to doUnion.
-type unionFold struct {
-	list []any
-	seen map[string]struct{}
-}
-
-// newUnionFold starts a fold onto base, keeping base's own elements as they are, duplicates included, as doUnion
-// does. ok is false when base is not a decoded JSON list.
-func newUnionFold(base any) (u *unionFold, ok bool) {
-	list, isList := base.([]any)
-	if !isList {
-		return nil, false
-	}
-	u = &unionFold{list: slices.Clone(list), seen: make(map[string]struct{}, len(list))}
-	for _, e := range list {
-		k, ok := unionKeyString(e)
-		if !ok {
-			return nil, false
-		}
-		u.seen[k] = struct{}{}
-	}
-	return u, true
-}
-
-// add folds one decoded contribution in as doUnion would onto a []any base: a list spreads, any other value is
-// one element, and an element whose key is already present is skipped. ok is false, with the fold unchanged, when
-// incoming is nil or holds a value unionKeyString cannot key.
-func (u *unionFold) add(incoming any) (ok bool) {
-	if incoming == nil {
-		return false
-	}
-	elems, isList := incoming.([]any)
-	if !isList {
-		elems = []any{incoming}
-	}
-	keys := make([]string, len(elems))
-	for i, e := range elems {
-		k, ok := unionKeyString(e)
-		if !ok {
-			return false
-		}
-		keys[i] = k
-	}
-	for i, e := range elems {
-		if _, dup := u.seen[keys[i]]; dup {
-			continue
-		}
-		u.seen[keys[i]] = struct{}{}
-		u.list = append(u.list, e)
-	}
-	return true
-}
-
-// unionKeyString spells unionKey as a string, so it can key a map: two decoded JSON values have the same spelling
-// exactly when their unionKeys are DeepEqual. Every value is tagged by its kind, so the number 1 and the string "1"
-// differ, and every string and number is quoted, so no spelling is a prefix of another. ok is false for a value a
-// JSON decode does not yield.
-func unionKeyString(v any) (key string, ok bool) {
-	var b strings.Builder
-	ok = writeUnionKey(&b, v)
-	return b.String(), ok
-}
-
-func writeUnionKey(b *strings.Builder, v any) bool {
-	switch v := v.(type) {
-	case nil:
-		b.WriteByte('z')
-	case bool:
-		if v {
-			b.WriteByte('t')
-		} else {
-			b.WriteByte('f')
-		}
-	case json.Number:
-		b.WriteByte('n')
-		b.WriteString(strconv.Quote(numberValueKey(string(v))))
-	case float64:
-		b.WriteByte('n')
-		b.WriteString(strconv.Quote(numberValueKey(strconv.FormatFloat(v, 'g', -1, 64))))
-	case string:
-		b.WriteByte('s')
-		b.WriteString(strconv.Quote(v))
-	case []any:
-		b.WriteByte('[')
-		for i, e := range v {
-			if i > 0 {
-				b.WriteByte(',')
-			}
-			if !writeUnionKey(b, e) {
-				return false
-			}
-		}
-		b.WriteByte(']')
-	case map[string]any:
-		b.WriteByte('{')
-		for i, k := range slices.Sorted(maps.Keys(v)) {
-			if i > 0 {
-				b.WriteByte(',')
-			}
-			b.WriteString(strconv.Quote(k))
-			b.WriteByte(':')
-			if !writeUnionKey(b, v[k]) {
-				return false
-			}
-		}
-		b.WriteByte('}')
-	default:
-		return false
-	}
-	return true
 }
 
 // numberValueKey spells a JSON number by its value: an integer literal as its exact integer, so ids past 2^53 stay
@@ -381,26 +261,18 @@ func numberValueKey(lit string) string {
 
 // doAdd returns the numeric sum base + incoming. A nil base seeds from incoming.
 func doAdd(base any, incoming any) (any, error) {
-	return combineNumeric("add", opAdd, base, incoming)
+	return combineNumeric(ReducerAdd, base, incoming)
 }
 
 // doMin returns the smaller of base and incoming. A nil base seeds from incoming.
 func doMin(base any, incoming any) (any, error) {
-	return combineNumeric("min", opMin, base, incoming)
+	return combineNumeric(ReducerMin, base, incoming)
 }
 
 // doMax returns the larger of base and incoming. A nil base seeds from incoming.
 func doMax(base any, incoming any) (any, error) {
-	return combineNumeric("max", opMax, base, incoming)
+	return combineNumeric(ReducerMax, base, incoming)
 }
-
-type numericOp int
-
-const (
-	opAdd numericOp = iota
-	opMin
-	opMax
-)
 
 // realNumber is every Go integer and floating-point type (and named types over them, e.g. time.Duration),
 // used to fold two same-typed numbers natively.
@@ -410,79 +282,79 @@ type realNumber interface {
 		~float32 | ~float64
 }
 
-func numericApply[T realNumber](op numericOp, a, b T) T {
-	switch op {
-	case opAdd:
+func numericApply[T realNumber](r Reducer, a, b T) T {
+	switch r {
+	case ReducerAdd:
 		return a + b
-	case opMin:
+	case ReducerMin:
 		return min(a, b)
-	case opMax:
+	case ReducerMax:
 		return max(a, b)
 	}
 	return a // unreachable
 }
 
 // combineNumeric folds two numbers with a native operation in their own type - no float64 detour, so an
-// int64 past 2^53 stays exact. Two json.Number values fold as numberApply does. base and incoming must be the same Go type (a fold across types would have
-// to promote to float64 and lose integer precision); a mismatch is an error. A nil base seeds from
-// incoming.
-func combineNumeric(name string, op numericOp, base any, incoming any) (any, error) {
+// int64 past 2^53 stays exact. Two json.Number values fold as numberApply does. base and incoming must be the same
+// Go type (a fold across types would have to promote to float64 and lose integer precision); a mismatch is an error. A
+// nil base seeds from incoming.
+func combineNumeric(r Reducer, base any, incoming any) (any, error) {
 	if incoming == nil {
-		return nil, errors.New("%s reducer: incoming must not be nil", name)
+		return nil, errors.New("%s reducer: incoming must not be nil", string(r))
 	}
 	if base == nil {
 		if !isNumeric(incoming) {
-			return nil, errors.New("%s reducer: incoming must be numeric, got %T", name, incoming)
+			return nil, errors.New("%s reducer: incoming must be numeric, got %T", string(r), incoming)
 		}
 		return incoming, nil
 	}
 	if reflect.TypeOf(base) != reflect.TypeOf(incoming) {
-		return nil, errors.New("%s reducer: base (%T) and incoming (%T) must be the same type", name, base, incoming)
+		return nil, errors.New("%s reducer: base (%T) and incoming (%T) must be the same type", string(r), base, incoming)
 	}
 	switch b := base.(type) {
 	case json.Number:
-		return numberApply(name, op, b, incoming.(json.Number))
+		return numberApply(r, b, incoming.(json.Number))
 	case time.Duration:
-		return numericApply(op, b, incoming.(time.Duration)), nil
+		return numericApply(r, b, incoming.(time.Duration)), nil
 	case int:
-		return numericApply(op, b, incoming.(int)), nil
+		return numericApply(r, b, incoming.(int)), nil
 	case int8:
-		return numericApply(op, b, incoming.(int8)), nil
+		return numericApply(r, b, incoming.(int8)), nil
 	case int16:
-		return numericApply(op, b, incoming.(int16)), nil
+		return numericApply(r, b, incoming.(int16)), nil
 	case int32:
-		return numericApply(op, b, incoming.(int32)), nil
+		return numericApply(r, b, incoming.(int32)), nil
 	case int64:
-		return numericApply(op, b, incoming.(int64)), nil
+		return numericApply(r, b, incoming.(int64)), nil
 	case uint:
-		return numericApply(op, b, incoming.(uint)), nil
+		return numericApply(r, b, incoming.(uint)), nil
 	case uint8:
-		return numericApply(op, b, incoming.(uint8)), nil
+		return numericApply(r, b, incoming.(uint8)), nil
 	case uint16:
-		return numericApply(op, b, incoming.(uint16)), nil
+		return numericApply(r, b, incoming.(uint16)), nil
 	case uint32:
-		return numericApply(op, b, incoming.(uint32)), nil
+		return numericApply(r, b, incoming.(uint32)), nil
 	case uint64:
-		return numericApply(op, b, incoming.(uint64)), nil
+		return numericApply(r, b, incoming.(uint64)), nil
 	case float32:
-		return numericApply(op, b, incoming.(float32)), nil
+		return numericApply(r, b, incoming.(float32)), nil
 	case float64:
-		return numericApply(op, b, incoming.(float64)), nil
+		return numericApply(r, b, incoming.(float64)), nil
 	default:
-		return nil, errors.New("%s reducer: unsupported numeric type %T", name, base)
+		return nil, errors.New("%s reducer: unsupported numeric type %T", string(r), base)
 	}
 }
 
 // numberApply folds two JSON numbers. Integers fold exactly, in arbitrary precision. Anything else folds in
 // float64, as a reader decoding it into any would see it. min and max return the winning literal itself.
-func numberApply(name string, op numericOp, a, b json.Number) (json.Number, error) {
+func numberApply(r Reducer, a, b json.Number) (json.Number, error) {
 	x, xInt := new(big.Int).SetString(string(a), 10)
 	y, yInt := new(big.Int).SetString(string(b), 10)
 	if xInt && yInt {
-		switch op {
-		case opAdd:
+		switch r {
+		case ReducerAdd:
 			return json.Number(x.Add(x, y).String()), nil
-		case opMin:
+		case ReducerMin:
 			if y.Cmp(x) < 0 {
 				return b, nil
 			}
@@ -496,20 +368,20 @@ func numberApply(name string, op numericOp, a, b json.Number) (json.Number, erro
 	}
 	fa, err := a.Float64()
 	if err != nil {
-		return "", errors.New("%s reducer: %w", name, err)
+		return "", errors.New("%s reducer: %w", string(r), err)
 	}
 	fb, err := b.Float64()
 	if err != nil {
-		return "", errors.New("%s reducer: %w", name, err)
+		return "", errors.New("%s reducer: %w", string(r), err)
 	}
-	switch op {
-	case opAdd:
+	switch r {
+	case ReducerAdd:
 		sum, err := json.Marshal(fa + fb)
 		if err != nil {
-			return "", errors.New("%s reducer: %w", name, err)
+			return "", errors.New("%s reducer: %w", string(r), err)
 		}
 		return json.Number(sum), nil
-	case opMin:
+	case ReducerMin:
 		if fb < fa {
 			return b, nil
 		}

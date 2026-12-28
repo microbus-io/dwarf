@@ -19,6 +19,7 @@ package engine
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"net/http"
 	"slices"
 
@@ -151,14 +152,13 @@ func arrayLen(value json.RawMessage) (int, bool) {
 // reducer: a write replaces the field. Applying the changes onto input gives the same state; they store only what
 // the field gained.
 //
-// The common case is a byte prefix - the input array without its closing bracket, then a comma - which costs a
-// memory compare: a task that decodes and re-encodes its history spells it as the engine handed it over. Any other
-// rewrite goes to the slow pass, which counts both arrays first: one with no more elements than its input extends
-// nothing, however either is spelled. Only a longer rewrite that spells the input differently - a task whose encoder
-// escapes non-ASCII characters, say - has both arrays decoded and compared element by element, by bytes, else
-// decoded and re-encoded with numbers kept as written. That misses only a number spelled two ways, and a miss costs
-// the addition, never the value. The slow pass runs inside slow, which the caller uses to hand back its database
-// turn while it runs.
+// The common case is a byte prefix - the input array without its closing bracket, then a comma - which costs a memory
+// compare: a task that decodes and re-encodes its history spells it as the engine handed it over. Any other rewrite
+// goes to the slow pass, which counts both arrays first: one with no more elements than its input extends nothing,
+// however either is spelled. Only a longer rewrite that spells the input differently - a task whose encoder escapes
+// non-ASCII characters, say - has both arrays split and compared element by element (sameElement). That misses only a
+// number spelled two ways, and a miss costs the addition, never the value. The slow pass runs inside slow, which the
+// caller uses to hand back its database turn while it runs.
 func recordAdditions(c workflow.Changes, input workflow.State, slow func(func())) {
 	contributed := c.Writes()
 	var undecided []string
@@ -219,21 +219,17 @@ func addedElements(base, value json.RawMessage) (json.RawMessage, bool) {
 	return added, err == nil
 }
 
-// sameElement reports whether two JSON values are equal: by bytes, else decoded with numbers kept as written and
-// re-encoded, which makes key order and spacing irrelevant.
+// sameElement reports whether two JSON values are equal: by bytes, else by their canonical form, which makes key order,
+// spacing and escaping irrelevant. A number is compared as written: canonicalized to a float64, two that differ past
+// its precision would pass for one, and the task's value be lost to the one it was handed.
 func sameElement(a, b json.RawMessage) bool {
 	if bytes.Equal(a, b) {
 		return true
 	}
-	canonical := func(raw json.RawMessage) ([]byte, bool) {
-		dec := json.NewDecoder(bytes.NewReader(raw))
-		dec.UseNumber()
-		var v any
-		if dec.Decode(&v) != nil {
-			return nil, false
-		}
-		out, err := json.Marshal(v)
-		return out, err == nil
+	canonical := func(raw json.RawMessage) (jsontext.Value, bool) {
+		v := jsontext.Value(bytes.Clone(raw)) // Canonicalize rewrites the bytes in place
+		err := v.Canonicalize(jsontext.CanonicalizeRawInts(false), jsontext.CanonicalizeRawFloats(false))
+		return v, err == nil
 	}
 	ca, aok := canonical(a)
 	cb, bok := canonical(b)

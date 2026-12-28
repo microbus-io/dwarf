@@ -775,67 +775,79 @@ func TestState_ApplyAllBareValueOntoNothing(t *testing.T) {
 	}
 }
 
-// TestDecodeValue_ScalarFastPathMatchesTheDecoder pins that the scalar fast path reads exactly what the UseNumber
-// Decoder reads - the same json.Number literal, the same bool - and takes nothing that is not one JSON scalar,
-// so a malformed number still fails as the Decoder fails it.
-func TestDecodeValue_ScalarFastPathMatchesTheDecoder(t *testing.T) {
+// TestFoldRaw_TakesOnlyOneValueOfItsKind pins that a fold of numbers or bools reads one JSON literal, whitespace
+// around it allowed and a number's spelling kept, and refuses anything else on either side, malformed bytes included.
+func TestFoldRaw_TakesOnlyOneValueOfItsKind(t *testing.T) {
 	assert := testarossa.For(t)
 
+	fold := func(r Reducer, base string, incoming string) (string, error) {
+		out, err := foldRaw(r, json.RawMessage(base), []json.RawMessage{json.RawMessage(incoming)})
+		return string(out), err
+	}
 	for _, in := range []string{
 		"0", "-0", "7", "-12", "1234567890123456789", "1.5", "-0.25", "1e21", "1E+3", "2.5e-7", " 42 ", "\n3\t",
-		"true", "false", " true ",
 	} {
-		v, ok := scalarValue(json.RawMessage(in))
-		if !assert.True(ok, "%q must take the fast path", in) {
-			continue
-		}
-		var want any
-		dec := json.NewDecoder(strings.NewReader(in))
-		dec.UseNumber()
-		assert.NoError(dec.Decode(&want))
-		assert.Equal(want, v, "%q", in)
+		got, err := fold(ReducerMax, "", in)
+		assert.NoError(err, "%q", in)
+		assert.Equal(strings.TrimSpace(in), got)
 	}
 	for _, in := range []string{
-		"01", "-", "1.", ".5", "1e", "1e+", "+1", "1 2", "--1", "0x10", "Infinity", "NaN", "tru", "\"1\"", "[1]", "",
+		"01", "-", "1.", ".5", "1e", "1e+", "+1", "1 2", "--1", "0x10", "Infinity", "NaN", "\"1\"", "[1]", "[]", "{}", "true",
 	} {
-		_, ok := scalarValue(json.RawMessage(in))
-		assert.False(ok, "%q must not take the fast path", in)
+		_, err := fold(ReducerAdd, "1", in)
+		assert.Error(err, "incoming %q", in)
+		_, err = fold(ReducerAdd, in, "1")
+		assert.Error(err, "base %q", in)
 	}
-	for _, in := range []string{"01", "1.", "1 2", "+1"} {
-		_, err := decodeValue(ReducerAdd, json.RawMessage(in))
-		assert.Error(err, "%q must still fail to decode", in)
+	for _, in := range []string{"tru", "1", "\"true\"", "true false", "[]"} {
+		_, err := fold(ReducerAnd, "true", in)
+		assert.Error(err, "incoming %q", in)
+		_, err = fold(ReducerOr, in, "true")
+		assert.Error(err, "base %q", in)
+	}
+	for _, tc := range []struct {
+		r          Reducer
+		base, want string
+	}{
+		{ReducerAnd, "", "false"}, {ReducerAnd, "null", "false"}, {ReducerAnd, " true ", "false"},
+		{ReducerOr, "", "false"}, {ReducerOr, "true", "true"},
+	} {
+		got, err := fold(tc.r, tc.base, " false ")
+		assert.NoError(err)
+		assert.Equal(tc.want, got, "%s onto %q", string(tc.r), tc.base)
 	}
 }
 
-// TestUnionFold_MatchesTheReducer pins ApplyAll's carried union (unionFold) against doUnion folded one contribution
-// at a time, byte for byte, over the inputs where union's equality is subtle: numbers spelled differently, integers
-// past 2^53, numbers against strings, nested objects and lists, nulls, and duplicates already in the base (kept).
-// Apply goes through ApplyAll too, so only a comparison against the reducer itself shows the two agree.
-func TestUnionFold_MatchesTheReducer(t *testing.T) {
+// TestUnion_ComparesElementsByValue pins union where its equality is subtle: numbers spelled differently, integers
+// past 2^53, numbers against strings, nested objects and lists, nulls, and duplicates already in the base (kept). Each
+// element kept has the bytes it was written with, and the result is the same folded at once or one member at a time.
+func TestUnion_ComparesElementsByValue(t *testing.T) {
 	t.Parallel()
-	assert := testarossa.For(t)
 	cases := []struct {
 		name  string
 		base  string // "" for no base
 		parts []string
+		want  string
 	}{
-		{"numbers_by_value", `[1]`, []string{`[1.0, 1e0, 2]`, `[2.0, 3]`, `1`}},
-		{"large_integers_stay_distinct", ``, []string{`[12345678901234567890]`, `[12345678901234567891, 12345678901234567890]`}},
-		{"respelled_exponent", ``, []string{`[1e23]`, `[100000000000000000000000, 1e-7]`, `[0.0000001]`}},
-		{"number_is_not_its_string", ``, []string{`[1, "1"]`, `["1", 1, true, "true"]`}},
-		{"nested_objects", ``, []string{`[{"a":1,"b":[1,2]}]`, `[{"b":[1.0,2],"a":1.0}, {"b":[2,1],"a":1}]`}},
-		{"quoting_is_unambiguous", ``, []string{`[{"a,b":"c"}, {"a":"b,c"}]`, `[{"a":"x\",\"b\":\"y"}, {"a":"x","b":"y"}]`}},
-		{"nulls_and_empties", ``, []string{`[null, "", [], {}]`, `[null, [], {}, ""]`}},
-		{"base_duplicates_kept", `[1, 1, "a", "a"]`, []string{`[1, "a", 2]`, `2`}},
-		{"single_values_and_lists_of_lists", ``, []string{`"x"`, `[["x"]]`, `["x", ["x"]]`, `{"k":1}`}},
+		{"numbers_by_value", `[1]`, []string{`[1.0, 1e0, 2]`, `[2.0, 3]`, `1`}, `[1,2,3]`},
+		{"large_integers_stay_distinct", ``, []string{`[856049323422744577]`, `[856049323422744578, 856049323422744577]`}, `[856049323422744577,856049323422744578]`},
+		{"respelled_exponent", ``, []string{`[1e-07]`, `[1e-7]`, `[0.0000001]`}, `[1e-07]`},
+		{"number_is_not_its_string", ``, []string{`[1, "1"]`, `["1", 1, true, "true"]`}, `[1,"1",true,"true"]`},
+		{"nested_objects", ``, []string{`[{"b":[1,2],"a":1}]`, `[{"a":1.0,"b":[1.0,2]}, {"b":[2,1],"a":1}]`}, `[{"b":[1,2],"a":1},{"b":[2,1],"a":1}]`},
+		{"strings_by_value", ``, []string{`["\u00e9<"]`, `["é\u003c"]`}, `["\u00e9<"]`},
+		{"quoting_is_unambiguous", ``, []string{`[{"a,b":"c"}, {"a":"b,c"}]`, `[{"a":"x\",\"b\":\"y"}, {"a":"x","b":"y"}]`}, `[{"a,b":"c"},{"a":"b,c"},{"a":"x\",\"b\":\"y"},{"a":"x","b":"y"}]`},
+		{"nulls_and_empties", ``, []string{`[null, "", [], {}]`, `[null, [], {}, ""]`}, `[null,"",[],{}]`},
+		{"base_duplicates_kept", `[1, 1, "a", "a"]`, []string{`[1, "a", 2]`, `2`}, `[1,1,"a","a",2]`},
+		{"single_values_and_lists_of_lists", ``, []string{`"x"`, `[["x"]]`, `["x", ["x"]]`, `{"k":1}`}, `["x",["x"],{"k":1}]`},
+		{"largest_float_spelled_twice", ``, []string{`[1.7976931348623157e308]`, `[1.7976931348623157e+308]`}, `[1.7976931348623157e308]`},
+		{"largest_float_in_a_string", ``, []string{`[{"s":"1.7976931348623157e+308","v":1}]`, `[{"s":"1.7976931348623157e+308","v":1.0}]`}, `[{"s":"1.7976931348623157e+308","v":1}]`},
+		{"past_the_float_range", ``, []string{`[{"v":[1e400]}]`, `[{"v":[1e500]}, {"v":[ 1e400 ]}]`}, `[{"v":[1e400]},{"v":[1e500]}]`},
+		{"nothing_onto_nothing", ``, []string{`[]`}, `[]`},
 	}
 	reducers := map[string]Reducer{"f": ReducerUnion}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			members := make([]Changes, len(c.parts))
-			for i, p := range c.parts {
-				members[i] = ChangesOf(rawFieldState(t, "f", p))
-			}
+			assert := testarossa.For(t)
 			start := func() State {
 				s, _ := NewState()
 				if c.base != "" {
@@ -843,25 +855,17 @@ func TestUnionFold_MatchesTheReducer(t *testing.T) {
 				}
 				return s
 			}
-			got := start()
-			assert.MustNoError(got.ApplyAll(members, reducers))
-
-			// The reducer of record, one contribution at a time, as ApplyAll folds them.
-			var acc any = []any{}
-			if c.base != "" {
-				base, err := decodeValue(ReducerUnion, json.RawMessage(c.base))
-				assert.MustNoError(err)
-				acc = base
+			members := make([]Changes, len(c.parts))
+			inTurn := start()
+			for i, p := range c.parts {
+				members[i] = ChangesOf(rawFieldState(t, "f", p))
+				assert.MustNoError(inTurn.ApplyAll(members[i:i+1], reducers))
+				assert.Equal(p, string(members[i].Writes().GetJSON("f")), "a fold leaves its members' bytes alone")
 			}
-			for _, p := range c.parts {
-				inc, err := decodeValue(ReducerUnion, json.RawMessage(p))
-				assert.MustNoError(err)
-				acc, err = doUnion(acc, inc)
-				assert.MustNoError(err)
-			}
-			want, err := json.Marshal(acc)
-			assert.MustNoError(err)
-			assert.Equal(string(want), string(got.GetJSON("f")))
+			atOnce := start()
+			assert.MustNoError(atOnce.ApplyAll(members, reducers))
+			assert.Equal(c.want, string(atOnce.GetJSON("f")))
+			assert.Equal(c.want, string(inTurn.GetJSON("f")), "one member at a time")
 		})
 	}
 }

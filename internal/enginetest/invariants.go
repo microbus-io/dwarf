@@ -19,8 +19,7 @@ package enginetest
 import (
 	"bytes"
 	"context"
-	"encoding/json"
-	"reflect"
+	"encoding/json/jsontext"
 	"strconv"
 	"testing"
 
@@ -384,21 +383,17 @@ func AssertOutcomesKept(t *testing.T, e Engine, before Outcomes) (removed []stri
 }
 
 // sameJSON reports whether two stored JSON values are equal by value. Stored bytes are not canonical - one value can
-// be spelled by different encoders - so they are decoded first, numbers as json.Number to stay exact.
+// be spelled by different encoders - so they are canonicalized first, numbers kept as written to stay exact.
 func sameJSON(a, b []byte) bool {
 	if bytes.Equal(a, b) {
 		return true
 	}
-	decode := func(raw []byte) (any, bool) {
-		dec := json.NewDecoder(bytes.NewReader(raw))
-		dec.UseNumber()
-		var v any
-		if err := dec.Decode(&v); err != nil {
-			return nil, false
-		}
-		return v, true
+	canonical := func(raw []byte) (jsontext.Value, bool) {
+		v := jsontext.Value(bytes.Clone(raw))
+		err := v.Canonicalize(jsontext.CanonicalizeRawInts(false), jsontext.CanonicalizeRawFloats(false))
+		return v, err == nil
 	}
-	va, okA := decode(a)
-	vb, okB := decode(b)
-	return okA && okB && reflect.DeepEqual(va, vb)
+	ca, okA := canonical(a)
+	cb, okB := canonical(b)
+	return okA && okB && bytes.Equal(ca, cb)
 }

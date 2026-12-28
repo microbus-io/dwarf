@@ -200,7 +200,11 @@ func extend(name string, value, elems json.RawMessage) (json.RawMessage, error) 
 	if e := bytes.TrimSpace(elems); len(e) == 0 || e[0] != '[' {
 		return nil, errors.New("addition to field %q: the addition is not a list of elements", name)
 	}
-	return appendRaw(name, value, []json.RawMessage{elems}, false)
+	extended, err := appendRaw(value, []json.RawMessage{elems}, false)
+	if err != nil {
+		return nil, errors.New("addition to field %q: %w", name, err)
+	}
+	return extended, nil
 }
 
 // orNull is v, or the JSON null if v is empty.
