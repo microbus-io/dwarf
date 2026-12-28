@@ -256,7 +256,6 @@ explicit; `Parse` into a `map[string]any` is the escape hatch, visible at the ca
    contract, stated on `ApplyAll`): a malformed base such as `[1] [2]` splices into malformed JSON with no error. Do
    not add a validity check on this path, and do not settle for a first/last-byte check - `[1] [2]` passes it; only a
    full scan catches it.
-   `Reduce`, the public fold on Go values, is not on this path, and its `union` compares Go values (`unionKey`).
    `Apply` is `ApplyAll` of one member with no reducers, so there is one fold to keep correct. Pinned by
    `TestState_ApplyAllMatchesPerMember`, which asserts the one-pass and per-member results are byte-identical, so
    the optimization can never quietly change a fan-in outcome. **On a reducer error the receiver is left partly

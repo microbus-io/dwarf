@@ -17,6 +17,7 @@ limitations under the License.
 package workflow
 
 import (
+	"bytes"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -72,30 +73,27 @@ func FuzzStateApply(f *testing.F) {
 	})
 }
 
-// FuzzReducerReduce asserts each reducer is total over valid-JSON operands: no panic, and on
-// success the result is itself valid JSON (it is re-persisted into the changes/state columns). Reducers
-// operate on DECODED values, exactly as State holds them, so the operands are unmarshaled before folding.
-func FuzzReducerReduce(f *testing.F) {
+// FuzzFoldRaw asserts each reducer is total over valid-JSON operands: no panic, and on success the result is itself
+// valid JSON (it is persisted verbatim), and the operands' bytes are as they were.
+func FuzzFoldRaw(f *testing.F) {
 	f.Add(uint8(1), []byte(`[1,2]`), []byte(`[3]`))
 	f.Add(uint8(2), []byte(`1`), []byte(`2.5`))
+	f.Add(uint8(5), []byte(`[{"b":1,"a":1.0}]`), []byte(`[{"a":1,"b":1}]`))
 	f.Add(uint8(6), []byte(`{"a":1}`), []byte(`{"b":2}`))
 	f.Add(uint8(9), []byte(`"a"`), []byte(`"b"`))
-	f.Add(uint8(7), []byte(`true`), []byte(`null`))
+	f.Add(uint8(7), []byte(`true`), []byte(`false`))
 	f.Fuzz(func(t *testing.T, pick uint8, a, b []byte) {
-		if !json.Valid(a) || !json.Valid(b) {
-			t.Skip() // engine reducers only ever see values that round-tripped through JSON
+		if !json.Valid(a) || !json.Valid(b) || isCleared(b) {
+			t.Skip() // a fold sees only valid JSON, and no null contribution
 		}
-		var av, bv any
-		_ = json.Unmarshal(a, &av)
-		_ = json.Unmarshal(b, &bv)
+		base, incoming := bytes.Clone(a), bytes.Clone(b)
 		r := fuzzReducers[int(pick)%len(fuzzReducers)]
-		out, err := r.Reduce(av, bv)
-		if err != nil {
-			return
+		out, err := foldRaw(r, a, []json.RawMessage{b, b})
+		if !bytes.Equal(a, base) || !bytes.Equal(b, incoming) {
+			t.Fatalf("reducer %q changed its operands", r)
 		}
-		raw, merr := json.Marshal(out)
-		if merr != nil || !json.Valid(raw) {
-			t.Fatalf("reducer %q produced non-JSON result %v from %s + %s", r, out, a, b)
+		if err == nil && !json.Valid(out) {
+			t.Fatalf("reducer %q produced non-JSON result %s from %s + %s", r, out, a, b)
 		}
 	})
 }

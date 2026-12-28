@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"encoding/json/jsontext"
 	"maps"
+	"math/big"
 	"strconv"
 
 	"github.com/microbus-io/errors"
@@ -73,6 +74,55 @@ func numericRaw(r Reducer, base json.RawMessage, incoming []json.RawMessage) (js
 		}
 	}
 	return json.RawMessage(acc), nil
+}
+
+// numberApply folds two JSON numbers. Integers fold exactly, in arbitrary precision. Anything else folds in
+// float64, as a reader decoding it into any would see it. min and max return the winning literal itself.
+func numberApply(r Reducer, a, b json.Number) (json.Number, error) {
+	x, xInt := new(big.Int).SetString(string(a), 10)
+	y, yInt := new(big.Int).SetString(string(b), 10)
+	if xInt && yInt {
+		switch r {
+		case ReducerAdd:
+			return json.Number(x.Add(x, y).String()), nil
+		case ReducerMin:
+			if y.Cmp(x) < 0 {
+				return b, nil
+			}
+			return a, nil
+		default:
+			if y.Cmp(x) > 0 {
+				return b, nil
+			}
+			return a, nil
+		}
+	}
+	fa, err := a.Float64()
+	if err != nil {
+		return "", errors.New("%s reducer: %w", string(r), err)
+	}
+	fb, err := b.Float64()
+	if err != nil {
+		return "", errors.New("%s reducer: %w", string(r), err)
+	}
+	switch r {
+	case ReducerAdd:
+		sum, err := json.Marshal(fa + fb)
+		if err != nil {
+			return "", errors.New("%s reducer: %w", string(r), err)
+		}
+		return json.Number(sum), nil
+	case ReducerMin:
+		if fb < fa {
+			return b, nil
+		}
+		return a, nil
+	default:
+		if fb > fa {
+			return b, nil
+		}
+		return a, nil
+	}
 }
 
 // boolRaw is ReducerAnd and ReducerOr on the literals true and false.
