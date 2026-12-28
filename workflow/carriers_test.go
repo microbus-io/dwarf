@@ -273,7 +273,8 @@ type refusedBody struct {
 }
 
 // TestCarrierGolden_Refused pins the bodies a decoder refuses: no version, a version that is not a positive
-// integer, and one newer than this build reads. Each decoder - the Flow's own and both carriers - refuses each.
+// integer, and one newer than this build reads. Each decoder - the Flow's own and both carriers - refuses each, for a
+// caller on encoding/json and for one on encoding/json/v2.
 func TestCarrierGolden_Refused(t *testing.T) {
 	assert := testarossa.For(t)
 	table := []refusedBody{
@@ -296,15 +297,18 @@ func TestCarrierGolden_Refused(t *testing.T) {
 		return
 	}
 	for _, r := range golden {
-		decoders := map[string]func([]byte) error{
-			"flow":    func(b []byte) error { var f Flow; return json.Unmarshal(b, &f) },
-			"request": func(b []byte) error { return json.Unmarshal(b, RequestCarrier(NewFlow())) },
-			"result":  func(b []byte) error { return json.Unmarshal(b, ResultCarrier(NewFlow())) },
-		}
-		for name, decode := range decoders {
-			err := decode(r.Body)
-			if assert.Error(err, "%s decoder accepted %s", name, r.Name) {
-				assert.Equal(r.Status, errors.StatusCode(err), "%s decoder on %s: %v", name, r.Name, err)
+		for name, target := range map[string]func() any{
+			"flow":    func() any { return NewFlow() },
+			"request": func() any { return RequestCarrier(NewFlow()) },
+			"result":  func() any { return ResultCarrier(NewFlow()) },
+		} {
+			for caller, err := range map[string]error{
+				"v1": jsonv1.Unmarshal(r.Body, target()),
+				"v2": json.Unmarshal(r.Body, target()),
+			} {
+				if assert.Error(err, "%s: %s decoder accepted %s", caller, name, r.Name) {
+					assert.Equal(r.Status, errors.StatusCode(err), "%s: %s decoder on %s: %v", caller, name, r.Name, err)
+				}
 			}
 		}
 	}

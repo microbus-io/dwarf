@@ -630,7 +630,7 @@ func (e *Engine) shardInfo(ctx context.Context) ([]ShardSummary, error) {
 		err = db.QueryRowContext(ctx, "SELECT 1").Scan(&one)
 		r.Latency = time.Since(start)
 		if err != nil {
-			r.Error = err.Error()
+			r.Error = sanitizeErrorMessage(err.Error()) // a driver can quote bytes that JSON cannot hold
 		}
 		return nil
 	})

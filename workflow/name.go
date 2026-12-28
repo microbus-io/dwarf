@@ -35,8 +35,8 @@ func IsValidName(name string) bool {
 	//   - A padded name differs from its trimmed spelling in Go but not in a SQL comparison on MySQL or SQL Server,
 	//     which ignores trailing spaces.
 	//   - ASCII leaves no two spellings that look alike and differ: no Unicode normalization forms, homoglyphs or
-	//     direction overrides. Nor invalid UTF-8, which the graph's JSON cannot hold; nor a NUL, which PostgreSQL refuses; nor a control character, which the
-	//     renderers' escaping does not cover.
+	//     direction overrides. Nor invalid UTF-8, which the graph's JSON cannot hold; nor a NUL, which PostgreSQL
+	//     refuses; nor a control character, which the renderers' escaping does not cover.
 	if name == "" || len(name) > maxNameLen || name[0] == ' ' || name[len(name)-1] == ' ' {
 		return false
 	}

@@ -29,7 +29,7 @@ import (
 
 // foldRaw folds the contributions to a field, in order, onto its stored value with a combining reducer. It works on
 // the JSON itself and never decodes a value into an any, so every number a fold does not compute keeps the literal it
-// was written with, and every element and entry its bytes. A base that is absent or null is the reducer's identity; no
+// was written with. A base that is absent or null is the reducer's identity; no
 // contribution is null.
 func foldRaw(r Reducer, base jsontext.Value, incoming []jsontext.Value) (jsontext.Value, error) {
 	switch r {
@@ -161,7 +161,7 @@ func boolRaw(r Reducer, base jsontext.Value, incoming []jsontext.Value) (jsontex
 	return jsontext.Value("false"), nil
 }
 
-// mergeRaw is ReducerMerge on JSON objects, each entry's bytes kept.
+// mergeRaw is ReducerMerge on JSON objects, each entry's numbers and strings kept as they were written.
 func mergeRaw(base jsontext.Value, incoming []jsontext.Value) (jsontext.Value, error) {
 	acc := map[string]jsontext.Value{}
 	if !isCleared(base) {
@@ -176,7 +176,7 @@ func mergeRaw(base jsontext.Value, incoming []jsontext.Value) (jsontext.Value, e
 		}
 		maps.Copy(acc, entries)
 	}
-	merged, err := json.Marshal(acc, storedOptions)
+	merged, err := json.Marshal(acc, storedOptions, jsontext.PreserveRawStrings(true))
 	return merged, errors.Trace(err)
 }
 

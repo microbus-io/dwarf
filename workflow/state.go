@@ -309,6 +309,10 @@ func (s State) SetJSON(name string, data jsontext.Value) {
 // present. It coerces through JSON, so a stored number reads into an int or a float64 and a stored object
 // into a struct or a map.
 //
+// It decodes into target as encoding/json/v2 does, so an object is merged into what a struct, a map or an any already
+// holds: members it does not name keep their values, which lets a struct be filled with defaults first. In a loop,
+// declare a fresh target for each field.
+//
 // An absent or cleared field (removed with Del, or set to nil) returns (false, nil) and leaves target
 // untouched. A present value that cannot be unmarshalled into target's type returns (false, err); the typed
 // getters (GetInt, ...) panic on the same mismatch instead.

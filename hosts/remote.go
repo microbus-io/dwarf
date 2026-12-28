@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	jsonv1 "encoding/json"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
@@ -518,7 +519,8 @@ func setBaggage(ctx context.Context, header http.Header) error {
 	if baggage.Len() == 0 {
 		return nil
 	}
-	b, err := json.Marshal(baggage)
+	// Sorted, so that the same baggage is the same header to whatever signs, caches or logs it.
+	b, err := json.Marshal(baggage, json.Deterministic(true))
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -554,8 +556,10 @@ func asciiJSON(b []byte) string {
 func replyError(resp *http.Response) error {
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
 	var fields map[string]jsontext.Value
-	// A bad byte or a repeated name must not cost the error, whose properties can hold the cancellation's marker.
-	lenient := json.JoinOptions(jsontext.AllowInvalidUTF8(true), jsontext.AllowDuplicateNames(true))
+	// A bad byte or a repeated name must not cost the error, whose properties can hold the cancellation's marker. The
+	// last of a repeated name replaces the others, as the errors package reads it, rather than merge with them.
+	lenient := json.JoinOptions(jsontext.AllowInvalidUTF8(true), jsontext.AllowDuplicateNames(true),
+		jsonv1.MergeWithLegacySemantics(true))
 	var msg *string // nil for an "error" that is absent, null or not a string
 	if json.Unmarshal(body, &fields, lenient) == nil && json.Unmarshal(fields["error"], &msg, lenient) == nil && msg != nil {
 		traced := &errors.TracedError{Err: fmt.Errorf("%s", truncated(*msg)), StatusCode: resp.StatusCode}

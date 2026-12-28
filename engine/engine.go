@@ -82,7 +82,7 @@ func (s ShardSummary) MarshalJSONTo(enc *jsontext.Encoder) error {
 	if ms := s.Latency.Round(time.Millisecond).Milliseconds(); ms != 0 {
 		w.LatencyMillis = &ms
 	}
-	return json.MarshalEncode(enc, w)
+	return json.MarshalEncode(enc, w, json.StringifyNumbers(false), json.WithMarshalers(new(json.Marshalers)))
 }
 
 // UnmarshalJSON decodes the summary, Latency from "latencyMillis". An absent field leaves the value as it was.
@@ -93,7 +93,12 @@ func (s *ShardSummary) UnmarshalJSON(data []byte) error {
 // UnmarshalJSONFrom reads the summary as UnmarshalJSON does.
 func (s *ShardSummary) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	w := shardSummaryJSON{shardSummaryFields: (*shardSummaryFields)(s)}
-	if err := json.UnmarshalDecode(dec, &w, json.DefaultOptionsV2()); err != nil {
+	// Read whole and decoded on its own: with options of its own on the caller's decoder, encoding/json loses the error.
+	data, err := dec.ReadValue()
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(data, &w); err != nil {
 		return err
 	}
 	if w.LatencyMillis != nil {

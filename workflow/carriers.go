@@ -20,6 +20,7 @@ import (
 	jsonv1 "encoding/json"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"io"
 	"math"
 	"net/http"
 	"time"
@@ -119,7 +120,7 @@ func (f *Flow) MarshalJSONTo(enc *jsontext.Encoder) error {
 	w := f.versioned()
 	f.putRequest(&w)
 	f.putResult(&w)
-	return json.MarshalEncode(enc, w)
+	return json.MarshalEncode(enc, w, wireOptions)
 }
 
 // UnmarshalJSON decodes every field of the Flow, both directions, replacing what it held. It fails on a body
@@ -145,7 +146,7 @@ func (c *requestCarrier) MarshalJSON() ([]byte, error) { return jsonv1.Marshal(c
 func (c *requestCarrier) MarshalJSONTo(enc *jsontext.Encoder) error {
 	w := c.f.versioned()
 	c.f.putRequest(&w)
-	return json.MarshalEncode(enc, w)
+	return json.MarshalEncode(enc, w, wireOptions)
 }
 
 func (c *requestCarrier) UnmarshalJSON(data []byte) error { return json.Unmarshal(data, c) }
@@ -168,7 +169,7 @@ func (c *resultCarrier) MarshalJSON() ([]byte, error) { return jsonv1.Marshal(c)
 func (c *resultCarrier) MarshalJSONTo(enc *jsontext.Encoder) error {
 	w := c.f.versioned()
 	c.f.putResult(&w)
-	return json.MarshalEncode(enc, w)
+	return json.MarshalEncode(enc, w, wireOptions)
 }
 
 // UnmarshalJSON applies the result onto the Flow the host sent. Its version is not recorded: the host's Flow
@@ -267,8 +268,15 @@ func (f *Flow) takeResult(w *flowJSON) {
 
 // decodeCarrier reads a body of either direction and checks its version, which it returns.
 func decodeCarrier(dec *jsontext.Decoder) (w flowJSON, v int, err error) {
-	if err := json.UnmarshalDecode(dec, &w, strictOptions); err != nil {
-		return w, 0, errors.New("malformed flow carrier: %v", err, http.StatusBadRequest)
+	data, err := dec.ReadValue()
+	var malformed *jsontext.SyntacticError
+	if err == nil {
+		err = json.Unmarshal(data, &w)
+	} else if !errors.As(err, &malformed) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return w, 0, err // the body could not be read, which is not its sender's doing
+	}
+	if err != nil {
+		return w, 0, errors.New("malformed flow carrier: %w", err, http.StatusBadRequest)
 	}
 	switch {
 	case w.V == nil:

@@ -15,12 +15,10 @@ limitations under the License.
 */
 
 /*
-Reducers compare and dedupe on the MARSHALLED bytes of their operands, which are canonical only for a
-value that came back decoded from the database (Go sorts a map's keys, but marshals a STRUCT's fields in
-declaration order). Continue's additionalState is the one reducer input that skips the database - it is
-the caller's raw Go value - so it is canonicalized at the door. Without that, a caller passing a struct
-whose fields are not declared alphabetically folds a second, byte-different spelling of an element that
-is already in the continued flow's accumulated state, and a union reducer keeps both.
+A union reducer compares elements by their JSON in canonical form, not by its bytes: Go sorts a map's keys but encodes a
+STRUCT's fields in declaration order, so one value has two spellings. A caller of Continue passing a struct whose fields
+are not declared alphabetically contributes an element that is already in the continued flow's state under the other
+spelling, and the union must keep one.
 */
 package fixtures
 
@@ -35,7 +33,7 @@ import (
 )
 
 // tagStruct declares its fields out of alphabetical order on purpose: Go marshals a struct in DECLARATION
-// order, so this yields {"z":…,"a":…} while the same object decoded from the database yields {"a":…,"z":…}.
+// order, so this yields {"z":…,"a":…} while the same object set from a map yields {"a":…,"z":…}.
 type tagStruct struct {
 	Z string `json:"z"`
 	A string `json:"a"`

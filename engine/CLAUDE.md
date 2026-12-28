@@ -105,19 +105,19 @@ retention job loops until it is done). For a **pass-through host** that adds no 
 application using that host - it is not silently absorbed anywhere.
 
 **What one column can store** is the one bound the engine does enforce (`maxPayloadBytes`, 256,000,000 bytes,
-`payload.go`). It is a storage fact, not a policy: a value over it would be refused by the database anyway,
-only after the task ran, the bytes were sent and the write retries ran out. Every payload
-write checks the marshalled bytes first - a task's changes (before any outcome write), each successor's and
-fan-in's minted state, the interrupt payload, the final state, and at the door the initial state, baggage,
-`Continue`'s state, resume data and Fork's leaf. The error is a `permanentError` with a 413, so persist does not
-retry it and `failFlowTx` takes an oversized final state as `{}`; a terminated flow computes none. **What it means for a flow:**
-refs keep carried fields out of `state`, so mid-flow the binding column is a step's `changes`; but every flow
-boundary flattens (`final_state`, `Continue`, subgraph in/out, Fork's leaf), so the whole state must fit when the
-flow ends. A fold under a reducer other than `append` is stored inline, so it can still
-grow a `state` past the limit mid-flow; `maxAnchors` inlines only anchors below the bar for opening one
-(`internal/staterefs`). Pinned by `engine/payload_test.go`. A new payload column write must call `checkPayload`. It must also
-set the column's byte count (`<column>_bytes`) in the same statement, or every sum of the counts reads that payload
-as empty (`TestPayloadBytes_EveryWriterCountsWhatItWrites`).
+`payload.go`). It is a storage fact, not a policy: a value over it would be refused by the database anyway, only after
+the task ran, the bytes were sent and the write retries ran out. Every payload write checks the marshalled bytes
+first - a task's changes (before any outcome write), each successor's and fan-in's minted state, the interrupt payload, the
+final state, and at the door the initial state, baggage, `Continue`'s state, resume data and Fork's leaf. The error is
+a `permanentError` with a 413, so persist does not retry it and `failFlowTx` takes an oversized final state as `{}`; a
+terminated flow computes none. **What it means for a flow:** refs keep carried fields out of `state`, so mid-flow the
+binding column is a step's `changes`; but every flow boundary flattens (`final_state`, `Continue`, subgraph in/out,
+Fork's leaf), so the whole state must fit when the flow ends. A fold under a reducer other than `append` is stored
+inline, so it can still grow a `state` past the limit mid-flow; `maxAnchors` inlines only anchors below the bar for
+opening one (`internal/staterefs`). Pinned by `engine/payload_test.go`. A new payload column write encodes with
+`marshalPayload`, or passes bytes already encoded to `checkPayload`. It must also set the column's byte count
+(`<column>_bytes`) in the same statement, or every sum of the counts reads that payload as empty
+(`TestPayloadBytes_EveryWriterCountsWhatItWrites`).
 
 **What a database or a later read refuses, the encoder refuses first, on every dialect** (`marshalPayload`, a 400 and
 a `permanentError`). Every payload column's bytes come out of `encoding/json/v2` with no option that relaxes it, so
@@ -756,8 +756,8 @@ boundary - a cancelled child reaches its caller as an error `IsCancelled` recogn
 resolves `cancelled` - and it keeps a real child error's status code and properties, which a bare message lost. The
 column is a JSON column, `{}` for no error (`subgraphErrorOf` maps it to none); its writer, inside the child's
 terminating transaction, keeps only the message, status code and fault code when the properties would make the
-JSON unstorable (JSON `checkPayload` refuses), since a failure write that cannot land is read by the classifier as the
-database being down. The fault code is kept then only if it is at most `maxFaultCodeBytes` of storable text: it came
+JSON unstorable (it does not encode, or `checkPayload` refuses it), since a failure write that cannot land is read by
+the classifier as the database being down. The fault code is kept then only if it is at most `maxFaultCodeBytes` of storable text: it came
 from the task, like the properties, and the fallback must fit whatever the error held.
 
 **Never pass a stored or operator-supplied string as `errors.New`'s pattern.** It counts every `%` as a format
@@ -1003,10 +1003,9 @@ immutable, and the new flow copies its state, graph and policy rather than refer
 the read leaves the copy valid. The insert is `insertFlowTx` in a bare transaction, the one copy of the
 flow+entry-step INSERTs it shares with `Create` and subgraph spawn.
 
-*`additionalState` is marshalled at the door* (`workflow.NewState`), per the root landmine: a caller's struct
-re-contributing an element the source already holds would otherwise `union` into a second copy, since
-`DeepEqual` of a struct and its decoded `map[string]any` twin is false (pinned by
-`fixtures/continuecanonicalflow_test.go`). A `NewState` fast path for a raw `map[string]any` would reopen it.
+*`additionalState` is encoded at the door* (`workflow.NewState`), so a caller's struct re-contributing an element the
+source already holds is the same JSON object to `union`, whatever the order of its fields (pinned by
+`fixtures/continuecanonicalflow_test.go`).
 
 **Run** - Create + Await in one call, returning `(flowKey string, *workflow.FlowOutcome, error)` -
 the new flow's key alongside its outcome (the key is the flow's identity, not part of the outcome; callers

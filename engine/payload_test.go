@@ -500,6 +500,18 @@ func TestPayloadText_ContinueForkAndInterruptRefuseUnstorableText(t *testing.T) 
 	assert.Must(assert.True(len(history) > 0))
 	_, err = e.Fork(ctx, history[0].StepKey, map[string]any{"doc": jsontext.Value("\"a\xffb\"")}, nil)
 	assert.Equal(http.StatusBadRequest, errors.StatusCode(err), "Fork: %v", err)
+	// SetJSON validates nothing, so a State can carry what a map cannot: the engine's own encoding refuses it.
+	for _, bad := range []string{"\"a\xffb\"", `{"x":1,"x":2}`, `"\ud800"`, `{`} {
+		state, err := workflow.NewState()
+		assert.MustNoError(err)
+		state.SetJSON("doc", jsontext.Value(bad))
+		_, err = e.Fork(ctx, history[0].StepKey, state, nil)
+		assert.Equal(http.StatusBadRequest, errors.StatusCode(err), "Fork %q: %v", bad, err)
+		_, err = e.Continue(ctx, flowKey, state, nil)
+		assert.Equal(http.StatusBadRequest, errors.StatusCode(err), "Continue %q: %v", bad, err)
+		_, err = e.Create(ctx, "pt/later/wf", state, nil)
+		assert.Equal(http.StatusBadRequest, errors.StatusCode(err), "Create %q: %v", bad, err)
+	}
 
 	_, outcome, err = e.Run(ctx, "pt/later/park", nil, nil)
 	assert.MustNoError(err)

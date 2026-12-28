@@ -608,6 +608,10 @@ func TestRemote_MapsReplies(t *testing.T) {
 		case "/nomessage":
 			w.WriteHeader(http.StatusTeapot)
 			_, _ = w.Write([]byte(`{"error":"","detail":"small"}`))
+		case "/flawed":
+			// A cancellation whose encoder let a bad byte and repeated names through.
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte("{\"error\":\"stop\xff\",\"dwarf_type\":\"cancelled\",\"k\":{\"a\":{\"p\":1},\"a\":{\"q\":2}}}"))
 		case "/nullmessage":
 			w.WriteHeader(http.StatusTeapot)
 			_, _ = w.Write([]byte(`{"error":null,"detail":"small"}`))
@@ -740,6 +744,9 @@ func TestRemote_MapsReplies(t *testing.T) {
 			assert.Equal(http.StatusTeapot, errors.StatusCode(err))
 			assert.Equal("small", errors.Convert(err).Properties["detail"])
 		}
+		err = remote.ExecuteTask(ctx, srv.URL+"/flawed", workflow.NewFlow())
+		assert.True(workflow.IsCancelled(err), "a bad byte does not cost the cancellation: %v", err)
+		assert.Equal(map[string]any{"a": map[string]any{"q": 2.0}}, errors.Convert(err).Properties["k"], "the last of a repeated name wins")
 		err = remote.ExecuteTask(ctx, srv.URL+"/nullmessage", workflow.NewFlow())
 		if assert.Error(err) {
 			assert.Equal(`{"error":null,"detail":"small"}`, err.Error(), "a null is no message, so the body is")
@@ -967,6 +974,12 @@ func TestRemote_MapsReplies(t *testing.T) {
 		err = remote.ExecuteTask(workflow.ContextWithBaggage(ctx, baggage), srv.URL+"/echo", workflow.NewFlow())
 		assert.MustNoError(err)
 		header, _ := baggageHeader.Load().(string)
+		many, err := workflow.NewState("d", 4, "b", 2, "c", 3, "a", 1)
+		assert.MustNoError(err)
+		for range 10 {
+			assert.NoError(remote.ExecuteTask(workflow.ContextWithBaggage(ctx, many), srv.URL+"/echo", workflow.NewFlow()))
+			assert.Equal(`{"a":1,"b":2,"c":3,"d":4}`, baggageHeader.Load(), "the same baggage is the same header")
+		}
 		for _, c := range header {
 			assert.True(c >= 0x20 && c < 0x7F, "%q is printable ASCII", c)
 		}

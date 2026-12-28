@@ -388,8 +388,8 @@ func foldBranches(base workflow.State, own func(k string) bool, branches []branc
 	for _, b := range branches {
 		contributions = append(contributions, workflow.ChangesOf(b.values))
 	}
-	// One fold for the whole cohort: a combining reducer decodes its accumulator once and re-encodes it once,
-	// where a fold per branch would re-encode a value growing with every branch.
+	// One fold for the whole cohort: a combining reducer builds each field's value once, where a fold per branch would
+	// rebuild a value growing with every branch.
 	if err := base.ApplyAll(contributions, reducers); err != nil {
 		return nil, nil, errors.Trace(err)
 	}

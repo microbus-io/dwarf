@@ -284,12 +284,9 @@ func (e *Engine) forkSource(ctx context.Context, tx *sequel.Tx, src flowTables, 
 	if err := e.checkPayload("lineage of the fork step", fk.leafLineage); err != nil {
 		return nil, err
 	}
-	fk.mergedLeafState, err = mergeWithOverrides(resolvedLeafState, overrides)
+	fk.mergedLeafState, err = e.mergeWithOverrides(resolvedLeafState, overrides)
 	if err != nil {
 		return nil, errors.Trace(err)
-	}
-	if err := e.checkPayload("state of the fork step", fk.mergedLeafState); err != nil {
-		return nil, err
 	}
 
 	if *traceParent == "" {
@@ -901,7 +898,7 @@ func (fl *forkFlowCopy) forkRef(field string, ref staterefs.Ref) (staterefs.Ref,
 	return ref, true
 }
 
-func mergeWithOverrides(originalJSON []byte, overrides workflow.State) ([]byte, error) {
+func (e *Engine) mergeWithOverrides(originalJSON []byte, overrides workflow.State) ([]byte, error) {
 	state, err := workflow.NewState(originalJSON)
 	if err != nil {
 		return nil, errors.Trace(err)
@@ -911,7 +908,7 @@ func mergeWithOverrides(originalJSON []byte, overrides workflow.State) ([]byte, 
 	if err := state.Apply(workflow.ChangesOf(overrides)); err != nil {
 		return nil, errors.Trace(err)
 	}
-	return json.Marshal(state)
+	return e.marshalPayload("state of the fork step", state)
 }
 
 // allDescendantSubgraphFlows returns every subgraph flow descended from flowID (any status), recursively.

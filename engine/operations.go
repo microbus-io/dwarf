@@ -1437,10 +1437,7 @@ func (e *Engine) continueFlow(ctx context.Context, flowKey string, additionalSta
 	}
 	db := sh.DB()
 
-	// The caller's raw Go value is the only reducer input that does not arrive decoded from the database, so
-	// canonicalize it: NewState JSON-round-trips a map/struct, so a struct's declaration-order fields become
-	// sorted-key map form and a fold never compares two spellings of the same value (reducers compare
-	// marshalled bytes).
+	// The caller's Go value, as the JSON a fold works on.
 	additional, err := workflow.NewState(additionalState)
 	if err != nil {
 		return "", errors.Trace(err, http.StatusBadRequest)

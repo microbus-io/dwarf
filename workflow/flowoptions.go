@@ -113,22 +113,35 @@ func (o FlowOptions) MarshalJSONTo(enc *jsontext.Encoder) error {
 		ms := millisRoundedUp(o.TimeBudget)
 		w.TimeBudgetMillis = &ms
 	}
-	return json.MarshalEncode(enc, w)
+	return json.MarshalEncode(enc, w, wireOptions)
 }
 
-// UnmarshalJSON decodes the options, TimeBudget from "timeBudgetMillis". An absent field leaves the value as it was.
+// UnmarshalJSON decodes the options, TimeBudget from "timeBudgetMillis". An absent field leaves the value as it was,
+// and a "baggage" replaces it whole. On an error the options are unchanged.
 func (o *FlowOptions) UnmarshalJSON(data []byte) error {
 	return json.Unmarshal(data, o)
 }
 
 // UnmarshalJSONFrom reads the options as UnmarshalJSON does.
 func (o *FlowOptions) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	w := flowOptionsJSON{flowOptionsFields: (*flowOptionsFields)(o)}
-	if err := json.UnmarshalDecode(dec, &w, strictOptions); err != nil {
+	decoded := *o
+	w := struct {
+		flowOptionsJSON
+		// Read apart, since decoding into Baggage would merge an object into the one it holds, a map its caller may share.
+		Baggage jsontext.Value `json:"baggage"`
+	}{flowOptionsJSON: flowOptionsJSON{flowOptionsFields: (*flowOptionsFields)(&decoded)}}
+	if err := decodeStrict(dec, &w); err != nil {
 		return err
 	}
 	if w.TimeBudgetMillis != nil {
-		o.TimeBudget = durationOfMillis(*w.TimeBudgetMillis)
+		decoded.TimeBudget = durationOfMillis(*w.TimeBudgetMillis)
 	}
+	if w.Baggage != nil {
+		decoded.Baggage = nil
+		if err := json.Unmarshal(w.Baggage, &decoded.Baggage); err != nil {
+			return err
+		}
+	}
+	*o = decoded
 	return nil
 }

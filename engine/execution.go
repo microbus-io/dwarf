@@ -56,7 +56,7 @@ func cohortLockStripe(shard, spawnStepID int) int {
 // routing.
 //
 // Its writers must not fail on what the error holds. Properties are the task's own, unbounded and unchecked, so when
-// the error's JSON is one checkPayload refuses, only the message, status code and fault code are kept, the fault
+// it does not encode, or checkPayload refuses its JSON, only the message, status code and fault code are kept, the fault
 // code only if it is short and storable text - a cancellation marker among the properties is then lost, a smaller
 // cost than the alternatives: a refused onErr fails the step as if the task had written it, skipping the handler and
 // losing the error, and a refused subgraph_error is a failure write that cannot land, which the classifier reads as

@@ -31,9 +31,21 @@ var valueOptions = jsonv1.FormatDurationAsNano(true)
 // sets it again spells it as it was handed, and a list it extends is found by comparing bytes.
 var storedOptions = json.JoinOptions(valueOptions, json.Deterministic(true))
 
-// strictOptions decode the fields of dwarf's own JSON types the same way whatever the caller's options: a name matches
-// exactly.
-var strictOptions = json.DefaultOptionsV2()
+// wireOptions keep a caller's options that respell or drop values from the fields dwarf itself writes, which their
+// reader decodes with none.
+var wireOptions = json.JoinOptions(json.StringifyNumbers(false), json.OmitZeroStructFields(false), json.WithMarshalers(new(json.Marshalers)))
+
+// decodeStrict reads the decoder's next value into v the same way whatever the caller's options: a name matches
+// exactly, and a duplicate one is an error. The value is read whole and decoded on its own. Decoding it with
+// json.UnmarshalDecode and stricter options instead loses the error for a caller on encoding/json, which finds its
+// decoder's namespaces invalidated and reports that.
+func decodeStrict(dec *jsontext.Decoder, v any) error {
+	data, err := dec.ReadValue()
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(data, v)
+}
 
 // isCleared reports whether a stored field holds a null - what Set(name, nil) stores, and the form a JSON null
 // takes coming from a column or off the wire. A null means "nothing": it deletes a field with no reducer and is

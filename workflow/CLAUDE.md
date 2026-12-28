@@ -163,9 +163,9 @@ a growing list each step stores each element once. Applying the Changes onto tha
 - **`+` is outside the name rule**, and the anchor lookup probes `field+` only for a list entry reading the changes
   column - a whole-field ref never resolves to the elements a step gained.
 - **It reaches a task only on a re-run** (retry, resume, subgraph return), in the earlier runs' changes the carrier
-  is seeded with; the task's own `Set` replaces it. Elements compare by bytes, else decoded and re-encoded, since a
-  database reorders and respaces what it stores; a number spelled two ways, or a task that does not round-trip
-  elements faithfully, gets no addition, and nothing depends on getting one. Pinned by `TestRecordAdditions`
+  is seeded with; the task's own `Set` replaces it. Elements compare by bytes, else by canonical form (the
+  engine's `sameElement`), since another writer orders, spaces and escapes what it encodes in its own way; a number
+  spelled two ways, or a task that does not round-trip elements faithfully, gets no addition, and nothing depends on getting one. Pinned by `TestRecordAdditions`
   (engine) and `TestChanges_AdditionsApplyAndCompose`.
 
 `Graph.Validate` rejects a reducer name that is not one of the `Reducer` constants, so a misspelled reducer fails
@@ -249,7 +249,7 @@ explicit; `Parse` into a `map[string]any` is the escape hatch, visible at the ca
    overwhelming majority of fields) moves bytes.
    **No fold decodes into an `any`, and none may:** that rounds an integer past 2^53, and costs time and allocation in
    proportion to the accumulated history on every fold. `append` and `concat` splice bytes (`appendRaw`, also an
-   addition's extend, and `concatRaw`); `union` and `merge` split one level and keep each element's or entry's bytes;
+   addition's extend, and `concatRaw`); `union` and `merge` split one level and keep each element's or entry's literals;
    `add`, `min` and `max` read number literals, `and` and `or` the literals `true` and `false`. `BenchmarkFold_*`
    measures them. Pinned by `TestAppendRaw_EqualsTheDecodingFold` and `TestConcatRaw_EqualsTheDecodingFold` (every
    input shape, escapes and another encoder's whitespace included), `TestUnion_ComparesElementsByValue` and
@@ -408,13 +408,19 @@ rules, the duration conversion, the `Flow`'s own `MarshalJSON`/`UnmarshalJSON`, 
 **dwarf's JSON types encode through `MarshalJSONTo` and decode through `UnmarshalJSONFrom`** (`State`, `Changes`,
 `Graph`, `FlowOptions`, `ShardSummary`, the carriers). Encoding takes the caller's options, so a host on
 `encoding/json` gets that package's bytes - sorted names, HTML escaped - and one on `encoding/json/v2` gets its own.
-Decoding does not: `strictOptions` matches names exactly whatever the caller, and a `State` is always read strictly.
-`MarshalJSON` and `UnmarshalJSON` stay for a caller that holds bytes, the engine's column reads among them, which
-take an empty payload as an empty State. A value's own encoding (`Set`, `NewState`) sorts names (`storedOptions`): a
-task that decodes a list and sets it again must spell it as it was handed, or `recordAdditions` misses its byte
-compare and canonicalizes the whole history at every step. Elsewhere names are in no order, so a comparison of stored
-bytes, a test's included, canonicalizes first. Pinned by `TestCarrierGolden_Decode`,
-`TestCarriers_ACallerOnV1GetsItsForm` and `TestState_SetSpellsAValueOneWay`.
+Only `wireOptions` are held back, so a caller that writes numbers as strings does not put a string in `v`. Decoding
+takes none of the caller's options: `decodeStrict` reads the value whole and decodes it on its own. **Do not decode
+it with `json.UnmarshalDecode` and stricter options:** a caller on `encoding/json` then gets `object keyspace is in
+an invalid state` in place of the error, its status with it. **Decoding into what a value already holds merges**, in
+v2 for an `any` too, so `FlowOptions`' baggage decodes into a fresh one: merged, one caller's identity would keep
+another's claims. `State.Get` and `Parse` do merge, as `json.Unmarshal` does, since a caller fills a target with
+defaults first; do not clear the target for one type only. `MarshalJSON` and `UnmarshalJSON` stay for a caller that
+holds bytes, the engine's column reads among them, which take an empty payload as an empty State. A value's own
+encoding (`Set`, `NewState`) sorts names (`storedOptions`): a task that decodes a list and sets it again must spell
+it as it was handed, or `recordAdditions` misses its byte compare and canonicalizes the whole history at every step.
+Elsewhere names are in no order, so a comparison of stored bytes, a test's included, canonicalizes first. Pinned by
+`workflow/jsoncallers_test.go`, `TestCarrierGolden_Decode`, `TestCarriers_ACallerOnV1GetsItsForm` and
+`TestState_SetSpellsAValueOneWay`.
 
 **The version, `v`.** `CarrierVersion` is 1. Every encoding writes `v`; every decode checks it:
 - **Missing: refused (400). Do not default a missing `v` to 1.** A body without `v` is an older sender's, whose
@@ -455,7 +461,7 @@ delivered. Pinned by the `subgraph_returned` golden files.
 number of milliseconds, the key ending `Millis`.** State holds what Go's encoder writes, so `Set`, `SetDuration`, a
 struct's field and a Create's initial state all agree, and so does a host that passes its own JSON input into state.
 The keys dwarf names are the carrier's three, `FlowOptions`' `timeBudgetMillis` and `ShardSummary`'s `latencyMillis`
-(each Go field tagged `json:"-"` and written by the type's own `MarshalJSON`): do not move them to nanoseconds, since
+(each Go field tagged `json:"-"` and written by the type's own JSON methods): do not move them to nanoseconds, since
 a JavaScript reader rounds an integer past 2^53, ~104 days in nanoseconds, which a flow's sleep can pass. Do not add
 fractional seconds or a `"1.5s"` string in either place: an integer is what `add`/`min`/`max` fold and a `when`
 expression compares. Rounding of the `Millis` keys follows what a zero would mean: a latency rounds to the nearest

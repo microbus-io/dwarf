@@ -80,7 +80,7 @@ type soakReport struct {
 	// SweepErrors counts the retention sweep's failed ListClosed and Purge calls.
 	SweepErrors   int64            `json:"sweepErrors"`
 	Samples       []soakSample     `json:"samples"`
-	FinalCounters map[string]int64 `json:"finalCounters"` // all dwarf_* deltas over the soak; nil if a collection failed
+	FinalCounters map[string]int64 `json:"finalCounters"` // all dwarf_* deltas over the soak; empty if a collection failed
 	// Stalled says why the watchdog ended the soak early, or is empty.
 	Stalled string `json:"stalled,omitzero"`
 }

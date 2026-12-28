@@ -819,6 +819,30 @@ func TestFoldRaw_TakesOnlyOneValueOfItsKind(t *testing.T) {
 	}
 }
 
+// TestFoldRaw_RefusesAValueOfAnotherKind pins that a list, object or string fold refuses a base or a contribution it
+// cannot combine rather than replace or drop it, and that a reducer by an unknown name folds nothing.
+func TestFoldRaw_RefusesAValueOfAnotherKind(t *testing.T) {
+	assert := testarossa.For(t)
+	for _, tc := range []struct {
+		r              Reducer
+		base, incoming string
+	}{
+		{ReducerMerge, `[1]`, `{"a":1}`},
+		{ReducerMerge, `1`, `{"a":1}`},
+		{ReducerMerge, `{"a":1}`, `[1]`},
+		{ReducerMerge, `{"a":1}`, `"x"`},
+		{ReducerUnion, `{"a":1}`, `[1]`},
+		{ReducerUnion, `1`, `[1]`},
+		{ReducerAppend, `{"a":1}`, `[1]`},
+		{ReducerConcat, `["a"]`, `"b"`},
+		{ReducerConcat, `"a"`, `["b"]`},
+		{"nope", `1`, `2`},
+	} {
+		_, err := foldRaw(tc.r, jsontext.Value(tc.base), []jsontext.Value{jsontext.Value(tc.incoming)})
+		assert.Error(err, "%s of %s onto %s", string(tc.r), tc.incoming, tc.base)
+	}
+}
+
 // TestUnion_ComparesElementsByValue pins union where its equality is subtle: numbers spelled differently, integers
 // past 2^53, numbers against strings, nested objects and lists, nulls, and duplicates already in the base (kept). Each
 // element kept has the bytes it was written with, and the result is the same folded at once or one member at a time.

@@ -169,6 +169,10 @@ func (f *Flow) GetDuration(name string) time.Duration { return f.state.GetDurati
 // struct or a map. Use it for those, and wherever a type mismatch should be handled rather than fail the
 // step: Get returns the mismatch as an error, where the typed getters (GetInt, ...) panic.
 //
+// It decodes into target as encoding/json/v2 does, so an object is merged into what a struct, a map or an any already
+// holds: members it does not name keep their values, which lets a struct be filled with defaults first. In a loop,
+// declare a fresh target for each field.
+//
 // An absent or cleared field returns (false, nil) and leaves target untouched, so a default set beforehand
 // survives:
 //

@@ -86,7 +86,7 @@ func (t *Transition) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 		OnError  bool `json:"onError"`
 		Switch   bool `json:"switch"`
 	}
-	if err := json.UnmarshalDecode(dec, &v, strictOptions); err != nil {
+	if err := decodeStrict(dec, &v); err != nil {
 		return err
 	}
 	*t = Transition(v.plain)
@@ -787,7 +787,7 @@ func (g *Graph) MarshalJSONTo(enc *jsontext.Encoder) error {
 	if jg.Transitions == nil {
 		jg.Transitions = []Transition{}
 	}
-	return json.MarshalEncode(enc, jg)
+	return json.MarshalEncode(enc, jg, wireOptions)
 }
 
 // UnmarshalJSON deserializes the graph from JSON.
@@ -798,7 +798,7 @@ func (g *Graph) UnmarshalJSON(data []byte) error {
 // UnmarshalJSONFrom reads the graph from JSON.
 func (g *Graph) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	var jg graphJSON
-	err := json.UnmarshalDecode(dec, &jg, strictOptions)
+	err := decodeStrict(dec, &jg)
 	if err != nil {
 		return err
 	}
