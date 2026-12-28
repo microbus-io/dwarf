@@ -877,27 +877,66 @@ func rawFieldState(t *testing.T, field, raw string) State {
 	return s
 }
 
-// TestState_DurationIsWholeMilliseconds pins the stored form of a duration: an integer number of milliseconds,
-// rounded to the nearest one, which GetDuration reads back and refuses as anything else.
-func TestState_DurationIsWholeMilliseconds(t *testing.T) {
+// TestState_DurationsFold pins that add, min and max fold durations as the integers they are, exact past 2^53.
+func TestState_DurationsFold(t *testing.T) {
+	t.Parallel()
+	long := 200*24*time.Hour + 1
+	for _, tc := range []struct {
+		reducer Reducer
+		want    time.Duration
+	}{
+		{ReducerAdd, long + time.Second},
+		{ReducerMin, time.Second},
+		{ReducerMax, long},
+	} {
+		t.Run(string(tc.reducer), func(t *testing.T) {
+			assert := testarossa.For(t)
+			s, err := NewState("d", long)
+			assert.MustNoError(err)
+			incoming := NewChanges()
+			assert.MustNoError(incoming.Writes().Set("d", time.Second))
+			assert.NoError(s.ApplyAll([]Changes{incoming}, map[string]Reducer{"d": tc.reducer}))
+			assert.Equal(tc.want, s.GetDuration("d"))
+		})
+	}
+}
+
+// TestState_DurationIsNanoseconds pins the stored form of a duration, an integer number of nanoseconds, exact over the
+// whole range and the same whichever way it is written - Set, SetDuration, or a field of a struct - and read.
+// GetDuration refuses anything but an integer.
+func TestState_DurationIsNanoseconds(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
-	s, _ := NewState()
-	for d, ms := range map[time.Duration]int64{
-		0:                            0,
-		1500 * time.Millisecond:      1500,
-		1499*time.Microsecond + 999:  1, // 1.499999ms
-		1500 * time.Microsecond:      2, // half rounds away from zero
-		-1500 * time.Microsecond:     -2,
-		400 * time.Microsecond:       0,
-		200 * 24 * time.Hour:         200 * 24 * 3600 * 1000, // past 2^53 in nanoseconds
-		time.Duration(math.MaxInt64): math.MaxInt64 / int64(time.Millisecond),
-	} {
-		s.SetDuration("d", d)
-		raw := s.GetJSON("d")
-		assert.Equal(strconv.FormatInt(ms, 10), string(raw), "%v is stored as %d", d, ms)
-		assert.Equal(time.Duration(ms)*time.Millisecond, s.GetDuration("d"), "%v reads back", d)
+	type holder struct {
+		D time.Duration `json:"d"`
 	}
+	s, _ := NewState()
+	for _, d := range []time.Duration{
+		0, 1, -1500 * time.Microsecond, 1500 * time.Millisecond,
+		200*24*time.Hour + 1, // past 2^53
+		math.MaxInt64, math.MinInt64,
+	} {
+		want := strconv.FormatInt(int64(d), 10)
+		viaStruct, err := NewState(holder{D: d})
+		assert.MustNoError(err)
+		viaSet, err := NewState("d", d)
+		assert.MustNoError(err)
+		viaSetter, _ := NewState()
+		viaSetter.SetDuration("d", d)
+		for name, s := range map[string]State{"NewState": viaStruct, "Set": viaSet, "SetDuration": viaSetter} {
+			assert.Equal(want, string(s.GetJSON("d")), "%s of %v", name, d)
+			assert.Equal(d, s.GetDuration("d"), "%s of %v, GetDuration", name, d)
+			var got time.Duration
+			ok, err := s.Get("d", &got)
+			assert.NoError(err)
+			assert.True(ok)
+			assert.Equal(d, got, "%s of %v, Get", name, d)
+			var h holder
+			assert.NoError(s.Parse(&h))
+			assert.Equal(d, h.D, "%s of %v, Parse", name, d)
+		}
+	}
+	assert.Equal(time.Duration(0), s.GetDuration("absent"))
 
 	panics := func() (panicked bool) {
 		defer func() { panicked = recover() != nil }()
@@ -905,7 +944,7 @@ func TestState_DurationIsWholeMilliseconds(t *testing.T) {
 		return false
 	}
 	s.SetFloat("d", 1.5)
-	assert.True(panics(), "a fraction is not a number of milliseconds")
+	assert.True(panics(), "a fraction is not a number of nanoseconds")
 	s.SetString("d", "1.5s")
 	assert.True(panics(), "nor is a string")
 }

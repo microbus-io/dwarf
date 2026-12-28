@@ -76,7 +76,7 @@ func TestFlow_GetSetDuration(t *testing.T) {
 	f := NewFlow()
 	f.SetDuration("timeout", 5*time.Second)
 	assert.Equal(5*time.Second, f.GetDuration("timeout"))
-	assert.Equal(5000, f.GetInt("timeout"), "stored as whole milliseconds")
+	assert.Equal(5_000_000_000, f.GetInt("timeout"), "stored as nanoseconds")
 }
 
 func TestFlow_GetComplex(t *testing.T) {

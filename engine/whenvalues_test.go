@@ -33,6 +33,8 @@ func TestEvaluateTransitions_WhenReadsTheFieldsValue(t *testing.T) {
 		when  string
 		taken bool
 	}{
+		{`90000000000`, "v>60000000000", true}, // a time.Duration of 90s against one of 60s
+		{`90000000000`, "v>120000000000", false},
 		{`[]`, "v", false},
 		{`{}`, "v", false},
 		{`null`, "v", false},

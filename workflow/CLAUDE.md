@@ -458,17 +458,17 @@ no Go frame reaches the wire. The engine decodes the `subgraph_error` column int
 (`subgraphErrorOf`); `Subgraph` hands the task a copy, so a task that traces the error leaves the carrier's as
 delivered. Pinned by the `subgraph_returned` golden files.
 
-**Every duration dwarf writes as JSON is an integer number of milliseconds**, its key ending `Millis` wherever
-dwarf names the key: the carrier's three, `FlowOptions`' `timeBudgetMillis` and `ShardSummary`'s `latencyMillis`
-(each Go field tagged `json:"-"` and written by the type's own `MarshalJSON`), and `SetDuration` in state, where the
-key is the author's. Do not add one in another unit, fractional seconds or a `"1.5s"` string: an integer is what
-`add`/`min`/`max` fold and a `when` expression compares, and it is exact in every language. Rounding follows what a
-zero would mean: a state value and a latency round to the nearest millisecond; a time budget, like a backoff base,
-rounds a positive fraction up, because its zero means the engine's default. **The trap is `Set` with a
-`time.Duration`** (or one in a Create's initial state): Go's encoder writes nanoseconds, which `GetDuration` reads as
-a duration a million times too long. `SetDuration` is the way in, and nothing intercepts `Set`. Pinned by
-`TestState_DurationIsWholeMilliseconds`, `TestFlowOptions_JSONTimeBudgetIsMilliseconds` and `engine`'s
-`TestShardSummary_JSONLatencyIsMilliseconds`.
+**A `time.Duration` in state is an integer number of nanoseconds; a duration under a key dwarf names is an integer
+number of milliseconds, the key ending `Millis`.** State holds what Go's encoder writes, so `Set`, `SetDuration`, a
+struct's field and a Create's initial state all agree, and so does a host that passes its own JSON input into state.
+The keys dwarf names are the carrier's three, `FlowOptions`' `timeBudgetMillis` and `ShardSummary`'s `latencyMillis`
+(each Go field tagged `json:"-"` and written by the type's own `MarshalJSON`): do not move them to nanoseconds, since
+a JavaScript reader rounds an integer past 2^53, ~104 days in nanoseconds, which a flow's sleep can pass. Do not add
+fractional seconds or a `"1.5s"` string in either place: an integer is what `add`/`min`/`max` fold and a `when`
+expression compares. Rounding of the `Millis` keys follows what a zero would mean: a latency rounds to the nearest
+millisecond; a time budget, like a backoff base, rounds a positive fraction up, because its zero means the engine's
+default. Pinned by `TestState_DurationIsNanoseconds`, `TestState_DurationsFold`,
+`TestFlowOptions_JSONTimeBudgetIsMilliseconds` and `engine`'s `TestShardSummary_JSONLatencyIsMilliseconds`.
 
 **The golden files under `testdata/carrier` are the conformance fixtures** (`carriers_test.go`): each direction for
 a task that writes and for each control signal, the bodies every decoder refuses (`refused.json`), and each
