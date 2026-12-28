@@ -18,7 +18,8 @@ package engine
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"sync"
 	"sync/atomic"
@@ -62,12 +63,12 @@ func decoded(t *testing.T, column string) any {
 
 // overWire makes a task return its carrier as a remote host would: the carrier crosses the wire as JSON, edit
 // changes what came across, and the result is decoded over the carrier.
-func overWire(f *workflow.Flow, edit func(wire map[string]json.RawMessage)) error {
+func overWire(f *workflow.Flow, edit func(wire map[string]jsontext.Value)) error {
 	data, err := json.Marshal(f)
 	if err != nil {
 		return err
 	}
-	var wire map[string]json.RawMessage
+	var wire map[string]jsontext.Value
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return err
 	}
@@ -106,7 +107,7 @@ func TestChanges_ReducersComeFromTheGraph(t *testing.T) {
 
 	var mu sync.Mutex
 	var seen []string
-	see := func(wire map[string]json.RawMessage) {
+	see := func(wire map[string]jsontext.Value) {
 		mu.Lock()
 		seen = append(seen, string(wire["reducers"]))
 		mu.Unlock()
@@ -118,9 +119,9 @@ func TestChanges_ReducersComeFromTheGraph(t *testing.T) {
 	mux.HandleTask("changes/work", func(ctx context.Context, f *workflow.Flow) error {
 		f.Set("log", []string{f.GetString("item")})
 		f.SetInt("total", 1)
-		return overWire(f, func(wire map[string]json.RawMessage) {
+		return overWire(f, func(wire map[string]jsontext.Value) {
 			see(wire)
-			wire["reducers"] = json.RawMessage(`{"log":"union","item":"add"}`)
+			wire["reducers"] = jsontext.Value(`{"log":"union","item":"add"}`)
 		})
 	})
 	mux.HandleTask("changes/join", func(ctx context.Context, f *workflow.Flow) error { return nil })
@@ -248,8 +249,8 @@ func TestChanges_RemoteResultIsChecked(t *testing.T) {
 
 	var changes string
 	returning := func(f *workflow.Flow) error {
-		return overWire(f, func(wire map[string]json.RawMessage) {
-			wire["changes"] = json.RawMessage(changes)
+		return overWire(f, func(wire map[string]jsontext.Value) {
+			wire["changes"] = jsontext.Value(changes)
 		})
 	}
 
@@ -505,19 +506,19 @@ func TestArrayLen(t *testing.T) {
 		`[]`, ` [ ] `, "[\n]", `[1]`, `[1,2,3]`, ` [ 1 , 2 ] `, `[null]`, `[[],{}]`, `[[1,2],{"a":[3,4]},"x,y]",null]`,
 		`["a\"b,c"]`, `["a\\",1]`, `["\\\\\"",2]`, `[{"k":"]"},"}"]`, `["\u005b","\u0022",3]`, `[true,false,-1.5e3]`,
 	} {
-		var elems []json.RawMessage
+		var elems []jsontext.Value
 		assert.NoError(json.Unmarshal([]byte(s), &elems), s)
-		n, ok := arrayLen(json.RawMessage(s))
+		n, ok := arrayLen(jsontext.Value(s))
 		assert.True(ok, s)
 		assert.Equal(len(elems), n, s)
 	}
 	for _, s := range []string{``, ` `, `null`} {
-		n, ok := arrayLen(json.RawMessage(s))
+		n, ok := arrayLen(jsontext.Value(s))
 		assert.True(ok, "%q", s)
 		assert.Equal(0, n, "%q", s)
 	}
 	for _, s := range []string{`1`, `"x"`, `{"a":[1]}`, `[1`, `["x]`, `[1]]`, `[[1]`} {
-		_, ok := arrayLen(json.RawMessage(s))
+		_, ok := arrayLen(jsontext.Value(s))
 		assert.False(ok, s)
 	}
 }
@@ -531,7 +532,7 @@ func TestRecordAdditions_KeepsLargeIntegersExact(t *testing.T) {
 	assert.MustNoError(err)
 	record := func(value string) workflow.Changes {
 		c := workflow.NewChanges()
-		assert.MustNoError(c.Set("ids", json.RawMessage(value)))
+		assert.MustNoError(c.Set("ids", jsontext.Value(value)))
 		recordAdditions(c, input, func(pass func()) { pass() })
 		return c
 	}
@@ -566,7 +567,7 @@ func TestSameElement_ComparesByCanonicalForm(t *testing.T) {
 		{`1`, `"1"`, false},
 		{`[1,2]`, `[2,1]`, false},
 	} {
-		a, b := json.RawMessage(tc.a), json.RawMessage(tc.b)
+		a, b := jsontext.Value(tc.a), jsontext.Value(tc.b)
 		assert.Equal(tc.same, sameElement(a, b), "%s and %s", tc.a, tc.b)
 		assert.Equal(tc.a, string(a))
 		assert.Equal(tc.b, string(b))

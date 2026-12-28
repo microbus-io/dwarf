@@ -18,7 +18,9 @@ package workflow
 
 import (
 	"bytes"
-	"encoding/json"
+	jsonv1 "encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"iter"
 	"strings"
 
@@ -122,7 +124,8 @@ func (c Changes) IsDeleted(name string) bool {
 	return c.writes.IsDeleted(name)
 }
 
-// Set records that value replaces the field, or deletes it if value is nil. It returns an error if the value cannot
+// Set records that value replaces the field, or deletes it if value is a nil or a nil pointer; a nil slice or map is an
+// empty one. It returns an error if the value cannot
 // be marshalled or if name is not a valid state field name (IsValidFieldName); on an error the Changes are
 // unchanged.
 func (c Changes) Set(name string, value any) error {
@@ -146,7 +149,7 @@ func (c Changes) Del(name string) error {
 
 // marshalWrite encodes a value written to a field of these Changes, rejecting a name that is not a valid state
 // field name (IsValidFieldName), which also keeps AdditionSuffix out of every name written.
-func marshalWrite(name string, value any) (json.RawMessage, error) {
+func marshalWrite(name string, value any) (jsontext.Value, error) {
 	if err := checkFieldName(name); err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -154,7 +157,7 @@ func marshalWrite(name string, value any) (json.RawMessage, error) {
 }
 
 // write records that v replaces the field, or deletes it when v is null, dropping any addition to it.
-func (c Changes) write(name string, v json.RawMessage) {
+func (c Changes) write(name string, v jsontext.Value) {
 	delete(c.additions.d, name)
 	c.writes.d[name] = orNull(v)
 }
@@ -177,7 +180,7 @@ func (c Changes) Compose(later Changes) error {
 
 // add applies an addition, given as the JSON array of the elements gained, onto the Changes: onto an earlier
 // write to the field it extends that value, and onto nothing it is an addition of its own.
-func (c Changes) add(name string, elems json.RawMessage) error {
+func (c Changes) add(name string, elems jsontext.Value) error {
 	for _, m := range []State{c.writes, c.additions} {
 		if prev, ok := m.d[name]; ok {
 			extended, err := extend(name, prev, elems)
@@ -193,14 +196,14 @@ func (c Changes) add(name string, elems json.RawMessage) error {
 }
 
 // extend appends an addition's elements to a field's value. The value must be a list, or absent.
-func extend(name string, value, elems json.RawMessage) (json.RawMessage, error) {
+func extend(name string, value, elems jsontext.Value) (jsontext.Value, error) {
 	if v := bytes.TrimSpace(value); len(v) > 0 && !bytes.Equal(v, []byte("null")) && v[0] != '[' {
 		return nil, errors.New("addition to field %q: the field does not hold a list", name)
 	}
 	if e := bytes.TrimSpace(elems); len(e) == 0 || e[0] != '[' {
 		return nil, errors.New("addition to field %q: the addition is not a list of elements", name)
 	}
-	extended, err := appendRaw(value, []json.RawMessage{elems}, false)
+	extended, err := appendRaw(value, []jsontext.Value{elems}, false)
 	if err != nil {
 		return nil, errors.New("addition to field %q: %w", name, err)
 	}
@@ -208,9 +211,9 @@ func extend(name string, value, elems json.RawMessage) (json.RawMessage, error) 
 }
 
 // orNull is v, or the JSON null if v is empty.
-func orNull(v json.RawMessage) json.RawMessage {
+func orNull(v jsontext.Value) jsontext.Value {
 	if len(v) == 0 {
-		return json.RawMessage("null")
+		return jsontext.Value("null")
 	}
 	return v
 }
@@ -218,15 +221,28 @@ func orNull(v json.RawMessage) json.RawMessage {
 // MarshalJSON writes the Changes as one JSON object: each write under its field's name, a delete as a null, and
 // each addition under its name with AdditionSuffix.
 func (c Changes) MarshalJSON() ([]byte, error) {
-	all := make(map[string]json.RawMessage, c.Len())
+	return jsonv1.Marshal(c)
+}
+
+// MarshalJSONTo writes the Changes as MarshalJSON describes.
+func (c Changes) MarshalJSONTo(enc *jsontext.Encoder) error {
+	all := make(map[string]jsontext.Value, c.Len())
 	for k, v := range c.writes.d {
 		all[k] = orNull(v)
 	}
 	for k, v := range c.additions.d {
 		all[k+AdditionSuffix] = v
 	}
-	b, err := json.Marshal(all)
-	return b, errors.Trace(err)
+	return json.MarshalEncode(enc, all)
+}
+
+// UnmarshalJSONFrom reads the Changes as UnmarshalJSON does.
+func (c *Changes) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	data, err := dec.ReadValue()
+	if err != nil {
+		return err
+	}
+	return c.UnmarshalJSON(data)
 }
 
 // UnmarshalJSON reads Changes as MarshalJSON writes them. A name ending with AdditionSuffix is an addition to the

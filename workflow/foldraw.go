@@ -18,8 +18,8 @@ package workflow
 
 import (
 	"bytes"
-	"encoding/json"
 	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"maps"
 	"math/big"
 	"strconv"
@@ -31,7 +31,7 @@ import (
 // the JSON itself and never decodes a value into an any, so every number a fold does not compute keeps the literal it
 // was written with, and every element and entry its bytes. A base that is absent or null is the reducer's identity; no
 // contribution is null.
-func foldRaw(r Reducer, base json.RawMessage, incoming []json.RawMessage) (json.RawMessage, error) {
+func foldRaw(r Reducer, base jsontext.Value, incoming []jsontext.Value) (jsontext.Value, error) {
 	switch r {
 	case ReducerAppend:
 		return appendRaw(base, incoming, false)
@@ -50,14 +50,14 @@ func foldRaw(r Reducer, base json.RawMessage, incoming []json.RawMessage) (json.
 }
 
 // numericRaw is ReducerAdd, ReducerMin and ReducerMax on number literals.
-func numericRaw(r Reducer, base json.RawMessage, incoming []json.RawMessage) (json.RawMessage, error) {
-	var acc json.Number
+func numericRaw(r Reducer, base jsontext.Value, incoming []jsontext.Value) (jsontext.Value, error) {
+	var acc string
 	if !isCleared(base) {
 		b := bytes.TrimSpace(base)
 		if !isNumberLiteral(b) {
 			return nil, errors.New("base must be a number")
 		}
-		acc = json.Number(b)
+		acc = string(b)
 	}
 	for _, inc := range incoming {
 		v := bytes.TrimSpace(inc)
@@ -65,26 +65,26 @@ func numericRaw(r Reducer, base json.RawMessage, incoming []json.RawMessage) (js
 			return nil, errors.New("incoming must be a number")
 		}
 		if acc == "" {
-			acc = json.Number(v)
+			acc = string(v)
 			continue
 		}
 		var err error
-		if acc, err = numberApply(r, acc, json.Number(v)); err != nil {
+		if acc, err = numberApply(r, acc, string(v)); err != nil {
 			return nil, errors.Trace(err)
 		}
 	}
-	return json.RawMessage(acc), nil
+	return jsontext.Value(acc), nil
 }
 
 // numberApply folds two JSON numbers. Integers fold exactly, in arbitrary precision. Anything else folds in
 // float64, as a reader decoding it into any would see it. min and max return the winning literal itself.
-func numberApply(r Reducer, a, b json.Number) (json.Number, error) {
-	x, xInt := new(big.Int).SetString(string(a), 10)
-	y, yInt := new(big.Int).SetString(string(b), 10)
+func numberApply(r Reducer, a, b string) (string, error) {
+	x, xInt := new(big.Int).SetString(a, 10)
+	y, yInt := new(big.Int).SetString(b, 10)
 	if xInt && yInt {
 		switch r {
 		case ReducerAdd:
-			return json.Number(x.Add(x, y).String()), nil
+			return x.Add(x, y).String(), nil
 		case ReducerMin:
 			if y.Cmp(x) < 0 {
 				return b, nil
@@ -97,21 +97,21 @@ func numberApply(r Reducer, a, b json.Number) (json.Number, error) {
 			return a, nil
 		}
 	}
-	fa, err := a.Float64()
+	fa, err := strconv.ParseFloat(a, 64)
 	if err != nil {
-		return "", errors.New("%s reducer: %w", string(r), err)
+		return "", errors.Trace(err)
 	}
-	fb, err := b.Float64()
+	fb, err := strconv.ParseFloat(b, 64)
 	if err != nil {
-		return "", errors.New("%s reducer: %w", string(r), err)
+		return "", errors.Trace(err)
 	}
 	switch r {
 	case ReducerAdd:
 		sum, err := json.Marshal(fa + fb)
 		if err != nil {
-			return "", errors.New("%s reducer: %w", string(r), err)
+			return "", errors.Trace(err)
 		}
-		return json.Number(sum), nil
+		return string(sum), nil
 	case ReducerMin:
 		if fb < fa {
 			return b, nil
@@ -126,8 +126,8 @@ func numberApply(r Reducer, a, b json.Number) (json.Number, error) {
 }
 
 // boolRaw is ReducerAnd and ReducerOr on the literals true and false.
-func boolRaw(r Reducer, base json.RawMessage, incoming []json.RawMessage) (json.RawMessage, error) {
-	parse := func(raw json.RawMessage) (v bool, ok bool) {
+func boolRaw(r Reducer, base jsontext.Value, incoming []jsontext.Value) (jsontext.Value, error) {
+	parse := func(raw jsontext.Value) (v bool, ok bool) {
 		switch string(bytes.TrimSpace(raw)) {
 		case "true":
 			return true, true
@@ -156,37 +156,37 @@ func boolRaw(r Reducer, base json.RawMessage, incoming []json.RawMessage) (json.
 		}
 	}
 	if acc {
-		return json.RawMessage("true"), nil
+		return jsontext.Value("true"), nil
 	}
-	return json.RawMessage("false"), nil
+	return jsontext.Value("false"), nil
 }
 
 // mergeRaw is ReducerMerge on JSON objects, each entry's bytes kept.
-func mergeRaw(base json.RawMessage, incoming []json.RawMessage) (json.RawMessage, error) {
-	acc := map[string]json.RawMessage{}
+func mergeRaw(base jsontext.Value, incoming []jsontext.Value) (jsontext.Value, error) {
+	acc := map[string]jsontext.Value{}
 	if !isCleared(base) {
 		if err := json.Unmarshal(base, &acc); err != nil {
 			return nil, errors.New("base must be an object: %w", err)
 		}
 	}
 	for _, inc := range incoming {
-		var entries map[string]json.RawMessage
+		var entries map[string]jsontext.Value
 		if err := json.Unmarshal(inc, &entries); err != nil {
 			return nil, errors.New("incoming must be an object: %w", err)
 		}
 		maps.Copy(acc, entries)
 	}
-	merged, err := json.Marshal(acc)
+	merged, err := json.Marshal(acc, storedOptions)
 	return merged, errors.Trace(err)
 }
 
 // unionRaw is ReducerUnion on JSON lists: a list contributes its elements and anything else is one element, and an
 // element is skipped if its unionKeyRaw is already present. The base's own elements are all kept, duplicates included.
 // Each element costs one lookup, so a wide fan-in stays linear.
-func unionRaw(base json.RawMessage, incoming []json.RawMessage) (json.RawMessage, error) {
+func unionRaw(base jsontext.Value, incoming []jsontext.Value) (jsontext.Value, error) {
 	seen := map[string]struct{}{}
-	kept := make([]json.RawMessage, 0, len(incoming))
-	add := func(elems []json.RawMessage, dedupe bool) error {
+	kept := make([]jsontext.Value, 0, len(incoming))
+	add := func(elems []jsontext.Value, dedupe bool) error {
 		for _, e := range elems {
 			key, err := unionKeyRaw(e)
 			if err != nil {
@@ -200,7 +200,7 @@ func unionRaw(base json.RawMessage, incoming []json.RawMessage) (json.RawMessage
 		}
 		return nil
 	}
-	split := func(list json.RawMessage) (elems []json.RawMessage, err error) {
+	split := func(list jsontext.Value) (elems []jsontext.Value, err error) {
 		err = json.Unmarshal(list, &elems)
 		return elems, errors.Trace(err)
 	}
@@ -217,7 +217,7 @@ func unionRaw(base json.RawMessage, incoming []json.RawMessage) (json.RawMessage
 		}
 	}
 	for _, inc := range incoming {
-		elems := []json.RawMessage{inc}
+		elems := []jsontext.Value{inc}
 		if bytes.HasPrefix(bytes.TrimSpace(inc), []byte("[")) {
 			var err error
 			if elems, err = split(inc); err != nil {
@@ -235,7 +235,7 @@ func unionRaw(base json.RawMessage, incoming []json.RawMessage) (json.RawMessage
 // by value, so 1, 1.0 and 1e0 are one element. An integer literal keeps its digits, so two ids past 2^53 that round to
 // the same float64 stay two. Canonicalizing clamps a number past the float64 range to the largest float64, so an
 // element holding one is keyed with its numbers as written instead: 1e400 and 1e500 stay two.
-func unionKeyRaw(elem json.RawMessage) (string, error) {
+func unionKeyRaw(elem jsontext.Value) (string, error) {
 	v := jsontext.Value(bytes.Clone(elem)) // Canonicalize rewrites the bytes in place
 	if err := v.Canonicalize(jsontext.CanonicalizeRawInts(false)); err != nil {
 		return "", errors.Trace(err)
@@ -251,7 +251,7 @@ func unionKeyRaw(elem json.RawMessage) (string, error) {
 }
 
 // holdsOverflow reports whether a JSON value holds a number past the float64 range, at any depth.
-func holdsOverflow(value json.RawMessage) bool {
+func holdsOverflow(value jsontext.Value) bool {
 	dec := jsontext.NewDecoder(bytes.NewReader(value))
 	for {
 		tok, err := dec.ReadToken()
@@ -267,7 +267,7 @@ func holdsOverflow(value json.RawMessage) bool {
 }
 
 // joinList is the JSON list of the elements, or runs of elements, in parts.
-func joinList[T ~[]byte](parts []T) json.RawMessage {
+func joinList[T ~[]byte](parts []T) jsontext.Value {
 	size := 2
 	for _, p := range parts {
 		size += len(p) + 1
@@ -287,7 +287,7 @@ func joinList[T ~[]byte](parts []T) json.RawMessage {
 // rather than decoded. JSON escapes are self-contained, so the joined bytes decode to the joined string. A base that
 // is absent or null is the empty string; a base or an incoming value that is not a string is an error, as it is for
 // the reducer.
-func concatRaw(base json.RawMessage, incoming []json.RawMessage) (json.RawMessage, error) {
+func concatRaw(base jsontext.Value, incoming []jsontext.Value) (jsontext.Value, error) {
 	isString := func(v []byte) bool { return len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' }
 	parts := make([][]byte, 0, len(incoming)+1)
 	size := 2
@@ -322,7 +322,7 @@ func concatRaw(base json.RawMessage, incoming []json.RawMessage) (json.RawMessag
 // empty list; a base that is not a list is an error, as it is for the reducer, unless bareBase says a single
 // value stored by an older writer stands for the one-element list it is. Every input is already valid JSON: it
 // was marshalled by Set or read from a column or a decoded payload.
-func appendRaw(base json.RawMessage, incoming []json.RawMessage, bareBase bool) (json.RawMessage, error) {
+func appendRaw(base jsontext.Value, incoming []jsontext.Value, bareBase bool) (jsontext.Value, error) {
 	parts := make([][]byte, 0, len(incoming)+1)
 	add := func(elems []byte) {
 		if len(elems) > 0 {

@@ -18,7 +18,7 @@ package engine
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"strings"
 
 	"github.com/microbus-io/dwarf/internal/database"
@@ -184,8 +184,8 @@ func (e *Engine) handleInterrupt(ctx context.Context, d *dispatch, interruptPayl
 		}
 
 		if interruptPayload.Len() > 0 {
-			payloadJSON, _ := json.Marshal(interruptPayload)
-			if err := e.checkPayload("interrupt payload", payloadJSON); err != nil {
+			payloadJSON, err := e.marshalPayload("interrupt payload", interruptPayload)
+			if err != nil {
 				return err
 			}
 			payloadLen = len(payloadJSON)

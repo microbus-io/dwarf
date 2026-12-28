@@ -20,7 +20,8 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"math"
 	"net/http"
 	"strconv"
@@ -69,7 +70,7 @@ func (e *Engine) create(ctx context.Context, workflowURL string, initialState an
 	if err != nil {
 		return "", errors.Trace(err)
 	}
-	opts.Baggage = json.RawMessage(baggageJSON)
+	opts.Baggage = jsontext.Value(baggageJSON)
 	loaderCtx := workflow.ContextWithBaggage(ctx, baggage)
 	var graph *workflow.Graph
 	err = errors.CatchPanic(func() error {
@@ -151,28 +152,15 @@ func (e *Engine) checkFlowOptions(opts *workflow.FlowOptions) error {
 	return nil
 }
 
-// marshalBaggage returns the JSON a flow's baggage is stored as. Baggage that does not marshal - a NaN, a channel - is
-// the caller's input, hence a 400.
-func (e *Engine) marshalBaggage(baggage any) ([]byte, error) {
-	baggageJSON, err := json.Marshal(baggage)
-	if err != nil {
-		return nil, errors.New("baggage is not JSON-marshalable: %v", err, http.StatusBadRequest)
-	}
-	if err := e.checkPayload("baggage", baggageJSON); err != nil {
-		return nil, err
-	}
-	return baggageJSON, nil
-}
-
 // baggageObject returns the baggage a caller's options give, as a dispatch reads it back and as it is stored. Every task
 // of a flow reads its baggage as a JSON object, so any other value is refused here, with a 400: stored, it would fail
 // each of them. What is tested is the JSON that is stored, not the Go value: a []byte marshals to a string.
 func (e *Engine) baggageObject(baggage any) (workflow.State, []byte, error) {
-	baggageJSON, err := e.marshalBaggage(baggage)
+	baggageJSON, err := e.marshalPayload("baggage", baggage)
 	if err != nil {
 		return workflow.State{}, nil, err
 	}
-	state, err := workflow.NewState(json.RawMessage(baggageJSON))
+	state, err := workflow.NewState(jsontext.Value(baggageJSON))
 	if err != nil {
 		return workflow.State{}, nil, errors.New("baggage must be a JSON object, such as a map or a struct: %v", err, http.StatusBadRequest)
 	}
@@ -378,24 +366,20 @@ func (e *Engine) createWithGraph(ctx context.Context, shardNum int, workflowURL 
 	// the alternative is a second write to fill trace_parent in after the commit.
 	traceParent := e.mintWorkflowSpan(ctx, workflowURL, parentTraceParent)
 
-	graphJSON, err := json.Marshal(graph)
+	// Sorted, since the bytes are hashed into the key of the graph cache.
+	graphJSON, err := json.Marshal(graph, json.Deterministic(true))
 	if err != nil {
 		return "", errors.Trace(err)
 	}
 	if initialState.IsZero() {
 		initialState, _ = workflow.NewState()
 	}
-	// A non-marshalable value in a map initialState, which NewState copies through without marshaling, surfaces here as
-	// a 400: it is caller input.
-	stateJSON, err := json.Marshal(initialState)
-	if err != nil {
-		return "", errors.New("initial state is not JSON-marshalable: %v", err, http.StatusBadRequest)
-	}
 	// A subgraph spawn reaches here inside persist, which must not retry a refusal: hence a permanentError.
-	if err := e.checkPayload("initial state", stateJSON); err != nil {
+	stateJSON, err := e.marshalPayload("initial state", initialState)
+	if err != nil {
 		return "", err
 	}
-	baggageJSON, err := e.marshalBaggage(opts.Baggage)
+	baggageJSON, err := e.marshalPayload("baggage", opts.Baggage)
 	if err != nil {
 		return "", err
 	}
@@ -1314,11 +1298,8 @@ func (e *Engine) resume(ctx context.Context, flowKey string, data any) (err erro
 	}
 	resumeDataJSON := []byte("{}")
 	if resumeState.Len() > 0 {
-		resumeDataJSON, err = json.Marshal(resumeState)
+		resumeDataJSON, err = e.marshalPayload("resume data", resumeState)
 		if err != nil {
-			return errors.Trace(err)
-		}
-		if err := e.checkPayload("resume data", resumeDataJSON); err != nil {
 			return err
 		}
 	}
@@ -1544,11 +1525,8 @@ func (e *Engine) continueFlow(ctx context.Context, flowKey string, additionalSta
 		// A value that will not fold onto the source's state is the caller's mistake, not a server fault.
 		return "", errors.Trace(err, http.StatusBadRequest)
 	}
-	mergedStateJSON, err := json.Marshal(finalState)
+	mergedStateJSON, err := e.marshalPayload("initial state", finalState)
 	if err != nil {
-		return "", errors.Trace(err)
-	}
-	if err := e.checkPayload("initial state", mergedStateJSON); err != nil {
 		return "", err
 	}
 

@@ -18,7 +18,7 @@ package engine
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"testing"
 
 	"github.com/microbus-io/dwarf/internal/enginetest"

@@ -18,7 +18,8 @@ package engine
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"math"
 	"net/http"
 	"strings"
@@ -360,7 +361,7 @@ func TestDerivedOptions_Refused(t *testing.T) {
 		"baggage that is an array":  {Baggage: []string{"ada"}},
 		"baggage that is a number":  {Baggage: 7},
 		"baggage that is raw bytes": {Baggage: []byte(`{"actor":"ada"}`)},
-		"baggage not storable":      {Baggage: map[string]any{"s": json.RawMessage("\"a\xffb\"")}},
+		"baggage not storable":      {Baggage: map[string]any{"s": jsontext.Value("\"a\xffb\"")}},
 	} {
 		_, err := e.Continue(ctx, sourceKey, nil, opts)
 		assert.Equal(http.StatusBadRequest, errors.StatusCode(err), "continue, %s: %v", name, err)

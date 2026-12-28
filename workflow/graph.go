@@ -17,7 +17,9 @@ limitations under the License.
 package workflow
 
 import (
-	"encoding/json"
+	jsonv1 "encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"maps"
 	"slices"
 	"strings"
@@ -72,6 +74,11 @@ type Transition struct {
 // UnmarshalJSON decodes a transition, also accepting the boolean withGoto, onError and switch fields in place
 // of Kind.
 func (t *Transition) UnmarshalJSON(data []byte) error {
+	return json.Unmarshal(data, t)
+}
+
+// UnmarshalJSONFrom decodes a transition as UnmarshalJSON does.
+func (t *Transition) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	type plain Transition
 	var v struct {
 		plain
@@ -79,7 +86,7 @@ func (t *Transition) UnmarshalJSON(data []byte) error {
 		OnError  bool `json:"onError"`
 		Switch   bool `json:"switch"`
 	}
-	if err := json.Unmarshal(data, &v); err != nil {
+	if err := json.UnmarshalDecode(dec, &v, strictOptions); err != nil {
 		return err
 	}
 	*t = Transition(v.plain)
@@ -758,6 +765,11 @@ type taskJSON struct {
 
 // MarshalJSON serializes the graph to JSON.
 func (g *Graph) MarshalJSON() ([]byte, error) {
+	return jsonv1.Marshal(g)
+}
+
+// MarshalJSONTo writes the graph as JSON.
+func (g *Graph) MarshalJSONTo(enc *jsontext.Encoder) error {
 	tasks := make([]taskJSON, len(g.tasks))
 	for i, t := range g.tasks {
 		tasks[i] = taskJSON{Name: t.Name, URL: t.URL, FanIn: g.fanInTasks[t.Name]}
@@ -775,13 +787,18 @@ func (g *Graph) MarshalJSON() ([]byte, error) {
 	if jg.Transitions == nil {
 		jg.Transitions = []Transition{}
 	}
-	return json.Marshal(jg)
+	return json.MarshalEncode(enc, jg)
 }
 
 // UnmarshalJSON deserializes the graph from JSON.
 func (g *Graph) UnmarshalJSON(data []byte) error {
+	return json.Unmarshal(data, g)
+}
+
+// UnmarshalJSONFrom reads the graph from JSON.
+func (g *Graph) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	var jg graphJSON
-	err := json.Unmarshal(data, &jg)
+	err := json.UnmarshalDecode(dec, &jg, strictOptions)
 	if err != nil {
 		return err
 	}

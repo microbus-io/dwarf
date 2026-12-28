@@ -18,7 +18,9 @@ package engine
 
 import (
 	"context"
-	"encoding/json"
+	jsonv1 "encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"math"
 	"math/rand/v2"
 	"net/http"
@@ -63,7 +65,7 @@ type ShardSummary struct {
 // shardSummaryJSON is ShardSummary's JSON form: its fields but Latency, which goes as whole milliseconds.
 type shardSummaryJSON struct {
 	*shardSummaryFields
-	LatencyMillis *int64 `json:"latencyMillis,omitempty"`
+	LatencyMillis *int64 `json:"latencyMillis,omitzero"`
 }
 
 // shardSummaryFields is ShardSummary without its methods, so the JSON form can embed it without recursing.
@@ -71,19 +73,28 @@ type shardSummaryFields ShardSummary
 
 // MarshalJSON encodes the summary, Latency as "latencyMillis".
 func (s ShardSummary) MarshalJSON() ([]byte, error) {
+	return jsonv1.Marshal(s)
+}
+
+// MarshalJSONTo writes the summary as MarshalJSON describes.
+func (s ShardSummary) MarshalJSONTo(enc *jsontext.Encoder) error {
 	w := shardSummaryJSON{shardSummaryFields: (*shardSummaryFields)(&s)}
 	if ms := s.Latency.Round(time.Millisecond).Milliseconds(); ms != 0 {
 		w.LatencyMillis = &ms
 	}
-	b, err := json.Marshal(w)
-	return b, errors.Trace(err)
+	return json.MarshalEncode(enc, w)
 }
 
 // UnmarshalJSON decodes the summary, Latency from "latencyMillis". An absent field leaves the value as it was.
 func (s *ShardSummary) UnmarshalJSON(data []byte) error {
+	return json.Unmarshal(data, s)
+}
+
+// UnmarshalJSONFrom reads the summary as UnmarshalJSON does.
+func (s *ShardSummary) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	w := shardSummaryJSON{shardSummaryFields: (*shardSummaryFields)(s)}
-	if err := json.Unmarshal(data, &w); err != nil {
-		return errors.Trace(err)
+	if err := json.UnmarshalDecode(dec, &w, json.DefaultOptionsV2()); err != nil {
+		return err
 	}
 	if w.LatencyMillis != nil {
 		s.Latency = time.Duration(*w.LatencyMillis) * time.Millisecond

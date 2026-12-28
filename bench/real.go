@@ -18,7 +18,7 @@ package main
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"fmt"
 	"hash/fnv"
 	"math"
@@ -298,7 +298,6 @@ func runReal(ctx context.Context, engines []*engine.Engine, readers []*sdkmetric
 		return nil, err
 	}
 	defer series.Close()
-	enc := json.NewEncoder(series)
 
 	ended := func() int64 {
 		var n int64
@@ -619,7 +618,11 @@ func runReal(ctx context.Context, engines []*engine.Engine, readers []*sdkmetric
 				p.LatencyHist[k] = hist
 			}
 		}
-		if err := enc.Encode(p); err != nil {
+		line, err := json.Marshal(p, json.Deterministic(true))
+		if err == nil {
+			_, err = series.Write(append(line, '\n'))
+		}
+		if err != nil {
 			fmt.Fprintf(os.Stderr, "WARNING: series line not written: %v\n", err)
 		}
 		report.Intervals++

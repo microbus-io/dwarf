@@ -18,6 +18,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json/jsontext"
 	"testing"
 	"time"
 
@@ -77,7 +78,9 @@ func readFinalState(t *testing.T, e *Engine, flowKey string) string {
 	db := sh.DB()
 	var fs string
 	assert.NoError(db.QueryRowContext(context.Background(), "SELECT final_state FROM dwarf_flows WHERE flow_id=?", flowID).Scan(&fs))
-	return fs
+	v := jsontext.Value(fs) // canonical, since stored names are in no order
+	assert.NoError(v.Canonicalize())
+	return string(v)
 }
 
 // assertFaultRecoveryClean is the reusable clean-world battery: after a fault test's workload has quiesced, recovery

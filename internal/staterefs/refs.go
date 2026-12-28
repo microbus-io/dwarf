@@ -18,7 +18,8 @@ package staterefs
 
 import (
 	"bytes"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"slices"
 	"strconv"
 	"strings"
@@ -105,14 +106,14 @@ func (r Ref) Remap(m func(anchor int) (int, bool)) (Ref, int, bool) {
 	return r, 0, true
 }
 
-// MarshalJSON writes a plain ref as a bare number and any other as a string. One grammar covers every form:
+// MarshalJSONTo writes a plain ref as a bare number and any other as a string. One grammar covers every form:
 // "<anchor><col> <field>[i][j]" for one ref, with any part but the anchor optional and "[a:b]" for a range,
 // and entries joined by ';' for a list - a list of one entry ends with ';'. The number form is the only one a
 // plain ref ever takes, so a refs column holding only plain refs is readable by a reader that knows nothing
 // else.
-func (r Ref) MarshalJSON() ([]byte, error) {
+func (r Ref) MarshalJSONTo(enc *jsontext.Encoder) error {
 	if r.List == nil && r.Col == ColAny && r.Field == "" && len(r.Path) == 0 && r.Span == nil {
-		return strconv.AppendInt(nil, int64(r.Anchor), 10), nil
+		return enc.WriteToken(jsontext.Int(int64(r.Anchor)))
 	}
 	var b []byte
 	if r.List != nil {
@@ -128,7 +129,7 @@ func (r Ref) MarshalJSON() ([]byte, error) {
 	} else {
 		b = r.appendEntry(b)
 	}
-	return json.Marshal(string(b))
+	return enc.WriteToken(jsontext.String(string(b)))
 }
 
 // appendEntry appends one ref of the string form, without list separators.
@@ -162,18 +163,18 @@ func (r Ref) appendEntry(b []byte) []byte {
 	return b
 }
 
-// UnmarshalJSON reads any form MarshalJSON writes. A string holding a ';' is a list; any other is one ref.
-func (r *Ref) UnmarshalJSON(data []byte) error {
-	if len(data) == 0 || data[0] != '"' {
+// UnmarshalJSONFrom reads any form MarshalJSONTo writes. A string holding a ';' is a list; any other is one ref.
+func (r *Ref) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	if dec.PeekKind() != jsontext.KindString {
 		var anchor int
-		if err := json.Unmarshal(data, &anchor); err != nil {
+		if err := json.UnmarshalDecode(dec, &anchor); err != nil {
 			return errors.Trace(err)
 		}
 		*r = Ref{Anchor: anchor}
 		return nil
 	}
 	var s string
-	if err := json.Unmarshal(data, &s); err != nil {
+	if err := json.UnmarshalDecode(dec, &s); err != nil {
 		return errors.Trace(err)
 	}
 	if !strings.Contains(s, ";") {

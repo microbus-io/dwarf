@@ -186,7 +186,7 @@ type hEvent struct {
 	WithBehavior hBehavior `json:"withBehavior,omitempty"`
 	At           hPoint    `json:"at,omitempty"`
 	Op           hOp       `json:"op,omitempty"`
-	Lost         bool      `json:"lost,omitempty"` // the reply to the event's commit is lost: the execution's transaction, or the operation's
+	Lost         bool      `json:"lost,omitzero"` // the reply to the event's commit is lost: the execution's transaction, or the operation's
 }
 
 func (ev hEvent) String() string {
@@ -209,7 +209,7 @@ func (ev hEvent) String() string {
 // hHistory is a replayable history: the shape and its events. The seed is the one it was generated from, if any.
 type hHistory struct {
 	Shape  hShape   `json:"shape"`
-	Seed   uint64   `json:"seed,omitempty"`
+	Seed   uint64   `json:"seed,omitzero"`
 	Events []hEvent `json:"events"`
 }
 

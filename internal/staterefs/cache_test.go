@@ -18,7 +18,7 @@ package staterefs
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"strings"
 	"sync"
@@ -32,8 +32,8 @@ import (
 const testFlow = "0123456789abcdef"
 
 // payload is a JSON string of exactly n bytes, quotes included.
-func payload(n int) json.RawMessage {
-	return json.RawMessage(`"` + strings.Repeat("x", n-2) + `"`)
+func payload(n int) jsontext.Value {
+	return jsontext.Value(`"` + strings.Repeat("x", n-2) + `"`)
 }
 
 // charge is what the cache charges an entry of n bytes before any split.
@@ -52,7 +52,7 @@ func TestLinker_CacheBoundedByBytes(t *testing.T) {
 	const size = 10000
 	anchors := &fakeAnchors{rows: map[int]Anchor{}}
 	for id := 1; id <= 3; id++ {
-		anchors.rows[id] = Anchor{Changes: map[string]json.RawMessage{"doc": payload(size)}}
+		anchors.rows[id] = Anchor{Changes: map[string]jsontext.Value{"doc": payload(size)}}
 	}
 	// Room for two entries, not three.
 	budget := 2*charge(size) + size/2
@@ -85,7 +85,7 @@ func TestLinker_SmallFieldsChargedTheirBytes(t *testing.T) {
 
 	anchors := &fakeAnchors{rows: map[int]Anchor{}}
 	for id := 1; id <= 8; id++ {
-		anchors.rows[id] = Anchor{Changes: map[string]json.RawMessage{"doc": payload(1024)}}
+		anchors.rows[id] = Anchor{Changes: map[string]jsontext.Value{"doc": payload(1024)}}
 	}
 	linker := New(1, NewCache(8*charge(1024)))
 	for id := 1; id <= 8; id++ {
@@ -104,8 +104,8 @@ func TestLinker_FieldLargerThanCacheIsNotCached(t *testing.T) {
 	ctx := context.Background()
 
 	anchors := &fakeAnchors{rows: map[int]Anchor{
-		1: {Changes: map[string]json.RawMessage{"small": payload(100)}},
-		2: {Changes: map[string]json.RawMessage{"big": payload(20000)}},
+		1: {Changes: map[string]jsontext.Value{"small": payload(100)}},
+		2: {Changes: map[string]jsontext.Value{"big": payload(20000)}},
 	}}
 	linker := New(1, NewCache(10000))
 
@@ -136,10 +136,10 @@ func TestLinker_SplitChargedToItsArray(t *testing.T) {
 	ctx := context.Background()
 
 	elem := string(payload(2000))
-	array := json.RawMessage(`[` + elem + `,` + elem + `,` + elem + `]`)
+	array := jsontext.Value(`[` + elem + `,` + elem + `,` + elem + `]`)
 	anchors := &fakeAnchors{rows: map[int]Anchor{
-		7: {Changes: map[string]json.RawMessage{"pages": array}},
-		8: {Changes: map[string]json.RawMessage{"other": payload(6000)}},
+		7: {Changes: map[string]jsontext.Value{"pages": array}},
+		8: {Changes: map[string]jsontext.Value{"other": payload(6000)}},
 	}}
 	arrayCharge := charge(len(array))
 	splitCharge := 3*elemSize + splitOverhead
@@ -176,7 +176,7 @@ func TestLinker_ArrayAndElementShareOneEntry(t *testing.T) {
 	ctx := context.Background()
 
 	anchors := &fakeAnchors{rows: map[int]Anchor{
-		7: {Changes: map[string]json.RawMessage{"pages": json.RawMessage(`["a","b","c"]`)}},
+		7: {Changes: map[string]jsontext.Value{"pages": jsontext.Value(`["a","b","c"]`)}},
 	}}
 	linker := New(1, NewCache(testCacheBytes))
 	_, err := linker.Resolve(ctx, testFlow, newState(), Refs{"pages": {Anchor: 7}, "page": {Anchor: 7, Field: "pages", Path: []int{1}}}, nil, anchors.load)
@@ -190,7 +190,7 @@ func TestLinker_ArrayAndElementShareOneEntry(t *testing.T) {
 
 	// A later store of the same field keeps the existing entry and its split.
 	seeded := newState()
-	seeded.SetJSON("pages", json.RawMessage(`["a","b","c"]`))
+	seeded.SetJSON("pages", jsontext.Value(`["a","b","c"]`))
 	linker.Seed(testFlow, 7, seeded, workflow.NewChanges(), []byte(`{"pages":7}`))
 	again, _ := linker.cache.Load(linker.key(testFlow, 7, "pages", ColAny))
 	assert.True(again == entry)
@@ -207,8 +207,8 @@ func TestLinker_SplitsRaceEviction(t *testing.T) {
 	elem := string(payload(1000))
 	rows := map[int]Anchor{}
 	for id := 1; id <= 4; id++ {
-		rows[id] = Anchor{Changes: map[string]json.RawMessage{
-			"pages": json.RawMessage(`[[` + elem + `,` + elem + `],[` + elem + `,` + elem + `]]`),
+		rows[id] = Anchor{Changes: map[string]jsontext.Value{
+			"pages": jsontext.Value(`[[` + elem + `,` + elem + `],[` + elem + `,` + elem + `]]`),
 		}}
 	}
 	load := func(ctx context.Context, reads []Read) (map[int]Anchor, error) {
@@ -270,8 +270,8 @@ func TestLinker_ShardsShareOneCache(t *testing.T) {
 	one, two := New(1, cache), New(2, cache)
 	rows := func(text string) *fakeAnchors {
 		return &fakeAnchors{rows: map[int]Anchor{
-			7: {Changes: map[string]json.RawMessage{"doc": json.RawMessage(`"` + text + strings.Repeat("x", size-2-len(text)) + `"`)}},
-			8: {Changes: map[string]json.RawMessage{"doc": payload(size)}},
+			7: {Changes: map[string]jsontext.Value{"doc": jsontext.Value(`"` + text + strings.Repeat("x", size-2-len(text)) + `"`)}},
+			8: {Changes: map[string]jsontext.Value{"doc": payload(size)}},
 		}}
 	}
 	onRows, twoRows := rows("one"), rows("two")
@@ -314,13 +314,13 @@ func TestLinker_ReissuedStepIDIsNotServedAcrossFlows(t *testing.T) {
 	ctx := context.Background()
 
 	linker := New(1, NewCache(1<<20))
-	lost := &fakeAnchors{rows: map[int]Anchor{7: {Changes: map[string]json.RawMessage{"doc": json.RawMessage(`"lost"`)}}}}
+	lost := &fakeAnchors{rows: map[int]Anchor{7: {Changes: map[string]jsontext.Value{"doc": jsontext.Value(`"lost"`)}}}}
 	state := newState()
 	_, err := linker.Resolve(ctx, "aaaaaaaaaaaaaaaa", state, Refs{"doc": {Anchor: 7}}, nil, lost.load)
 	assert.NoError(err)
 	assert.Equal("lost", stateVal(state, "doc"))
 
-	reissued := &fakeAnchors{rows: map[int]Anchor{7: {Changes: map[string]json.RawMessage{"doc": json.RawMessage(`"new"`)}}}}
+	reissued := &fakeAnchors{rows: map[int]Anchor{7: {Changes: map[string]jsontext.Value{"doc": jsontext.Value(`"new"`)}}}}
 	state = newState()
 	_, err = linker.Resolve(ctx, "bbbbbbbbbbbbbbbb", state, Refs{"doc": {Anchor: 7}}, nil, reissued.load)
 	assert.NoError(err)

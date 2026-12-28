@@ -17,7 +17,7 @@ limitations under the License.
 package graphcache
 
 import (
-	"encoding/json"
+	"encoding/json/v2"
 	"runtime"
 	"testing"
 

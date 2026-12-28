@@ -17,7 +17,9 @@ limitations under the License.
 package workflow
 
 import (
-	"encoding/json"
+	jsonv1 "encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"math"
 	"net/http"
 	"time"
@@ -37,18 +39,20 @@ const CarrierVersion = 1
 
 // Carrier is one direction of a Flow's JSON format, for carrying a task across a process boundary. It
 // encodes only that direction's fields and, when decoding, applies only those fields to its Flow and ignores
-// the rest of the body. Pass it to the json package wherever a value goes:
+// the rest of the body. Pass it to encoding/json/v2, or to encoding/json, wherever a value goes:
 //
-//	body, err := json.Marshal(workflow.RequestCarrier(flow))             // host: send the request
-//	err = json.NewDecoder(r.Body).Decode(workflow.RequestCarrier(&flow)) // task server: read it
-//	err = json.NewEncoder(w).Encode(workflow.ResultCarrier(&flow))       // task server: send the result
-//	err = json.Unmarshal(respBody, workflow.ResultCarrier(flow))         // host: read it onto the flow
+//	body, err := json.Marshal(workflow.RequestCarrier(flow))         // host: send the request
+//	err = json.UnmarshalRead(r.Body, workflow.RequestCarrier(&flow)) // task server: read it
+//	err = json.MarshalWrite(w, workflow.ResultCarrier(&flow))        // task server: send the result
+//	err = json.Unmarshal(respBody, workflow.ResultCarrier(flow))      // host: read it onto the flow
 //
 // Both are optional: a Flow's own MarshalJSON and UnmarshalJSON carry every field in both directions, and the
 // engine reads back only the task's changes and control signals either way. The carriers leave the request's
 // state out of the result, which can halve what crosses the wire for a large state, and keep a
 // reply from writing anything onto the host's Flow but the task's changes and control signals.
 type Carrier interface {
+	json.MarshalerTo
+	json.UnmarshalerFrom
 	json.Marshaler
 	json.Unmarshaler
 }
@@ -76,7 +80,7 @@ func ResultCarrier(f *Flow) Carrier {
 // integer at its word. A sleep is truncated, as the engine truncates it; a backoff delay is rounded up, so a
 // positive one never arrives as 0.
 type flowJSON struct {
-	V                         *int                `json:"v,omitempty"`
+	V                         *int                `json:"v,omitzero"`
 	FlowKey                   string              `json:"flowKey,omitzero"`
 	StepKey                   string              `json:"stepKey,omitzero"`
 	State                     State               `json:"state,omitzero"`
@@ -108,17 +112,23 @@ type flowJSON struct {
 // MarshalJSON encodes every field of the Flow, both directions, in the version it was decoded with (or
 // CarrierVersion). A host or task server may use it as the wire format; RequestCarrier and ResultCarrier
 // encode one direction each.
-func (f *Flow) MarshalJSON() ([]byte, error) {
+func (f *Flow) MarshalJSON() ([]byte, error) { return jsonv1.Marshal(f) }
+
+// MarshalJSONTo writes the Flow as MarshalJSON describes.
+func (f *Flow) MarshalJSONTo(enc *jsontext.Encoder) error {
 	w := f.versioned()
 	f.putRequest(&w)
 	f.putResult(&w)
-	return json.Marshal(w)
+	return json.MarshalEncode(enc, w)
 }
 
 // UnmarshalJSON decodes every field of the Flow, both directions, replacing what it held. It fails on a body
 // whose "v" is missing, malformed or newer than CarrierVersion; see CarrierVersion.
-func (f *Flow) UnmarshalJSON(data []byte) error {
-	w, v, err := decodeCarrier(data)
+func (f *Flow) UnmarshalJSON(data []byte) error { return json.Unmarshal(data, f) }
+
+// UnmarshalJSONFrom reads the Flow as UnmarshalJSON describes.
+func (f *Flow) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	w, v, err := decodeCarrier(dec)
 	if err != nil {
 		return err
 	}
@@ -130,14 +140,18 @@ func (f *Flow) UnmarshalJSON(data []byte) error {
 
 type requestCarrier struct{ f *Flow }
 
-func (c *requestCarrier) MarshalJSON() ([]byte, error) {
+func (c *requestCarrier) MarshalJSON() ([]byte, error) { return jsonv1.Marshal(c) }
+
+func (c *requestCarrier) MarshalJSONTo(enc *jsontext.Encoder) error {
 	w := c.f.versioned()
 	c.f.putRequest(&w)
-	return json.Marshal(w)
+	return json.MarshalEncode(enc, w)
 }
 
-func (c *requestCarrier) UnmarshalJSON(data []byte) error {
-	w, v, err := decodeCarrier(data)
+func (c *requestCarrier) UnmarshalJSON(data []byte) error { return json.Unmarshal(data, c) }
+
+func (c *requestCarrier) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	w, v, err := decodeCarrier(dec)
 	if err != nil {
 		return err
 	}
@@ -149,16 +163,20 @@ func (c *requestCarrier) UnmarshalJSON(data []byte) error {
 
 type resultCarrier struct{ f *Flow }
 
-func (c *resultCarrier) MarshalJSON() ([]byte, error) {
+func (c *resultCarrier) MarshalJSON() ([]byte, error) { return jsonv1.Marshal(c) }
+
+func (c *resultCarrier) MarshalJSONTo(enc *jsontext.Encoder) error {
 	w := c.f.versioned()
 	c.f.putResult(&w)
-	return json.Marshal(w)
+	return json.MarshalEncode(enc, w)
 }
 
 // UnmarshalJSON applies the result onto the Flow the host sent. Its version is not recorded: the host's Flow
 // was made by the engine, and stays in the newest format.
-func (c *resultCarrier) UnmarshalJSON(data []byte) error {
-	w, _, err := decodeCarrier(data)
+func (c *resultCarrier) UnmarshalJSON(data []byte) error { return json.Unmarshal(data, c) }
+
+func (c *resultCarrier) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	w, _, err := decodeCarrier(dec)
 	if err != nil {
 		return err
 	}
@@ -247,9 +265,9 @@ func (f *Flow) takeResult(w *flowJSON) {
 	f.backoffMaxDelay = durationOfMillis(w.BackoffMaxDelayMillis)
 }
 
-// decodeCarrier decodes a body of either direction and checks its version, which it returns.
-func decodeCarrier(data []byte) (w flowJSON, v int, err error) {
-	if err := json.Unmarshal(data, &w); err != nil {
+// decodeCarrier reads a body of either direction and checks its version, which it returns.
+func decodeCarrier(dec *jsontext.Decoder) (w flowJSON, v int, err error) {
+	if err := json.UnmarshalDecode(dec, &w, strictOptions); err != nil {
 		return w, 0, errors.New("malformed flow carrier: %v", err, http.StatusBadRequest)
 	}
 	switch {

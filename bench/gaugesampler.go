@@ -199,8 +199,8 @@ type seriesPoint struct {
 	T                  float64 `json:"t"`
 	StepsPerSec        float64 `json:"stepsPerSec"`
 	FlowsStartedPerSec float64 `json:"flowsStartedPerSec"`
-	CreateErrorsPerSec float64 `json:"createErrorsPerSec,omitempty"`
-	Outstanding        int64   `json:"outstanding,omitempty"`
+	CreateErrorsPerSec float64 `json:"createErrorsPerSec,omitzero"`
+	Outstanding        int64   `json:"outstanding,omitzero"`
 	walPoint
 }
 
@@ -209,12 +209,12 @@ type seriesPoint struct {
 // commit grows as backends queue behind each flush), backends waiting on LWLock:WALWrite, WAL volume, full-page
 // images (a checkpoint makes the next write of every page log the whole page) and WAL buffer exhaustion.
 type walPoint struct {
-	WALMBps         float64 `json:"walMBps,omitempty"`
-	CommitsPerSync  float64 `json:"commitsPerSync,omitempty"`
-	FPIPerSec       float64 `json:"fpiPerSec,omitempty"`
-	WALBuffersFull  int64   `json:"walBuffersFull,omitempty"`
-	WALWriteWaiters float64 `json:"walWriteWaiters,omitempty"` // mean backends in LWLock:WALWrite per 50 ms poll
-	ActiveBackends  float64 `json:"activeBackends,omitempty"`  // mean active backends per poll
+	WALMBps         float64 `json:"walMBps,omitzero"`
+	CommitsPerSync  float64 `json:"commitsPerSync,omitzero"`
+	FPIPerSec       float64 `json:"fpiPerSec,omitzero"`
+	WALBuffersFull  int64   `json:"walBuffersFull,omitzero"`
+	WALWriteWaiters float64 `json:"walWriteWaiters,omitzero"` // mean backends in LWLock:WALWrite per 50 ms poll
+	ActiveBackends  float64 `json:"activeBackends,omitzero"`  // mean active backends per poll
 }
 
 // walProbe turns the cumulative database counters and wait-poll tallies into per-interval readings. Owned by the

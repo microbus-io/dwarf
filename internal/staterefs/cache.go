@@ -17,7 +17,7 @@ limitations under the License.
 package staterefs
 
 import (
-	"encoding/json"
+	"encoding/json/jsontext"
 	"sync"
 	"time"
 	"unsafe"
@@ -41,7 +41,7 @@ const (
 
 // elemSize is the size of one element slice in a cached split. The elements alias the array's bytes, so a
 // split costs its slice headers, not a second copy.
-const elemSize = int64(unsafe.Sizeof(json.RawMessage(nil)))
+const elemSize = int64(unsafe.Sizeof(jsontext.Value(nil)))
 
 // cacheKey identifies one ref'd field's bytes. Immutable once the anchor step settles (a terminal step is
 // immutable, and a retry rewrites a step's changes only BEFORE any successor exists), so it is as good a key
@@ -78,11 +78,11 @@ func (c *Cache) Bytes() int64 {
 // lets an eviction free the bytes: a split cached on its own would keep an evicted array alive, unseen by the
 // cache's byte count.
 type cachedField struct {
-	bytes json.RawMessage
+	bytes jsontext.Value
 
 	mu sync.Mutex
 	// splits holds an item-ref'd array's elements, keyed by the path to the array ("data", then "data[3]").
 	// Without it every branch of a fan-out would scan the whole array to find its one element - O(N) per
 	// branch, O(N^2) per cohort - a cost a plain ref, spliced without decoding, never pays.
-	splits map[string][]json.RawMessage
+	splits map[string][]jsontext.Value
 }

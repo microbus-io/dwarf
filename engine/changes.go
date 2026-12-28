@@ -18,8 +18,8 @@ package engine
 
 import (
 	"bytes"
-	"encoding/json"
 	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"net/http"
 	"slices"
 
@@ -93,7 +93,7 @@ func appendFolds(input workflow.State, changes workflow.Changes, step int) map[s
 
 // arrayLen is the element count of a JSON array, with absent and null counting as empty. It is false for any
 // other value, or for an array it cannot read.
-func arrayLen(value json.RawMessage) (int, bool) {
+func arrayLen(value jsontext.Value) (int, bool) {
 	v := bytes.TrimSpace(value)
 	if len(v) == 0 || bytes.Equal(v, []byte("null")) {
 		return 0, true
@@ -202,8 +202,8 @@ func recordAdditions(c workflow.Changes, input workflow.State, slow func(func())
 }
 
 // addedElements returns the elements value has after the whole of base, when value begins with base's elements.
-func addedElements(base, value json.RawMessage) (json.RawMessage, bool) {
-	var baseElems, valueElems []json.RawMessage
+func addedElements(base, value jsontext.Value) (jsontext.Value, bool) {
+	var baseElems, valueElems []jsontext.Value
 	if json.Unmarshal(base, &baseElems) != nil || json.Unmarshal(value, &valueElems) != nil {
 		return nil, false
 	}
@@ -222,11 +222,11 @@ func addedElements(base, value json.RawMessage) (json.RawMessage, bool) {
 // sameElement reports whether two JSON values are equal: by bytes, else by their canonical form, which makes key order,
 // spacing and escaping irrelevant. A number is compared as written: canonicalized to a float64, two that differ past
 // its precision would pass for one, and the task's value be lost to the one it was handed.
-func sameElement(a, b json.RawMessage) bool {
+func sameElement(a, b jsontext.Value) bool {
 	if bytes.Equal(a, b) {
 		return true
 	}
-	canonical := func(raw json.RawMessage) (jsontext.Value, bool) {
+	canonical := func(raw jsontext.Value) (jsontext.Value, bool) {
 		v := jsontext.Value(bytes.Clone(raw)) // Canonicalize rewrites the bytes in place
 		err := v.Canonicalize(jsontext.CanonicalizeRawInts(false), jsontext.CanonicalizeRawFloats(false))
 		return v, err == nil

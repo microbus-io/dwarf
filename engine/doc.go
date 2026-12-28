@@ -132,12 +132,11 @@ limitations under the License.
 // Create, Continue, Resume and Fork return a 413 for an oversized value; a step that produces one fails at once,
 // and its task is not run again.
 //
-// The database must also be able to store the value's text. JSON passed through as given (a json.RawMessage) that
-// holds invalid UTF-8 or a NUL byte is refused: PostgreSQL rejects both and MySQL invalid UTF-8, while the other
-// databases store them, so the engine refuses them on every database. A Go string never holds either once encoded:
-// encoding/json replaces invalid UTF-8 with U+FFFD and writes a NUL character as the escape \u0000, which every
-// database stores. Create, Continue, Resume and Fork return a 400 for such a value; a step that produces one
-// fails at once, and its task is not run again. Carry binary data base64-encoded.
+// A value must also be valid JSON, read strictly: a string that is not valid UTF-8, an escape of half a surrogate
+// pair, or an object that names a member twice is refused. A NUL character is stored, as the escape \u0000. Create,
+// Continue, Resume and Fork return a 400 for such a value; in a task, Set returns an error that names the field, and
+// a step whose changes still hold one fails at once, and its task is not run again. Carry binary data base64-encoded,
+// as a []byte is.
 //
 // Below the size limit, the engine imposes no size or count limits — not on initial state, baggage, the frozen graph JSON,
 // interrupt/resume payloads, forEach fan-out width (one step row per array element), or subgraph nesting

@@ -59,7 +59,7 @@ input for large elements, `D/(1+D)` for mid-size ones. Task outputs (`changes`) 
   decoded, so a branch never scans the array; extracting an element does. Without a cached split every branch
   scans the whole array for its one element - O(N) per branch, **O(N²) per cohort**. The splitter returns
   sub-slices of the cached bytes (no copy), safe to share for the same reason invariant 6 is. **Do not swap it
-  for `json.Unmarshal` into `[]json.RawMessage`:** that copies every element, so a cached array (a document's
+  for `json.Unmarshal` into `[]jsontext.Value`:** that copies every element, so a cached array (a document's
   page images, say) is held twice. The sub-slices are capped (`data[start:i:i]`), so an `append` onto one
   cannot overwrite the next element in the shared bytes.
 - **`inlineExcessAnchors` groups an item ref under its array's anchor**, so dropping that anchor over the cap
@@ -76,7 +76,7 @@ input for large elements, `D/(1+D)` for mid-size ones. Task outputs (`changes`) 
   in the entry is in "The resolve cache is sized in bytes" below.
 - **An element keeps its bytes however it is stored.** Resolving an item ref returns the element's bytes from
   the array's stored bytes; an element stored INLINE (below `minItem`, or from an inline array) carries the bytes
-  transition evaluation split out of the array, once per cohort, into `json.RawMessage` elements. Neither path
+  transition evaluation split out of the array, once per cohort, into `jsontext.Value` elements. Neither path
   decodes an element to a Go value, which would round an integer beyond 2^53 through float64. Pinned by
   `TestLinker_ResolveItemIsExact` (ref) and `fixtures/foreachexactflow_test.go` (inline).
 - **Pinned by** `TestRef_WireFormat`, `TestLinker_MintItem`, `TestLinker_ResolveItem`,

@@ -17,7 +17,8 @@ limitations under the License.
 package workflow
 
 import (
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"math"
 	"slices"
 	"strconv"
@@ -121,8 +122,8 @@ func TestState_NewFromBytes(t *testing.T) {
 	assert.Equal(float64(3), count)
 	assert.Equal("abc", name)
 
-	// A json.RawMessage is treated identically to []byte (unmarshaled as raw JSON, not marshalled first).
-	rm, err := NewState(json.RawMessage(`{"n":7}`))
+	// A jsontext.Value is treated identically to []byte (unmarshaled as raw JSON, not marshalled first).
+	rm, err := NewState(jsontext.Value(`{"n":7}`))
 	assert.NoError(err)
 	var n float64
 	_, _ = rm.Get("n", &n)
@@ -476,7 +477,7 @@ func TestState_RawFieldIsNotDecodedUntilRead(t *testing.T) {
 	assert.Equal(`3`, string(s.GetJSON("n")), "a read must not rewrite what is stored")
 
 	// A read hands back a decoded value, never the encoding.
-	_, leaked := stateVal(s, "doc").(json.RawMessage)
+	_, leaked := stateVal(s, "doc").(jsontext.Value)
 	assert.False(leaked, "the storage form must never escape through an accessor")
 	doc, ok := stateVal(s, "doc").(map[string]any)
 	assert.True(ok)
@@ -707,13 +708,13 @@ func TestState_TypedGettersPreserveTypeAcrossJSONStorage(t *testing.T) {
 	assert.Equal(42, asInt)
 }
 
-// TestState_SetCopiesRawMessage pins that a json.RawMessage passed to Set is copied: the caller reusing its
+// TestState_SetCopiesRawMessage pins that a jsontext.Value passed to Set is copied: the caller reusing its
 // buffer must not rewrite the stored value, which Clone and every fan-out branch share.
 func TestState_SetCopiesRawMessage(t *testing.T) {
 	assert := testarossa.For(t)
 
 	s, _ := NewState()
-	raw := json.RawMessage(`"abc"`)
+	raw := jsontext.Value(`"abc"`)
 	assert.NoError(s.Set("k", raw))
 	raw[1] = 'X'
 	assert.Equal("abc", s.GetString("k"))
@@ -781,7 +782,7 @@ func TestFoldRaw_TakesOnlyOneValueOfItsKind(t *testing.T) {
 	assert := testarossa.For(t)
 
 	fold := func(r Reducer, base string, incoming string) (string, error) {
-		out, err := foldRaw(r, json.RawMessage(base), []json.RawMessage{json.RawMessage(incoming)})
+		out, err := foldRaw(r, jsontext.Value(base), []jsontext.Value{jsontext.Value(incoming)})
 		return string(out), err
 	}
 	for _, in := range []string{
@@ -851,7 +852,7 @@ func TestUnion_ComparesElementsByValue(t *testing.T) {
 			start := func() State {
 				s, _ := NewState()
 				if c.base != "" {
-					s.SetJSON("f", json.RawMessage(c.base))
+					s.SetJSON("f", jsontext.Value(c.base))
 				}
 				return s
 			}
@@ -877,7 +878,7 @@ func rawFieldState(t *testing.T, field, raw string) State {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.SetJSON(field, json.RawMessage(raw))
+	s.SetJSON(field, jsontext.Value(raw))
 	return s
 }
 
@@ -951,4 +952,63 @@ func TestState_DurationIsNanoseconds(t *testing.T) {
 	assert.True(panics(), "a fraction is not a number of nanoseconds")
 	s.SetString("d", "1.5s")
 	assert.True(panics(), "nor is a string")
+}
+
+// TestState_InvalidUTF8FailsTheSet pins that a string that is not valid UTF-8, at any depth or in JSON given as it is, is
+// refused with an error naming the field, and leaves the field as it was. The typed setters panic with it.
+func TestState_InvalidUTF8FailsTheSet(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	const bad = "a\xffb"
+	s, err := NewState("doc", "kept")
+	assert.MustNoError(err)
+	for name, value := range map[string]any{
+		"string":    bad,
+		"nested":    map[string]any{"x": []string{bad}},
+		"key":       map[string]int{bad: 1},
+		"raw":       jsontext.Value(`"` + bad + `"`),
+		"surrogate": jsontext.Value(`"\ud800"`),
+		"duplicate": jsontext.Value(`{"x":1,"x":2}`),
+	} {
+		err := s.Set("doc", value)
+		if assert.Error(err, name) {
+			assert.Contains(err.Error(), `field "doc"`, name)
+		}
+	}
+	assert.Equal("kept", s.GetString("doc"))
+	_, err = NewState(map[string]any{"doc": bad})
+	if assert.Error(err) {
+		assert.Contains(err.Error(), "/doc")
+	}
+	for _, set := range []func(){
+		func() { s.SetString("doc", bad) },
+		func() { s.SetStrings("doc", []string{bad}) },
+	} {
+		func() {
+			defer func() {
+				err, _ := recover().(error)
+				if assert.Error(err) {
+					assert.Contains(err.Error(), `field "doc"`)
+				}
+			}()
+			set()
+		}()
+	}
+}
+
+// TestState_SetSpellsAValueOneWay pins that a value read untyped and set again has the bytes it was handed, which is
+// how the engine finds a list a task extends.
+func TestState_SetSpellsAValueOneWay(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	s, err := NewState("log", []map[string]any{{"b": 1, "a": "<é>", "d": nil, "c": map[string]int{"z": 1, "y": 2}}})
+	assert.MustNoError(err)
+	want := string(s.GetJSON("log"))
+	for range 20 {
+		var v any
+		_, err := s.Get("log", &v)
+		assert.NoError(err)
+		assert.NoError(s.Set("log", v))
+		assert.Equal(want, string(s.GetJSON("log")))
+	}
 }

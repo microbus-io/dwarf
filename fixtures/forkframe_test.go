@@ -18,7 +18,8 @@ package fixtures
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"strconv"
 	"strings"
 	"testing"
@@ -234,7 +235,7 @@ func TestForkFrame_RefsStayInTheFork(t *testing.T) {
 		id    int
 		task  string
 		exit  int
-		state map[string]json.RawMessage
+		state map[string]jsontext.Value
 		refs  staterefs.Refs
 	}
 	var all []row

@@ -20,7 +20,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"fmt"
 	"io"
 	"net/http"
@@ -552,23 +553,25 @@ func asciiJSON(b []byte) string {
 // dropped, and faultCode and severity are the error's own.
 func replyError(resp *http.Response) error {
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
-	var fields map[string]json.RawMessage
+	var fields map[string]jsontext.Value
+	// A bad byte or a repeated name must not cost the error, whose properties can hold the cancellation's marker.
+	lenient := json.JoinOptions(jsontext.AllowInvalidUTF8(true), jsontext.AllowDuplicateNames(true))
 	var msg *string // nil for an "error" that is absent, null or not a string
-	if json.Unmarshal(body, &fields) == nil && json.Unmarshal(fields["error"], &msg) == nil && msg != nil {
+	if json.Unmarshal(body, &fields, lenient) == nil && json.Unmarshal(fields["error"], &msg, lenient) == nil && msg != nil {
 		traced := &errors.TracedError{Err: fmt.Errorf("%s", truncated(*msg)), StatusCode: resp.StatusCode}
 		for name, raw := range fields {
 			switch name {
 			case "error", "statusCode", "stack", "trace":
 				continue
 			case "faultCode":
-				_ = json.Unmarshal(raw, &traced.FaultCode)
+				_ = json.Unmarshal(raw, &traced.FaultCode, lenient)
 				continue
 			case "severity":
-				_ = json.Unmarshal(raw, &traced.Severity)
+				_ = json.Unmarshal(raw, &traced.Severity, lenient)
 				continue
 			}
 			var v any
-			if json.Unmarshal(raw, &v) == nil {
+			if json.Unmarshal(raw, &v, lenient) == nil {
 				if traced.Properties == nil {
 					traced.Properties = map[string]any{}
 				}

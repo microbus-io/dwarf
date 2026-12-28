@@ -83,10 +83,11 @@ The rule was chosen over two others; do not re-propose them without new evidence
   onto a value it inherited - the one place the engine itself would carry a base back.
 
 **The carrier (`flow.go`): every write lands in both `changes` and the view, as the value written.** `Set` writes the
-encoded bytes into both; a nil `Set` and `Del` write a null into `changes` and remove the field from the view,
-whatever its reducer. The carrier holds no reducers and none crosses the wire: no write depends on one. **Do not give
-a nil `Set` on a field a reducer combines a meaning of its own** (recording nothing, say): a nil slice and a bare nil
-cannot be told apart at the JSON level, so the rule needs the graph's reducers on every carrier, and a remote host's
+encoded bytes into both; a `Set` of a nil or a nil pointer and `Del` write a null into `changes` and remove the field
+from the view, whatever its reducer. **A nil slice or map is an empty one**, `[]` or `{}`, as `encoding/json/v2`
+writes it: a task that collected nothing sets the field, and only a null deletes it. The carrier holds no reducers
+and none crosses the wire: no write depends on one. **Do not give a nil `Set` on a field a reducer combines a meaning
+of its own** (recording nothing, say): the rule needs the graph's reducers on every carrier, and a remote host's
 `null` deletes the field regardless, so Go and remote tasks would disagree. Two traps, each pinned:
 
 - **Routing reads the ENGINE's apply, never the carrier's returned view** (`evaluateTransitions` takes the
@@ -99,7 +100,7 @@ cannot be told apart at the JSON level, so the rule needs the graph's reducers o
 **A stored null is a delete, and a materialized state holds no deletes.** `State.Apply` enacts it. A null reaches
 `changes` from `Del`, from a nil `Set` and from a remote host, a delete whatever the field. Folded - at a fan-in, or
 from `Continue`'s `additionalState` - a null is no value: it deletes a field with no reducer, and a field a reducer
-combines keeps what it held. `isCleared` therefore still recognizes both null spellings (a Go-nil `json.RawMessage`
+combines keeps what it held. `isCleared` therefore still recognizes both null spellings (a Go-nil `jsontext.Value`
 and the bytes `null`).
 
 **Inside a fan-out branch, deleting a field a reducer combines withdraws the branch's value**: the fan-in folds the
@@ -175,7 +176,7 @@ available to the task but does not participate in fan-in merge.
 
 ### `State` stores every value as JSON, and decodes only what is read
 
-`State` wraps `map[string]json.RawMessage` in a struct. A field is held as its JSON encoding and decoded
+`State` wraps `map[string]jsontext.Value` in a struct. A field is held as its JSON encoding and decoded
 only when something reads it. A step's `state` is a full input snapshot, so most fields on most steps are
 carried rather than read, and decoding a carried field costs several times its byte length for the whole
 duration of the host call - the phase where a worker holds no connection and the crew may grow to thousands.
@@ -206,8 +207,8 @@ carried-payload win is captured once carried fields are not decoded, and an RTT-
 came out within noise on heap and throughput - so uniformity is chosen for what it removes:
 
 - **Every extra null spelling is one more for a cleared-check to miss.** A null value already has two: a Go
-  nil `json.RawMessage` and the bytes `null` (a `Set(k, nil)`, or a value read back from a column).
-  `encoding/json` marshals a nil `json.RawMessage` as `null`, so both persist as one value, and `isCleared`
+  nil `jsontext.Value` and the bytes `null` (a `Set(k, nil)`, or a value read back from a column).
+  `encoding/json/v2` encodes a nil `jsontext.Value` as `null`, so both persist as one value, and `isCleared`
   recognizes both. A decoded slot adds a third (a nil `any`). A cleared-check that misses any spelling makes a
   null read back from a column stop meaning "nothing" - `Has` reports the field present, nothing logs.
 - **No branch to get wrong.** With one representation no reader has to ask "is this one decoded or not",
@@ -234,11 +235,11 @@ explicit; `Parse` into a `map[string]any` is the escape hatch, visible at the ca
    canonicalizes what it compares. Pinned by `TestState_SetNormalizesGoType`. `NewState` holds every field as JSON
    too: its variadic pairs go through `Set`, and a single map/struct argument is marshalled once and split shallowly
    into fields, each kept as the encoder wrote it.
-2. **`[]byte` and `json.RawMessage` are distinguished by TYPE, not by method name.** `Set` stores a
-   `[]byte` base64-encoded (right for binary) and a `json.RawMessage` as JSON. `SetJSON`/`GetJSON` are the
-   explicit pair, typed on `json.RawMessage` so the compiler keeps a call site honest. `SetJSON` does not
+2. **`[]byte` and `jsontext.Value` are distinguished by TYPE, not by method name.** `Set` stores a
+   `[]byte` base64-encoded (right for binary) and a `jsontext.Value` as JSON. `SetJSON`/`GetJSON` are the
+   explicit pair, typed on `jsontext.Value` so the compiler keeps a call site honest. `SetJSON` does not
    validate and returns nothing - a method with no error return cannot be reporting one; `Set` validates a
-   `RawMessage` and can tell you. **`Set` COPIES a `json.RawMessage` (`bytes.Clone`); `SetJSON` keeps the
+   `jsontext.Value` and can tell you. **`Set` COPIES a `jsontext.Value` (the decode into it); `SetJSON` keeps the
    caller's slice.** A stored value is shared by `Clone` and every fan-out branch on the strength of being
    immutable, so a caller reusing its buffer after `Set` must not be able to rewrite it (pinned by
    `TestState_SetCopiesRawMessage`); `SetJSON` is for bytes the caller hands over for good.
@@ -271,7 +272,7 @@ explicit; `Parse` into a `map[string]any` is the escape hatch, visible at the ca
    alone would carry a deleted field's ref forward.
 
 **Stored bytes are NOT canonical, and nothing compares them as they are.** `Set` keeps what the encoder writes, a
-`json.RawMessage` and `SetJSON` keep the caller's bytes as given, and a remote host's changes keep its encoder's
+`jsontext.Value` and `SetJSON` keep the caller's bytes as given, and a remote host's changes keep its encoder's
 spelling. A comparison canonicalizes a copy of both sides just in time (`jsontext.Value.Canonicalize`, which rewrites
 its receiver's bytes in place, so never a stored slice): `union` by `unionKeyRaw`, and the engine's `sameElement`. The
 two differ on numbers on purpose: `union` compares them by value, while `sameElement` compares them as written, since
@@ -287,13 +288,13 @@ it, not byte count. See the carry payload's comment in `bench/workloads.go`.
 ### Untyped reads are float64-domain; integers beyond 2^53 are a KNOWN, UNGUARDED punt
 
 **Invariant: an untyped reader sees every number as a `float64`; storage keeps the literal.** State, baggage
-and payloads are `State` values held as JSON, and `encoding/json` decodes a JSON number into a **`float64`**
+and payloads are `State` values held as JSON, and the decoder reads a JSON number into a **`float64`**
 whenever the target is an `any` - exact for integers only up to **2^53**. So every untyped reader - `Get` into an
 `any`, `Parse` into a map - treats numbers as `float64` without qualification, while the stored bytes keep the
 literal that was written (see "Storage is exact" below). That includes a value dwarf derives: an `add` fold of
 integers is exact at any magnitude, so a sum past 2^53 is stored exactly and reads rounded through an untyped
 reader (exactly through `GetInt`, within int64). Do **not** "fix"
-the read side with `UseNumber`: it changes the Go type every state-map reader sees
+the read side with a decode that keeps the literal: it changes the Go type every state-map reader sees
 (`outcome.State["x"].(float64)` stops matching for an integral value; JSON has one number type, so no scheme
 preserves the writer's Go type through the database), needs a reflect-walker for caller-supplied targets, and
 buys exactness for a value an author can carry losslessly as a string anyway.
@@ -329,10 +330,10 @@ ingress. It fails *silently*, which is why the punt is a real exposure to revisi
   straight into an `int`, which is exact at any int64 magnitude - and neither does a `when` expression: it
   compares a >2^53 id as an integer rather than through a float64 (`boolexp` v1.2+ normalizes a JSON
   integer literal to an exact `int64` instead of decoding it through `float64`).
-- **Not part of the punt: text a dialect refuses.** Invalid UTF-8 and a NUL byte ARE refused, on every dialect, at
-  every payload write (`checkPayload`; `engine/CLAUDE.md`, "What one column can store"), as are a lone surrogate's
-  escape and a duplicate member name; a `\u0000` escape is stored as written. The `Flow` writers do not check: a
-  task's writes reach the engine's check as its `changes`.
+- **Not part of the punt: what a strict JSON encoder refuses.** Invalid UTF-8, a lone surrogate's escape and a
+  duplicate member name fail the `Set`, and so the task, with the field's name (`marshalField`), and any that
+  `SetJSON` let through fails the engine's own encode (`engine/CLAUDE.md`, "What one column can store"). A `\u0000`
+  escape is stored as written.
 
 If a 2^53 guard is ever added, it must run on the RAW marshaled bytes *before* the decode (the decode rounds
 a >2^53 integer to `float64`, so checking the decoded value is too late) and must NOT re-check the engine's own
@@ -404,6 +405,17 @@ rules, the duration conversion, the `Flow`'s own `MarshalJSON`/`UnmarshalJSON`, 
   the returned carrier** - `fixtures/carrierwireflow_test.go`'s `forged` mode (a reply forging state, attempt and
   keys) pins that the outcome cannot tell.
 
+**dwarf's JSON types encode through `MarshalJSONTo` and decode through `UnmarshalJSONFrom`** (`State`, `Changes`,
+`Graph`, `FlowOptions`, `ShardSummary`, the carriers). Encoding takes the caller's options, so a host on
+`encoding/json` gets that package's bytes - sorted names, HTML escaped - and one on `encoding/json/v2` gets its own.
+Decoding does not: `strictOptions` matches names exactly whatever the caller, and a `State` is always read strictly.
+`MarshalJSON` and `UnmarshalJSON` stay for a caller that holds bytes, the engine's column reads among them, which
+take an empty payload as an empty State. A value's own encoding (`Set`, `NewState`) sorts names (`storedOptions`): a
+task that decodes a list and sets it again must spell it as it was handed, or `recordAdditions` misses its byte
+compare and canonicalizes the whole history at every step. Elsewhere names are in no order, so a comparison of stored
+bytes, a test's included, canonicalizes first. Pinned by `TestCarrierGolden_Decode`,
+`TestCarriers_ACallerOnV1GetsItsForm` and `TestState_SetSpellsAValueOneWay`.
+
 **The version, `v`.** `CarrierVersion` is 1. Every encoding writes `v`; every decode checks it:
 - **Missing: refused (400). Do not default a missing `v` to 1.** A body without `v` is an older sender's, whose
   durations are integer nanoseconds under `sleepDuration`, `backoffInitialDelay` and `backoffMaxDelay` - names
@@ -428,11 +440,10 @@ nanoseconds, ~285,000 years in milliseconds). A sleep is truncated, as the engin
 rounded UP (`millisRoundedUp`), never truncated:** the engine truncates the delay it computes for an attempt, not
 the base, so a truncated 500µs base would arrive as 0, which no multiplier grows, and the retry would run back to
 back where in process it backs off to a minute. Decoding saturates at the `Duration`'s range rather than
-overflowing. Timestamps stay RFC 3339 strings. Field names are case-sensitive to any other implementation, though
-Go's decoder matches them case-insensitively; the golden files spell them exactly.
+overflowing. Timestamps stay RFC 3339 strings. Field names are case-sensitive, to Go's decoder too.
 
 **A subgraph's error is a JSON object, never a string holding one.** `subgraphError` is the child's
-`errors.TracedError` as its own `MarshalJSON` writes it: `error` (the message), `statusCode`, `trace`, and its
+`errors.TracedError` as its own JSON methods write it: `error` (the message), `statusCode`, `trace`, and its
 properties as keys beside them - the cancellation marker that makes `IsCancelled` true for a cancelled child is one.
 A string of that JSON made a receiver in another language decode twice and copy a Go library's format to read it.
 It carries no stack: `SetSubgraphResolution` drops it, as the engine's stored copy already has (`deliveredError`), so

@@ -18,11 +18,10 @@ package engine
 
 import (
 	"bytes"
-	"encoding/json"
+	jsonv1 "encoding/json"
 	"encoding/json/jsontext"
-	"maps"
+	"encoding/json/v2"
 	"net/http"
-	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -40,10 +39,24 @@ what is measured.
 */
 const maxPayloadBytes = 256_000_000
 
-// checkPayload refuses a payload the engine must not write into a payload column, naming what it is: one over the
-// size limit, with its size, its largest field and the limit (a 413), or one holding what unstorableJSON names, with
-// the field that holds it (a 400). The error is a permanentError: either verdict is a pure function of the data, so
-// persist must not retry it and settlePersist fails the step without counting a write the database refused.
+// marshalPayload encodes a value for a payload column, checked as checkPayload does. The encoder refuses what a
+// database or a later read of the column would: invalid UTF-8, an unpaired surrogate escape, an object with two members
+// of one name. A value that does not encode, a NaN included, is a 400 naming where in it the problem is, and a
+// permanentError like checkPayload's: it will not encode on a retry either.
+func (e *Engine) marshalPayload(what string, value any) ([]byte, error) {
+	payload, err := json.Marshal(value, jsonv1.FormatDurationAsNano(true))
+	if err != nil {
+		return nil, errors.Trace(&permanentError{errors.New("%s cannot be encoded as JSON: %w", what, err)}, http.StatusBadRequest)
+	}
+	if err := e.checkPayload(what, payload); err != nil {
+		return nil, err
+	}
+	return payload, nil
+}
+
+// checkPayload refuses a payload over the size limit, naming what it is, its size, its largest field and the limit (a
+// 413). The error is a permanentError: the verdict is a pure function of the data, so persist must not retry it and
+// settlePersist fails the step without counting a write the database refused.
 func (e *Engine) checkPayload(what string, payload []byte) error {
 	// what can name a task, and a task name may hold a '%', so it is an argument, never part of the pattern.
 	if len(payload) > e.maxPayloadBytes {
@@ -55,55 +68,18 @@ func (e *Engine) checkPayload(what string, payload []byte) error {
 		}
 		return errors.Trace(&permanentError{errors.New(msg, args...)}, http.StatusRequestEntityTooLarge)
 	}
-	if problem := unstorableJSON(payload); problem != "" {
-		msg := "%s holds %s"
-		args := []any{what, problem}
-		if name := fieldHolding(payload, func(v []byte) bool { return unstorableJSON(v) != "" }); name != "" {
-			msg += " in field %q"
-			args = append(args, name)
-		}
-		msg += ", which cannot be stored"
-		if problem != duplicateName {
-			msg += "; carry binary data base64-encoded"
-		}
-		return errors.Trace(&permanentError{errors.New(msg, args...)}, http.StatusBadRequest)
-	}
 	return nil
 }
 
-// duplicateName is what unstorableJSON calls an object that holds two members of one name.
-const duplicateName = "a duplicate member name"
-
-// unstorableJSON names what in a JSON payload must not be stored, or returns "" if nothing is: what unstorableText
-// names, and what a strict JSON decoder refuses in a well-formed document, an unpaired surrogate escape or an object
-// with two members of one name. Stored, either would fail the first strict read of the state that holds it, such as
-// any when expression's, whatever field it reads. Malformed JSON is not named: marshalling refuses it.
-func unstorableJSON(payload []byte) string {
-	if problem := unstorableText(payload); problem != "" {
-		return problem
-	}
-	v := jsontext.Value(payload)
-	switch {
-	case v.IsValid():
-		return ""
-	case v.IsValid(jsontext.AllowInvalidUTF8(true)):
-		return "an unpaired surrogate escape"
-	case v.IsValid(jsontext.AllowInvalidUTF8(true), jsontext.AllowDuplicateNames(true)):
-		return duplicateName
-	}
-	return ""
-}
-
-// unstorableText names what in a payload a dialect refuses to store, or returns "" if nothing is: invalid UTF-8, which
+// unstorableText names what in a text a dialect refuses to store, or returns "" if nothing is: invalid UTF-8, which
 // PostgreSQL's TEXT and MySQL's utf8mb4 columns refuse, and a NUL byte, which PostgreSQL refuses. SQLite and SQL
-// Server store both, so refusing them on every dialect is what keeps a flow that runs on one from failing on another.
-// Both arrive only in bytes passed through as given (a json.RawMessage, a remote host's changes): encoding/json
-// replaces invalid UTF-8 with U+FFFD and writes a NUL as the escape \u0000, which every column stores as written.
-func unstorableText(payload []byte) string {
-	if !utf8.Valid(payload) {
+// Server store both, so refusing them on every dialect is what keeps a call that works on one from failing on another.
+// It is for text stored as it is, a reason or a filter; the encoder refuses both in a payload.
+func unstorableText(text []byte) string {
+	if !utf8.Valid(text) {
 		return "invalid UTF-8"
 	}
-	if bytes.IndexByte(payload, 0) >= 0 {
+	if bytes.IndexByte(text, 0) >= 0 {
 		return "a NUL character"
 	}
 	return ""
@@ -112,7 +88,7 @@ func unstorableText(payload []byte) string {
 // largestField returns the name and size of the largest top-level field of a JSON object, or "" if payload is
 // not one. It decodes the whole payload, so it runs only on the way to an error.
 func largestField(payload []byte) (name string, size int) {
-	var fields map[string]json.RawMessage
+	var fields map[string]jsontext.Value
 	if json.Unmarshal(payload, &fields) != nil {
 		return "", 0
 	}
@@ -122,22 +98,6 @@ func largestField(payload []byte) (name string, size int) {
 		}
 	}
 	return fieldOfKey(name), size
-}
-
-// fieldHolding returns the name of the first top-level field of a JSON object, in key order, whose value satisfies
-// bad, or "" if there is none or payload is not an object. It decodes the whole payload, so it runs only on the way
-// to an error.
-func fieldHolding(payload []byte, bad func(value []byte) bool) string {
-	var fields map[string]json.RawMessage
-	if json.Unmarshal(payload, &fields) != nil {
-		return ""
-	}
-	for _, k := range slices.Sorted(maps.Keys(fields)) {
-		if bad(fields[k]) {
-			return fieldOfKey(k)
-		}
-	}
-	return ""
 }
 
 // fieldOfKey is the field a payload's top-level key names: an addition in a changes column is reported under its

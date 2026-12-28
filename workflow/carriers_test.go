@@ -18,7 +18,9 @@ package workflow
 
 import (
 	"bytes"
-	"encoding/json"
+	jsonv1 "encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"flag"
 	"math"
 	"net/http"
@@ -41,26 +43,32 @@ var updateGolden = flag.Bool("update", false, "rewrite the golden files under te
 
 const goldenDir = "testdata/carrier"
 
+// indented is a JSON value laid out as the golden files are.
+func indented(value []byte) (string, error) {
+	v := jsontext.Value(bytes.Clone(value))
+	err := v.Indent(jsontext.WithIndent("  "))
+	return string(v) + "\n", err
+}
+
 // checkGolden compares got, indented, with the named golden file, or rewrites the file under -update.
 func checkGolden(t *testing.T, name string, got []byte) {
 	t.Helper()
 	assert := testarossa.For(t)
-	var pretty bytes.Buffer
-	if !assert.NoError(json.Indent(&pretty, got, "", "  ")) {
+	pretty, err := indented(got)
+	if !assert.NoError(err) {
 		return
 	}
-	pretty.WriteByte('\n')
 	path := filepath.Join(goldenDir, name)
 	if *updateGolden {
 		assert.NoError(os.MkdirAll(goldenDir, 0o755))
-		assert.NoError(os.WriteFile(path, pretty.Bytes(), 0o644))
+		assert.NoError(os.WriteFile(path, []byte(pretty), 0o644))
 		return
 	}
 	want, err := os.ReadFile(path)
 	if !assert.NoError(err, "missing golden file %s: run with -update", path) {
 		return
 	}
-	assert.Equal(string(want), pretty.String(), "%s differs from what this build produces", path)
+	assert.Equal(string(want), pretty, "%s differs from what this build produces", path)
 }
 
 // dispatchedFlow builds the carrier the engine hands a task: the state with an earlier run's changes applied,
@@ -159,15 +167,15 @@ func TestCarrierGolden(t *testing.T) {
 			if !assert.NoError(tc.task(f)) {
 				return
 			}
-			full, err := json.Marshal(&f.Flow)
+			full, err := json.Marshal(&f.Flow, json.Deterministic(true))
 			if assert.NoError(err) {
 				checkGolden(t, tc.name+".full.json", full)
 			}
-			req, err := json.Marshal(RequestCarrier(&f.Flow))
+			req, err := json.Marshal(RequestCarrier(&f.Flow), json.Deterministic(true))
 			if assert.NoError(err) {
 				checkGolden(t, tc.name+".request.json", req)
 			}
-			res, err := json.Marshal(ResultCarrier(&f.Flow))
+			res, err := json.Marshal(ResultCarrier(&f.Flow), json.Deterministic(true))
 			if assert.NoError(err) {
 				checkGolden(t, tc.name+".result.json", res)
 			}
@@ -176,24 +184,23 @@ func TestCarrierGolden(t *testing.T) {
 }
 
 // TestCarrierGolden_Decode decodes every golden body with the decoder for its form and re-encodes it with the
-// matching encoder: the bytes must come back unchanged, so a field a decoder drops fails here.
+// matching encoder, for a caller on encoding/json/v2 and for one on encoding/json: the bytes must come back unchanged,
+// so a field a decoder drops fails here, and a caller's choice of package does not show on the wire.
 func TestCarrierGolden_Decode(t *testing.T) {
 	assert := testarossa.For(t)
-	forms := map[string]struct {
-		decode func(f *Flow, data []byte) error
-		encode func(f *Flow) ([]byte, error)
+	forms := map[string]func(f *Flow) any{
+		".full.json":    func(f *Flow) any { return f },
+		".request.json": func(f *Flow) any { return RequestCarrier(f) },
+		".result.json":  func(f *Flow) any { return ResultCarrier(f) },
+	}
+	callers := map[string]struct {
+		decode func(data []byte, v any) error
+		encode func(v any) ([]byte, error)
 	}{
-		".full.json": {
-			func(f *Flow, data []byte) error { return json.Unmarshal(data, f) },
-			func(f *Flow) ([]byte, error) { return json.Marshal(f) },
-		},
-		".request.json": {
-			func(f *Flow, data []byte) error { return json.Unmarshal(data, RequestCarrier(f)) },
-			func(f *Flow) ([]byte, error) { return json.Marshal(RequestCarrier(f)) },
-		},
-		".result.json": {
-			func(f *Flow, data []byte) error { return json.Unmarshal(data, ResultCarrier(f)) },
-			func(f *Flow) ([]byte, error) { return json.Marshal(ResultCarrier(f)) },
+		"v1": {jsonv1.Unmarshal, jsonv1.Marshal},
+		"v2": {
+			func(data []byte, v any) error { return json.Unmarshal(data, v) },
+			func(v any) ([]byte, error) { return json.Marshal(v, json.Deterministic(true)) },
 		},
 	}
 	paths, err := filepath.Glob(filepath.Join(goldenDir, "*.*.json"))
@@ -209,18 +216,43 @@ func TestCarrierGolden_Decode(t *testing.T) {
 		if !assert.NoError(err) {
 			continue
 		}
-		var f Flow
-		if !assert.NoError(form.decode(&f, want), path) {
-			continue
+		for name, caller := range callers {
+			var f Flow
+			if !assert.NoError(caller.decode(want, form(&f)), "%s %s", name, path) {
+				continue
+			}
+			got, err := caller.encode(form(&f))
+			if !assert.NoError(err, "%s %s", name, path) {
+				continue
+			}
+			pretty, err := indented(got)
+			assert.NoError(err)
+			assert.Equal(string(want), pretty, "%s: %s does not survive a decode and re-encode", name, path)
 		}
-		got, err := form.encode(&f)
-		if !assert.NoError(err, path) {
-			continue
-		}
-		var pretty bytes.Buffer
-		assert.NoError(json.Indent(&pretty, got, "", "  "))
-		pretty.WriteByte('\n')
-		assert.Equal(string(want), pretty.String(), "%s does not survive a decode and re-encode", path)
+	}
+}
+
+// TestCarriers_ACallerOnV1GetsItsForm pins what encoding/json writes for a value dwarf encodes itself: its escaping of
+// HTML characters, and sorted names. Read back by either package, it is the same state.
+func TestCarriers_ACallerOnV1GetsItsForm(t *testing.T) {
+	assert := testarossa.For(t)
+	f := NewFlow()
+	assert.NoError(f.Set("html", "<b>&é"))
+	assert.NoError(f.Set("a", []int(nil)))
+	f.Del("gone")
+	data, err := jsonv1.Marshal(ResultCarrier(f))
+	assert.NoError(err)
+	assert.Equal(`{"v":1,"changes":{"a":[],"gone":null,"html":"\u003cb\u003e\u0026é"}}`, string(data))
+	method, err := ResultCarrier(f).MarshalJSON()
+	assert.NoError(err)
+	assert.Equal(string(data), string(method))
+	v2, err := json.Marshal(ResultCarrier(f), json.Deterministic(true))
+	assert.NoError(err)
+	assert.Equal(`{"v":1,"changes":{"a":[],"gone":null,"html":"<b>&é"}}`, string(v2))
+	for _, body := range [][]byte{data, v2} {
+		var got Flow
+		assert.NoError(jsonv1.Unmarshal(body, ResultCarrier(&got)))
+		assert.Equal("<b>&é", got.changes.Writes().GetString("html"))
 	}
 }
 
@@ -235,9 +267,9 @@ func mustState(t *testing.T, v any) State {
 
 // refusedBody is one entry of refused.json: a body every decoder must refuse, and the status code it refuses with.
 type refusedBody struct {
-	Name   string          `json:"name"`
-	Body   json.RawMessage `json:"body"`
-	Status int             `json:"status"`
+	Name   string         `json:"name"`
+	Body   jsontext.Value `json:"body"`
+	Status int            `json:"status"`
 }
 
 // TestCarrierGolden_Refused pins the bodies a decoder refuses: no version, a version that is not a positive
@@ -245,12 +277,12 @@ type refusedBody struct {
 func TestCarrierGolden_Refused(t *testing.T) {
 	assert := testarossa.For(t)
 	table := []refusedBody{
-		{"no_version", json.RawMessage(`{"state":{"a":1}}`), http.StatusBadRequest},
-		{"version_zero", json.RawMessage(`{"v":0}`), http.StatusBadRequest},
-		{"version_negative", json.RawMessage(`{"v":-1}`), http.StatusBadRequest},
-		{"version_string", json.RawMessage(`{"v":"1"}`), http.StatusBadRequest},
-		{"version_fraction", json.RawMessage(`{"v":1.5}`), http.StatusBadRequest},
-		{"version_newer", json.RawMessage(`{"v":2}`), http.StatusNotImplemented},
+		{"no_version", jsontext.Value(`{"state":{"a":1}}`), http.StatusBadRequest},
+		{"version_zero", jsontext.Value(`{"v":0}`), http.StatusBadRequest},
+		{"version_negative", jsontext.Value(`{"v":-1}`), http.StatusBadRequest},
+		{"version_string", jsontext.Value(`{"v":"1"}`), http.StatusBadRequest},
+		{"version_fraction", jsontext.Value(`{"v":1.5}`), http.StatusBadRequest},
+		{"version_newer", jsontext.Value(`{"v":2}`), http.StatusNotImplemented},
 	}
 	data, err := json.Marshal(table)
 	if !assert.NoError(err) {
@@ -285,10 +317,10 @@ func TestCarrierGolden_Refused(t *testing.T) {
 
 // reducerCase is one entry of reducers.json: a base value, contributions folded onto it in order, and the result.
 type reducerCase struct {
-	Reducer       Reducer           `json:"reducer"`
-	Base          json.RawMessage   `json:"base"`
-	Contributions []json.RawMessage `json:"contributions"`
-	Result        json.RawMessage   `json:"result"`
+	Reducer       Reducer          `json:"reducer"`
+	Base          jsontext.Value   `json:"base"`
+	Contributions []jsontext.Value `json:"contributions"`
+	Result        jsontext.Value   `json:"result"`
 }
 
 // TestReducerGolden pins how each reducer folds contributions onto a base, as a carrier implementation in another
@@ -316,17 +348,17 @@ func TestReducerGolden(t *testing.T) {
 	for _, in := range inputs {
 		reducers := map[string]Reducer{"x": in.reducer}
 		state := mustState(t, map[string]any{})
-		state.SetJSON("x", json.RawMessage(in.base))
-		rc := reducerCase{Reducer: in.reducer, Base: json.RawMessage(in.base)}
+		state.SetJSON("x", jsontext.Value(in.base))
+		rc := reducerCase{Reducer: in.reducer, Base: jsontext.Value(in.base)}
 		for _, c := range in.contributions {
 			ch := NewChanges()
-			if !assert.NoError(ch.Set("x", json.RawMessage(c)), "%s %s", in.reducer, c) {
+			if !assert.NoError(ch.Set("x", jsontext.Value(c)), "%s %s", in.reducer, c) {
 				return
 			}
 			if !assert.NoError(state.ApplyAll([]Changes{ch}, reducers), "%s %s", in.reducer, c) {
 				return
 			}
-			rc.Contributions = append(rc.Contributions, json.RawMessage(c))
+			rc.Contributions = append(rc.Contributions, jsontext.Value(c))
 		}
 		rc.Result = state.GetJSON("x")
 		table = append(table, rc)

@@ -19,7 +19,8 @@ package engine
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"slices"
 
 	"github.com/microbus-io/dwarf/internal/database"
@@ -77,7 +78,7 @@ func (e *Engine) linkerFor(shardNum int) *staterefs.Linker {
 
 // decodeAnchorColumn decodes an anchor's state or changes column into its fields. An empty column holds none, as
 // for a State.
-func decodeAnchorColumn(data []byte, fields *map[string]json.RawMessage) error {
+func decodeAnchorColumn(data []byte, fields *map[string]jsontext.Value) error {
 	if len(bytes.TrimSpace(data)) == 0 {
 		return nil
 	}

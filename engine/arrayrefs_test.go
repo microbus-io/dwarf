@@ -18,7 +18,8 @@ package engine
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"fmt"
 	"strconv"
 	"strings"
@@ -408,10 +409,10 @@ func TestRecordAdditions(t *testing.T) {
 
 	slowPasses := 0
 	record := func(input, value string) workflow.Changes {
-		in, err := workflow.NewState(json.RawMessage(`{"f":` + input + `}`))
+		in, err := workflow.NewState(jsontext.Value(`{"f":` + input + `}`))
 		assert.NoError(err)
 		c := workflow.NewChanges()
-		c.Writes().SetJSON("f", json.RawMessage(value))
+		c.Writes().SetJSON("f", jsontext.Value(value))
 		recordAdditions(c, in, func(decode func()) {
 			slowPasses++
 			decode()
@@ -465,7 +466,7 @@ func TestRecordAdditions_ACountDecidesARewriteThatDoesNotExtend(t *testing.T) {
 	for i := range elems {
 		elems[i] = fmt.Sprintf(`{"n":%d,"text":"m%d"}`, i, i)
 	}
-	input, err := workflow.NewState(json.RawMessage(`{"f":[` + strings.Join(elems, ",") + `]}`))
+	input, err := workflow.NewState(jsontext.Value(`{"f":[` + strings.Join(elems, ",") + `]}`))
 	assert.MustNoError(err)
 	for name, value := range map[string]string{
 		"truncated":   `[` + strings.Join(elems[:999], ",") + `]`,
@@ -474,7 +475,7 @@ func TestRecordAdditions_ACountDecidesARewriteThatDoesNotExtend(t *testing.T) {
 		"one element": `[{"n":0}]`,
 	} {
 		c := workflow.NewChanges()
-		c.Writes().SetJSON("f", json.RawMessage(value))
+		c.Writes().SetJSON("f", jsontext.Value(value))
 		passes := 0
 		allocs := testing.AllocsPerRun(10, func() {
 			recordAdditions(c, input, func(pass func()) {
@@ -524,7 +525,7 @@ func TestArrayRefs_ReplaceLoopFromARespelledInput(t *testing.T) {
 		if len(history) > 0 {
 			value = string(plain[:len(plain)-1]) + "," + added + "]"
 		}
-		return f.Set("messages", json.RawMessage(value))
+		return f.Set("messages", jsontext.Value(value))
 	})
 	e := unseeded(NewEngineUnderTest(t.Name()))
 	defer e.Shutdown(ctx)

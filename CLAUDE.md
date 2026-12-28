@@ -188,11 +188,11 @@ matching one before working there:**
   read-side exact-number decode without revisiting the punt. Engine code never decodes a stored value into an `any`: a
   fold works on the JSON's own literals and stays exact, and a new fold site must too, and code that passes stored
   values on (a forEach's elements) moves their bytes. (`workflow/CLAUDE.md`)
-- **Text a dialect refuses is refused on every dialect.** A payload holding invalid UTF-8 or a NUL byte fails
-  `checkPayload` (a 400), which every payload column write calls: PostgreSQL refuses both and MySQL invalid UTF-8,
-  while SQLite and SQL Server store both, so without the check a flow that passes the SQLite suite fails on
-  PostgreSQL. A `\u` escape of a lone surrogate and an object with a duplicate member name are refused with them, since
-  a strict JSON read of the state fails on either; a `\u0000` escape is stored as written.
+- **What a database or a later read refuses is refused on every dialect.** A payload is encoded by `marshalPayload`,
+  on `encoding/json/v2` with nothing relaxed, and an encoding's error is never dropped: invalid UTF-8, a raw NUL, a
+  `\u` escape of a lone surrogate or an object with a duplicate member name is a 400. PostgreSQL and MySQL refuse
+  invalid UTF-8 while SQLite and SQL Server store it, so without this a flow that passes the SQLite suite fails on
+  PostgreSQL. A `\u0000` escape is stored as written.
   Names are held to more: a graph name and task name pass `workflow.IsValidName`, a task URL and workflow URL
   `workflow.IsValidURL` - 1 to 512 printable ASCII characters (the columns' width), not padded with a space.
   (`engine/CLAUDE.md`)

@@ -236,23 +236,36 @@ func TestReducehandoffflow(t *testing.T) {
 		assert.Equal([]any{"d1", "d2"}, stateVal(outcome.State, "messages"))
 	})
 
-	t.Run("nil_deletes", func(t *testing.T) {
+	t.Run("nil_slice_empties", func(t *testing.T) {
 		assert := testarossa.For(t)
-		// A nil written to a field deletes it, a nil slice included, as Del does, whatever the field's reducer.
+		// A nil slice or map, or an empty list, sets the field, whatever its reducer; Del and a nil delete it.
 		handle("Nil", map[string]func(f *workflow.Flow) error{
 			"Collect": func(f *workflow.Flow) error {
-				var none []string
-				f.Set("messages", none)
+				for name, v := range map[string]any{
+					"messages": []string(nil), "plainNil": []string(nil), "plainEmpty": []string{}, "plainMap": map[string]int(nil),
+					"plainNull": nil,
+				} {
+					if err := f.Set(name, v); err != nil {
+						return err
+					}
+				}
+				f.Del("plainDel")
 				return nil
 			},
 		}, "Collect")
 
-		_, outcome := run("Nil", map[string]any{"messages": []string{"a"}})
+		_, outcome := run("Nil", map[string]any{
+			"messages": []string{"a"}, "plainNil": 1, "plainEmpty": 1, "plainMap": 1, "plainNull": 1, "plainDel": 1,
+		})
 		if outcome == nil {
 			return
 		}
 		assert.Equal(workflow.StatusCompleted, outcome.Status)
-		assert.False(outcome.State.Has("messages"))
+		for name, want := range map[string]string{"messages": "[]", "plainNil": "[]", "plainEmpty": "[]", "plainMap": "{}"} {
+			assert.Equal(want, string(outcome.State.GetJSON(name)), name)
+		}
+		assert.False(outcome.State.Has("plainNull"))
+		assert.False(outcome.State.Has("plainDel"))
 	})
 
 	t.Run("trim_then_append", func(t *testing.T) {

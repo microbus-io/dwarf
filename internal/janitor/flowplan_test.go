@@ -17,7 +17,7 @@ limitations under the License.
 package janitor
 
 import (
-	"encoding/json"
+	"encoding/json/v2"
 	"strings"
 	"testing"
 	"time"

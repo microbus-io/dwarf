@@ -17,7 +17,7 @@ limitations under the License.
 package workflow
 
 import (
-	"encoding/json"
+	"encoding/json/v2"
 	"strings"
 	"testing"
 
@@ -1552,9 +1552,9 @@ func TestGraph_ValidateHoldsNamesToPrintableASCII(t *testing.T) {
 }
 
 // TestGraph_ValidatedNamesSurviveTheJSONRoundTrip pins that a graph Validate passes is the graph the engine
-// dispatches by. The engine stores the graph as JSON, and encoding/json replaces each invalid UTF-8 byte with U+FFFD,
-// so two task names that differ only in invalid bytes would decode as one name, bound to the wrong URL. Validate
-// refuses them, and a graph it passes decodes to the same tasks.
+// dispatches by. The engine stores the graph as JSON, which cannot hold a name that is not valid UTF-8, and an
+// encoder that replaced the invalid bytes would make two such names one, bound to the wrong URL. Validate refuses
+// them, and a graph it passes decodes to the same tasks.
 func TestGraph_ValidatedNamesSurviveTheJSONRoundTrip(t *testing.T) {
 	assert := testarossa.For(t)
 

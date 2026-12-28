@@ -119,22 +119,19 @@ grow a `state` past the limit mid-flow; `maxAnchors` inlines only anchors below 
 set the column's byte count (`<column>_bytes`) in the same statement, or every sum of the counts reads that payload
 as empty (`TestPayloadBytes_EveryWriterCountsWhatItWrites`).
 
-**`checkPayload` also refuses text a dialect refuses, on every dialect** (`unstorableText`, a 400): invalid UTF-8,
-which PostgreSQL's `TEXT` and MySQL's `utf8mb4` columns refuse, and a NUL byte, which PostgreSQL refuses. SQLite and
-SQL Server store both, so without the check a flow carrying one passes the SQLite suite and fails on PostgreSQL at the
-step's completion UPDATE. **It also refuses what a strict JSON decoder refuses** (`unstorableJSON`): a `\u` escape of
-a lone surrogate, and an object with two members of one name. Every dialect stores both, but a `when` normalizes the
-whole state strictly, so one stored fails the step at the next condition, whatever field that reads. A `\u0000` escape
-is text, stored as written - do not refuse it. The check runs on the marshalled bytes, where a Go string's invalid
-UTF-8 is already U+FFFD (`encoding/json`'s replacement) and its NUL the escape `\u0000`, so both arrive only in bytes
-passed through as given - a `json.RawMessage` given to `Set`, a remote host's `changes` - which the `append`/`concat`
-splice would carry forward. The derived payloads (successor, fan-in and final state) are built from checked inputs and
-are checked anyway: the scan is linear and cheap beside the write, and one call at every write leaves none to forget.
-Pinned by `TestPayloadText_NamesWhatADialectRefuses`, `TestPayloadText_CreateAndResumeRefuseUnstorableText` and
-`TestPayloadText_UnstorableChangesFailTheStepOnce` (each also stores the `\u0000`), and
-`TestPayloadText_NamesWhatAStrictDecoderRefuses`. A Terminate or Cancel reason is held to the same text rule
-(`checkReason`), a list or Purge text filter likewise (`queryClauses`), and a workflow URL and a Goto target to the
-rule `Graph.Validate` holds names and task URLs to (`workflow.IsValidURL`, `workflow.IsValidName`). An error the
+**What a database or a later read refuses, the encoder refuses first, on every dialect** (`marshalPayload`, a 400 and
+a `permanentError`). Every payload column's bytes come out of `encoding/json/v2` with no option that relaxes it, so
+none holds invalid UTF-8, which PostgreSQL's `TEXT` and MySQL's `utf8mb4` columns refuse and SQLite and SQL Server
+store; nor a raw NUL, which is not JSON; nor a `\u` escape of a lone surrogate or an object with two members of one
+name, which every dialect stores and the next strict read of the state fails on, a `when` on an unrelated field
+included. A `\u0000` escape is text, stored as written - do not refuse it. **Do not pass `AllowInvalidUTF8` or
+`AllowDuplicateNames` where a payload is encoded or decoded, and never drop an encoding's error:** ignored, a step's
+changes are stored empty. A task's `Set` meets the same rule before the engine does, and names the field. Pinned by
+`TestPayloadText_CreateAndResumeRefuseUnstorableText`, `TestPayloadText_UnstorableChangesFailTheStepOnce` (each also
+stores the `\u0000`) and `TestPayloadText_ContinueForkAndInterruptRefuseUnstorableText`. Text stored outside a payload
+has a check of its own (`unstorableText`, pinned by `TestPayloadText_NamesWhatADialectRefuses`): a Terminate or Cancel
+reason (`checkReason`), a list or Purge text filter likewise (`queryClauses`), and a workflow URL and a Goto target to
+the rule `Graph.Validate` holds names and task URLs to (`workflow.IsValidURL`, `workflow.IsValidName`). An error the
 engine stores for a task to read - an `onErr`, a `subgraph_error` - is made storable instead of refused
 (`deliveredError`): refusing it would lose the error itself.
 
@@ -2130,7 +2127,7 @@ graph cannot. Every other apply - the successor base, a re-run's view, the inter
 remote host returning reducers changes nothing), `TestChanges_InterruptedSnapshotShowsTheTasksView` and `TestChanges_ErrorRouteReplacesEarlierWrites`.
 
 - **The `changes` column is `workflow.Changes` JSON** (`workflow/CLAUDE.md`): read it with `changesOf`, never
-  `workflow.NewState`, and write it with `json.Marshal`; `Step` shows it as a `State` (`changesView`). An unreadable
+  `workflow.NewState`, and write it with `marshalPayload`; `Step` shows it as a `State` (`changesView`). An unreadable
   column is a `permanentError`, never no changes: read as none, every fold, final state and re-dispatch built from it
   drops the step's writes silently (`TestChanges_UnreadableColumnIsAnErrorNotNoChanges`).
 - **A task's result is checked, not trusted** (`checkChanges`): every name valid (`workflow.IsValidFieldName`,

@@ -271,8 +271,9 @@ func (f *Flow) ready() {
 	}
 }
 
-// Set writes a state field, replacing what it held; nil deletes it, as Del does. Use this for complex types
-// (structs, maps, etc.).
+// Set writes a state field, replacing what it held. Use this for complex types (structs, maps, etc.). A nil slice sets
+// the field to an empty list and a nil map to an empty object; to delete the field, use Del. A nil itself, or a nil
+// pointer, is a null, which deletes it too.
 //
 // A write replaces the field whatever reducer the graph declares for it: a reducer combines only the values
 // parallel branches hand their fan-in, and Continue's additional state. So inside a fan-out branch, write the
@@ -281,7 +282,8 @@ func (f *Flow) ready() {
 // it, appends and writes it back, and the engine stores what the write added; inside a branch, it starts from the
 // branch's own first write.
 //
-// It returns an error if the value cannot be marshalled to JSON (a NaN, an +Inf, a channel). It panics if name is
+// It returns an error naming the field if the value cannot be marshalled to JSON: a NaN, an +Inf, a channel, a string
+// that is not valid UTF-8 (carry binary data as a []byte, which is base64-encoded). It panics if name is
 // not a valid state field name (IsValidFieldName); the orchestrator turns the panic into a failure of the step.
 func (f *Flow) Set(name string, value any) error {
 	mustBeFieldName(name)
@@ -299,19 +301,19 @@ func (f *Flow) Set(name string, value any) error {
 	return nil
 }
 
-// mustSet is Set for the typed setters, which have no error to return. The panic is for a value the field's
-// reducer cannot combine, or SetFloat's NaN or infinity, which does not marshal (an invalid name panics in Set
-// itself) - either way the orchestrator turns it into a failure of the step, naming the field.
+// mustSet is Set for the typed setters, which have no error to return. The panic is for a value that does not marshal,
+// SetFloat's NaN or infinity or a string that is not valid UTF-8 (an invalid name panics in Set itself); the
+// orchestrator turns it into a failure of the step, naming the field.
 func (f *Flow) mustSet(name string, value any) {
 	if err := f.Set(name, value); err != nil {
-		panic(errors.New("state field %q: %v", name, err))
+		panic(errors.Trace(err))
 	}
 }
 
-// SetString writes a state string field, as Set does.
+// SetString writes a state string field, as Set does. It panics if the string is not valid UTF-8.
 func (f *Flow) SetString(name string, value string) { f.mustSet(name, value) }
 
-// SetStrings writes a state string slice field, as Set does.
+// SetStrings writes a state string slice field, as Set does. It panics if a string is not valid UTF-8.
 func (f *Flow) SetStrings(name string, value []string) { f.mustSet(name, value) }
 
 // SetInt writes a state int field, as Set does.

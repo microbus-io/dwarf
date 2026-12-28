@@ -18,7 +18,8 @@ package engine
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"testing"
 
 	"github.com/microbus-io/dwarf/hosts"
@@ -44,7 +45,7 @@ func TestPayload_StoredAsWritten(t *testing.T) {
 	mux := hosts.NewMux()
 	mux.HandleGraph("verbatim/wf", g)
 	mux.HandleTask("verbatim/write", func(ctx context.Context, f *workflow.Flow) error {
-		return f.Set("doc", json.RawMessage(doc))
+		return f.Set("doc", jsontext.Value(doc))
 	})
 	mux.HandleTask("verbatim/read", func(ctx context.Context, f *workflow.Flow) error { return nil })
 	e := NewEngineUnderTest(t.Name())
@@ -60,10 +61,10 @@ func TestPayload_StoredAsWritten(t *testing.T) {
 	assert.MustNoError(err)
 	sh, err := e.db.Shard(1)
 	assert.MustNoError(err)
-	read := func(column, task string) map[string]json.RawMessage {
+	read := func(column, task string) map[string]jsontext.Value {
 		var data []byte
 		assert.NoError(sh.DB().QueryRowContext(ctx, "SELECT "+column+" FROM dwarf_steps WHERE flow_id=? AND task_name=?", flowID, task).Scan(&data))
-		fields := map[string]json.RawMessage{}
+		fields := map[string]jsontext.Value{}
 		assert.NoError(json.Unmarshal(data, &fields))
 		return fields
 	}

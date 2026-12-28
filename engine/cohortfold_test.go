@@ -18,7 +18,7 @@ package engine
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"testing"
 
@@ -33,7 +33,7 @@ func branchOf(t *testing.T, fields map[string]string) branchValue {
 	t.Helper()
 	values, _ := workflow.NewState()
 	for k, v := range fields {
-		values.SetJSON(k, json.RawMessage(v))
+		values.SetJSON(k, jsontext.Value(v))
 	}
 	return branchValue{values: values, entries: map[string][]staterefs.Ref{}}
 }
@@ -41,7 +41,7 @@ func branchOf(t *testing.T, fields map[string]string) branchValue {
 // stateOf builds a state from a JSON object.
 func stateOf(t *testing.T, doc string) workflow.State {
 	t.Helper()
-	s, err := workflow.NewState(json.RawMessage(doc))
+	s, err := workflow.NewState(jsontext.Value(doc))
 	if err != nil {
 		t.Fatal(err)
 	}

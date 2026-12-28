@@ -347,8 +347,9 @@ func TestItemRefs_TwoDimensionalArray(t *testing.T) {
 	})
 	mux.HandleTask("twod/Cell", func(ctx context.Context, f *workflow.Flow) error {
 		var cell struct {
-			X, Y int
-			Text string
+			X    int    `json:"x"`
+			Y    int    `json:"y"`
+			Text string `json:"text"`
 		}
 		if _, err := f.Get("cell", &cell); err != nil {
 			return err

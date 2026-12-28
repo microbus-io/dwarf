@@ -17,7 +17,9 @@ limitations under the License.
 package workflow
 
 import (
-	"encoding/json"
+	jsonv1 "encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"time"
 
 	"github.com/microbus-io/errors"
@@ -79,7 +81,7 @@ type FlowOptions struct {
 // flowOptionsJSON is FlowOptions' JSON form: its fields but TimeBudget, which goes as whole milliseconds.
 type flowOptionsJSON struct {
 	*flowOptionsFields
-	TimeBudgetMillis *int64 `json:"timeBudgetMillis,omitempty"`
+	TimeBudgetMillis *int64 `json:"timeBudgetMillis,omitzero"`
 }
 
 // flowOptionsFields is FlowOptions without its methods, so the JSON form can embed it without recursing.
@@ -88,32 +90,42 @@ type flowOptionsFields FlowOptions
 // MarshalJSON encodes the options, TimeBudget as "timeBudgetMillis". Baggage that is set is never encoded as null, which
 // reads back as not set: a nil map or pointer is encoded as an empty object.
 func (o FlowOptions) MarshalJSON() ([]byte, error) {
+	return jsonv1.Marshal(o)
+}
+
+// MarshalJSONTo writes the options as MarshalJSON describes. A time.Duration in Baggage is an integer number of
+// nanoseconds.
+func (o FlowOptions) MarshalJSONTo(enc *jsontext.Encoder) error {
 	if o.Baggage != nil {
-		baggage, err := json.Marshal(o.Baggage)
+		baggage, err := json.Marshal(o.Baggage, enc.Options(), valueOptions)
 		if err != nil {
-			return nil, errors.Trace(err)
+			return errors.Trace(err)
 		}
 		// A nil map or pointer in the interface is how a caller says "no identity". Sent as null it would decode to a nil
 		// Baggage, and a Continue or Fork would then run as its source's identity.
 		if string(baggage) == "null" {
 			baggage = []byte("{}")
 		}
-		o.Baggage = json.RawMessage(baggage)
+		o.Baggage = jsontext.Value(baggage)
 	}
 	w := flowOptionsJSON{flowOptionsFields: (*flowOptionsFields)(&o)}
 	if o.TimeBudget != 0 {
 		ms := millisRoundedUp(o.TimeBudget)
 		w.TimeBudgetMillis = &ms
 	}
-	b, err := json.Marshal(w)
-	return b, errors.Trace(err)
+	return json.MarshalEncode(enc, w)
 }
 
 // UnmarshalJSON decodes the options, TimeBudget from "timeBudgetMillis". An absent field leaves the value as it was.
 func (o *FlowOptions) UnmarshalJSON(data []byte) error {
+	return json.Unmarshal(data, o)
+}
+
+// UnmarshalJSONFrom reads the options as UnmarshalJSON does.
+func (o *FlowOptions) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	w := flowOptionsJSON{flowOptionsFields: (*flowOptionsFields)(o)}
-	if err := json.Unmarshal(data, &w); err != nil {
-		return errors.Trace(err)
+	if err := json.UnmarshalDecode(dec, &w, strictOptions); err != nil {
+		return err
 	}
 	if w.TimeBudgetMillis != nil {
 		o.TimeBudget = durationOfMillis(*w.TimeBudgetMillis)

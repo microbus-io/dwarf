@@ -18,7 +18,9 @@ package workflow
 
 import (
 	"bytes"
-	"encoding/json"
+	jsonv1 "encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"iter"
 	"maps"
 	"time"
@@ -53,15 +55,15 @@ import (
 // mutating methods do not allocate, so one must be initialized via NewState or UnmarshalJSON before
 // Set/Apply.
 type State struct {
-	d map[string]json.RawMessage
+	d map[string]jsontext.Value
 }
 
 // NewState builds a State from its arguments, in one of two mutually exclusive modes.
 //
-// A single argument is normalized into a state map. A []byte or json.RawMessage is treated as raw JSON and
+// A single argument is normalized into a state map. A []byte or jsontext.Value is treated as raw JSON and
 // must be an object (an empty/nil slice or a JSON "null" yields an empty State; any other non-object is an
 // error - see UnmarshalJSON) - this is the one-liner for turning a stored JSON object back into a State:
-// state, _ := NewState(stateJSON). A nil argument, including a nil map, pointer or slice, yields an empty State. A
+// state, _ := NewState(stateJSON). A nil argument, including a nil map or pointer, yields an empty State. A
 // State is already normalized, so it is shallow-copied. Any other value - a map, a struct, or any
 // JSON-marshalable value - is marshalled once and split into its top-level fields, each held as JSON just as
 // Set would hold it; it must marshal to a JSON object. This is the normalizer for a caller-supplied value at
@@ -72,7 +74,7 @@ type State struct {
 // Two or more arguments are variadic name/value pairs, e.g. NewState("count", 3, "name", "abc"); each value
 // is stored through Set. An odd count, or a non-string in a name position, is an error.
 func NewState(data ...any) (state State, err error) {
-	s := State{d: map[string]json.RawMessage{}}
+	s := State{d: map[string]jsontext.Value{}}
 	// Single-argument normalize mode: a lone value is unmarshaled ([]byte), shallow-copied (an already-
 	// normalized State), or JSON-normalized (a map, a struct, or anything else - so nested values decode
 	// exactly as a column read would, which is why a raw map[string]any is NOT short-circuited).
@@ -85,7 +87,7 @@ func NewState(data ...any) (state State, err error) {
 				return State{}, errors.Trace(err)
 			}
 			return s, nil
-		case json.RawMessage:
+		case jsontext.Value:
 			if err := s.UnmarshalJSON(v); err != nil {
 				return State{}, errors.Trace(err)
 			}
@@ -96,15 +98,15 @@ func NewState(data ...any) (state State, err error) {
 		default:
 			// One marshal plus a SHALLOW split into fields - the field values are kept as the encoder wrote
 			// them rather than decoded and held as Go values.
-			b, err := json.Marshal(v)
+			b, err := json.Marshal(v, storedOptions)
 			if err != nil {
 				return State{}, errors.Trace(err)
 			}
 			if err := json.Unmarshal(b, &s.d); err != nil {
 				return State{}, errors.Trace(err)
 			}
-			if s.d == nil { // a nil map or pointer marshals to null
-				s.d = map[string]json.RawMessage{}
+			if s.d == nil { // a nil pointer marshals to null
+				s.d = map[string]jsontext.Value{}
 			}
 			return s, nil
 		}
@@ -127,8 +129,13 @@ func NewState(data ...any) (state State, err error) {
 // Set stores value under name as its JSON encoding, exactly as it would be held after a read from the
 // database. So a task that stores an int reads it back as an int via GetInt, but a plain Get into an any
 // sees a float64 - JSON has one number type, and the typed getters coerce. The stored bytes are the State's
-// own, so a later mutation of the caller's value cannot change what was stored. Returns an error only if
-// value cannot be marshalled (a NaN, an +Inf, a channel) or is a json.RawMessage that is not valid JSON.
+// own, so a later mutation of the caller's value cannot change what was stored.
+//
+// The encoding is that of encoding/json/v2, with a time.Duration as an integer number of nanoseconds. A nil slice is
+// an empty list and a nil map an empty object, not a null; only a nil itself, or a nil pointer, is a null.
+//
+// It returns an error naming the field if value cannot be marshalled - a NaN, an +Inf, a channel, a string that is not
+// valid UTF-8 - or is a jsontext.Value that is not valid JSON, one with a duplicate name in an object included.
 func (s State) Set(name string, value any) error {
 	raw, err := marshalField(name, value)
 	if err != nil {
@@ -138,27 +145,29 @@ func (s State) Set(name string, value any) error {
 	return nil
 }
 
-// marshalField encodes a value as Set stores it. A json.RawMessage is already JSON and is kept as-is, validated
+// marshalField encodes a value as Set stores it. A jsontext.Value is already JSON and is kept as-is, validated
 // but not decoded. A []byte is NOT - it is binary data and marshals to a base64 string, which is what a caller
 // storing a blob wants. The two are distinguished by TYPE, so a call site cannot pick the wrong one by accident.
-func marshalField(name string, value any) (json.RawMessage, error) {
-	if raw, ok := value.(json.RawMessage); ok {
-		if !json.Valid(raw) {
-			return nil, errors.New("workflow: state field %q: value is not valid JSON", name)
+func marshalField(name string, value any) (jsontext.Value, error) {
+	if raw, ok := value.(jsontext.Value); ok {
+		var v jsontext.Value
+		if err := json.Unmarshal(raw, &v); err != nil { // copies raw's bytes as they are
+			return nil, errors.New("workflow: state field %q: value is not valid JSON: %w", name, err)
 		}
-		return bytes.Clone(raw), nil
+		return v, nil
 	}
-	b, err := json.Marshal(value)
+	b, err := json.Marshal(value, storedOptions)
 	if err != nil {
-		return nil, errors.Trace(err)
+		return nil, errors.New("workflow: state field %q: %w", name, err)
 	}
 	return b, nil
 }
 
-// SetString stores a string field (normalized through JSON, like Set).
+// SetString stores a string field (normalized through JSON, like Set). It panics if the string is not valid UTF-8.
 func (s State) SetString(name string, value string) { s.mustSet(name, value) }
 
-// SetStrings stores a string-slice field (normalized through JSON, like Set).
+// SetStrings stores a string-slice field (normalized through JSON, like Set). It panics if a string is not valid
+// UTF-8.
 func (s State) SetStrings(name string, value []string) { s.mustSet(name, value) }
 
 // SetInt stores an int field (normalized through JSON, like Set).
@@ -175,11 +184,11 @@ func (s State) SetBool(name string, value bool) { s.mustSet(name, value) }
 // or a transition's when expression treats it as a number.
 func (s State) SetDuration(name string, value time.Duration) { s.mustSet(name, value) }
 
-// mustSet is Set for the typed setters, which have no error to return. The panic is live only for SetFloat's
-// NaN or infinity, the one primitive value that does not marshal.
+// mustSet is Set for the typed setters, which have no error to return. The panic is live only for a primitive value
+// that does not marshal: SetFloat's NaN or infinity, and a string that is not valid UTF-8.
 func (s State) mustSet(name string, value any) {
 	if err := s.Set(name, value); err != nil {
-		panic(errors.New("state field %q: %v", name, err))
+		panic(errors.Trace(err))
 	}
 }
 
@@ -280,7 +289,7 @@ func (s State) IsZero() bool {
 // that costs nothing.
 //
 // The returned slice is the state's own. Do not modify it.
-func (s State) GetJSON(name string) json.RawMessage {
+func (s State) GetJSON(name string) jsontext.Value {
 	return s.d[name]
 }
 
@@ -289,10 +298,10 @@ func (s State) GetJSON(name string) json.RawMessage {
 // storage; pass anything else through Set, which validates them and returns an error for invalid JSON. The
 // State keeps data itself rather than a copy, so the caller must not modify it afterwards.
 //
-// json.RawMessage rather than []byte is deliberate and is the same distinction Set draws: a []byte is binary
-// data and belongs in a base64 string, a json.RawMessage is JSON. The type says which, so the compiler
+// jsontext.Value rather than []byte is deliberate and is the same distinction Set draws: a []byte is binary
+// data and belongs in a base64 string, a jsontext.Value is JSON. The type says which, so the compiler
 // keeps a call site honest.
-func (s State) SetJSON(name string, data json.RawMessage) {
+func (s State) SetJSON(name string, data jsontext.Value) {
 	s.d[name] = data
 }
 
@@ -308,7 +317,7 @@ func (s State) Get(name string, target any) (ok bool, err error) {
 	if !exists || isCleared(raw) {
 		return false, nil
 	}
-	if err := json.Unmarshal(raw, target); err != nil {
+	if err := json.Unmarshal(raw, target, valueOptions); err != nil {
 		return false, errors.Trace(err)
 	}
 	return true, nil
@@ -417,7 +426,7 @@ func (s State) Parse(target any) error {
 	if err != nil {
 		return errors.Trace(err)
 	}
-	return json.Unmarshal(data, target)
+	return json.Unmarshal(data, target, valueOptions)
 }
 
 // Clone returns a copy of the State backed by a freshly allocated map, so mutations to either side
@@ -430,7 +439,7 @@ func (s State) Parse(target any) error {
 //	    state = safe // roll back to the state before the failed fold
 //	}
 func (s State) Clone() State {
-	clone := State{d: make(map[string]json.RawMessage, len(s.d))}
+	clone := State{d: make(map[string]jsontext.Value, len(s.d))}
 	maps.Copy(clone.d, s.d)
 	return clone
 }
@@ -459,8 +468,8 @@ func (s State) Apply(c Changes) error {
 func (s State) ApplyAll(cs []Changes, reducers map[string]Reducer) error {
 	// The contributions to each combined field, in order, folded together at the end: folding one at a time would
 	// rebuild a list or an object once per contribution, quadratic in a wide fan-in.
-	pending := map[string][]json.RawMessage{}
-	set := func(k string, v json.RawMessage) {
+	pending := map[string][]jsontext.Value{}
+	set := func(k string, v jsontext.Value) {
 		delete(pending, k)
 		if isCleared(v) {
 			delete(s.d, k)
@@ -496,13 +505,26 @@ func (s State) ApplyAll(cs []Changes, reducers map[string]Reducer) error {
 	return nil
 }
 
-// MarshalJSON serializes the State's fields as a JSON object.
+// MarshalJSON serializes the State's fields as a JSON object, as encoding/json does.
 func (s State) MarshalJSON() ([]byte, error) {
+	return jsonv1.Marshal(s)
+}
+
+// MarshalJSONTo writes the State's fields as a JSON object.
+func (s State) MarshalJSONTo(enc *jsontext.Encoder) error {
 	if s.d == nil {
-		return []byte("{}"), nil
+		return enc.WriteValue(jsontext.Value("{}"))
 	}
-	b, err := json.Marshal(s.d)
-	return b, errors.Trace(err)
+	return json.MarshalEncode(enc, s.d)
+}
+
+// UnmarshalJSONFrom populates the State from a JSON object or a null, as UnmarshalJSON does.
+func (s *State) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	data, err := dec.ReadValue()
+	if err != nil {
+		return err
+	}
+	return s.UnmarshalJSON(data)
 }
 
 // UnmarshalJSON populates the State from a JSON object. Reading is unaffected by how it got here: Get and
@@ -520,13 +542,13 @@ func (s State) MarshalJSON() ([]byte, error) {
 func (s *State) UnmarshalJSON(data []byte) error {
 	data = bytes.TrimSpace(data)
 	if len(data) == 0 || bytes.Equal(data, []byte("null")) {
-		s.d = map[string]json.RawMessage{}
+		s.d = map[string]jsontext.Value{}
 		return nil
 	}
 	if data[0] != '{' || data[len(data)-1] != '}' {
 		return errors.New("workflow: state must be a JSON object")
 	}
-	var fields map[string]json.RawMessage
+	var fields map[string]jsontext.Value
 	if err := json.Unmarshal(data, &fields); err != nil {
 		return errors.Trace(err)
 	}

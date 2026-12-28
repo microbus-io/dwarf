@@ -18,7 +18,8 @@ package staterefs
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"sync"
 	"testing"
@@ -58,8 +59,8 @@ func (f *fakeAnchors) load(ctx context.Context, reads []Read) (map[int]Anchor, e
 }
 
 // cols builds an anchor payload column from literal values.
-func cols(kv map[string]any) map[string]json.RawMessage {
-	out := map[string]json.RawMessage{}
+func cols(kv map[string]any) map[string]jsontext.Value {
+	out := map[string]jsontext.Value{}
 	for k, v := range kv {
 		data, _ := json.Marshal(v)
 		out[k] = data
@@ -392,7 +393,7 @@ func TestLinker_ResolveRefusesAZeroState(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
 	load := func(ctx context.Context, reads []Read) (map[int]Anchor, error) {
-		return map[int]Anchor{7: {State: map[string]json.RawMessage{"doc": json.RawMessage(`"d"`)}}}, nil
+		return map[int]Anchor{7: {State: map[string]jsontext.Value{"doc": jsontext.Value(`"d"`)}}}, nil
 	}
 	_, err := New(1, NewCache(testCacheBytes)).Resolve(context.Background(), testFlow, workflow.State{}, Refs{"doc": {Anchor: 7}}, nil, load)
 	assert.Error(err)

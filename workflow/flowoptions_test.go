@@ -17,7 +17,8 @@ limitations under the License.
 package workflow
 
 import (
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"testing"
 	"time"
 
@@ -40,10 +41,10 @@ func TestFlowOptions_JSONKeepsSetBaggageSet(t *testing.T) {
 		"not set":     {nil, `{}`},
 		"nil map":     {map[string]any(nil), `{"baggage":{}}`},
 		"nil pointer": {(*claims)(nil), `{"baggage":{}}`},
-		"raw null":    {json.RawMessage("null"), `{"baggage":{}}`},
+		"raw null":    {jsontext.Value("null"), `{"baggage":{}}`},
 		"zero state":  {State{}, `{"baggage":{}}`},
 		"empty map":   {map[string]any{}, `{"baggage":{}}`},
-		"struct":      {claims{Actor: "a<b"}, `{"baggage":{"actor":"a\u003cb"}}`},
+		"struct":      {claims{Actor: "a<b"}, `{"baggage":{"actor":"a<b"}}`},
 	} {
 		opts := FlowOptions{Baggage: tc.baggage}
 		b, err := json.Marshal(opts)

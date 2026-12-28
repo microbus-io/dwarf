@@ -18,7 +18,7 @@ package engine
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
 	"math"
 	"net/http"
 	"strings"
@@ -136,7 +136,7 @@ func TestCreate_RefusesBaggageThatIsNotAnObject(t *testing.T) {
 
 	for name, baggage := range map[string]any{
 		"string": "ada", "empty string": "", "number": 7, "bool": true, "array": []string{"ada"}, "nil slice in a slice": [][]string{nil},
-		"raw string": json.RawMessage(`"ada"`), "raw array": json.RawMessage(`[1]`), "bytes": []byte(`{"actor":"ada"}`),
+		"raw string": jsontext.Value(`"ada"`), "raw array": jsontext.Value(`[1]`), "bytes": []byte(`{"actor":"ada"}`),
 		"not marshalable": make(chan int),
 	} {
 		_, err := e.Create(ctx, "bagobj/g", nil, &workflow.FlowOptions{Baggage: baggage})
@@ -158,7 +158,7 @@ func TestCreate_RefusesBaggageThatIsNotAnObject(t *testing.T) {
 	}{
 		"nil": {nil, ""}, "nil map": {map[string]any(nil), ""}, "nil pointer": {(*claims)(nil), ""}, "empty map": {map[string]any{}, ""},
 		"map": {map[string]any{"actor": "ada"}, "ada"}, "struct": {claims{"ada"}, "ada"}, "pointer": {&claims{"ada"}, "ada"},
-		"raw object": {json.RawMessage(`{"actor":"ada"}`), "ada"},
+		"raw object": {jsontext.Value(`{"actor":"ada"}`), "ada"},
 	} {
 		opts := &workflow.FlowOptions{Baggage: tc.baggage}
 		_, outcome, err := e.Run(ctx, "bagobj/g", nil, opts)
@@ -483,8 +483,8 @@ func TestSubgraph_UnstorableURLFromAWireCarrierFailsTheSpawn(t *testing.T) {
 		if err != nil || !yield {
 			return err
 		}
-		return overWire(f, func(wire map[string]json.RawMessage) {
-			wire["subgraphURL"] = json.RawMessage(`"unstorablesub/child\u0007"`)
+		return overWire(f, func(wire map[string]jsontext.Value) {
+			wire["subgraphURL"] = jsontext.Value(`"unstorablesub/child\u0007"`)
 		})
 	})
 
@@ -524,7 +524,7 @@ func TestSubgraph_PaddedURLFromAWireCarrierFailsTheSpawn(t *testing.T) {
 		if err != nil || !yield {
 			return err
 		}
-		return overWire(f, func(wire map[string]json.RawMessage) { wire["subgraphURL"] = json.RawMessage(`"paddedsub/child "`) })
+		return overWire(f, func(wire map[string]jsontext.Value) { wire["subgraphURL"] = jsontext.Value(`"paddedsub/child "`) })
 	})
 
 	e := NewEngineUnderTest(t.Name())

@@ -17,7 +17,7 @@ limitations under the License.
 package workflow
 
 import (
-	"encoding/json"
+	"encoding/json/v2"
 	"testing"
 
 	"github.com/microbus-io/testarossa"
@@ -32,7 +32,7 @@ func TestChanges_JSON(t *testing.T) {
 	assert.NoError(c.Del("scratch"))
 	assert.NoError(c.Set("note", nil)) // a nil deletes the field
 
-	data, err := json.Marshal(c)
+	data, err := json.Marshal(c, json.Deterministic(true))
 	assert.NoError(err)
 	assert.Equal(`{"log":["m"],"note":null,"scratch":null,"summary":"trimmed"}`, string(data))
 
@@ -55,22 +55,26 @@ func TestChanges_JSON(t *testing.T) {
 	assert.Error(back.UnmarshalJSON([]byte(`[1]`)))
 }
 
-// TestChanges_NilDeletes pins that a nil written to a field deletes it, as Del does, replacing an earlier write: a
-// nil slice is a nil at the JSON level, so a task that collected nothing into one deletes the field.
-func TestChanges_NilDeletes(t *testing.T) {
+// TestChanges_OnlyANullDeletes pins that a nil or a nil pointer written to a field deletes it, as Del does, replacing an
+// earlier write, while a nil slice or map is an empty one: a task that collected nothing into one sets the field.
+func TestChanges_OnlyANullDeletes(t *testing.T) {
 	assert := testarossa.For(t)
 
 	c := NewChanges()
 	assert.NoError(c.Set("log", []string{"m"}))
-	var none []string
-	assert.NoError(c.Set("log", none))
-	assert.True(c.IsDeleted("log"), "a nil slice replaces the earlier write with a delete")
+	assert.NoError(c.Set("log", []string(nil)))
+	assert.False(c.IsDeleted("log"), "a nil slice is an empty list")
+	assert.NoError(c.Set("byName", map[string]int(nil)))
+	assert.NoError(c.Set("blob", []byte(nil)))
 	assert.NoError(c.Set("fresh", nil))
 	assert.True(c.IsDeleted("fresh"))
+	assert.NoError(c.Set("pointer", 1))
+	assert.NoError(c.Set("pointer", (*int)(nil)))
+	assert.True(c.IsDeleted("pointer"))
 
-	data, err := json.Marshal(c)
+	data, err := json.Marshal(c, json.Deterministic(true))
 	assert.NoError(err)
-	assert.Equal(`{"fresh":null,"log":null}`, string(data))
+	assert.Equal(`{"blob":"","byName":{},"fresh":null,"log":[],"pointer":null}`, string(data))
 }
 
 func TestChanges_ReservedSuffix(t *testing.T) {

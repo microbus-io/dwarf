@@ -17,7 +17,7 @@ limitations under the License.
 package workflow
 
 import (
-	"encoding/json"
+	"encoding/json/v2"
 	"math"
 	"net/http"
 	"slices"
@@ -740,15 +740,14 @@ func TestFlow_ChangesCrossTheWire(t *testing.T) {
 	f.Del("note")
 
 	// A task reached remotely returns its changes with the delete as a null, and carries no reducers.
-	data, err := json.Marshal(f)
+	data, err := json.Marshal(f, json.Deterministic(true))
 	assert.NoError(err)
 	assert.Contains(string(data), `"changes":{"log":["b"],"note":null}`)
 	assert.NotContains(string(data), `"reducers"`)
 	var remote Flow
 	assert.NoError(json.Unmarshal(data, &remote))
 	assert.True(remote.changes.IsDeleted("note"))
-	var none []string
-	assert.NoError(remote.Set("log", none), "a nil deletes on the remote side too")
+	assert.NoError(remote.Set("log", nil), "a nil deletes on the remote side too")
 	assert.False(remote.Has("log"))
 	assert.True(remote.changes.IsDeleted("log"))
 }
@@ -762,7 +761,7 @@ func inputFlow() *RawFlow {
 }
 
 // TestFlow_SetReplaces pins that a write replaces the field: the task reads back what it wrote, and its changes hold
-// the same value. A nil deletes the field, a nil slice included, as Del does.
+// the same value. A nil slice sets the field to an empty list; a nil deletes it, as Del does.
 func TestFlow_SetReplaces(t *testing.T) {
 	assert := testarossa.For(t)
 
@@ -772,10 +771,9 @@ func TestFlow_SetReplaces(t *testing.T) {
 	assert.Equal([]string{"b", "c"}, f.GetStrings("log"))
 	assert.Equal([]string{"b", "c"}, f.RawChanges().Writes().GetStrings("log"))
 
-	var none []string
-	assert.NoError(f.Set("log", none))
-	assert.False(f.Has("log"))
-	assert.True(f.RawChanges().IsDeleted("log"))
+	assert.NoError(f.Set("log", []string(nil)))
+	assert.True(f.Has("log"))
+	assert.Equal("[]", string(f.RawChanges().Writes().GetJSON("log")))
 	assert.NoError(f.Set("note", nil))
 	assert.False(f.Has("note"))
 	assert.True(f.RawChanges().IsDeleted("note"))

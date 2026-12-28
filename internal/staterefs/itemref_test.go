@@ -18,7 +18,8 @@ package staterefs
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"fmt"
 	"testing"
 
@@ -33,7 +34,7 @@ func TestRef_WireFormat(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
 
-	data, err := json.Marshal(Refs{"theArray": {Anchor: 1234}, "item": {Anchor: 1234, Field: "theArray", Path: []int{5}}})
+	data, err := json.Marshal(Refs{"theArray": {Anchor: 1234}, "item": {Anchor: 1234, Field: "theArray", Path: []int{5}}}, json.Deterministic(true))
 	assert.NoError(err)
 	assert.Equal(`{"item":"1234 theArray[5]","theArray":1234}`, string(data))
 
@@ -263,7 +264,7 @@ func TestLinker_ResolveNestedItem(t *testing.T) {
 	ctx := context.Background()
 
 	anchors := &fakeAnchors{rows: map[int]Anchor{
-		7: {Changes: map[string]json.RawMessage{"data": json.RawMessage(`[[1,2,3],[4,[5,{"six":6}]]]`)}},
+		7: {Changes: map[string]jsontext.Value{"data": jsontext.Value(`[[1,2,3],[4,[5,{"six":6}]]]`)}},
 	}}
 	linker := New(1, NewCache(testCacheBytes))
 	cases := []struct {
@@ -300,7 +301,7 @@ func TestLinker_ResolveItemIsExact(t *testing.T) {
 	assert := testarossa.For(t)
 
 	anchors := &fakeAnchors{rows: map[int]Anchor{
-		7: {Changes: map[string]json.RawMessage{"ids": json.RawMessage(`[1,9007199254740993]`)}},
+		7: {Changes: map[string]jsontext.Value{"ids": jsontext.Value(`[1,9007199254740993]`)}},
 	}}
 	flat, err := New(1, NewCache(testCacheBytes)).Flatten(context.Background(), testFlow, []byte(`{}`), Refs{"id": {Anchor: 7, Field: "ids", Path: []int{1}}}, anchors.load)
 	assert.NoError(err)
@@ -326,7 +327,7 @@ func TestSplitArray(t *testing.T) {
 	} {
 		got, err := splitArray([]byte(in))
 		assert.NoError(err, in)
-		var want []json.RawMessage
+		var want []jsontext.Value
 		assert.NoError(json.Unmarshal([]byte(in), &want), in)
 		assert.Equal(len(want), len(got), in)
 		for i := range want {

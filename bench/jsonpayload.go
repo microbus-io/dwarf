@@ -17,7 +17,8 @@ limitations under the License.
 package main
 
 import (
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"fmt"
 	"math/rand/v2"
 )
@@ -37,7 +38,7 @@ import (
 // element written by one replica is read by another, or by the same replica after a restart, and a per-process random
 // pool would fail every such read.
 type jsonPayloads struct {
-	docs []json.RawMessage
+	docs []jsontext.Value
 	keys map[jsonDocKey]struct{}
 }
 
@@ -54,7 +55,7 @@ const jsonPayloadPoolBytes = 64 << 20
 // newJSONPayloads builds the documents for payloads of about size bytes.
 func newJSONPayloads(size int) *jsonPayloads {
 	n := min(1024, max(2, jsonPayloadPoolBytes/max(size, 1)))
-	j := &jsonPayloads{docs: make([]json.RawMessage, n), keys: make(map[jsonDocKey]struct{}, n)}
+	j := &jsonPayloads{docs: make([]jsontext.Value, n), keys: make(map[jsonDocKey]struct{}, n)}
 	r := rand.New(rand.NewPCG(uint64(size), 0x6a736f6e))
 	for i := range j.docs {
 		j.docs[i] = jsonDoc(r, size)
@@ -68,8 +69,8 @@ func newJSONPayloads(size int) *jsonPayloads {
 }
 
 // nextN returns n of the documents, at random.
-func (j *jsonPayloads) nextN(n int) []json.RawMessage {
-	out := make([]json.RawMessage, n)
+func (j *jsonPayloads) nextN(n int) []jsontext.Value {
+	out := make([]jsontext.Value, n)
 	for i := range out {
 		out[i] = j.next()
 	}
@@ -102,12 +103,12 @@ func keyOfJSONDoc(doc []byte) (jsonDocKey, error) {
 }
 
 // next returns one of the documents, at random.
-func (j *jsonPayloads) next() json.RawMessage {
+func (j *jsonPayloads) next() jsontext.Value {
 	return j.docs[rand.IntN(len(j.docs))]
 }
 
 // jsonDoc builds an array of records no larger than size bytes, as many as fit, and at least one.
-func jsonDoc(r *rand.Rand, size int) json.RawMessage {
+func jsonDoc(r *rand.Rand, size int) jsontext.Value {
 	b := make([]byte, 0, size)
 	b = append(b, '[')
 	for {

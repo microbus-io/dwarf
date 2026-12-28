@@ -18,7 +18,8 @@ package staterefs
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"testing"
 
@@ -159,7 +160,7 @@ func TestLinker_MintFoldList(t *testing.T) {
 	}
 	contributed := func() workflow.Changes {
 		c := workflow.NewChanges()
-		c.Writes().SetJSON("log", json.RawMessage(`[]`))
+		c.Writes().SetJSON("log", jsontext.Value(`[]`))
 		return c
 	}
 	spelled := func(t *testing.T, r Ref) string {
@@ -276,7 +277,7 @@ func TestLinker_SeedList(t *testing.T) {
 
 	linker := New(1, NewCache(testCacheBytes))
 	changes := workflow.NewChanges()
-	changes.Writes().SetJSON("log", json.RawMessage(`["c","d"]`))
+	changes.Writes().SetJSON("log", jsontext.Value(`["c","d"]`))
 	merged := mustState(map[string]any{"log": []string{"a", "b", "c", "d"}})
 	linker.Seed(testFlow, 42, merged, changes, []byte(`{"log":"7[:2];42c[:2]"}`))
 
@@ -292,7 +293,7 @@ func TestLinker_SeedList(t *testing.T) {
 	// An addition is seeded the same way: it is what the step's changes hold of the field.
 	linker = New(1, NewCache(testCacheBytes))
 	added := workflow.NewChanges()
-	added.Additions().SetJSON("log", json.RawMessage(`["c","d"]`))
+	added.Additions().SetJSON("log", jsontext.Value(`["c","d"]`))
 	linker.Seed(testFlow, 42, merged, added, []byte(`{"log":"7[:2];42c[:2]"}`))
 	anchors.calls = nil
 	state = newState()
@@ -339,7 +340,7 @@ func TestInlineExcessAnchors_SkipsLists(t *testing.T) {
 		refs[name] = Ref{Anchor: 100 + i}
 		fields[name] = blob(10)
 	}
-	raw := map[string]json.RawMessage{}
+	raw := map[string]jsontext.Value{}
 	inlineExcessAnchors(raw, refs, mustState(fields), threshold)
 	assert.Equal(maxAnchors+1, len(refs), "at maxAnchors plain anchors nothing is inlined, whatever the list names")
 	assert.Contains(refs, "log")

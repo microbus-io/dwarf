@@ -19,7 +19,7 @@ package engine
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
+	"encoding/json/jsontext"
 	"maps"
 	"strconv"
 
@@ -319,14 +319,11 @@ func (e *Engine) computeFinalStateFrom(ctx context.Context, db sequel.Executor, 
 		return nil, errors.Trace(err)
 	}
 
-	data, err := json.Marshal(merged)
-	if err != nil {
-		return nil, errors.Trace(err)
-	}
 	// The final state is flattened - every ref resolved - so it holds the whole state, which can exceed what one
 	// column stores though no step's row did. A permanentError, so the flow fails with an empty final state
 	// (failFlowTx); a terminated flow computes none.
-	if err := e.checkPayload("final state", data); err != nil {
+	data, err := e.marshalPayload("final state", merged)
+	if err != nil {
 		return nil, err
 	}
 	return data, nil
@@ -452,7 +449,7 @@ func (e *Engine) foldLostCohort(ctx context.Context, db sequel.Executor, shardNu
 				if value := inners[i].GetJSON(k); value != nil {
 					bv.values.SetJSON(k, value)
 				} else {
-					bv.values.SetJSON(k, json.RawMessage("null"))
+					bv.values.SetJSON(k, jsontext.Value("null"))
 				}
 			}
 			branches = append(branches, bv)

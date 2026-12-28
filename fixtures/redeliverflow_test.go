@@ -18,7 +18,8 @@ package fixtures
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"net/http"
 	"strings"
 	"sync"
@@ -591,8 +592,8 @@ func requestOf(t *testing.T, f *workflow.Flow) (subgraphDone bool, cancelled boo
 		return false, false
 	}
 	var seen struct {
-		SubgraphDone   bool            `json:"subgraphDone"`
-		CancelledError json.RawMessage `json:"cancelledError"`
+		SubgraphDone   bool           `json:"subgraphDone"`
+		CancelledError jsontext.Value `json:"cancelledError"`
 	}
 	if err := json.Unmarshal(request, &seen); err != nil {
 		t.Error(err)

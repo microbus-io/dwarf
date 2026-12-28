@@ -18,7 +18,7 @@ package hosts_test
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"io"
 	"net"
 	"net/http"
@@ -66,21 +66,21 @@ func serve(mux *hosts.Mux) http.HandlerFunc {
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(graph)
+			_ = json.MarshalWrite(w, graph)
 		case http.MethodPost:
 			var flow workflow.Flow
-			if err := json.NewDecoder(r.Body).Decode(workflow.RequestCarrier(&flow)); err != nil {
+			if err := json.UnmarshalRead(r.Body, workflow.RequestCarrier(&flow)); err != nil {
 				http.Error(w, err.Error(), errors.StatusCode(err))
 				return
 			}
 			if err := mux.ExecuteTask(ctx, u, &flow); err != nil {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(errors.StatusCode(err))
-				_ = json.NewEncoder(w).Encode(errors.Convert(err))
+				_ = json.MarshalWrite(w, errors.Convert(err))
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(workflow.ResultCarrier(&flow))
+			_ = json.MarshalWrite(w, workflow.ResultCarrier(&flow))
 		default:
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		}
@@ -423,7 +423,7 @@ func TestRemote_RedeliversAfterALostReply(t *testing.T) {
 			return
 		}
 		var flow workflow.Flow
-		if err := json.NewDecoder(r.Body).Decode(workflow.RequestCarrier(&flow)); err != nil {
+		if err := json.UnmarshalRead(r.Body, workflow.RequestCarrier(&flow)); err != nil {
 			http.Error(w, err.Error(), errors.StatusCode(err))
 			return
 		}
@@ -545,13 +545,13 @@ func TestRemote_ReusesConnectionsUnderConcurrency(t *testing.T) {
 	var opened atomic.Int32
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var flow workflow.Flow
-		if err := json.NewDecoder(r.Body).Decode(workflow.RequestCarrier(&flow)); err != nil {
+		if err := json.UnmarshalRead(r.Body, workflow.RequestCarrier(&flow)); err != nil {
 			http.Error(w, err.Error(), errors.StatusCode(err))
 			return
 		}
 		time.Sleep(20 * time.Millisecond) // the work, so a wave's requests overlap
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(workflow.ResultCarrier(&flow))
+		_ = json.MarshalWrite(w, workflow.ResultCarrier(&flow))
 	}))
 	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
 		if state == http.StateNew {
@@ -589,7 +589,7 @@ func TestRemote_MapsReplies(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/graph":
-			_ = json.NewEncoder(w).Encode(workflow.NewGraph("Mapped"))
+			_ = json.MarshalWrite(w, workflow.NewGraph("Mapped"))
 		case "/reject":
 			http.Error(w, "bad input", http.StatusUnprocessableEntity)
 		case "/fail":

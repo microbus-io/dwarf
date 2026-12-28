@@ -17,7 +17,8 @@ limitations under the License.
 package workflow
 
 import (
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"strings"
 	"testing"
 
@@ -163,11 +164,11 @@ func TestAppendRaw_EqualsTheDecodingFold(t *testing.T) {
 	for _, base := range bases {
 		for _, inc := range incomings {
 			for _, incs := range [][]string{{inc}, {inc, `[7]`}, {`"z"`, inc}} {
-				raws := make([]json.RawMessage, len(incs))
+				raws := make([]jsontext.Value, len(incs))
 				for i, s := range incs {
-					raws[i] = json.RawMessage(s)
+					raws[i] = jsontext.Value(s)
 				}
-				spliced, err := appendRaw(json.RawMessage(base), raws, false)
+				spliced, err := appendRaw(jsontext.Value(base), raws, false)
 				if !assert.NoError(err, "%q + %v", base, incs) {
 					continue
 				}
@@ -181,14 +182,14 @@ func TestAppendRaw_EqualsTheDecodingFold(t *testing.T) {
 	}
 
 	// A bare base is an error, unless it stands for a one-element list.
-	_, err := appendRaw(json.RawMessage(`"x"`), []json.RawMessage{json.RawMessage(`[1]`)}, false)
+	_, err := appendRaw(jsontext.Value(`"x"`), []jsontext.Value{jsontext.Value(`[1]`)}, false)
 	assert.Error(err)
-	spliced, err := appendRaw(json.RawMessage(`"x"`), []json.RawMessage{json.RawMessage(`[1]`)}, true)
+	spliced, err := appendRaw(jsontext.Value(`"x"`), []jsontext.Value{jsontext.Value(`[1]`)}, true)
 	assert.NoError(err)
 	assert.Equal(`["x",1]`, string(spliced))
 
 	// The bytes are kept as given, so an integer beyond 2^53 survives exactly.
-	spliced, err = appendRaw(json.RawMessage(`[1234567890123456789]`), []json.RawMessage{json.RawMessage(`9007199254740993`)}, false)
+	spliced, err = appendRaw(jsontext.Value(`[1234567890123456789]`), []jsontext.Value{jsontext.Value(`9007199254740993`)}, false)
 	assert.NoError(err)
 	assert.Equal(`[1234567890123456789,9007199254740993]`, string(spliced))
 }
@@ -203,9 +204,9 @@ func TestConcatRaw_EqualsTheDecodingFold(t *testing.T) {
 	for _, base := range bases {
 		for _, inc := range incomings {
 			for _, incs := range [][]string{{inc}, {inc, `"z"`}, {`"y"`, inc}} {
-				raws := make([]json.RawMessage, len(incs))
+				raws := make([]jsontext.Value, len(incs))
 				for i, s := range incs {
-					raws[i] = json.RawMessage(s)
+					raws[i] = jsontext.Value(s)
 				}
 				var want string
 				if b := strings.TrimSpace(base); b != "" && b != "null" {
@@ -216,7 +217,7 @@ func TestConcatRaw_EqualsTheDecodingFold(t *testing.T) {
 					assert.NoError(json.Unmarshal([]byte(s), &v))
 					want += v
 				}
-				spliced, err := concatRaw(json.RawMessage(base), raws)
+				spliced, err := concatRaw(jsontext.Value(base), raws)
 				if !assert.NoError(err, "%q + %v", base, incs) {
 					continue
 				}
@@ -227,8 +228,8 @@ func TestConcatRaw_EqualsTheDecodingFold(t *testing.T) {
 			}
 		}
 	}
-	_, err := concatRaw(json.RawMessage(`5`), []json.RawMessage{json.RawMessage(`"x"`)})
+	_, err := concatRaw(jsontext.Value(`5`), []jsontext.Value{jsontext.Value(`"x"`)})
 	assert.Error(err)
-	_, err = concatRaw(json.RawMessage(`"a"`), []json.RawMessage{json.RawMessage(`["x"]`)})
+	_, err = concatRaw(jsontext.Value(`"a"`), []jsontext.Value{jsontext.Value(`["x"]`)})
 	assert.Error(err)
 }

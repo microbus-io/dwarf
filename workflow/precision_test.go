@@ -17,7 +17,7 @@ limitations under the License.
 package workflow
 
 import (
-	"encoding/json"
+	"encoding/json/jsontext"
 	"math"
 	"testing"
 
@@ -102,7 +102,7 @@ func TestState_FoldRejectsTrailingData(t *testing.T) {
 
 	base, err := NewState()
 	assert.NoError(err)
-	base.SetJSON("f", json.RawMessage(`[1] [2]`))
+	base.SetJSON("f", jsontext.Value(`[1] [2]`))
 	good, err := NewState([]byte(`{"f":[3]}`))
 	assert.NoError(err)
 	assert.Error(base.ApplyAll([]Changes{ChangesOf(good)}, reducers), "a base with trailing data")
@@ -111,7 +111,7 @@ func TestState_FoldRejectsTrailingData(t *testing.T) {
 	assert.NoError(err)
 	bad, err := NewState()
 	assert.NoError(err)
-	bad.SetJSON("f", json.RawMessage(`[3] [4]`))
+	bad.SetJSON("f", jsontext.Value(`[3] [4]`))
 	assert.Error(base.ApplyAll([]Changes{ChangesOf(bad)}, reducers), "a contribution with trailing data")
 }
 
@@ -176,8 +176,8 @@ func TestState_FoldsKeepNumbersExact(t *testing.T) {
 			// Within a task, writes replace: the second write's literal stands as written.
 			f := NewRawFlow()
 			f.SetRawState(newState())
-			assert.NoError(f.Set("f", json.RawMessage(tc.first)))
-			assert.NoError(f.Set("f", json.RawMessage(tc.second)))
+			assert.NoError(f.Set("f", jsontext.Value(tc.first)))
+			assert.NoError(f.Set("f", jsontext.Value(tc.second)))
 			assert.Equal(tc.second, string(f.RawChanges().Writes().GetJSON("f")), "two writes in one task")
 		})
 	}

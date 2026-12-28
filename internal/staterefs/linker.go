@@ -42,7 +42,8 @@ package staterefs
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"slices"
 	"sort"
 	"strconv"
@@ -69,8 +70,8 @@ const Linear = 1
 // Refs is what lets Resolve assert that a ref is one hop rather than silently walking a chain. Each map is its
 // column's JSON object as stored, so Changes names a field the step extended with workflow.AdditionSuffix.
 type Anchor struct {
-	State   map[string]json.RawMessage
-	Changes map[string]json.RawMessage
+	State   map[string]jsontext.Value
+	Changes map[string]jsontext.Value
 	Refs    Refs
 }
 
@@ -197,7 +198,7 @@ func (l *Linker) key(flowToken string, anchor int, field string, col byte) cache
 // returned instead, splits and all: a field's bytes are immutable, so the two hold the same value. The entry
 // returned may be one the cache declined to keep (larger than the cache); the caller still serves and splits
 // from it.
-func (l *Linker) store(k cacheKey, value json.RawMessage) *cachedField {
+func (l *Linker) store(k cacheKey, value jsontext.Value) *cachedField {
 	f, _ := l.cache.LoadOrStoreWeighted(k, &cachedField{bytes: value}, int64(len(value))+entryOverhead)
 	return f
 }
@@ -289,7 +290,7 @@ func (l *Linker) Mint(merged workflow.State, changes workflow.Changes, inherited
 	// its (possibly large) bytes stay at the anchor, so re-serializing it here only to discard it is exactly
 	// the cost state refs exists to avoid. Only fields headed for INLINE storage (or new-ref candidacy) are
 	// marshalled here.
-	raw := make(map[string]json.RawMessage, merged.Len())
+	raw := make(map[string]jsontext.Value, merged.Len())
 	bar := openThreshold(successors)
 	for k := range merged.Names() {
 		if f, folded := folds[k]; folded && !literal(k) {
@@ -381,7 +382,7 @@ func (l *Linker) Mint(merged workflow.State, changes workflow.Changes, inherited
 // part in its step's changes. It declines - the field then stays inline - when the list cannot be shown to hold
 // exactly the folded value's elements: a mismatch would silently drop or repeat them, so the count is checked
 // against the value itself rather than trusted.
-func foldList(f Fold, base Ref, hasBase bool, anchorID int, folded json.RawMessage) (Ref, bool) {
+func foldList(f Fold, base Ref, hasBase bool, anchorID int, folded jsontext.Value) (Ref, bool) {
 	start := 0
 	for i, p := range f.Parts {
 		if p.Overwrite {
@@ -446,7 +447,7 @@ func foldList(f Fold, base Ref, hasBase bool, anchorID int, folded json.RawMessa
 //
 // The bar is flat, not scaled by the fan-out width: the array as a whole already got the width-scaled
 // treatment, and each element appears in exactly one branch, so there is nothing to amortize over N.
-func mintItem(raw map[string]json.RawMessage, refs Refs, item Item) {
+func mintItem(raw map[string]jsontext.Value, refs Refs, item Item) {
 	// forEach(items) as items leaves no array to point into.
 	src, ok := refs[item.Source]
 	if !ok || item.Key == item.Source {
@@ -479,7 +480,7 @@ func mintItem(raw map[string]json.RawMessage, refs Refs, item Item) {
 // would shorten is usually not read at all, the minting replica's cache holding the anchors (Seed, and the
 // dispatch resolve). It costs no database read: the literals are all present in merged
 // (state was resolved at dispatch).
-func inlineExcessAnchors(raw map[string]json.RawMessage, refs Refs, merged workflow.State, bar int) {
+func inlineExcessAnchors(raw map[string]jsontext.Value, refs Refs, merged workflow.State, bar int) {
 	if len(refs) == 0 {
 		return
 	}
@@ -648,7 +649,7 @@ func (l *Linker) resolve(ctx context.Context, flowToken string, state workflow.S
 // shared makes concurrent misses on one field read it once (see ResolveShared). Such a fetch reads the
 // fields no other fetch is reading, then waits for the rest and takes them from the flight; one whose wait
 // did not deliver - the other read failed - reads for itself. So it makes zero, one or two Loader calls.
-func (l *Linker) fetch(ctx context.Context, flowToken string, refs Refs, want map[string]bool, load Loader, shared bool) (map[string]json.RawMessage, error) {
+func (l *Linker) fetch(ctx context.Context, flowToken string, refs Refs, want map[string]bool, load Loader, shared bool) (map[string]jsontext.Value, error) {
 	selected := make(map[string]Ref, len(refs))
 	needed := map[cacheKey]bool{}
 	for key, ref := range refs {
@@ -678,7 +679,7 @@ func (l *Linker) fetch(ctx context.Context, flowToken string, refs Refs, want ma
 			return nil, errors.Trace(err)
 		}
 	}
-	values := make(map[string]json.RawMessage, len(selected))
+	values := make(map[string]jsontext.Value, len(selected))
 	for key, ref := range selected {
 		value, err := l.value(flowToken, key, ref, entries)
 		if err != nil {
@@ -843,7 +844,7 @@ func (l *Linker) loadInto(ctx context.Context, fields []cacheKey, wanted map[cac
 // entry, which ranges over exactly those, reads it (ColChanges). A whole-field lookup on such a row is an error:
 // falling through to the row's state would return that step's input, a value the step went on to extend. The
 // mint never makes one; the error is what a bug that did would see, as with the one-hop assertion.
-func lookup(row Anchor, k cacheKey) (json.RawMessage, error) {
+func lookup(row Anchor, k cacheKey) (jsontext.Value, error) {
 	if k.col != ColState {
 		if k.col == ColChanges {
 			if value, found := row.Changes[k.field+workflow.AdditionSuffix]; found {
@@ -872,7 +873,7 @@ func lookup(row Anchor, k cacheKey) (json.RawMessage, error) {
 
 // value returns the bytes a ref resolves to, given the cache entries of every field it names: the field itself
 // for a plain ref, what its path and range select otherwise, and for a list the array its entries make.
-func (l *Linker) value(flowToken string, key string, ref Ref, entries map[cacheKey]*cachedField) (json.RawMessage, error) {
+func (l *Linker) value(flowToken string, key string, ref Ref, entries map[cacheKey]*cachedField) (jsontext.Value, error) {
 	if ref.List == nil {
 		k := l.key(flowToken, ref.Anchor, ref.field(key), ref.Col)
 		f := entries[k]
@@ -888,7 +889,7 @@ func (l *Linker) value(flowToken string, key string, ref Ref, entries map[cacheK
 		}
 		return one, nil
 	}
-	var out []json.RawMessage
+	var out []jsontext.Value
 	for _, e := range ref.List {
 		k := l.key(flowToken, e.Anchor, e.field(key), e.Col)
 		f := entries[k]
@@ -912,7 +913,7 @@ func (l *Linker) value(flowToken string, key string, ref Ref, entries map[cacheK
 // the elements in it. Each level's split comes from split, keyed by the path to it ("data", then "data[3]").
 // The values returned are sub-slices of the field's bytes, which is safe to share for the same reason the
 // field's bytes are - they are immutable.
-func (l *Linker) pick(key string, ref Ref, value json.RawMessage, split func(path string, array json.RawMessage) ([]json.RawMessage, error)) (json.RawMessage, []json.RawMessage, error) {
+func (l *Linker) pick(key string, ref Ref, value jsontext.Value, split func(path string, array jsontext.Value) ([]jsontext.Value, error)) (jsontext.Value, []jsontext.Value, error) {
 	at := ref.field(key)
 	for level, i := range ref.Path {
 		if level > 0 {
@@ -948,14 +949,14 @@ func (l *Linker) pick(key string, ref Ref, value json.RawMessage, split func(pat
 }
 
 // splitter splits arrays within a cached field, keeping each split in the field's entry (split).
-func (l *Linker) splitter(k cacheKey, f *cachedField) func(string, json.RawMessage) ([]json.RawMessage, error) {
-	return func(path string, array json.RawMessage) ([]json.RawMessage, error) {
+func (l *Linker) splitter(k cacheKey, f *cachedField) func(string, jsontext.Value) ([]jsontext.Value, error) {
+	return func(path string, array jsontext.Value) ([]jsontext.Value, error) {
 		return l.split(k, f, path, array)
 	}
 }
 
 // joinArray is the JSON array of the given elements.
-func joinArray(elems []json.RawMessage) json.RawMessage {
+func joinArray(elems []jsontext.Value) jsontext.Value {
 	n := 2
 	for _, e := range elems {
 		n += len(e) + 1
@@ -977,7 +978,7 @@ func joinArray(elems []json.RawMessage) json.RawMessage {
 //
 // The charge is added, never set, and goes to whatever entry is under k. If f was evicted and the field
 // re-stored, the new entry is charged for a split it does not hold - an overcharge, freed when that entry is.
-func (l *Linker) split(k cacheKey, f *cachedField, path string, array json.RawMessage) ([]json.RawMessage, error) {
+func (l *Linker) split(k cacheKey, f *cachedField, path string, array jsontext.Value) ([]jsontext.Value, error) {
 	f.mu.Lock()
 	elems, ok := f.splits[path]
 	f.mu.Unlock()
@@ -994,7 +995,7 @@ func (l *Linker) split(k cacheKey, f *cachedField, path string, array json.RawMe
 		return prior, nil
 	}
 	if f.splits == nil {
-		f.splits = map[string][]json.RawMessage{}
+		f.splits = map[string][]jsontext.Value{}
 	}
 	f.splits[path] = elems
 	f.mu.Unlock()
@@ -1006,12 +1007,12 @@ func (l *Linker) split(k cacheKey, f *cachedField, path string, array json.RawMe
 // for its item refs is not held in memory twice. Each sub-slice is capped at its own length, so an append to
 // one can never write over the next element of the shared bytes. data is expected to be valid JSON, which a
 // payload column read back from the database is; anything else is an error, never a panic.
-func splitArray(data []byte) ([]json.RawMessage, error) {
+func splitArray(data []byte) ([]jsontext.Value, error) {
 	i := skipSpace(data, 0)
 	if i == len(data) || data[i] != '[' {
 		return nil, errors.New("not an array")
 	}
-	elems := []json.RawMessage{}
+	elems := []jsontext.Value{}
 	i = skipSpace(data, i+1)
 	if i < len(data) && data[i] == ']' {
 		return elems, nil
@@ -1019,7 +1020,7 @@ func splitArray(data []byte) ([]json.RawMessage, error) {
 	for i < len(data) {
 		start := i
 		i = valueEnd(data, i)
-		elems = append(elems, json.RawMessage(data[start:i:i]))
+		elems = append(elems, jsontext.Value(data[start:i:i]))
 		i = skipSpace(data, i)
 		if i == len(data) {
 			break
@@ -1083,20 +1084,20 @@ func skipSpace(data []byte, i int) int {
 // Flatten returns a step's state column with every ref'd field spliced back in - the form used where a
 // state snapshot must stand on its own, detached from the anchors that backed it.
 //
-// It splices json.RawMessage values rather than decoding the state map, so a large payload is never
+// It splices jsontext.Value values rather than decoding the state map, so a large payload is never
 // decoded and re-encoded on the way through.
 func (l *Linker) Flatten(ctx context.Context, flowToken string, stateJSON []byte, refs Refs, load Loader) ([]byte, error) {
 	if len(refs) == 0 {
 		return stateJSON, nil
 	}
-	var raw map[string]json.RawMessage
+	var raw map[string]jsontext.Value
 	if len(bytes.TrimSpace(stateJSON)) > 0 {
 		if err := json.Unmarshal(stateJSON, &raw); err != nil {
 			return nil, errors.Trace(unresolvable{err})
 		}
 	}
 	if raw == nil {
-		raw = map[string]json.RawMessage{}
+		raw = map[string]jsontext.Value{}
 	}
 	values, err := l.fetch(ctx, flowToken, refs, nil, load, false)
 	if err != nil {

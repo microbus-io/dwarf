@@ -18,7 +18,7 @@ package engine
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
 	"sync/atomic"
 	"testing"
 
@@ -48,9 +48,9 @@ func TestRetry_NegativeDelayFailsTheStep(t *testing.T) {
 	var calls atomic.Int32
 	mux.HandleTask("negativeretry/only", func(ctx context.Context, f *workflow.Flow) error {
 		calls.Add(1)
-		return overWire(f, func(wire map[string]json.RawMessage) {
-			wire["retry"] = json.RawMessage(`true`)
-			wire["backoffInitialDelayMillis"] = json.RawMessage(`-1000`)
+		return overWire(f, func(wire map[string]jsontext.Value) {
+			wire["retry"] = jsontext.Value(`true`)
+			wire["backoffInitialDelayMillis"] = jsontext.Value(`-1000`)
 		})
 	})
 

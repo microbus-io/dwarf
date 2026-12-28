@@ -25,7 +25,8 @@ package fixtures
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"testing"
 	"time"
 
@@ -82,15 +83,15 @@ func (h *wireHost) ExecuteTask(ctx context.Context, taskURL string, f *workflow.
 		return errors.Trace(err)
 	}
 	if h.mode == "forged" {
-		var wire map[string]json.RawMessage
+		var wire map[string]jsontext.Value
 		if err := json.Unmarshal(reply, &wire); err != nil {
 			return errors.Trace(err)
 		}
-		wire["state"] = json.RawMessage(`{"route":"c","count":1000,"forged":true}`)
-		wire["attempt"] = json.RawMessage(`99`)
-		wire["redeliveries"] = json.RawMessage(`99`)
-		wire["flowKey"] = json.RawMessage(`"forged"`)
-		wire["stepKey"] = json.RawMessage(`"forged"`)
+		wire["state"] = jsontext.Value(`{"route":"c","count":1000,"forged":true}`)
+		wire["attempt"] = jsontext.Value(`99`)
+		wire["redeliveries"] = jsontext.Value(`99`)
+		wire["flowKey"] = jsontext.Value(`"forged"`)
+		wire["stepKey"] = jsontext.Value(`"forged"`)
 		if reply, err = json.Marshal(wire); err != nil {
 			return errors.Trace(err)
 		}

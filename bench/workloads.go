@@ -18,7 +18,7 @@ package main
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
 	"fmt"
 	"math/rand/v2"
 	"sync"
@@ -262,7 +262,7 @@ func registerWorkloads(h *benchHost, ns string, payloadBytes int, payloadJSON bo
 	}
 	h.tasks[pre+"scatter-read"] = func(ctx context.Context, f *workflow.Flow) error {
 		if jsonScatter {
-			var doc json.RawMessage
+			var doc jsontext.Value
 			if _, err := f.Get("item", &doc); err != nil {
 				return fmt.Errorf("scatter: %s reading its element: %w", f.StepKey(), err)
 			}

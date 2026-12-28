@@ -19,7 +19,8 @@ package engine
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"maps"
 	"slices"
 	"strconv"
@@ -254,7 +255,7 @@ func branchValueFrom(v *exitView) (branchValue, error) {
 	bv.values, _ = workflow.NewState()
 	for k := range v.written {
 		if v.carried(k) {
-			bv.values.SetJSON(k, json.RawMessage("null"))
+			bv.values.SetJSON(k, jsontext.Value("null"))
 			continue
 		}
 		value, err := valueOf(k, v.state, v.changes)
@@ -271,7 +272,7 @@ func branchValueFrom(v *exitView) (branchValue, error) {
 
 // valueOf is field k as changes applied to state leave it, or a null where they leave it absent: a field a
 // branch wrote and then deleted.
-func valueOf(k string, state workflow.State, changes workflow.Changes) (json.RawMessage, error) {
+func valueOf(k string, state workflow.State, changes workflow.Changes) (jsontext.Value, error) {
 	if v := changes.Writes().GetJSON(k); v != nil {
 		return v, nil
 	}
@@ -290,7 +291,7 @@ func valueOf(k string, state workflow.State, changes workflow.Changes) (json.Raw
 	if v := state.GetJSON(k); v != nil {
 		return v, nil
 	}
-	return json.RawMessage("null"), nil
+	return jsontext.Value("null"), nil
 }
 
 // valueEntries says where the elements of a step's value for field k already are, as list entries - the value
@@ -335,7 +336,7 @@ func valueEntries(stepID int, k string, state workflow.State, refs staterefs.Ref
 
 // literalEntries locates a value held literally in a step's column: a list as the range of its elements, anything
 // else as one element, and a null or an empty list as none.
-func literalEntries(stepID int, col byte, value json.RawMessage) []staterefs.Ref {
+func literalEntries(stepID int, col byte, value jsontext.Value) []staterefs.Ref {
 	v := bytes.TrimSpace(value)
 	if len(v) == 0 || bytes.Equal(v, []byte("null")) {
 		return nil

@@ -32,7 +32,8 @@ package main
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -686,7 +687,7 @@ func run() error {
 			return err
 		}
 	}
-	data, err := json.MarshalIndent(art, "", "  ")
+	data, err := json.Marshal(art, json.Deterministic(true), jsontext.WithIndent("  "))
 	if err != nil {
 		return err
 	}

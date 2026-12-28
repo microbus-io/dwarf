@@ -17,7 +17,8 @@ limitations under the License.
 package workflow
 
 import (
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"testing"
 
 	"github.com/microbus-io/testarossa"
@@ -26,7 +27,7 @@ import (
 // added returns Changes holding one addition of elems to "f", as the orchestrator records it.
 func added(elems string) Changes {
 	c := NewChanges()
-	c.Additions().SetJSON("f", json.RawMessage(elems))
+	c.Additions().SetJSON("f", jsontext.Value(elems))
 	return c
 }
 
@@ -38,7 +39,7 @@ func TestChanges_AdditionsApplyAndCompose(t *testing.T) {
 	assert := testarossa.For(t)
 
 	c := added(`[3]`)
-	in, _ := NewState(json.RawMessage(`{"f":[1,2]}`))
+	in, _ := NewState(jsontext.Value(`{"f":[1,2]}`))
 	assert.NoError(in.Apply(c))
 	assert.Equal(`[1,2,3]`, string(in.GetJSON("f")))
 
@@ -92,15 +93,15 @@ func TestChanges_AdditionNeedsAList(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
 
-	in, _ := NewState(json.RawMessage(`{"f":"text"}`))
+	in, _ := NewState(jsontext.Value(`{"f":"text"}`))
 	err := in.Apply(added(`[1]`))
 	if assert.Error(err) {
 		assert.Contains(err.Error(), "does not hold a list")
 		assert.NotContains(err.Error(), "append")
 	}
-	in, _ = NewState(json.RawMessage(`{"f":[1]}`))
+	in, _ = NewState(jsontext.Value(`{"f":[1]}`))
 	assert.Error(in.Apply(added(`2`)))
-	in, _ = NewState(json.RawMessage(`{}`))
+	in, _ = NewState(jsontext.Value(`{}`))
 	assert.NoError(in.Apply(added(`[1]`)), "an absent field takes the elements as its list")
 	assert.Equal(`[1]`, string(in.GetJSON("f")))
 }

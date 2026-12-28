@@ -18,7 +18,7 @@ package engine
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -341,26 +341,6 @@ func TestPayloadText_NamesWhatADialectRefuses(t *testing.T) {
 	}
 }
 
-// TestPayloadText_NamesWhatAStrictDecoderRefuses pins unstorableJSON's verdicts beside unstorableText's.
-func TestPayloadText_NamesWhatAStrictDecoderRefuses(t *testing.T) {
-	assert := testarossa.For(t)
-
-	for payload, want := range map[string]string{
-		`{}`:                       "",
-		`{"a":"\u0000"}`:           "",
-		`{"a":"\ud83d\ude00"}`:     "",
-		`{"a":[{"x":1},{"x":2}]}`:  "",
-		`{"a":"\ud800"}`:           "an unpaired surrogate escape",
-		`{"a":"\ude00"}`:           "an unpaired surrogate escape",
-		`{"\ud800":1}`:             "an unpaired surrogate escape",
-		`{"a":{"x":1,"x":2}}`:      duplicateName,
-		`{"a":{"x":1,"\u0078":2}}`: duplicateName,
-		`{"a":"x` + "\xff" + `"}`:  "invalid UTF-8",
-	} {
-		assert.Equal(want, unstorableJSON([]byte(payload)), "%s", payload)
-	}
-}
-
 // TestPayloadText_CreateAndResumeRefuseUnstorableText pins the check at the door on every dialect: initial state,
 // baggage or resume data holding invalid UTF-8, an unpaired surrogate escape or a duplicate member name is a 400 naming
 // the field, and a refused Create inserts nothing. A NUL is written as an escape, which every dialect stores as
@@ -389,18 +369,17 @@ func TestPayloadText_CreateAndResumeRefuseUnstorableText(t *testing.T) {
 	e.SetHost(mux)
 	assert.MustNoError(e.Startup(t.Context()))
 
-	unstorable := json.RawMessage("\"a\xffb\"")
+	unstorable := jsontext.Value("\"a\xffb\"")
 	_, err := e.Create(ctx, "pt/door/wf", map[string]any{"ok": 1, "doc": unstorable}, nil)
 	assert.Equal(http.StatusBadRequest, errors.StatusCode(err), "%v", err)
-	assert.Contains(errors.Convert(err).Error(), `initial state holds invalid UTF-8`)
-	assert.Contains(errors.Convert(err).Error(), `field "doc"`)
+	assert.Contains(errors.Convert(err).Error(), `invalid UTF-8 within "/doc"`)
 	_, err = e.Create(ctx, "pt/door/wf", nil, &workflow.FlowOptions{Baggage: map[string]any{"doc": unstorable}})
 	assert.Equal(http.StatusBadRequest, errors.StatusCode(err), "baggage: %v", err)
-	for problem, value := range map[string]string{"an unpaired surrogate escape": `"\ud800"`, duplicateName: `{"x":1,"x":2}`} {
-		_, err = e.Create(ctx, "pt/door/wf", map[string]any{"doc": json.RawMessage(value)}, nil)
+	for problem, value := range map[string]string{"invalid surrogate pair": `"\ud800"`, "duplicate object member name": `{"x":1,"x":2}`} {
+		_, err = e.Create(ctx, "pt/door/wf", map[string]any{"doc": jsontext.Value(value)}, nil)
 		assert.Equal(http.StatusBadRequest, errors.StatusCode(err), "%v", err)
-		assert.Contains(errors.Convert(err).Error(), "initial state holds "+problem)
-		assert.Contains(errors.Convert(err).Error(), `field "doc"`)
+		assert.Contains(errors.Convert(err).Error(), problem)
+		assert.Contains(errors.Convert(err).Error(), `within "/doc"`)
 	}
 	flows, err := enginetest.ListAll(ctx, e, workflow.Query{})
 	assert.NoError(err)
@@ -439,10 +418,10 @@ func TestPayloadText_UnstorableChangesFailTheStepOnce(t *testing.T) {
 		value   any
 		problem string
 	}{
-		{"utf8", json.RawMessage("\"a\xffb\""), "invalid UTF-8"},
+		{"utf8", jsontext.Value("\"a\xffb\""), "invalid UTF-8"},
 		{"nul", "a\x00b", ""},
-		{"surrogate", json.RawMessage(`"\ud800"`), "an unpaired surrogate escape"},
-		{"duplicate", json.RawMessage(`[{"x":1,"x":2}]`), duplicateName},
+		{"surrogate", jsontext.Value(`"\ud800"`), "invalid surrogate pair"},
+		{"duplicate", jsontext.Value(`[{"x":1,"x":2}]`), "duplicate object member name"},
 	}
 	runs := make([]atomic.Int32, len(cases))
 	mux := hosts.NewMux()
@@ -473,7 +452,7 @@ func TestPayloadText_UnstorableChangesFailTheStepOnce(t *testing.T) {
 			assert.Equal(workflow.StatusCompleted, outcome.Status, "%s: %s", c.name, outcome.Error)
 		} else {
 			assert.Equal(workflow.StatusFailed, outcome.Status, c.name)
-			assert.Contains(outcome.Error, "changes of task 'A' holds "+c.problem, c.name)
+			assert.Contains(outcome.Error, c.problem, c.name)
 			assert.Contains(outcome.Error, `field "raw"`, c.name)
 		}
 		assert.Equal(int32(1), runs[i].Load(), "%s: the task must run exactly once", c.name)
@@ -498,7 +477,7 @@ func TestPayloadText_ContinueForkAndInterruptRefuseUnstorableText(t *testing.T) 
 	park.AddTransition("Ask", workflow.End)
 	mux.HandleGraph("pt/later/park", park)
 	mux.HandleTask("pt/later/ask", func(ctx context.Context, f *workflow.Flow) error {
-		yield, err := f.Interrupt(map[string]any{"doc": json.RawMessage("\"a\xffb\"")}, nil)
+		yield, err := f.Interrupt(map[string]any{"doc": jsontext.Value("\"a\xffb\"")}, nil)
 		if yield || err != nil {
 			return err
 		}
@@ -514,18 +493,18 @@ func TestPayloadText_ContinueForkAndInterruptRefuseUnstorableText(t *testing.T) 
 	flowKey, outcome, err := e.Run(ctx, "pt/later/wf", nil, nil)
 	assert.MustNoError(err)
 	assert.Must(assert.Equal(workflow.StatusCompleted, outcome.Status, outcome.Error))
-	_, err = e.Continue(ctx, flowKey, map[string]any{"doc": json.RawMessage("\"a\xffb\"")}, nil)
+	_, err = e.Continue(ctx, flowKey, map[string]any{"doc": jsontext.Value("\"a\xffb\"")}, nil)
 	assert.Equal(http.StatusBadRequest, errors.StatusCode(err), "Continue: %v", err)
 	history, err := e.History(ctx, flowKey)
 	assert.MustNoError(err)
 	assert.Must(assert.True(len(history) > 0))
-	_, err = e.Fork(ctx, history[0].StepKey, map[string]any{"doc": json.RawMessage("\"a\xffb\"")}, nil)
+	_, err = e.Fork(ctx, history[0].StepKey, map[string]any{"doc": jsontext.Value("\"a\xffb\"")}, nil)
 	assert.Equal(http.StatusBadRequest, errors.StatusCode(err), "Fork: %v", err)
 
 	_, outcome, err = e.Run(ctx, "pt/later/park", nil, nil)
 	assert.MustNoError(err)
 	assert.Equal(workflow.StatusFailed, outcome.Status)
-	assert.Contains(outcome.Error, "interrupt payload holds invalid UTF-8")
+	assert.Contains(outcome.Error, `invalid UTF-8 within "/doc"`)
 }
 
 // TestPayloadText_AnErrorHoldingANULReachesItsHandler pins that an error holding a NUL, in its message and in a

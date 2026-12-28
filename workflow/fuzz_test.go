@@ -18,7 +18,8 @@ package workflow
 
 import (
 	"bytes"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"strings"
 	"testing"
 	"time"
@@ -83,16 +84,16 @@ func FuzzFoldRaw(f *testing.F) {
 	f.Add(uint8(9), []byte(`"a"`), []byte(`"b"`))
 	f.Add(uint8(7), []byte(`true`), []byte(`false`))
 	f.Fuzz(func(t *testing.T, pick uint8, a, b []byte) {
-		if !json.Valid(a) || !json.Valid(b) || isCleared(b) {
+		if !jsontext.Value(a).IsValid() || !jsontext.Value(b).IsValid() || isCleared(b) {
 			t.Skip() // a fold sees only valid JSON, and no null contribution
 		}
 		base, incoming := bytes.Clone(a), bytes.Clone(b)
 		r := fuzzReducers[int(pick)%len(fuzzReducers)]
-		out, err := foldRaw(r, a, []json.RawMessage{b, b})
+		out, err := foldRaw(r, a, []jsontext.Value{b, b})
 		if !bytes.Equal(a, base) || !bytes.Equal(b, incoming) {
 			t.Fatalf("reducer %q changed its operands", r)
 		}
-		if err == nil && !json.Valid(out) {
+		if err == nil && !jsontext.Value(out).IsValid() {
 			t.Fatalf("reducer %q produced non-JSON result %s from %s + %s", r, out, a, b)
 		}
 	})

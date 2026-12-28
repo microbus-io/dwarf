@@ -17,7 +17,7 @@ limitations under the License.
 package piston
 
 import (
-	"encoding/json"
+	"encoding/json/v2"
 	"strconv"
 	"strings"
 

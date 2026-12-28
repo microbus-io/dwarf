@@ -20,7 +20,6 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
-	"encoding/json"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -947,13 +946,14 @@ func (e *Engine) outcome(ctx context.Context, d *dispatch, execErr error) (done 
 	// input, a branch's last step's at its fan-in included. The common case is a byte compare; decoding both arrays,
 	// when that misses, runs with the turn handed back.
 	recordAdditions(d.changes, d.state, func(decode func()) { yieldTurn(ctx, &d.pass, decode) })
-	d.changesJSON, _ = json.Marshal(d.changes)
 	// Every outcome write below carries these changes (completion, retry, interrupt, subgraph park). A value the
 	// database cannot store fails the step now, before hundreds of megabytes go out to be refused, and without the
 	// write retries: the task has run, and running it again would produce the same value.
-	if err := e.checkPayload("changes of task '"+stripProto(taskName)+"'", d.changesJSON); err != nil {
+	changesJSON, err := e.marshalPayload("changes of task '"+stripProto(taskName)+"'", d.changes)
+	if err != nil {
 		return true, errors.Trace(e.failAndReturn(ctx, d, err))
 	}
+	d.changesJSON = changesJSON
 	// What the successors are handed, and what routing reads: the input with the step's changes applied. An
 	// addition to a field that holds no list fails the step here, naming the field, before anything is written.
 	d.successorBase = d.state.Clone()
@@ -1569,9 +1569,11 @@ func (e *Engine) complete(ctx context.Context, d *dispatch) (done bool, err erro
 // past the payload limit.
 func (e *Engine) addOnErr(d *dispatch, routeErr error) error {
 	changes := d.changes.Clone()
-	_ = changes.Set("onErr", e.deliveredError(routeErr))
-	changesJSON, _ := json.Marshal(changes)
-	if err := e.checkPayload("changes of task '"+stripProto(d.row.taskName)+"'", changesJSON); err != nil {
+	if err := changes.Set("onErr", e.deliveredError(routeErr)); err != nil {
+		return errors.Trace(err)
+	}
+	changesJSON, err := e.marshalPayload("changes of task '"+stripProto(d.row.taskName)+"'", changes)
+	if err != nil {
 		return err
 	}
 	base := d.state.Clone()

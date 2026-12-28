@@ -17,7 +17,7 @@ limitations under the License.
 package engine
 
 import (
-	"encoding/json"
+	"encoding/json/jsontext"
 	"net/http"
 	"strings"
 
@@ -53,7 +53,7 @@ func (e *Engine) setMaxFanOutWidth(n int) error {
 // nextStep describes a step to be created during transition evaluation.
 type nextStep struct {
 	taskName    string
-	item        json.RawMessage // the forEach element as stored, so a branch is handed its exact bytes
+	item        jsontext.Value // the forEach element as stored, so a branch is handed its exact bytes
 	itemKey     string
 	forEachKey  string
 	cohortIndex int
@@ -82,7 +82,7 @@ func evaluateTransitions(graph *workflow.Graph, currentTask string, flow *workfl
 		// A forEach has to see the elements to spawn one branch each, but not their values: each element is split
 		// out as the JSON it is stored as and handed to its branch as those bytes. Decoded into Go values it would
 		// come back through float64, rounding an integer past 2^53 - a pair of ids would reach their branches as one.
-		var items []json.RawMessage
+		var items []jsontext.Value
 		if _, err := state.Get(tr.ForEach, &items); err != nil {
 			return nil, errors.New("forEach field '%s' is not an array", tr.ForEach)
 		}
