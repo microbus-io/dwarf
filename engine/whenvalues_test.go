@@ -51,7 +51,7 @@ func TestEvaluateTransitions_WhenReadsTheFieldsValue(t *testing.T) {
 			g.AddTransitionSwitch("A", "C", "true")
 			state, err := workflow.NewState([]byte(`{"v":` + tc.value + `}`))
 			assert.MustNoError(err)
-			next, err := evaluateTransitions(g, "A", workflow.NewRawFlow(), state, maxFanOutWidth)
+			next, err := evaluateTransitions(g, nil, "A", workflow.NewRawFlow(), state, maxFanOutWidth)
 			assert.MustNoError(err)
 			if assert.Len(next, 1) {
 				assert.Equal(tc.taken, next[0].taskName == "B", "goes to %s", next[0].taskName)

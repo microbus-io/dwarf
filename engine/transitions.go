@@ -22,6 +22,7 @@ import (
 	"strings"
 
 	"github.com/microbus-io/boolexp"
+	"github.com/microbus-io/dwarf/internal/graphcache"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/errors"
 )
@@ -64,8 +65,8 @@ type nextStep struct {
 // candidates for fan-out. The task's Goto is read from flow; `when`, `switch` and `forEach` read state, which is
 // what the successors will be handed - the engine's own fold of the step's input and changes, never the task's
 // returned view. A fan-out past maxWidth branches is a fanOutTooWideError.
-func evaluateTransitions(graph *workflow.Graph, currentTask string, flow *workflow.RawFlow, state workflow.State, maxWidth int) ([]nextStep, error) {
-	edges, width, err := takenEdges(graph, currentTask, flow, state)
+func evaluateTransitions(graph *workflow.Graph, conditions graphcache.Conditions, currentTask string, flow *workflow.RawFlow, state workflow.State, maxWidth int) ([]nextStep, error) {
+	edges, width, err := takenEdges(graph, conditions, currentTask, flow, state)
 	if err != nil {
 		return nil, err
 	}
@@ -117,7 +118,7 @@ type takenEdge struct {
 // elements are counted by a scan of the stored array (arrayLen), never a split, since an array within the payload
 // limit can hold tens of millions of them. The count covers every edge, so the width limit holds whatever order the
 // graph declares them in.
-func takenEdges(graph *workflow.Graph, currentTask string, flow *workflow.RawFlow, state workflow.State) (edges []takenEdge, width int, err error) {
+func takenEdges(graph *workflow.Graph, conditions graphcache.Conditions, currentTask string, flow *workflow.RawFlow, state workflow.State) (edges []takenEdge, width int, err error) {
 	if gotoTarget := flow.GotoRequested(); gotoTarget != "" {
 		for _, tr := range graph.Transitions() {
 			if tr.From != currentTask || tr.Kind != workflow.TransitionGoto {
@@ -154,7 +155,7 @@ func takenEdges(graph *workflow.Graph, currentTask string, flow *workflow.RawFlo
 		if err != nil {
 			return nil, 0, errors.Trace(err)
 		}
-		match, err := boolexp.Eval(sw.When, symbols)
+		match, err := conditions.Eval(sw.When, symbols)
 		if err != nil {
 			return nil, 0, errors.Trace(err)
 		}
@@ -178,7 +179,7 @@ func takenEdges(graph *workflow.Graph, currentTask string, flow *workflow.RawFlo
 			if err != nil {
 				return nil, 0, errors.Trace(err)
 			}
-			match, err := boolexp.Eval(tr.When, symbols)
+			match, err := conditions.Eval(tr.When, symbols)
 			if err != nil {
 				return nil, 0, errors.Trace(err)
 			}

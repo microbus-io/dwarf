@@ -96,6 +96,12 @@ dispatches that share the entry; `Create`'s seed therefore interns the bytes it 
 The fan-in map is a pure function of the graph and is not persisted, so it is computed once per parse and kept
 in the entry, amortizing its graph walk across every step.
 
+**So are the parsed `when` expressions** (`Conditions`, keyed by the expression's text), which every step leaving a
+conditional edge evaluates. An expression that does not parse is left out rather than failing `Intern`:
+`Graph.Validate` refuses one at `Create`, but a graph is stored for as long as its flow lives, and a later `boolexp` can
+refuse what an earlier one took. Failed there, the whole flow is lost at its next step; left out, only a step that
+reaches the edge fails. A nil `Conditions` parses as it evaluates. Pinned by `TestCache_ConditionsAreParsedOnce`.
+
 ### A parse failure is a plain error here, a permanent one in the engine
 
 `Intern` returns an error for unparseable bytes and caches nothing. The engine's `internGraph` wraps it as a

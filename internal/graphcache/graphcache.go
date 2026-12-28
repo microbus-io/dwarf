@@ -42,6 +42,7 @@ import (
 	"time"
 	"weak"
 
+	"github.com/microbus-io/boolexp"
 	"github.com/microbus-io/dwarf/internal/faninmap"
 	"github.com/microbus-io/dwarf/internal/lru"
 	"github.com/microbus-io/dwarf/workflow"
@@ -58,10 +59,43 @@ type Key struct {
 	Token  string
 }
 
-// Entry is a parsed graph with its fan-in map. Every field is frozen.
+// Entry is a parsed graph with its fan-in map and its parsed conditions. Every field is frozen.
 type Entry struct {
-	Graph *workflow.Graph
-	FanIn *faninmap.Map
+	Graph      *workflow.Graph
+	FanIn      *faninmap.Map
+	Conditions Conditions
+}
+
+// Conditions holds a graph's when expressions, parsed, by their text. A nil Conditions is valid, and parses each
+// expression as it is evaluated.
+type Conditions map[string]*boolexp.Expr
+
+// parseConditions parses each distinct when expression of a graph. One that does not parse is left out.
+func parseConditions(g *workflow.Graph) Conditions {
+	conditions := Conditions{}
+	for _, tr := range g.Transitions() {
+		if tr.When == "" || conditions[tr.When] != nil {
+			continue
+		}
+		if parsed, err := boolexp.Parse(tr.When); err == nil {
+			conditions[tr.When] = parsed
+		}
+	}
+	return conditions
+}
+
+// Eval evaluates a when expression against a state normalized with boolexp.Normalize. One the graph's parse could
+// not read is an error here.
+func (c Conditions) Eval(when string, symbols map[string]any) (bool, error) {
+	parsed := c[when]
+	if parsed == nil {
+		var err error
+		if parsed, err = boolexp.Parse(when); err != nil {
+			return false, errors.Trace(err)
+		}
+	}
+	match, err := parsed.Eval(symbols)
+	return match, errors.Trace(err)
 }
 
 // sharedKey names a parsed graph in the shared layer.
@@ -124,7 +158,7 @@ func (c *Cache) Intern(graphJSON []byte, workflowURL, graphHash string) (*Entry,
 	if err := json.Unmarshal(graphJSON, parsed); err != nil {
 		return nil, errors.New("stored graph of %s: %v", workflowURL, err)
 	}
-	e := &Entry{Graph: parsed, FanIn: faninmap.New(parsed)}
+	e := &Entry{Graph: parsed, FanIn: faninmap.New(parsed), Conditions: parseConditions(parsed)}
 	c.graphs.Store(key, e)
 	return e, nil
 }

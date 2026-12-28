@@ -141,3 +141,29 @@ func TestCache_SharedEvictionReleasesTheParse(t *testing.T) {
 	}
 	assert.True(released, "an evicted parse is not kept alive by the per-flow layer")
 }
+
+// TestCache_ConditionsAreParsedOnce pins that an entry holds each distinct when expression of its graph parsed, that
+// evaluating one gives what its text does, and that a stored expression that does not parse is left out: the graph
+// still loads, and only an evaluation of that expression is an error.
+func TestCache_ConditionsAreParsedOnce(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	c := New(16, 16)
+
+	stored := []byte(`{"name":"G","entryPoint":"A","tasks":[{"name":"A"},{"name":"B"}],"transitions":[` +
+		`{"from":"A","to":"B","kind":"switch","when":"n>5"},{"from":"A","to":"END","kind":"switch","when":"true"},` +
+		`{"from":"B","to":"A","kind":"switch","when":"n>5"},{"from":"B","to":"END","kind":"switch","when":"((("}]}`)
+	e, err := c.Intern(stored, "cache/g", "")
+	assert.MustNoError(err)
+	assert.Len(e.Conditions, 2)
+	assert.NotNil(e.Conditions["n>5"])
+	for _, conditions := range []Conditions{e.Conditions, nil} {
+		for n, want := range map[int64]bool{6: true, 5: false} {
+			match, err := conditions.Eval("n>5", map[string]any{"n": n})
+			assert.NoError(err)
+			assert.Equal(want, match)
+		}
+		_, err = conditions.Eval("(((", nil)
+		assert.Error(err)
+	}
+}

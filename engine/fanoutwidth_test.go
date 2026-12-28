@@ -43,7 +43,7 @@ func TestEvaluateTransitions_AFanOutPastTheLimitIsRefused(t *testing.T) {
 
 	state, err := workflow.NewState(map[string]any{"cells": make([]int, maxFanOutWidth+1)})
 	assert.MustNoError(err)
-	next, err := evaluateTransitions(g, "Seed", workflow.NewRawFlow(), state, maxFanOutWidth)
+	next, err := evaluateTransitions(g, nil, "Seed", workflow.NewRawFlow(), state, maxFanOutWidth)
 	assert.Nil(next)
 	var tooWide *fanOutTooWideError
 	assert.True(errors.As(err, &tooWide))
@@ -66,10 +66,10 @@ func TestEvaluateTransitions_TheLimitCountsEveryEdge(t *testing.T) {
 		g.AddTransition("Extra", "J")
 		g.SetFanIn("J")
 		g.AddTransition("J", workflow.End)
-		_, err := evaluateTransitions(g, "Seed", workflow.NewRawFlow(), state, 3)
+		_, err := evaluateTransitions(g, nil, "Seed", workflow.NewRawFlow(), state, 3)
 		var tooWide *fanOutTooWideError
 		assert.True(errors.As(err, &tooWide), "4 branches past a limit of 3")
-		next, err := evaluateTransitions(g, "Seed", workflow.NewRawFlow(), state, 4)
+		next, err := evaluateTransitions(g, nil, "Seed", workflow.NewRawFlow(), state, 4)
 		assert.NoError(err)
 		assert.Len(next, 4)
 	}
@@ -91,7 +91,7 @@ func TestEvaluateTransitions_TheLimitCountsEveryEdge(t *testing.T) {
 	}
 	static.SetFanIn("J")
 	static.AddTransition("J", workflow.End)
-	_, err = evaluateTransitions(static, "Seed", workflow.NewRawFlow(), state, 3)
+	_, err = evaluateTransitions(static, nil, "Seed", workflow.NewRawFlow(), state, 3)
 	var tooWide *fanOutTooWideError
 	assert.True(errors.As(err, &tooWide), "an ordinary fan-out of 4 past a limit of 3")
 }
@@ -109,7 +109,7 @@ func TestEvaluateTransitions_ARefusedArrayIsNotSplit(t *testing.T) {
 	state, err := workflow.NewState(map[string]any{"cells": make([]int, 4*maxFanOutWidth)})
 	assert.MustNoError(err)
 	allocs := testing.AllocsPerRun(1, func() {
-		_, err := evaluateTransitions(g, "Seed", workflow.NewRawFlow(), state, maxFanOutWidth)
+		_, err := evaluateTransitions(g, nil, "Seed", workflow.NewRawFlow(), state, maxFanOutWidth)
 		var tooWide *fanOutTooWideError
 		assert.True(errors.As(err, &tooWide))
 	})
@@ -131,10 +131,10 @@ func TestEvaluateTransitions_TheLimitCountsEveryForEachOfTheStep(t *testing.T) {
 
 	state, err := workflow.NewState(map[string]any{"as": []int{1, 2, 3}, "bs": []int{1, 2, 3}})
 	assert.MustNoError(err)
-	next, err := evaluateTransitions(g, "Seed", workflow.NewRawFlow(), state, 6)
+	next, err := evaluateTransitions(g, nil, "Seed", workflow.NewRawFlow(), state, 6)
 	assert.NoError(err)
 	assert.Len(next, 6)
-	_, err = evaluateTransitions(g, "Seed", workflow.NewRawFlow(), state, 5)
+	_, err = evaluateTransitions(g, nil, "Seed", workflow.NewRawFlow(), state, 5)
 	var tooWide *fanOutTooWideError
 	assert.True(errors.As(err, &tooWide))
 }

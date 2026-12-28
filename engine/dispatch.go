@@ -73,7 +73,8 @@ type dispatch struct {
 	// Set by load: the step's graph, its resolved input, and the carrier the task runs on.
 	graph         *workflow.Graph
 	fanIn         *faninmap.Map
-	state         workflow.State // the resolved input, kept pristine: the successors are folded from it
+	conditions    graphcache.Conditions // the graph's when expressions, parsed
+	state         workflow.State        // the resolved input, kept pristine: the successors are folded from it
 	inheritedRefs staterefs.Refs
 	heldBytes     int // the input bytes the host call holds: the claimed state and changes, and the refs resolved
 	priorChanges  workflow.Changes
@@ -638,7 +639,7 @@ func (e *Engine) load(ctx context.Context, d *dispatch) (done bool, err error) {
 	if !perFlow {
 		e.graphs.Point(graphKey, cg)
 	}
-	d.graph, d.fanIn = cg.Graph, cg.FanIn
+	d.graph, d.fanIn, d.conditions = cg.Graph, cg.FanIn, cg.Conditions
 
 	// Build the Flow carrier. A State built from JSON holds each field as JSON and decodes it only if
 	// something reads it - a step's state is a full input snapshot, so most fields on most steps are carried
@@ -1457,7 +1458,7 @@ func (e *Engine) complete(ctx context.Context, d *dispatch) (done bool, err erro
 	// as every other failure there does.
 	if !d.errorRouted && !d.covered && d.graph.IsFanOutSource(taskName) {
 		if tr, ok := d.graph.ErrorTransition(taskName); ok {
-			if _, width, werr := takenEdges(d.graph, taskName, d.result, d.successorBase); werr == nil && width > e.maxFanOutWidth {
+			if _, width, werr := takenEdges(d.graph, d.conditions, taskName, d.result, d.successorBase); werr == nil && width > e.maxFanOutWidth {
 				if e.addOnErr(d, fanOutTooWide(taskName, width, e.maxFanOutWidth)) == nil {
 					d.errorRouted, d.errorTarget, d.sleep = true, tr.To, 0
 				}
@@ -1665,7 +1666,7 @@ func (e *Engine) transition(ctx context.Context, d *dispatch) error {
 		nextTasks = []nextStep{{taskName: d.errorTarget}}
 	} else {
 		var err error
-		nextTasks, err = evaluateTransitions(graph, taskName, d.result, d.successorBase, e.maxFanOutWidth)
+		nextTasks, err = evaluateTransitions(graph, d.conditions, taskName, d.result, d.successorBase, e.maxFanOutWidth)
 		if err != nil {
 			return errors.Trace(e.failAndReturn(ctx, d, err))
 		}
