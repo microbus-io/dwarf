@@ -45,7 +45,8 @@ require (
 	golang.org/x/net v0.65.0 // indirect
 	golang.org/x/sys v0.51.0 // indirect
 	golang.org/x/text v0.45.0 // indirect
-	modernc.org/libc v1.82.2 // indirect
+	// Must be the version in the go.mod of modernc.org/sqlite; go get -u raises it past that
+	modernc.org/libc v1.80.1 // indirect
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.13.2 // indirect
 	modernc.org/sqlite v1.64.0 // indirect
