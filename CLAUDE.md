@@ -85,6 +85,53 @@ Further guidance within each:
 - **IMPORTANT: Do not add Claude as a co-author on git commits.** No `Co-Authored-By: Claude ...` trailer,
   in this repo or any sibling repo (e.g. `boolexp`) touched from a dwarf task.
 
+### Writing prose
+
+Write as one experienced engineer explaining something to another: plainly and precisely, without dumbing it down. The
+baseline is the [Google developer documentation style guide](https://developers.google.com/style). Address the reader
+as "you", use the active voice and the present tense, and put a condition before the instruction that depends on it.
+Keep the technical terms that the reader knows, and replace those that come from the implementation with what they mean
+to the reader.
+
+This applies in full to the public-facing docs: the docs site, the release notes, `README.md` and the godoc of exported
+identifiers. Internal prose is written for agents and can be denser, but is held to the three habits below as well.
+
+**Three habits make prose cryptic.** A sentence that has to be read twice usually has one of these. When editing, fix
+that sentence and leave alone the ones that read well.
+
+- **Qualifiers piled up at the end.** Work each one into the sentence where it belongs, or give it a sentence of its
+  own.
+  - No: *"One not archived yet, in the minute after it closes, is removed shortly after, without archiving it."*
+  - Yes: *"For about a minute after a flow closes, it is not archived yet. If you delete it during that time, it skips
+    the archive and is removed shortly after."*
+- **"It", "one" or "that" with nothing clear to point to.** Repeat the noun instead.
+  - No: *"It compares shards that are up: one refusing connections fails fast and reads as fast, which is what
+    `ShardInfo` is for."*
+  - Yes: *"The metric compares only shards that are up. A shard that refuses connections fails fast, so it looks like a
+    fast shard. To find a shard that is down, use `ShardInfo`."*
+- **A consequence left for the reader to work out.** Say what happens, and to whom.
+  - No: *"`Baggage` is replaced whole, and `nil` inherits it."*
+  - Yes: *"If you leave `Baggage` nil, the new flow inherits it from the original, so it runs with the identity of the
+    original's caller."*
+
+Do not fix these by chopping the text into a string of short rules, as in "If this, do this. This does that, except if
+this", which reads like a program rather than an explanation. Let sentences connect cause and effect, and do not
+explain what the reader already knows.
+
+When you reword a technical claim, check against the code that it still says who it applies to, when it applies, what
+happens by itself, and what the reader has to do. Keep defaults, exceptions and what happens on failure. A plainer
+sentence easily becomes an absolute one, such as "every microservice needs X" when only some do. If a page summarizes
+another, check that the two agree.
+
+Match the prose to the page's job. A landing page leads with what the reader can build. A tutorial says what to do and
+what the reader should see. A runbook says when to act and how to verify the result. A mission statement keeps its
+author's point of view.
+
+Two conventions win over the style guide:
+
+- **No em-dashes.** Use a comma, a period or a colon.
+- **Title Case for the headings of the docs site,** where the style guide asks for sentence case.
+
 ## Where the design docs live
 
 This root file is always loaded and holds only the conventions, core vocabulary, orientation, worktree rule and release steps below. The design
