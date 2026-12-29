@@ -503,13 +503,13 @@ type ShardSpec struct {
 	// 1 and 99 are fine). The index is encoded into every flow key created on the shard and drives
 	// routing, so the index-to-DSN mapping must be identical across all replicas and stable across
 	// restarts.
-	Index int
+	Index int `json:"index,omitzero"`
 	// DSN is the connection string of the shard's database (dialect auto-detected), used EXACTLY as
 	// given - the engine never formats or rewrites it, so a percent-encoded credential (a password
 	// "p@ss" written "p%40ss") survives intact. Each shard is declared with its own complete DSN. An empty
 	// DSN is only valid in test mode, where the DSN is a template (a "%d" is replaced with the shard index,
 	// which is what gives each shard its own isolated test database).
-	DSN string
+	DSN string `json:"dsn,omitzero"`
 	// MaxConnections is the shard's connection budget: the connections the replicas that dispatch the
 	// shard (up to two of them) share. Every other replica holds a reader pool of its own there - one
 	// connection, two at most - outside the budget, and each dispatcher keeps at least two, so the shard's
@@ -520,7 +520,7 @@ type ShardSpec struct {
 	// less. Shards that are databases on ONE server each take their own budget from that server's limit, so
 	// set it explicitly when shards share a server. Declare the SAME value for a shard on every replica, as
 	// with the shard set itself.
-	MaxConnections int
+	MaxConnections int `json:"maxConnections,omitzero"`
 	// Weight is the shard's share of new-flow placement, relative to the other shards. Left at 0, it is 1.
 	// SetShard rejects a weight above 1,048,576 (2^20); a fraction expresses a smaller share.
 	//
@@ -535,11 +535,11 @@ type ShardSpec struct {
 	// A shard the replica cannot currently read - no answer from it for about half a second - is left out of
 	// placement, whatever its weight, until it answers again; when no shard can be read, placement goes ahead
 	// over all of them. dwarf_placement_skipped counts the flows placed elsewhere.
-	Weight float64
+	Weight float64 `json:"weight,omitzero"`
 	// Cordoned excludes the shard from new-flow placement. Everything already resident proceeds
 	// normally: existing flows keep executing, and subgraph children, continuations (Continue),
 	// and forks - all shard-pinned - are still created on it. Use for retiring or overloaded shards.
-	Cordoned bool
+	Cordoned bool `json:"cordoned,omitzero"`
 }
 
 // maxWeight bounds a shard's placement weight. It feeds a weighted pick over a running sum, and finite weights can

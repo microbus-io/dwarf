@@ -38,8 +38,8 @@ const End = "END"
 // that executes it (see FlowStep.TaskName). URL is the dispatch target the
 // engine calls when the task is reached.
 type Task struct {
-	Name string
-	URL  string
+	Name string `json:"name"`
+	URL  string `json:"url,omitzero"`
 }
 
 // The kinds of transition, held in Transition.Kind. The empty kind is an ordinary transition: taken when
