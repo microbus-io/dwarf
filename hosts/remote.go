@@ -552,7 +552,7 @@ func asciiJSON(b []byte) string {
 // fields are the error's properties, as the errors package encodes them, so the cancellation flow.Retry returns keeps
 // its marker across the wire. Each field is read on its own, so one of an unexpected type costs only itself. The
 // errors package's own fields are not properties: the reply's status stands over statusCode, stack and trace are
-// dropped, and faultCode and severity are the error's own.
+// dropped, and faultCode is the error's own.
 func replyError(resp *http.Response) error {
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
 	var fields map[string]jsontext.Value
@@ -569,9 +569,6 @@ func replyError(resp *http.Response) error {
 				continue
 			case "faultCode":
 				_ = json.Unmarshal(raw, &traced.FaultCode, lenient)
-				continue
-			case "severity":
-				_ = json.Unmarshal(raw, &traced.Severity, lenient)
 				continue
 			}
 			var v any

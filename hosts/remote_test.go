@@ -616,10 +616,10 @@ func TestRemote_MapsReplies(t *testing.T) {
 			w.WriteHeader(http.StatusTeapot)
 			_, _ = w.Write([]byte(`{"error":null,"detail":"small"}`))
 		case "/fault":
-			// An error with a fault code, a severity and a property.
+			// An error with a fault code and a property.
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusConflict)
-			_, _ = w.Write([]byte(`{"error":"taken","statusCode":409,"faultCode":"seat_taken","severity":"WARN","seat":"4C"}`))
+			_, _ = w.Write([]byte(`{"error":"taken","statusCode":409,"faultCode":"seat_taken","seat":"4C"}`))
 		case "/redeliver":
 			// A raw reply, not a hosts.Mux's: a task server whose task armed the host's Redeliver.
 			_, _ = io.Copy(io.Discard, r.Body)
@@ -736,8 +736,7 @@ func TestRemote_MapsReplies(t *testing.T) {
 		err = remote.ExecuteTask(ctx, srv.URL+"/fault", workflow.NewFlow())
 		assert.Equal(http.StatusConflict, errors.StatusCode(err))
 		assert.Equal("seat_taken", errors.FaultCode(err))
-		assert.Equal("WARN", errors.Severity(err))
-		assert.Equal(map[string]any{"seat": "4C"}, errors.Convert(err).Properties, "the fault code and the severity are not properties")
+		assert.Equal(map[string]any{"seat": "4C"}, errors.Convert(err).Properties, "the fault code is not a property")
 		err = remote.ExecuteTask(ctx, srv.URL+"/nomessage", workflow.NewFlow())
 		if assert.Error(err) {
 			assert.Equal("", err.Error(), "an error with no message is not its JSON")
