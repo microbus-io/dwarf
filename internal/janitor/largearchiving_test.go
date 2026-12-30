@@ -117,7 +117,7 @@ func attemptAt(t *testing.T, r *rig, root int) time.Time {
 	if err := r.db.QueryRowContext(t.Context(), "SELECT archive_attempt_at FROM dwarf_flows WHERE flow_id=?", root).Scan(&at); err != nil {
 		t.Fatal(err)
 	}
-	return database.StoredTime(at)
+	return at
 }
 
 // setAttempt gives root an archive attempt at the given time.
@@ -146,7 +146,7 @@ func updatedAt(t *testing.T, r *rig, root int) time.Time {
 	if err := r.db.QueryRowContext(t.Context(), "SELECT updated_at FROM dwarf_flows WHERE flow_id=?", root).Scan(&at); err != nil {
 		t.Fatal(err)
 	}
-	return database.StoredTime(at)
+	return at
 }
 
 // holdRows holds a FOR UPDATE lock on flow's row in table until release is called.
@@ -253,7 +253,7 @@ func TestStage_StampGroupsAreAMillisecondApart(t *testing.T) {
 		var at time.Time
 		var n, isRoot int
 		assert.MustNoError(rows.Scan(&at, &n, &isRoot))
-		times, counts, roots = append(times, database.StoredTime(at)), append(counts, n), append(roots, isRoot)
+		times, counts, roots = append(times, at), append(counts, n), append(roots, isRoot)
 	}
 	assert.Equal([]int{stageGroup, 1, 1}, counts)
 	assert.Equal([]int{0, 0, 1}, roots, "the root last")
@@ -378,7 +378,7 @@ func TestStage_AnAttemptKeepsItsDay(t *testing.T) {
 	var latest time.Time
 	assert.MustNoError(r.db.QueryRowContext(ctx, "SELECT archived_at FROM "+migrations.FlowsTable(yesterday)+
 		" WHERE root_flow_id=? ORDER BY archived_at DESC LIMIT_OFFSET(1, 0)", root).Scan(&latest))
-	assert.True(database.StoredTime(latest).Before(r.archive.DayEnds(yesterday)), "inside the day: %v", latest)
+	assert.True(latest.Before(r.archive.DayEnds(yesterday)), "inside the day: %v", latest)
 }
 
 // TestStage_ADroppedDayIsReplaced pins an attempt whose day is dropped mid-copy: the next chunk fails on the missing
@@ -732,7 +732,7 @@ func TestStage_ArchiveTimesStopAtTheDaysEnd(t *testing.T) {
 	var latest time.Time
 	assert.MustNoError(r.db.QueryRowContext(ctx, "SELECT archived_at FROM "+migrations.FlowsTable(today)+
 		" WHERE root_flow_id=? ORDER BY archived_at DESC LIMIT_OFFSET(1, 0)", root).Scan(&latest))
-	assert.Equal(last, database.StoredTime(latest), "held at the day's last millisecond")
+	assert.Equal(last, latest, "held at the day's last millisecond")
 }
 
 // TestStage_AStaleDirectoryRowIsMoved pins the directory row of a flow staged into a day after another named it - a
@@ -1142,7 +1142,7 @@ func archivedByStages(t *testing.T, r *rig, day, root int) bool {
 		" ORDER BY flow_id LIMIT_OFFSET(1, 0)", root, root).Scan(&childAt); err != nil {
 		t.Fatal(err)
 	}
-	return database.StoredTime(rootAt).Sub(database.StoredTime(childAt)) >= time.Millisecond
+	return rootAt.Sub(childAt) >= time.Millisecond
 }
 
 // TestStage_EveryTreeOverTheThresholdIsStaged pins the batch's cap at the staging threshold: trees over it are each

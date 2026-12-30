@@ -1075,8 +1075,6 @@ func (e *Engine) deleteFlow(ctx context.Context, flowKey string) (err error) {
 		if err != nil {
 			return errors.Trace(err)
 		}
-		// The attempt's day must not shift with the MySQL driver's location.
-		at = database.StoredTime(at)
 		if stamp == 0 {
 			_, err := tx.ExecContext(ctx, "UPDATE dwarf_flows SET unpark_after_ms=1, archive_attempt_at="+none+" WHERE flow_id=?", noneArg, flowID)
 			live = 1

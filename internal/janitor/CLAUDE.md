@@ -261,8 +261,8 @@ per archived step: at 20 GB they came every 35-45 s and most of a step's WAL was
 - **The recheck under the root lock is the authority, not the scan:** a root selected and sized is moved only if it is
   still a closed root due, unstamped, and with no archive attempt when locked (`TestMove_TheLockRechecksEveryRoot`); a
   stamped one only if still stamped and due (`TestDelete_TheLockRechecksTheStamp`).
-- **The position's close time is normalized** (`database.StoredTime`) before it is bound back: a MySQL driver with a
-  DSN `loc` other than UTC places the stored wall clock in that location. The fault and checkpoint names are
+- **A shard's connections read times as UTC** whatever its DSN says, so the position's close time is bound back as
+  scanned (`internal/database/CLAUDE.md`). The fault and checkpoint names are
   `internal/diagnostics`' (`FaultReap*`, `CheckpointReap*`).
 
 ## The move (`move.go`)

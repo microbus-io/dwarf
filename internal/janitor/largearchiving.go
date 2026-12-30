@@ -388,7 +388,7 @@ func (l *LargeArchiving) next(ctx context.Context, q sequel.Executor) (root int,
 		if err == sql.ErrNoRows {
 			return 0, time.Time{}, false, nil
 		}
-		return id, database.StoredTime(t), err == nil, errors.Trace(err)
+		return id, t, err == nil, errors.Trace(err)
 	}
 	// From the position: the current tree itself, or the first after the last one finished. Only reading from the start,
 	// when that finds nothing, is a wrap - never inferred from where the position happens to be.

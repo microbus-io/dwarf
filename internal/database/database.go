@@ -35,6 +35,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
 	"github.com/microbus-io/errors"
 	"github.com/microbus-io/sequel"
 
@@ -210,17 +211,47 @@ func resolveShardDSN(cfg Config, shardIndex int, dsn string) string {
 	return strings.ReplaceAll(dsn, "%d", strconv.Itoa(shardIndex))
 }
 
+// scanUTC returns a DSN's driver, and the DSN with MySQL's and MariaDB's loc set to UTC, whatever it was. Every time
+// column holds a UTC wall clock with no zone, which their driver places in loc: another one shifts every time read, and
+// moves a wall clock that loc skips for daylight saving. The other drivers read such a column as UTC.
+func scanUTC(dsn string) (driverName string, utcDSN string, err error) {
+	db, err := sequel.Open("", dsn) // connects to nothing
+	if err != nil {
+		return "", "", errors.Trace(err)
+	}
+	driverName = db.DriverName()
+	db.Close()
+	if driverName != "mysql" && driverName != "mariadb" {
+		return driverName, dsn, nil
+	}
+	for _, scheme := range []string{"mysql://", "mariadb://"} {
+		if len(dsn) >= len(scheme) && strings.EqualFold(dsn[:len(scheme)], scheme) {
+			dsn = dsn[len(scheme):]
+			break
+		}
+	}
+	cfg, err := mysql.ParseDSN(dsn)
+	if err != nil {
+		return "", "", errors.Trace(err)
+	}
+	cfg.Loc = time.UTC
+	return driverName, cfg.FormatDSN(), nil
+}
+
 // openShard opens and migrates one shard from its resolved DSN, in test mode first wrapping it via
 // sequel.CreateTestingDatabase into an isolated, auto-dropped database.
 func openShard(ctx context.Context, cfg Config, dsn string, sc ShardConfig) (*sequel.DB, error) {
+	driverName, dsn, err := scanUTC(dsn)
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
 	if cfg.TestID != "" {
-		var err error
-		dsn, err = sequel.CreateTestingDatabase("", dsn, cfg.TestID)
+		dsn, err = sequel.CreateTestingDatabase(driverName, dsn, cfg.TestID)
 		if err != nil {
 			return nil, errors.Trace(err)
 		}
 	}
-	db, err := openAndMigrate(ctx, cfg, dsn, sc)
+	db, err := openAndMigrate(ctx, cfg, driverName, dsn, sc)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -229,8 +260,7 @@ func openShard(ctx context.Context, cfg Config, dsn string, sc ShardConfig) (*se
 
 // openAndMigrate opens a single connection, applies pool sizes and telemetry, runs schema migrations, and checks that
 // the connection's role owns the tables.
-func openAndMigrate(ctx context.Context, cfg Config, dsn string, sc ShardConfig) (*sequel.DB, error) {
-	const driverName = ""
+func openAndMigrate(ctx context.Context, cfg Config, driverName, dsn string, sc ShardConfig) (*sequel.DB, error) {
 	db, err := sequel.Open(driverName, dsn)
 	if err != nil {
 		return nil, errors.Trace(err)

@@ -98,5 +98,5 @@ func claimAttempt(ctx context.Context, h handle, root int, due string, dueArgs [
 func attemptOf(ctx context.Context, tx *sequel.Tx, root int) (time.Time, error) {
 	var at time.Time
 	err := tx.QueryRowContext(ctx, "SELECT archive_attempt_at FROM dwarf_flows WHERE flow_id=?", root).Scan(&at)
-	return database.StoredTime(at), errors.Trace(err)
+	return at, errors.Trace(err)
 }

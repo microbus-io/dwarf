@@ -167,6 +167,11 @@ migration section is `-- DRIVER: mysql mariadb`; a section marked `mysql` alone 
 which then has no tables. A switch whose `default` arm is the MySQL form needs nothing. Test the `mariadb` name with a
 `mariadb://` testing DSN: a MySQL-format DSN to the same server exercises only `mysql`.
 
+**A MySQL or MariaDB shard is opened with `loc=UTC`, whatever its DSN says** (`scanUTC`). Every time column holds a UTC
+wall clock with no zone, and the driver places a scanned one in `loc`. Another `loc` shifts every time read by its
+offset, and converting back does not undo it: the driver's `time.Date` moves a wall clock that `loc` skips for daylight
+saving, such as 02:30 on 2026-03-08 in New York, by an hour. So a scanned time is right as it is; do not adjust one.
+
 **SQL Server.** Enable `READ_COMMITTED_SNAPSHOT ON` per shard database for Postgres-like non-blocking reads and
 near-zero deadlock risk. No other tuning mandatory. It does not cover a write's read of its own table, which the
 engine makes seek instead (below).

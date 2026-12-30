@@ -112,7 +112,6 @@ func scanClosed(ctx context.Context, q sequel.Executor, seams *seamster.Seamster
 		r.attempted = attempted != 0
 		// The position is bound back as this instant (restriction): a MySQL driver with a DSN loc other than UTC places
 		// the stored wall clock in that location, and binding it as found would seek hours off.
-		r.updatedAt = database.StoredTime(r.updatedAt)
 		roots = append(roots, r)
 		oldest = max(oldest, time.Duration(ageMs*float64(time.Millisecond)))
 	}

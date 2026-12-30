@@ -242,7 +242,6 @@ func scanStamped(ctx context.Context, q sequel.Executor, seams *seamster.Seamste
 		if err := rows.Scan(&r.flowID, &r.updatedAt, &r.createdHour); err != nil {
 			return nil, errors.Trace(err)
 		}
-		r.updatedAt = database.StoredTime(r.updatedAt)
 		roots = append(roots, r)
 	}
 	return roots, errors.Trace(rows.Err())
