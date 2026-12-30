@@ -281,10 +281,9 @@ each has returned.
     such a record cannot say which error the deadline caused, so it rewrites an error the operation went on to
     return of its own, and a driver error that hides the deadline misses it.
   - *504 where a retry could do the work twice*, recorded on the call (`ingressCall`): a commit that may have landed
-    (`noteUncertainCommit`, in Create's, Continue's, Fork's and Resume's transactions: the closure ran to its end with
+    (`noteUncertainCommit`, in Create's, Continue's and Fork's transactions: the closure ran to its end with
     its context alive, and the deadline then ended the commit) - a retried Create, Continue or Fork makes a second
-    flow, and a retried Resume selects the flow's next interrupted step afresh and hands it this Resume's data; and
-    Run's wait once its flow exists (`noteCreated`), awaited by its key. A context already ended at the closure's end
+    flow, where a retried Resume names the prompt it answers and is a 409; and Run's wait once its flow exists (`noteCreated`), awaited by its key. A context already ended at the closure's end
     means database/sql refuses the COMMIT, as `sql.ErrTxDone` is its rollback: both certain, so both 503. Do not
     answer either 504 case 503: a caller retries a 503. **An established 504 stands over a Shutdown** that cancelled
     the call after it, whose 503 would invite the retry.
@@ -292,7 +291,7 @@ each has returned.
   Pinned by `TestIngress_ADatabaseDeadlineIs503` (fails with the marking off), `TestIngress_AnUncertainCommitIs504`
   (a stream error a 503, a 400 and a 408 kept, the 504 over a Shutdown), and at the operations
   `TestDeadline_ALostCreateCommitIs504`, `TestDeadline_AResumeCutShortBeforeItsTransactionIs503`,
-  `TestDeadline_ALostResumeCommitIs504` (two interruptions, one left; fails with Resume's note off) and
+  `TestDeadline_ALostResumeCommitIs503` (two interruptions, the retry a 409 that leaves the other) and
   `TestDeadline_ARunCutShortInItsWaitIs504` (fails with the created mark off). A background pass logs a deadline that
   ended it, and not a stop (`logSweepError`, `logExpireError`).
 - **The check of `started` and the count-in share `ingressMu` with `closeIngress`.** Checked outside it, a call
@@ -417,63 +416,59 @@ schedule), never the engine's.
 (`completed`/`failed`/`terminated`/`cancelled`) it returns the flow's `final_state` (plus
 `Error`/`TerminateReason`/`CancelReason`) - a terminated flow has none, its `State` empty; for
 `interrupted` it returns the interrupted step's merged `state+changes` and its `interrupt_payload`. When the
-flow has several interrupted steps, Snapshot picks the **same one the next `Resume` will resolve** - the one
+flow has several interrupted steps, Snapshot reports one - the one
 the flow row records (`stopped_step_id`), then the earliest-`updated_at` (`step_id` tiebreak), *not* by
-`step_depth` - so a Snapshot reports exactly the interrupt the next Resume acts on, and the one
-`StoppedTaskName` names. **The record must come first:** the interrupt that commits its flow-row write first is
+`step_depth` - which is the one `StoppedTaskName` names; `Interrupts` lists them all. **The record must come first:** the interrupt that commits its flow-row write first is
 recorded, and a sibling can write its step earlier (or in the same millisecond) yet commit later, so ordering by
 `updated_at` alone reports a different interrupt than `StoppedTaskName`. Pinned by
 `fixtures/interruptselectionflow_test.go`'s `TestInterruptSnapshotFollowsTheRecordedInterrupt`. For a `running` flow it returns the status with an **empty `State`** -
 dwarf does not reconstruct live in-flight merged state (a fan-out included). Exposing a
 live fan-out snapshot is a deliberately-deferred decision; confirm against product intent before implementing.
 
-**Resume** - Continues a flow paused by `flow.Interrupt`. Must be addressed by the **root** flow key (400 on a
-subgraph-child key), so it walks only down: the interrupted subgraph chain (`interruptedSubgraphChain`) from the root
-to the leaf interrupted step Snapshot reports. Records resume data on the leaf's `resume_data` column (the leaf
+**Resume** - Answers one interrupt, by the key of the flow that asks and the interrupt's name. The flow can be a
+subgraph child, the one lifecycle mutation that takes such a key: a name belongs to one flow, so the key says which
+prompt is meant, where the root's would stand for every flow beneath it. The name is not looked for in other flows of
+the tree. `waitingPrompt` finds the step (`namedPromptSQL`, through `idx_dwarf_steps_interrupt_name`): `interrupted` and
+owning no park, a 409 otherwise, and the chain is the walk up from the flow (`surgraphChainIn`), so the cost is the
+flow's depth, whatever the size of the tree. Records resume data on the leaf's `resume_data` column (the leaf
 already has `interrupt_done=1`, set when the task armed `flow.Interrupt`); on re-dispatch the task's `flow.Interrupt`
 call returns that data with `yield=false`. Resume data is **not** merged into `state`/`changes` - the task receives it
 as the return value. The chain is then woken from the leaf up (`wakeChain`, `chainwake.go`): the leaf reset to
 `pending`, each caller re-parked on its child only once that child holds no interrupted step, and each flow set
-`running` only once it holds none. If multiple fan-out siblings interrupt, each `Resume` handles one; the flow returns
-to `running` only when no interrupted steps remain.
+`running` only once it holds none. The flow returns to `running` only when no interrupted steps remain.
 - **Do not re-park every caller of the chain.** Two interrupted leaves under one caller - a fan-out inside a subgraph -
   both run through it: re-parked when the first is resumed, it leaves its flow, and so the root, with no interrupted
-  step, so the root runs while the second leaf waits on its human, and every later Resume of the root is a 409. Walked
-  from the leaf up, the walk stops at the first flow that still holds an interrupted step: its caller, and every flow
-  above it, stay interrupted, and the next Resume walks down to the leaf still waiting.
+  step, so the root reads as running while the second leaf waits on its human, and every later Resume, which requires an
+  interrupted root, is a 409. Walked from the leaf up, the walk stops at the first flow that still holds an interrupted
+  step: its caller, and every flow above it, stay interrupted.
 - **A caller left interrupted takes the prompt still waiting:** each one's `interrupt_payload` is set, bottom-up, to
   that of the step its child flow now records it stopped at (`repointPrompts`). An interrupt writes its payload onto
   every caller of its chain whose payload is empty, so a shared caller holds the first leaf's prompt; kept, Snapshot of
   the root would report the prompt just answered.
-- **The leaf flip requires a leaf** (`parked_child_flow_id=0`), beside its lease: `interruptedSubgraphChain` reads
-  the tree's flows and its interrupted steps in two queries, so a child read running that interrupts before the
-  second leaves its caller selected as the leaf. Only a caller owns a park - the interrupt leaves the owner the spawn
-  wrote - so the stale selection rolls back as a 409, where a caller flipped pending would run while its child
-  waits. Pinned by `TestWakeChain_ACallerIsNeverWokenAsALeaf` (fails without the guard).
+- **The leaf flip requires a leaf** (`parked_child_flow_id=0`), beside its lease. A caller whose child waits is
+  interrupted too, and can hold a name of its own, from before a `flow.Retry`. Only a caller owns a park - the interrupt
+  leaves the owner the spawn wrote - so `waitingPrompt` leaves it out, and the flip rolls back as a 409 if a selection
+  did not: flipped pending, it would run while its child waits. Pinned by `TestWakeChain_ACallerIsNeverWokenAsALeaf`
+  (fails without the guard) and `TestInterrupts_ACallerThatAskedBeforeIsNoPrompt`.
 - **The steps are locked before the flows**, the order `handleInterrupt` takes the same rows in: the first statement
   writes every step of the chain, then the root's row is locked, and each flow's interrupted steps are read under
   both - its earliest through the partial `idx_dwarf_steps_interrupted` (`nextInterruptedSQL`), since the stops job's
   walk wakes every leaf of a wide flow one at a time, and through the flow index each wake would read the whole flow.
   MySQL and MariaDB, with no partial index, read it through `interrupted_flow_id` and `interrupted_at`
   (`nextInterruptedMySQL`), which the interrupt sets and every write out of `interrupted` clears, as they read
-  Snapshot's prompt and Resume's selection (`internal/migrations/CLAUDE.md`). Any other interrupt or wake through the
+  Snapshot's prompt and Interrupts' selection (`internal/migrations/CLAUDE.md`). Any other interrupt or wake through the
   chain shares a caller with it - the root's own caller of the subtree - and waits there.
 
 Pinned by `fixtures/sharedcallerinterruptflow_test.go` (two leaves under one caller, one level and two levels down,
 each resumed in turn; it fails with every caller re-parked, and with the prompts not re-pointed).
 
-**The leaf flip is fenced on the leaf's `lease_seq` as the query that SELECTED the leaf read it**
-(`interruptedSubgraphChain` returns it), not on `status='interrupted'` alone: `flow.Retry` re-runs the same step row, so after another Resume the leaf can be interrupted again, and a status-only flip hands the
-stale Resume's payload to that later prompt. Every re-interrupt follows a claim, which raises `lease_seq`. **Do not
-re-read the generation after the selection**: a re-interrupt in between is then taken for the one selected, and
-with an interrupted sibling the stale payload also skips the prompt the flow recorded as next. A zero-row flip
-rolls back with a 409. **The selection reads every flow's record with its steps' leases, in one statement**
-(`interruptedLeavesSQL`): read apart, or the chain picked from reads made at different moments, a record a peer's
-Resume moved in between - Gate answered, re-run by its Retry and interrupted again, the record now the waiting
-sibling - picks Gate's new prompt, whose lease is the one read, so the fence passes and the payload goes to the wrong
-prompt. Pinned by `TestResume_ConcurrentResumesOfOneLeaf`, `TestResume_StaleResumeOfAReinterruptedLeaf` (frozen right
-after the selection and just before the transaction, with and without a sibling, and between the flows read and the
-steps read, with a sibling) and `TestResume_AChainIsSelectedFromOneRead` (the same between a root and its child).
+**The leaf flip is fenced on the leaf's `lease_seq` as the query that SELECTED the leaf read it**, not on
+`status='interrupted'` and the name alone: `flow.Retry` re-runs the same step row, which can ask again under the same
+name, so after another Resume a flip fenced on those hands the stale Resume's payload to that later asking. Every asking
+follows a claim, which raises `lease_seq`. **Do not re-read the generation after the selection**, and **do not look the
+name up again when the flip matches nothing**: either takes the later asking for the one selected. A zero-row flip rolls
+back with a 409. Pinned by `TestResume_ConcurrentResumesOfOneLeaf` and `TestResume_StaleResumeOfAReinterruptedLeaf`
+(frozen right after the selection and just before the transaction, with and without a sibling).
 
 **Terminate** - Stops a running or interrupted tree, forcefully and unconditionally: every step of it that comes up for
 dispatch is failed `terminated` without running, routed to no `onError`, and the tree closes `terminated` from the
@@ -1034,13 +1029,13 @@ holds a snapshot for its whole run, feeding the vacuum slowdown below, on the ca
 A subgraph child flow has a real flowKey (a task inside it reads its own via `flow.FlowKey()`, and the lists with
 `IncludeSubgraphs` surfaces it), but that key is a **read** handle, not a write unit: a child cannot be mutated
 independently because its parent is parked waiting on it, and the unit for any lifecycle change is the whole tree.
-So the **lifecycle mutations reject a subgraph-child key with 400** (`surgraph_flow_id != 0`): `Resume`, `Terminate`,
-`Cancel`, `Delete` and `Continue`. The rejection is folded into
+So the **lifecycle mutations reject a subgraph-child key with 400** (`surgraph_flow_id != 0`): `Terminate`,
+`Cancel`, `Delete` and `Continue`. `Resume` is the exception, since its name makes the key precise (under **Resume**). The rejection is folded into
 each operation's existing flow-row SELECT (no extra round-trip;
 the 404-not-found check still takes precedence). The caller addresses the tree by the **root** key instead - which
-it always holds (it came from `Create`/`Run`/`Continue`, or from a list of roots). The rationale per op: `Resume`/
-`Terminate` are inherently tree-wide (they walk up to the root and down), so a child key is just a confusing alias for
-the root (and `Cancel` likewise covers the whole tree); `Delete` cascades *down* only, so deleting a child directly would strand the parent's surgraph step; and
+it always holds (it came from `Create`/`Run`/`Continue`, or from a list of roots). The rationale per op:
+`Terminate` and `Cancel` are inherently tree-wide, so a child key is just a confusing alias for
+the root; `Delete` cascades *down* only, so deleting a child directly would strand the parent's surgraph step; and
 `Continue` of a child would spin up a detached top-level flow from the subgraph's final state. **Reject, not
 silently widen** - widening
 `Delete(childKey)` into a whole-tree delete is a
@@ -1050,7 +1045,7 @@ History hands a child key out on its caller step (`FlowStep.SubgraphKey`, read f
 already makes). That grants a root-key holder nothing new: `History` already returns every child step's key, and
 `Step` reads any of them. What a subgraph-child key *is* good for: **introspection** - `Snapshot`, `Fingerprint`, `History`,
 `Interrupts` and `Step` all operate on that child's own subtree - and **`Fork`**, which intentionally accepts any recorded step,
-including one deep inside a subgraph. `fixtures/subflowguardflow_test.go` pins both halves (the `Resume`/`Terminate`/`Delete`/`Continue`
+including one deep inside a subgraph. `fixtures/subflowguardflow_test.go` pins both halves (the `Terminate`/`Delete`/`Continue`
 400 rejections, introspection + listing by subgraph URL still working); `fixtures/gracefulcancelflow_test.go` pins
 `Cancel`'s.
 
@@ -2813,13 +2808,13 @@ top-level flow runs (`failStep` for a failing last-arriver, the `processStep` co
 completing last-arriver; both call `deliverFlowFailureToParent` when `failFlow` becomes true). It is **not** an
 eager terminalization on the first branch error. **Do not fail the child eagerly** (a `failStep` short-circuit
 straight into `deliverSubgraphError`, bypassing cohort accounting): it strands the child's *other* live branches
-and any subgraph descendants they parked on, because every tree walk skips a closed flow (`Resume`'s down-walk
-descends only `interrupted` children; `terminateSubtree`/`allSubgraphFlows` stop at terminal nodes; the parked-caller
+and any subgraph descendants they parked on, because every tree walk skips a closed flow (`Resume`
+requires an interrupted root; `terminateSubtree`/`allSubgraphFlows` stop at terminal nodes; the parked-caller
 wedge sweep sees a *terminal* caller step, not `running`+`parkedSubgraph`), so the stranded sub-tree has no path
 out but `Delete`. Deferring the child's failure to cohort resolution means every branch has settled (completed or failed)
 before the child terminalizes, so there is no live sibling to strand - and a sibling parked on a grandchild that
-*interrupts* propagates up normally, so the whole tree parks `interrupted` and a root `Resume` still threads down
-to it (rather than the grandchild's approval being silently cancelled). `deliverSubgraphError` is used **only**
+*interrupts* propagates up normally, so the whole tree parks `interrupted` and a `Resume` still reaches it
+ (rather than the grandchild's approval being silently cancelled). `deliverSubgraphError` is used **only**
 by the wedge sweep (a wedged caller whose child already went terminal); the live failStep path does not call it.
 Defense in depth for any residual orphan is
 `recoverOrphanedSubgraphChildren` (see "Background Recovery"). `fixtures`/`engine`
@@ -2918,10 +2913,6 @@ tree first, so each walk works whether its starting flow is the root or a mid-tr
 - `allSubgraphFlows` (the descendant set of `terminateSubtree`) - BFS *down* through
   **non-terminal** nodes only, stopping at a terminal node. Started from a mid-tree flow, as the orphan sweep
   does, it means "descendants of *this* node", not "the whole tree."
-- `interruptedSubgraphChain` (Resume's *down*-walk) - one tree scan plus **one** batched query for every flow's
-  interrupted leaf (`status=interrupted`, ordered by flow, then Snapshot's order - the recorded step, then the
-  earliest `updated_at` - first row per flow taken in memory), then descends by `surgraph_step_id`. SQL does the
-  ordering, so there is no fragile Go-side timestamp comparison (the leaf is the one Snapshot reports).
 
 **The *up*-walk, `surgraphChain` (Resume, Fork, interrupt propagation), does NOT ride the tree scan.** It
 follows `surgraph_flow_id`/`surgraph_step_id` up to the root by primary key, one round trip per level: each
@@ -2947,10 +2938,10 @@ elsewhere - the Retry's retirement, the wedge sweep, and `Step`-navigation.)
 
 **Consistency.** Denormalized and written only at creation and at a retirement, it is low-risk, but a creation path that
 forgot to set it (or set it wrong on a fork descendant) would silently drop rows from tree scans - and, because the
-down-walks ride the same scan, mis-route a Terminate/Resume. `TestRootFlowID_*` (engine package, white-box) pins the
+down-walks ride the same scan, mis-route a Terminate. `TestRootFlowID_*` (engine package, white-box) pins the
 three population paths: top-level self-root, subgraph inheritance, and Fork self-root + non-inheritance; `Continue`
 starting a fresh root. `fixtures/deepsubgraphflow_test.go` pins the walks themselves at depth 5: a leaf interrupt
-propagating up to the root, Resume descending back to the leaf with state threaded through every level, and a root
+propagating up to the root, a Resume of the leaf waking every level above it with state threaded through each, and a root
 Terminate tearing down the whole interrupted tree.
 
 ### Interrupt/Resume Propagation Across Subgraphs
@@ -2960,10 +2951,8 @@ walk to the root surgraph, collecting flow IDs and parked surgraph step IDs, the
 the chain with bulk `UPDATE ... WHERE flow_id IN (...)` / `WHERE step_id IN (...)`. This ensures the caller awaiting
 the top-level flow sees `interrupted`.
 
-**Resume propagation (both directions)** runs in one transaction: the mechanics are under **Resume** in "Engine
-Operations", and how the down-walk picks each flow's interrupted step (Snapshot's selection) and descends by
-`surgraph_step_id` under `interruptedSubgraphChain` in "Denormalized root pointer" - never by depth, which is
-ambiguous when parallel subgraph callers share one. One fan-out sibling may interrupt while the others run to
+**Resume propagation (up)** starts at the flow that asks and runs in one transaction: the mechanics are under
+**Resume** in "Engine Operations". One fan-out sibling may interrupt while the others run to
 completion: the first marks the flow `interrupted`, and it returns to `running` only when no interrupted step remains
 at any level.
 

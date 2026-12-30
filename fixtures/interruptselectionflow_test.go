@@ -19,6 +19,7 @@ package fixtures
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"testing"
 	"time"
 
@@ -29,6 +30,7 @@ import (
 	"github.com/microbus-io/dwarf/internal/enginetest"
 	"github.com/microbus-io/dwarf/internal/keys"
 	"github.com/microbus-io/dwarf/workflow"
+	"github.com/microbus-io/errors"
 	"github.com/microbus-io/testarossa"
 )
 
@@ -87,11 +89,11 @@ func interruptedStepCount(t *testing.T, eng *engine.Engine, flowKey string) int 
 	return n
 }
 
-// TestInterruptSnapshotMatchesResume pins that Snapshot reports the same interrupted step Resume will
-// resolve next - selected by updated_at (earliest), NOT by step_depth/step_id. Two fan-out siblings
+// TestInterruptSnapshotReportsTheEarliest pins which interrupted step Snapshot reports: the earliest by updated_at, NOT by
+// step_depth/step_id. Two fan-out siblings
 // interrupt; sibling A interrupts first (earliest updated_at) while B is gated. Snapshot must report A; the
 // removed `ORDER BY step_depth DESC, step_id DESC` selection would have reported B.
-func TestInterruptSnapshotMatchesResume(t *testing.T) {
+func TestInterruptSnapshotReportsTheEarliest(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
 	ctx := context.Background()
@@ -155,30 +157,29 @@ func TestInterruptSnapshotMatchesResume(t *testing.T) {
 	awaitPropagatedInterrupts(t, eng, flowKey, 2, time.Minute)
 	assert.Equal(2, interruptedStepCount(t, eng, flowKey))
 
-	// Snapshot must report A (earliest updated_at = the next Resume's target), not B.
+	// Snapshot must report A (earliest updated_at), not B.
 	out, err := eng.Snapshot(ctx, flowKey)
 	assert.NoError(err)
 	assert.Equal(workflow.StatusInterrupted, out.Status)
 	assert.Equal("A", stateVal(out.InterruptPayload, "branch"))
 
-	// Resume resolves exactly that step (A); afterward only B remains interrupted, and Snapshot reports B -
-	// proving Snapshot tracked Resume's selection.
+	// Once A is answered only B remains interrupted, and Snapshot reports B.
 	// Resume resets the leaf to `pending` inside its own transaction, so B is the only interrupted step the
 	// moment it returns - this is an assertion, not a wait.
-	assert.NoError(eng.Resume(ctx, flowKey, nil))
+	assert.NoError(enginetest.ResumeTask(ctx, eng, flowKey, "A", nil))
 	assert.Equal(1, interruptedStepCount(t, eng, flowKey))
 	out, err = eng.Snapshot(ctx, flowKey)
 	assert.NoError(err)
 	assert.Equal("B", stateVal(out.InterruptPayload, "branch"))
 
 	// Resume B; the flow completes.
-	assert.NoError(eng.Resume(ctx, flowKey, nil))
+	assert.NoError(enginetest.ResumeOnly(ctx, eng, flowKey, nil))
 	final, err := eng.Await(ctx, flowKey)
 	assert.NoError(err)
 	assert.Equal(workflow.StatusCompleted, final.Status)
 }
 
-// TestInterruptSnapshotFollowsTheRecordedInterrupt pins that Snapshot, Resume and StoppedTaskName agree when the
+// TestInterruptSnapshotFollowsTheRecordedInterrupt pins that Snapshot and StoppedTaskName agree when the
 // step rows' order and the flow row's record disagree. The flow row records the interrupt whose flow-row write
 // committed first; a sibling can write its step earlier yet commit later (or in the same millisecond). The test
 // forges that shape by backdating B's step past A's, which A's record must outrank: ordering by updated_at alone
@@ -255,22 +256,21 @@ func TestInterruptSnapshotFollowsTheRecordedInterrupt(t *testing.T) {
 	assert.NoError(err)
 	assert.Equal("A", stateVal(out.InterruptPayload, "branch"), "Snapshot reports the recorded interrupt")
 
-	// Resume resolves that same step, so B is the one left.
-	assert.NoError(eng.Resume(ctx, flowKey, nil))
+	// Once A is answered, B is the one left.
+	assert.NoError(enginetest.ResumeTask(ctx, eng, flowKey, "A", nil))
 	out, err = eng.Snapshot(ctx, flowKey)
 	assert.NoError(err)
 	assert.Equal("B", stateVal(out.InterruptPayload, "branch"))
-	assert.NoError(eng.Resume(ctx, flowKey, nil))
+	assert.NoError(enginetest.ResumeOnly(ctx, eng, flowKey, nil))
 	final, err := eng.Await(ctx, flowKey)
 	assert.NoError(err)
 	assert.Equal(workflow.StatusCompleted, final.Status)
 }
 
-// TestInterruptParallelSubgraphResume exercises the surgraph_step_id-based interrupt descent: a parent
-// fans out to two parallel subgraph callers at the SAME depth, each child interrupts, and Resume must
-// descend into the child belonging to the caller it walked (depth-matching would be ambiguous across the
-// two same-depth callers). Resuming each turn delivers a distinct token to exactly one child; the flow
-// completes with both children's own results, proving no cross-delivery / double-resume.
+// TestInterruptParallelSubgraphResume pins that an answer reaches the subgraph it names. A parent fans out to two
+// parallel subgraph callers at the SAME depth, and each child interrupts under the same name. The two are answered in the
+// reverse of the order they are listed in, each with a token of its own, and the flow completes with each child's own
+// result. The parent's key does not stand for a child's: under it the name is a 409, and both keep waiting.
 func TestInterruptParallelSubgraphResume(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
@@ -299,7 +299,7 @@ func TestInterruptParallelSubgraphResume(t *testing.T) {
 	})
 	mux.HandleTask("psub.verify:428/inner", func(ctx context.Context, f *workflow.Flow) error {
 		var resume map[string]any
-		yield, err := f.Interrupt("", map[string]any{"n": f.GetInt("n")}, &resume)
+		yield, err := f.Interrupt("approval", map[string]any{"n": f.GetInt("n")}, &resume)
 		if yield || err != nil {
 			return err
 		}
@@ -331,32 +331,19 @@ func TestInterruptParallelSubgraphResume(t *testing.T) {
 	flowKey, err := eng.Create(ctx, "psub.verify:428/parent", nil, nil)
 	assert.NoError(err)
 
-	// Wait until BOTH parallel callers have propagated their child's interrupt up to the parent before
-	// snapshotting. Snapshotting after only one has landed races the selection: the not-yet-visible
-	// sibling can carry an EARLIER updated_at (the engine stamps it via the database clock, and on
-	// Postgres NOW_UTC() is the transaction-start time, which is not ordered by commit/visibility), so the
-	// earliest-updated pick - which both Snapshot and Resume use - can shift between the Snapshot and the
-	// Resume. With both settled, the set is frozen and the two selections agree (the invariant under test).
 	awaitPropagatedInterrupts(t, eng, flowKey, 2, time.Minute)
 	assert.Equal(2, interruptedStepCount(t, eng, flowKey))
+	prompts, err := eng.Interrupts(ctx, flowKey, workflow.InterruptQuery{Limit: 10})
+	assert.MustNoError(err)
+	assert.Must(assert.Len(prompts, 2))
+	assert.Equal(http.StatusConflict, errors.StatusCode(eng.Resume(ctx, flowKey, "approval", nil)), "the parent asked nothing")
+	assert.Equal(2, interruptedStepCount(t, eng, flowKey))
 
-	// snapshotN returns the n of the child Snapshot says will resolve next (the propagated interrupt payload
-	// of the parent's earliest-updated interrupted caller).
-	snapshotN := func() int {
-		out, err := eng.Await(ctx, flowKey)
-		assert.NoError(err)
-		assert.Equal(workflow.StatusInterrupted, out.Status)
-		n, _ := stateVal(out.InterruptPayload, "n").(float64)
-		return int(n)
-	}
-
-	// Snapshot identifies the next child; Resume must deliver the token to THAT child (not the other
-	// same-depth caller's child). The token-to-n pairing is the assertion: a depth-matching descent would
-	// route the token to the wrong child while Snapshot pointed at this one.
-	first := snapshotN()
-	assert.NoError(eng.Resume(ctx, flowKey, map[string]any{"token": "R1"}))
-	second := snapshotN()
-	assert.NoError(eng.Resume(ctx, flowKey, map[string]any{"token": "R2"}))
+	last, first := prompts[1], prompts[0]
+	assert.NoError(eng.Resume(ctx, last.FlowKey, "approval", map[string]any{"token": "R1"}))
+	assert.Equal(1, interruptedStepCount(t, eng, flowKey), "the other child still waits")
+	assert.Equal(http.StatusConflict, errors.StatusCode(eng.Resume(ctx, last.FlowKey, "approval", map[string]any{"token": "R3"})), "a second answer")
+	assert.NoError(eng.Resume(ctx, first.FlowKey, "approval", map[string]any{"token": "R2"}))
 
 	final, err := eng.Await(ctx, flowKey)
 	assert.NoError(err)
@@ -366,10 +353,7 @@ func TestInterruptParallelSubgraphResume(t *testing.T) {
 	for _, r := range stateVal(final.State, "results").([]any) {
 		results[fmt.Sprint(r)] = true
 	}
-	// The child Snapshot reported first got R1; the second got R2 - the token reached the child Snapshot
-	// pointed at, proving the descent matched the selected caller.
-	assert.True(results[fmt.Sprintf("n%d-R1", first)], "expected n%d-R1 in %v", first, results)
-	assert.True(results[fmt.Sprintf("n%d-R2", second)], "expected n%d-R2 in %v", second, results)
+	assert.True(results[fmt.Sprintf("n%d-R1", last.Payload.GetInt("n"))], "%v", results)
+	assert.True(results[fmt.Sprintf("n%d-R2", first.Payload.GetInt("n"))], "%v", results)
 	assert.Equal(2, len(results))
-	assert.NotEqual(first, second)
 }

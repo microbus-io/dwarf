@@ -541,7 +541,7 @@ func (e *Engine) recoverWedgedSubgraphParks(ctx context.Context, db *sequel.DB, 
 // parent's sibling child is still being cleaned up by the normal completion/error path. The guard reads the
 // PARENT's updated_at, which its terminal write stamps: the child's own is frozen at its last status change,
 // so a child running longer than minAge would pass it the instant its parent went terminal. An interrupted parent is
-// deliberately excluded (not terminal): a Resume of the root revives the interrupted branch, and a sibling child
+// deliberately excluded (not terminal): a Resume revives the interrupted branch, and a sibling child
 // running under it is healthy.
 func (e *Engine) recoverOrphanedSubgraphChildren(ctx context.Context, db *sequel.DB, shard int, minAge time.Duration) error {
 	rows, err := db.QueryContext(ctx,

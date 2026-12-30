@@ -576,7 +576,7 @@ func TestGracefulCancelFlow(t *testing.T) {
 			return
 		}
 		assert.NoError(eng.Cancel(ctx, flowKey, "test reason"))
-		assert.NoError(eng.Resume(ctx, flowKey, map[string]any{"answer": "yes"}))
+		assert.NoError(enginetest.ResumeOnly(ctx, eng, flowKey, map[string]any{"answer": "yes"}))
 
 		outcome, err = eng.Await(ctx, flowKey)
 		if !assert.NoError(err) {

@@ -144,7 +144,7 @@ func TestPayloadBytes_EveryWriterCountsWhatItWrites(t *testing.T) {
 		&workflow.FlowOptions{Baggage: map[string]any{"tenant": "t1"}})
 	assert.MustNoError(err)
 	enginetest.AwaitFlowStatus(t, e, done, workflow.StatusInterrupted, timeout)
-	assert.MustNoError(e.Resume(ctx, done, map[string]any{"reply": "yes"}))
+	assert.MustNoError(enginetest.ResumeOnly(ctx, e, done, map[string]any{"reply": "yes"}))
 	enginetest.AwaitFlowStatus(t, e, done, workflow.StatusCompleted, timeout)
 
 	// A fan-out with branches, and one with none, whose fan-in is inserted straight from the source.

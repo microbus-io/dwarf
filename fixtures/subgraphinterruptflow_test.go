@@ -29,6 +29,7 @@ import (
 
 	"github.com/microbus-io/dwarf/engine"
 	"github.com/microbus-io/dwarf/hosts"
+	"github.com/microbus-io/dwarf/internal/enginetest"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/testarossa"
 )
@@ -115,7 +116,7 @@ func TestSubgraphinterruptflow(t *testing.T) {
 		assert.Equal("input", stateVal(outcome.InterruptPayload, "need"))
 
 		// Resuming the root propagates the answer down to the inner leaf.
-		if !assert.NoError(eng.Resume(ctx, flowKey, map[string]any{"answer": "42"})) {
+		if !assert.NoError(enginetest.ResumeOnly(ctx, eng, flowKey, map[string]any{"answer": "42"})) {
 			return
 		}
 		outcome, err = eng.Await(ctx, flowKey)

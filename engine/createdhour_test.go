@@ -122,7 +122,7 @@ func TestCreatedHour_EveryRowCarriesItsFlowsHour(t *testing.T) {
 	movedHour := hour - back
 	rootKey := keys.NewFlowKey(shard, movedHour, rootID, rootToken)
 
-	if !assert.NoError(e.Resume(ctx, rootKey, nil)) {
+	if !assert.NoError(enginetest.ResumeOnly(ctx, e, rootKey, nil)) {
 		return
 	}
 	outcome, err = e.Await(ctx, rootKey)
@@ -323,7 +323,7 @@ func TestCreatedHour_WrongHourIsNotFound(t *testing.T) {
 	notFound("Continue", err)
 	err = e.Delete(ctx, wrongDone)
 	notFound("Delete", err)
-	err = e.Resume(ctx, wrongParked, nil)
+	err = e.Resume(ctx, wrongParked, "ask", nil)
 	notFound("Resume", err)
 	err = e.Cancel(ctx, wrongParked, "")
 	notFound("Cancel", err)

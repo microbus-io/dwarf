@@ -22,6 +22,7 @@ import (
 
 	"github.com/microbus-io/dwarf/engine"
 	"github.com/microbus-io/dwarf/hosts"
+	"github.com/microbus-io/dwarf/internal/enginetest"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/testarossa"
 )
@@ -93,7 +94,7 @@ func TestInterruptpersistflow(t *testing.T) {
 		assert.Equal(1, creations)
 
 		// Resume re-dispatches the same step; the body replays from the top.
-		err = eng.Resume(ctx, flowKey, map[string]any{})
+		err = enginetest.ResumeOnly(ctx, eng, flowKey, map[string]any{})
 		if !assert.NoError(err) {
 			return
 		}

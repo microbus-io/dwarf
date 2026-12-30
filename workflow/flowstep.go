@@ -62,8 +62,8 @@ type FlowStep struct {
 	// only by Engine.History; empty from Engine.Step.
 	//
 	// SubgraphKey is a read handle: pass it to Engine.Snapshot for the child's result, or to Await, Poll,
-	// Fingerprint or History. Operations that change a flow (Resume, Terminate, Cancel, Delete, Continue) reject
-	// it; they take the root's key.
+	// Fingerprint or History. Resume takes it too, to answer an interrupt of the child.
+	// The other operations that change a flow (Terminate, Cancel, Delete, Continue) reject it; they take the root's key.
 	Subgraph      bool       `json:"subgraph,omitzero"`
 	SubgraphKey   string     `json:"subgraphKey,omitzero"`
 	SubgraphURL   string     `json:"subgraphURL,omitzero"`

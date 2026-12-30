@@ -1115,7 +1115,7 @@ func TestDispatchers_ResumeOnAReaderRunsOnADispatcher(t *testing.T) {
 		return
 	}
 
-	assert.NoError(reader.Resume(ctx, fk, nil))
+	assert.NoError(enginetest.ResumeOnly(ctx, reader, fk, nil))
 	assert.Equal(0, reader.cache.Len(), "the reader rang no bell")
 	outcome, err = reader.Await(ctx, fk)
 	if assert.NoError(err) {

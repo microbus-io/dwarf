@@ -584,7 +584,7 @@ func killAndRecover(t *testing.T, point string) {
 	}
 	assert.Equal(1, askedBefore, "the interrupted step ran again before its Resume")
 
-	assert.NoError(e.Resume(ctx, flowKey, map[string]any{"answer": "yes"}))
+	assert.NoError(enginetest.ResumeOnly(ctx, e, flowKey, map[string]any{"answer": "yes"}))
 	awaitCtx, cancel := context.WithTimeout(ctx, 30*time.Second*enginetest.TimeoutScale())
 	defer cancel()
 	out, err := e.Await(awaitCtx, flowKey)

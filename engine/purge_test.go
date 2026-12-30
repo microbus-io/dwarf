@@ -275,21 +275,21 @@ func TestLifecycle_AnArchivedFlowAnswersAsAClosedOne(t *testing.T) {
 	flows, _ := treeCount(t, e, "dwarf_flows", "dwarf_steps", root)
 	assert.Zero(flows, "archived")
 
-	assert.Equal(http.StatusConflict, errors.StatusCode(e.Resume(ctx, rootKey, nil)), "Resume: not interrupted")
+	assert.Equal(http.StatusConflict, errors.StatusCode(e.Resume(ctx, rootKey, "ask", nil)), "Resume: not interrupted")
 	assert.NoError(e.Terminate(ctx, rootKey, "late"), "Terminate: a no-op")
 	assert.NoError(e.Cancel(ctx, rootKey, "late"), "Cancel: a no-op")
 	outcome, err := e.Snapshot(ctx, rootKey)
 	assert.NoError(err)
 	assert.Equal(workflow.StatusCompleted, outcome.Status, "the outcome as it was")
 
-	assert.Equal(http.StatusBadRequest, errors.StatusCode(e.Resume(ctx, childKey, nil)))
+	assert.Equal(http.StatusConflict, errors.StatusCode(e.Resume(ctx, childKey, "ask", nil)))
 	assert.Equal(http.StatusBadRequest, errors.StatusCode(e.Terminate(ctx, childKey, "x")))
 	assert.Equal(http.StatusBadRequest, errors.StatusCode(e.Cancel(ctx, childKey, "x")))
 
 	shard, hour, id, _, err := keys.ParseFlowKey(rootKey)
 	assert.NoError(err)
 	wrong := keys.NewFlowKey(shard, hour, id, "0000000000000000")
-	assert.Equal(http.StatusNotFound, errors.StatusCode(e.Resume(ctx, wrong, nil)))
+	assert.Equal(http.StatusNotFound, errors.StatusCode(e.Resume(ctx, wrong, "ask", nil)))
 	assert.Equal(http.StatusNotFound, errors.StatusCode(e.Terminate(ctx, wrong, "x")))
 	assert.Equal(http.StatusNotFound, errors.StatusCode(e.Cancel(ctx, wrong, "x")))
 }

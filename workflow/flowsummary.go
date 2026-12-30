@@ -76,7 +76,7 @@ type FlowSummary struct {
 	// ParentStepKey is the key of the step that called this flow as its subgraph, in the parent flow, and empty for a
 	// root flow. Pass it to Engine.Step or Engine.Fork.
 	ParentStepKey string `json:"parentStepKey,omitzero"`
-	// RootFlowKey is the key of the root of this flow's tree: its own key for a root flow. Resume, Cancel, Terminate,
-	// Delete and Continue take the root's key and reject a subgraph child's.
+	// RootFlowKey is the key of the root of this flow's tree: its own key for a root flow. Cancel, Terminate, Delete
+	// and Continue take the root's key and reject a subgraph child's.
 	RootFlowKey string `json:"rootFlowKey,omitzero"`
 }

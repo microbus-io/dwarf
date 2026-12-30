@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/microbus-io/dwarf/hosts"
+	"github.com/microbus-io/dwarf/internal/enginetest"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/errors"
 	"github.com/microbus-io/testarossa"
@@ -149,7 +150,7 @@ func TestArrayrefsflow(t *testing.T) {
 			out, err := eng.Await(ctx, fk)
 			assert.NoError(err)
 			assert.Equal(workflow.StatusInterrupted, out.Status, out.Error)
-			assert.NoError(eng.Resume(ctx, fk, nil))
+			assert.NoError(enginetest.ResumeOnly(ctx, eng, fk, nil))
 			out, err = eng.Await(ctx, fk)
 			assert.NoError(err)
 			assert.Equal(workflow.StatusCompleted, out.Status, out.Error)
@@ -165,7 +166,7 @@ func TestArrayrefsflow(t *testing.T) {
 			out, err = eng.Await(ctx, next)
 			assert.NoError(err)
 			assert.Equal(workflow.StatusInterrupted, out.Status, out.Error)
-			assert.NoError(eng.Resume(ctx, next, nil))
+			assert.NoError(enginetest.ResumeOnly(ctx, eng, next, nil))
 			out, err = eng.Await(ctx, next)
 			assert.NoError(err)
 			assert.Equal(workflow.StatusCompleted, out.Status, out.Error)

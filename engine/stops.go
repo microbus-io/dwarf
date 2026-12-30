@@ -373,13 +373,7 @@ func (e *Engine) wakeStoppingLeaf(ctx context.Context, db *sequel.DB, shard int,
 	if err != nil {
 		return false, errors.Trace(err)
 	}
-	var chain interruptChain
-	for _, id := range flowIDs {
-		chain.flows = append(chain.flows, id.(int))
-	}
-	for _, id := range stepIDs {
-		chain.callers = append(chain.callers, id.(int))
-	}
+	chain := chainOf(flowIDs, stepIDs)
 	rootWhere, keepStopped := "status NOT IN ("+database.TerminalStatusesSQL+")", true
 	if cancel {
 		rootWhere, keepStopped = rootWhere+" AND (parked&"+strconv.Itoa(stopTerminate)+")=0", false

@@ -303,13 +303,13 @@ func TestFaultSite_ResumeCommit(t *testing.T) {
 
 	// The Resume transaction fails once: Resume errors and the flow is still interrupted (leaf still parked).
 	e.diags.Seams().Inject(diagnostics.FaultResumeCommit)
-	err = e.Resume(ctx, fk, nil)
+	err = enginetest.ResumeOnly(ctx, e, fk, nil)
 	assert.Error(err)
 	assert.Equal(1, enginetest.CountRows(t, e, shard, "SELECT COUNT(*) FROM dwarf_flows WHERE flow_id=? AND status='"+workflow.StatusInterrupted+"'", flowID))
 	assert.Equal(1, enginetest.CountRows(t, e, shard, "SELECT COUNT(*) FROM dwarf_steps WHERE flow_id=? AND status='"+workflow.StatusInterrupted+"'", flowID))
 
 	// Retry (fault consumed): Resume succeeds and the flow completes.
-	assert.NoError(e.Resume(ctx, fk, nil))
+	assert.NoError(enginetest.ResumeOnly(ctx, e, fk, nil))
 	enginetest.AwaitFlowStatus(t, e, fk, workflow.StatusCompleted, 10*time.Second)
 	assertFaultRecoveryClean(t, e, reader)
 }

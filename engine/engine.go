@@ -1455,7 +1455,7 @@ func (e *Engine) Create(ctx context.Context, workflowURL string, initialState an
 
 // Snapshot returns a flow's outcome as it stands: its status, and for a closed flow its final state and its error or
 // reason - a terminated flow has no final state, and its State is empty. For an interrupted flow, State is the state at
-// the interrupt and InterruptPayload what flow.Interrupt was passed - of the interrupt the next Resume resolves, when
+// the interrupt and InterruptPayload what flow.Interrupt was passed - of one interrupt, when
 // several are pending; Interrupts lists them all. A running flow has an empty State: the state of work in progress is not assembled. An open flow
 // whose tree is being terminated reports Terminating, and one whose tree a Cancel is still reaching reports
 // Cancelling. Any flow key works, a subgraph child's included, and so does an
@@ -1483,22 +1483,27 @@ func (e *Engine) Fingerprint(ctx context.Context, flowKey string) (fingerprint s
 	return e.fingerprint(ctx, flowKey)
 }
 
-// Resume continues a flow paused by flow.Interrupt, addressed by its root flow key, whichever subgraph the interrupt
-// is in. resumeData goes to the interrupted task, as what its flow.Interrupt call returns when the task runs again;
-// it is not written to the flow's state, so a task that needs it there sets it. Each call resolves one interrupt -
-// the one Snapshot reports - and the flow runs again once none is left. Returns 404 for an unknown key, 400 for a
-// malformed key or a subgraph child's, or resume data that is not JSON-marshalable or holds text the database
-// cannot store, 413 for resume data over the size limit, and 409 for a flow that is not interrupted or is being
-// terminated, including one a Terminate asked to stop first.
-// A 504 means the database did not confirm the commit in time and it may have landed: check the flow before resuming
-// again, since a second Resume resolves the next interrupt.
-func (e *Engine) Resume(ctx context.Context, flowKey string, resumeData any) (err error) {
+// Resume answers an interrupt: the one that the flow waits on under name, which is the name its task passed to
+// flow.Interrupt, or the generated one that Interrupts lists. flowKey is the key of the flow whose task asks, so for a
+// task inside a subgraph it is the subgraph's, as Interrupts gives it and as flow.FlowKey returns in the task. The flow
+// runs again, and so does each flow above it that waits on nothing else.
+//
+// resumeData goes to the interrupted task, as what its flow.Interrupt call returns when the task runs again; it is not
+// written to the flow's state, so a task that needs it there sets it.
+//
+// An interrupt is answered once. Returns 409 if the flow has no interrupt under that name that waits, which includes one
+// already answered, and if the flow has closed or is being terminated. Returns 404 for an unknown key, 400 for a
+// malformed key, a name that is not valid (workflow.IsValidName), or resume data that is not JSON-marshalable or holds
+// text the database cannot store, and 413 for resume data over the size limit.
+//
+// A 503 is safe to retry: if the first call did land, the second is a 409.
+func (e *Engine) Resume(ctx context.Context, flowKey string, name string, resumeData any) (err error) {
 	ctx, release, err := e.admitIngress(ctx, "resume")
 	if err != nil {
 		return errors.Trace(err)
 	}
 	defer release(&err)
-	return e.resume(ctx, flowKey, resumeData)
+	return e.resume(ctx, flowKey, name, resumeData)
 }
 
 // Terminate forcefully, unconditionally stops a flow and every subgraph beneath it, addressed by its root flow key. It

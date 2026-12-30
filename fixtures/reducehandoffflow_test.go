@@ -22,6 +22,7 @@ import (
 
 	"github.com/microbus-io/dwarf/engine"
 	"github.com/microbus-io/dwarf/hosts"
+	"github.com/microbus-io/dwarf/internal/enginetest"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/testarossa"
 )
@@ -182,7 +183,7 @@ func TestReducehandoffflow(t *testing.T) {
 		if !assert.NoError(err) || !assert.Equal(workflow.StatusInterrupted, outcome.Status) {
 			return
 		}
-		assert.NoError(eng.Resume(ctx, key, map[string]any{"ok": true}))
+		assert.NoError(enginetest.ResumeOnly(ctx, eng, key, map[string]any{"ok": true}))
 		outcome, err = eng.Await(ctx, key)
 		if !assert.NoError(err) {
 			return

@@ -84,7 +84,7 @@ func TestInterruptNameFlow_Recorded(t *testing.T) {
 			assert.MustNoError(err)
 			assert.Equal("manager-approval", step.InterruptName, "in Step, %s", status)
 			if status == workflow.StatusInterrupted {
-				assert.MustNoError(eng.Resume(ctx, flowKey, nil))
+				assert.MustNoError(enginetest.ResumeOnly(ctx, eng, flowKey, nil))
 			}
 		}
 	})
@@ -146,7 +146,7 @@ func TestInterruptNameFlow_Reused(t *testing.T) {
 		outcome, err := eng.Await(ctx, flowKey)
 		assert.MustNoError(err)
 		assert.Equal(workflow.StatusInterrupted, outcome.Status)
-		assert.MustNoError(eng.Resume(ctx, flowKey, nil))
+		assert.MustNoError(enginetest.ResumeOnly(ctx, eng, flowKey, nil))
 		outcome, err = eng.Await(ctx, flowKey)
 		assert.MustNoError(err)
 		assert.Equal(workflow.StatusFailed, outcome.Status)
@@ -232,7 +232,7 @@ func TestInterruptNameFlow_Reused(t *testing.T) {
 				}
 				return counts[workflow.StatusInterrupted] == 1 && counts[workflow.StatusFailed] == 2
 			}), "one branch waits and the others fail: %v", counts)
-			assert.MustNoError(eng.Resume(ctx, flowKey, nil))
+			assert.MustNoError(enginetest.ResumeOnly(ctx, eng, flowKey, nil))
 			outcome, err := eng.Await(ctx, flowKey)
 			assert.MustNoError(err)
 			assert.Equal(workflow.StatusFailed, outcome.Status)
@@ -264,7 +264,10 @@ func TestInterruptNameFlow_NotReused(t *testing.T) {
 			}
 			prompts++
 			assert.Must(assert.True(prompts < 10))
-			assert.MustNoError(eng.Resume(ctx, flowKey, nil))
+			waiting, err := eng.Interrupts(ctx, flowKey, workflow.InterruptQuery{Limit: 10})
+			assert.MustNoError(err)
+			assert.Must(assert.True(len(waiting) > 0))
+			assert.MustNoError(eng.Resume(ctx, waiting[0].FlowKey, waiting[0].Name, nil))
 		}
 	}
 

@@ -143,7 +143,7 @@ func TestChaosSoak(t *testing.T) {
 					case 0:
 						_ = eng.Terminate(ctx, k, "chaos")
 					case 1:
-						_ = eng.Resume(ctx, k, map[string]any{"chaos": true})
+						_ = enginetest.ResumeOnly(ctx, eng, k, map[string]any{"chaos": true})
 					case 2:
 						_, _ = eng.Snapshot(ctx, k)
 					case 3:
@@ -480,7 +480,7 @@ func TestChaosSoak_Faults(t *testing.T) {
 					case 0:
 						_ = eng.Terminate(opCtx, k, "chaos")
 					case 1:
-						_ = eng.Resume(opCtx, k, map[string]any{"chaos": true})
+						_ = enginetest.ResumeOnly(opCtx, eng, k, map[string]any{"chaos": true})
 					case 2:
 						_, _ = eng.Snapshot(opCtx, k)
 					case 3:

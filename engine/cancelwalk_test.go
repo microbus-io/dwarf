@@ -278,7 +278,7 @@ func TestCancelWalk_ARunningStepsPromptInEitherOrder(t *testing.T) {
 				assert.MustNoError(err)
 				assert.Equal(workflow.StatusInterrupted, waiting.Status, "the prompt waits for its human")
 				assert.False(waiting.Cancelling)
-				assert.MustNoError(e.Resume(ctx, fk, map[string]any{"answer": "yes"}))
+				assert.MustNoError(enginetest.ResumeOnly(ctx, e, fk, map[string]any{"answer": "yes"}))
 			} else {
 				a.let()
 				awaitRows(t, e, fk, 1, "s.task_name='A' AND s.status='interrupted'", "A never interrupted")
@@ -533,7 +533,7 @@ func TestCancelWalk_APartialWakeThroughASharedCaller(t *testing.T) {
 	assert.MustNoError(err)
 	assert.Equal(workflow.StatusInterrupted, snap.Status, "the root waits on the handler")
 	assert.Equal("recovered", snap.InterruptPayload.GetString("q"), "and reports its prompt")
-	assert.NoError(e.Resume(ctx, fk, map[string]any{"a": "yes"}), "Resume reaches the handler")
+	assert.NoError(enginetest.ResumeOnly(ctx, e, fk, map[string]any{"a": "yes"}), "Resume reaches the handler")
 
 	out, err := e.Await(ctx, fk)
 	assert.MustNoError(err)

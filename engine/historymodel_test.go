@@ -83,7 +83,7 @@ import (
 //     transition, which inserts its successors to be preempted. A loss under the mark counts as any loss does, and every
 //     flow closed under it - by a loss, a cohort or a completion - closes terminated; a child's close is delivered to its
 //     caller, which is preempted, so the tree closes from the bottom up.
-//   - Interrupted steps are addressed in the order they interrupted. Resume re-pends the first with the resume
+//   - Resume answers one interrupted step, by its flow and its name, in no fixed order, and re-pends it with the resume
 //     data, which its next execution receives; a flow runs again once none of its steps is interrupted. Resume of a
 //     tree that is not interrupted is refused. Cancel and Terminate of a closed tree change nothing.
 //   - Lease recovery re-pends a running step whose lease lapsed, and the engine claims it again: a second execution,
@@ -99,7 +99,7 @@ import (
 //     asleep the walk wakes.
 //   - Two executions admitted together are ordered by the model in the history's order. Racing, the generator admits
 //     together only combinations that lead to the same place in either order: two interrupts do not (the first to
-//     commit is the one Resume addresses first), nor a sleep (the fan-in takes the last arrival's). Two interrupts
+//     commit is the one Snapshot reports), nor a sleep (the fan-in takes the last arrival's). Two interrupts
 //     held before their transactions are released in the history's order, and recorded in it.
 
 // hShape names a graph the model knows.
@@ -299,6 +299,7 @@ type hModel struct {
 	steps       []*mStep // every step of the tree, in insertion order
 	inserted    int      // steps inserted, deleted ones included: the next step's index
 	resumes     int
+	answered    string   // the task whose prompt the last Resume answers
 	ops         int      // Cancel and Terminate events applied
 	terminating bool     // the root carries the terminate bit: the tree drains
 	interrupts  []*mStep // interrupted steps, in the order they are addressed
@@ -974,11 +975,16 @@ func (m *hModel) op(op hOp) (refused bool) {
 			return true
 		}
 		m.resumes++
-		s := m.interrupts[0]
-		m.interrupts = m.interrupts[1:]
+		// The prompts are answered in no fixed order: from either end by turns, which a replay repeats.
+		s := m.interrupts[(m.resumes%2)*(len(m.interrupts)-1)]
+		m.interrupts = slices.DeleteFunc(m.interrupts, func(t *mStep) bool { return t == s })
+		m.answered = s.task
 		s.status = workflow.StatusPending
 		s.resumeData = fmt.Sprintf("r%d", m.resumes)
 		for f := s.flow; f.caller != nil; f = f.caller.flow {
+			if slices.ContainsFunc(f.steps, func(t *mStep) bool { return t.status == workflow.StatusInterrupted }) {
+				break
+			}
 			f.caller.status = workflow.StatusRunning // parked again
 		}
 		m.settleStatus()

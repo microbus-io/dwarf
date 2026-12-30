@@ -278,7 +278,7 @@ func TestRemote_AWaitKeepsAResumedStepsAnswer(t *testing.T) {
 
 	// The task server is down when the resumed step is sent: the step waits, and keeps its answer.
 	up.Store(false)
-	assert.MustNoError(eng.Resume(ctx, flowKey, map[string]any{"approved": true}))
+	assert.MustNoError(enginetest.ResumeOnly(ctx, eng, flowKey, map[string]any{"approved": true}))
 	select {
 	case <-refused:
 	case <-time.After(time.Minute):

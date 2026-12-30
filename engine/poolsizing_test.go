@@ -744,7 +744,7 @@ func TestPoolSizing_NoOpenShardsIs503(t *testing.T) {
 	is503("Fork", err)
 	_, err = e2.Continue(ctx, flowKey, nil, nil)
 	is503("Continue", err)
-	is503("Resume", e2.Resume(ctx, flowKey, nil))
+	is503("Resume", e2.Resume(ctx, flowKey, "ask", nil))
 	is503("Terminate", e2.Terminate(ctx, flowKey, "x"))
 	is503("Delete", e2.Delete(ctx, flowKey))
 	_, err = e2.History(ctx, flowKey)

@@ -265,7 +265,7 @@ func TestTelemetry_CarriesNoKeyToken(t *testing.T) {
 	await(mainKey, workflow.StatusInterrupted)
 	_, err = eng.Snapshot(opCtx, mainKey)
 	assert.NoError(err)
-	assert.NoError(eng.Resume(opCtx, mainKey, map[string]any{"yes": true}))
+	assert.NoError(enginetest.ResumeOnly(opCtx, eng, mainKey, map[string]any{"yes": true}))
 	await(mainKey, workflow.StatusCompleted)
 
 	// A failure, a Fork that fixes it, a Continue of the fork, and an error route.

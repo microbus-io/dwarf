@@ -144,7 +144,7 @@ func TestChanges_ReducersComeFromTheGraph(t *testing.T) {
 	if !assert.NoError(err) || !assert.Equal(workflow.StatusInterrupted, outcome.Status, outcome.Error) {
 		return
 	}
-	assert.NoError(e.Resume(ctx, flowKey, map[string]any{"ok": true}))
+	assert.NoError(enginetest.ResumeOnly(ctx, e, flowKey, map[string]any{"ok": true}))
 	outcome, err = e.Await(ctx, flowKey)
 	if !assert.NoError(err) {
 		return
@@ -478,7 +478,7 @@ func TestChanges_UnreadableColumnIsAnErrorNotNoChanges(t *testing.T) {
 	assert.Error(err, "Step must not report the step without its writes")
 
 	runsBefore := bRuns.Load()
-	assert.NoError(e.Resume(ctx, flowKey, nil))
+	assert.NoError(enginetest.ResumeOnly(ctx, e, flowKey, nil))
 	outcome, err := enginetest.BoundedAwait(t, e, flowKey)
 	if assert.NoError(err) {
 		assert.Equal(workflow.StatusFailed, outcome.Status, "the resumed step cannot run without its earlier writes")

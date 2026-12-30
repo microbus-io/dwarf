@@ -196,7 +196,7 @@ func TestStateRefs_UnreadableStateFailsTheStep(t *testing.T) {
 	_, err = db.ExecContext(ctx, "UPDATE dwarf_steps SET state=? WHERE step_id=?", []byte(`[1]`), bIDs[0])
 	assert.NoError(err)
 
-	assert.NoError(e.Resume(ctx, flowKey, nil))
+	assert.NoError(enginetest.ResumeOnly(ctx, e, flowKey, nil))
 	enginetest.AwaitFlowStatus(t, e, flowKey, workflow.StatusFailed, 10*time.Second)
 	assert.Equal(int32(1), bRuns.Load(), "the task must not run on input it could not read")
 	outcome, err := e.Snapshot(ctx, flowKey)
@@ -298,7 +298,7 @@ func TestStateRefs_UnreadableSideColumnFailsTheStep(t *testing.T) {
 		case "baggage":
 			_, err = db.ExecContext(ctx, "UPDATE dwarf_flows SET baggage=? WHERE flow_id=?", []byte(`[1]`), flowID)
 			assert.NoError(err)
-			assert.NoError(e.Resume(ctx, flowKey, nil))
+			assert.NoError(enginetest.ResumeOnly(ctx, e, flowKey, nil))
 		}
 		enginetest.AwaitFlowStatus(t, e, flowKey, workflow.StatusFailed, 10*time.Second)
 		assert.Equal(int32(1), runs.Load(), "%s: the task must not run on a payload it could not read", column)
@@ -761,7 +761,7 @@ func TestStateRefs_UnreadableRefsFailTheStep(t *testing.T) {
 	_, err = db.ExecContext(ctx, "UPDATE dwarf_steps SET state_refs=? WHERE flow_id=?", []byte(`{"doc":{"v":9}}`), flowID)
 	assert.NoError(err)
 
-	assert.NoError(e.Resume(ctx, fk, nil))
+	assert.NoError(enginetest.ResumeOnly(ctx, e, fk, nil))
 	out, err := e.Await(ctx, fk)
 	assert.NoError(err)
 	assert.Equal(workflow.StatusFailed, out.Status)

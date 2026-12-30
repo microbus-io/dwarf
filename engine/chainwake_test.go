@@ -59,7 +59,7 @@ func TestWakeChain_ACallerIsNeverWokenAsALeaf(t *testing.T) {
 	assert.True(errors.Is(err, errResumeLost), "the stale selection rolls back")
 	assert.Equal(1, enginetest.CountRows(t, e, 1, "SELECT COUNT(*) FROM dwarf_steps WHERE step_id=? AND status='interrupted'", caller), "the caller still waits on its child")
 
-	assert.NoError(e.Resume(ctx, rootKey, map[string]any{"a": "yes"}))
+	assert.NoError(enginetest.ResumeOnly(ctx, e, rootKey, map[string]any{"a": "yes"}))
 	enginetest.AwaitFlowStatus(t, e, rootKey, workflow.StatusCompleted, time.Minute)
 }
 
@@ -89,7 +89,7 @@ func TestWakeChain_TheNextInterruptIsReadThroughItsIndex(t *testing.T) {
 }
 
 // TestInterrupt_ATakenNameIsReadThroughItsIndex pins the plan of an interrupt's search for another step of its flow
-// under its name (interruptNameTakenSQL) to idx_dwarf_steps_interrupt_name. It runs under the flow row's lock, so read
+// under its name (interruptNameTakenSQL), and of Resume's for its prompt (namedPromptSQL), to idx_dwarf_steps_interrupt_name. The first runs under the flow row's lock, so read
 // through the flow index, the branches of a wide forEach that each ask under a chosen name would read the square of its
 // width there.
 func TestInterrupt_ATakenNameIsReadThroughItsIndex(t *testing.T) {
@@ -110,5 +110,7 @@ func TestInterrupt_ATakenNameIsReadThroughItsIndex(t *testing.T) {
 		t.Skip("the plan shapes pinned here are PostgreSQL's and SQLite's")
 	}
 	plan := explainPlan(t, db, explain, priceOut, interruptNameTakenSQL, 7, "approval", 8)
+	assert.Contains(plan, "idx_dwarf_steps_interrupt_name", plan)
+	plan = explainPlan(t, db, explain, priceOut, namedPromptSQL, 7, "approval")
 	assert.Contains(plan, "idx_dwarf_steps_interrupt_name", plan)
 }

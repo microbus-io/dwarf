@@ -35,6 +35,7 @@ import (
 
 	"github.com/microbus-io/dwarf/engine"
 	"github.com/microbus-io/dwarf/hosts"
+	"github.com/microbus-io/dwarf/internal/enginetest"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/testarossa"
 )
@@ -124,7 +125,7 @@ func TestUnicoderoundtripflow(t *testing.T) {
 	assert.Equal(uniEscaped, stateVal(parked.State, "escaped"))
 
 	// --- resume_data: non-ASCII in, and the task reads it back out ---
-	if !assert.NoError(eng.Resume(ctx, flowKey, map[string]any{"reply": uniRTL})) {
+	if !assert.NoError(enginetest.ResumeOnly(ctx, eng, flowKey, map[string]any{"reply": uniRTL})) {
 		return
 	}
 

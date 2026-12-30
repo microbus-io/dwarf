@@ -101,7 +101,7 @@ func TestDeadline_AResumeCutShortBeforeItsTransactionIs503(t *testing.T) {
 
 	sh.SetTimeoutMedium(deadlineTimeout)
 	err = holdPastDeadline(t, e, diagnostics.CheckpointResumeBeforeFlowWrite, func() error {
-		return e.Resume(t.Context(), fk, nil)
+		return enginetest.ResumeOnly(t.Context(), e, fk, nil)
 	})
 	sh.SetTimeoutMedium(0)
 	assert.Equal(http.StatusServiceUnavailable, errors.StatusCode(err), "%v", err)
@@ -109,14 +109,14 @@ func TestDeadline_AResumeCutShortBeforeItsTransactionIs503(t *testing.T) {
 	out, err := e.Snapshot(t.Context(), fk)
 	assert.MustNoError(err)
 	assert.Equal(workflow.StatusInterrupted, out.Status, "the cut-short Resume wrote nothing")
-	assert.NoError(e.Resume(t.Context(), fk, nil))
+	assert.NoError(enginetest.ResumeOnly(t.Context(), e, fk, nil))
 	assert.Equal(workflow.StatusCompleted, awaitBounded(t, e, fk).Status)
 }
 
-// TestDeadline_ALostResumeCommitIs504 pins why an uncertain Resume is not the retryable 503: on a flow with two
-// interruptions, a Resume whose commit landed resumed one, and a retry would select the other afresh and hand it this
-// Resume's data. So a lost reply as the deadline passes answers a 504, with one interruption left.
-func TestDeadline_ALostResumeCommitIs504(t *testing.T) {
+// TestDeadline_ALostResumeCommitIs503 pins that an uncertain Resume is the retryable 503: it names the interrupt it
+// answers, so on a flow with two interruptions a retry after a commit that landed is a 409, and the other one still
+// waits for its own answer.
+func TestDeadline_ALostResumeCommitIs503(t *testing.T) {
 	assert := testarossa.For(t)
 	mux := hosts.NewMux()
 	g := workflow.NewGraph("DeadlineTwoAsks")
@@ -133,7 +133,7 @@ func TestDeadline_ALostResumeCommitIs504(t *testing.T) {
 	mux.HandleGraph("dltwo/g", g)
 	mux.HandleTask("dltwo/src", func(ctx context.Context, f *workflow.Flow) error { return nil })
 	mux.HandleTask("dltwo/ask", func(ctx context.Context, f *workflow.Flow) error {
-		yield, err := f.Interrupt("", nil, nil)
+		yield, err := f.Interrupt(f.StepKey(), nil, nil)
 		if yield || err != nil {
 			return err
 		}
@@ -155,15 +155,22 @@ func TestDeadline_ALostResumeCommitIs504(t *testing.T) {
 	}
 	assert.Must(assert.True(enginetest.WaitUntil(t, 10*time.Second, func() bool { return interrupted() == 2 }), "both branches never interrupted"))
 
+	prompts, err := e.Interrupts(t.Context(), fk, workflow.InterruptQuery{Limit: 10})
+	assert.MustNoError(err)
+	assert.Must(assert.Len(prompts, 2))
 	fault := diagnostics.Join(diagnostics.FaultResumeCommitLost, strconv.Itoa(flowID))
 	e.diags.Seams().Inject(fault)
 	sh.SetTimeoutMedium(deadlineTimeout)
 	err = holdPastDeadline(t, e, diagnostics.Join(diagnostics.CheckpointCommitLost, diagnostics.FaultResumeCommitLost), func() error {
-		return e.Resume(t.Context(), fk, map[string]any{"answer": "first"})
+		return e.Resume(t.Context(), fk, prompts[0].Name, map[string]any{"answer": "first"})
 	})
 	sh.SetTimeoutMedium(0)
-	assert.Equal(http.StatusGatewayTimeout, errors.StatusCode(err), "%v", err)
+	assert.Equal(http.StatusServiceUnavailable, errors.StatusCode(err), "%v", err)
 	assert.Equal(1, interrupted(), "the lost commit resumed one interruption")
+	assert.Equal(http.StatusConflict, errors.StatusCode(e.Resume(t.Context(), fk, prompts[0].Name, map[string]any{"answer": "first"})))
+	assert.Equal(1, interrupted(), "the retry answered the other interruption")
+	assert.NoError(e.Resume(t.Context(), fk, prompts[1].Name, nil))
+	assert.Equal(workflow.StatusCompleted, awaitBounded(t, e, fk).Status)
 }
 
 // TestDeadline_ARunCutShortInItsWaitIs504 pins Run's wait phase: once Run's flow exists, a deadline in its wait answers

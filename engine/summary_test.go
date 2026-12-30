@@ -120,7 +120,7 @@ func TestSummary_ReadsEachFlowOfATreeAsTheListsDo(t *testing.T) {
 		assert.Equal(workflow.StatusInterrupted, f.Status)
 	}
 
-	assert.NoError(e.Resume(ctx, rootKey, map[string]any{"a": 42}))
+	assert.NoError(enginetest.ResumeOnly(ctx, e, rootKey, map[string]any{"a": 42}))
 	enginetest.AwaitFlowStatus(t, e, rootKey, workflow.StatusCompleted, time.Minute)
 	recent := byURL("closed", func(q workflow.Query) ([]workflow.FlowSummary, error) { return e.ListRecentlyClosed(ctx, q) },
 		workflow.Query{})

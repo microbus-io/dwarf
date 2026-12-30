@@ -44,7 +44,7 @@ func registerCountedGate(mux *hosts.Mux, prefix string, runs, lastAttempt *atomi
 	mux.HandleTask(prefix+"/gate", func(ctx context.Context, f *workflow.Flow) error {
 		runs.Add(1)
 		lastAttempt.Store(int32(f.Attempt()))
-		yield, err := f.Interrupt("", nil, nil)
+		yield, err := f.Interrupt("gate", nil, nil)
 		if yield || err != nil {
 			return err
 		}
@@ -98,7 +98,7 @@ func TestPayloadVer_NewerFlowIsDeferredUnrun(t *testing.T) {
 	setFlowPayloadVer(t, db, flowID, payloadVer+1)
 
 	dispatched := e.diags.Seams().Waiter(diagnostics.Join(diagnostics.CheckpointClaimedDispatchDone, strconv.Itoa(shard), strconv.Itoa(stepID)))
-	assert.NoError(e.Resume(ctx, fk, nil))
+	assert.NoError(e.Resume(ctx, fk, "gate", nil))
 	select {
 	case <-dispatched:
 	case <-time.After(10 * time.Second * enginetest.TimeoutScale()):
@@ -160,7 +160,7 @@ func TestPayloadVer_DeferralBoundFailsTheStep(t *testing.T) {
 	_, err = db.ExecContext(ctx, "UPDATE dwarf_steps SET payload_deferrals=? WHERE step_id=?", maxPayloadDeferrals, stepID)
 	assert.NoError(err)
 
-	assert.NoError(e.Resume(ctx, fk, nil))
+	assert.NoError(e.Resume(ctx, fk, "gate", nil))
 	awaitCtx, cancel := context.WithTimeout(ctx, 15*time.Second*enginetest.TimeoutScale())
 	defer cancel()
 	out, err = e.Await(awaitCtx, fk)

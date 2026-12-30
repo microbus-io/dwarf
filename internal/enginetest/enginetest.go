@@ -30,6 +30,8 @@ package enginetest
 
 import (
 	"context"
+	"fmt"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -88,6 +90,32 @@ func AwaitDrained(t *testing.T, e Engine, flowKey, want string, timeout time.Dur
 func AwaitDrainedKinds(t *testing.T, e Engine, flowKey, want string, timeout time.Duration, kinds ...string) {
 	t.Helper()
 	awaitDrained(t, e, flowKey, want, timeout, func(ctx context.Context) { accessors.DrainJanitorKinds(e, ctx, kinds...) })
+}
+
+// Resumer is an Engine whose interrupts a helper answers.
+type Resumer interface {
+	Interrupts(ctx context.Context, flowKey string, query workflow.InterruptQuery) ([]workflow.Interrupt, error)
+	Resume(ctx context.Context, flowKey string, name string, resumeData any) error
+}
+
+// ResumeOnly answers the one prompt that waits in a flow and beneath it, whatever its name. It returns an error if there
+// is not exactly one, so a test whose flow can wait on more says which it answers.
+func ResumeOnly(ctx context.Context, e Resumer, flowKey string, resumeData any) error {
+	return ResumeTask(ctx, e, flowKey, "", resumeData)
+}
+
+// ResumeTask answers the one prompt of the named task that waits in a flow and beneath it, or, for an empty task, the one
+// prompt of any. It returns an error if there is not exactly one.
+func ResumeTask(ctx context.Context, e Resumer, flowKey string, task string, resumeData any) error {
+	prompts, err := e.Interrupts(ctx, flowKey, workflow.InterruptQuery{Limit: 1000})
+	if err != nil {
+		return err
+	}
+	prompts = slices.DeleteFunc(prompts, func(p workflow.Interrupt) bool { return task != "" && p.TaskName != task })
+	if len(prompts) != 1 {
+		return fmt.Errorf("the flow waits on %d prompts of task %q, not on one", len(prompts), task)
+	}
+	return e.Resume(ctx, prompts[0].FlowKey, prompts[0].Name, resumeData)
 }
 
 // Snapshotter is an Engine whose flows a helper reads the outcome of.

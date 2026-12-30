@@ -98,7 +98,7 @@ func TestCancelinterruptedflow(t *testing.T) {
 		assert.False(reachedB)
 
 		// Resuming a terminated flow is rejected — it is terminal.
-		err = eng.Resume(ctx, flowKey, map[string]any{"answer": "x"})
+		err = eng.Resume(ctx, flowKey, "ask", map[string]any{"answer": "x"})
 		assert.Error(err)
 	})
 }

@@ -28,6 +28,7 @@ import (
 
 	"github.com/microbus-io/dwarf/engine"
 	"github.com/microbus-io/dwarf/hosts"
+	"github.com/microbus-io/dwarf/internal/enginetest"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/testarossa"
 )
@@ -94,7 +95,7 @@ func TestFingerprintflow(t *testing.T) {
 		assert.Equal(statusA, statusA2)
 
 		// Advance the flow to completion; the fingerprint must change.
-		if !assert.NoError(eng.Resume(ctx, flowKey, nil)) {
+		if !assert.NoError(enginetest.ResumeOnly(ctx, eng, flowKey, nil)) {
 			return
 		}
 		outcome, err = eng.Await(ctx, flowKey)

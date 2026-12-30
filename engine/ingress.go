@@ -35,7 +35,7 @@ var errIngressShutdown = errors.New("engine is shutting down")
 // database.IsShardDeadline), since only the error knows which call failed.
 type ingressCall struct {
 	// uncertain is set when the shard's deadline ended the commit of a transaction a retry would not repeat
-	// harmlessly - one that creates a flow, or a Resume's (noteUncertainCommit): it may have landed.
+	// harmlessly - one that creates a flow (noteUncertainCommit): it may have landed.
 	uncertain atomic.Bool
 	// created is set once Run's flow exists (noteCreated): a deadline in its wait leaves a flow a retry would make
 	// again.
@@ -46,7 +46,7 @@ type ingressCall struct {
 type ingressCallKey struct{}
 
 // noteUncertainCommit records on ctx's admitted call that a transaction a retry would not repeat harmlessly - one that
-// creates a flow, or a Resume's - failed after its work was done, at its commit, with the shard's deadline the cause:
+// creates a flow - failed after its work was done, at its commit, with the shard's deadline the cause:
 // the commit may have landed. reachedCommit is whether the transaction's closure ran to its end with its context alive;
 // a context already ended there means database/sql refuses the COMMIT, a confirmed rollback, as is its ErrTxDone. A ctx
 // with no admitted call, the dispatch path's, records nothing.

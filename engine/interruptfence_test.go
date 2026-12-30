@@ -111,7 +111,7 @@ func TestFault_InterruptStaleWriteRollback(t *testing.T) {
 	assert.Equal(int64(1), interrupts, "a fenced interrupt must not be counted")
 
 	// The rollback left a clean, resumable tree: Resume threads down to the leaf and the whole tree completes.
-	err = e.Resume(ctx, fk, map[string]any{"answer": "yes"})
+	err = enginetest.ResumeOnly(ctx, e, fk, map[string]any{"answer": "yes"})
 	assert.NoError(err)
 	enginetest.AwaitFlowStatus(t, e, fk, workflow.StatusCompleted, 10*time.Second)
 	enginetest.AssertInvariants(t, e)

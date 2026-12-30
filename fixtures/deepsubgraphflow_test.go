@@ -18,8 +18,7 @@ limitations under the License.
 Deeply nested subgraphs (5 levels: g0 -> g1 -> g2 -> g3 -> leaf) exercise the
 tree walks end to end at depth. An interrupt raised in the deepest leaf propagates
 up the whole chain (surgraphChain, one level per query) so the caller awaiting the
-root sees interrupted; Resume on the root descends back down (interruptedSubgraphChain,
-a root_flow_id tree scan, + surgraphChain) to the leaf and the chain runs to
+root sees interrupted; Resume of the leaf's flow wakes every level above it (surgraphChain again), and the chain runs to
 completion, with state threaded correctly through every level. A second case
 terminates a deeply-interrupted tree from the root (the membership down-walk
 allSubgraphFlows).
@@ -109,8 +108,8 @@ func TestDeepsubgraphflow(t *testing.T) {
 		assert.Equal(workflow.StatusInterrupted, outcome.Status)
 		assert.Equal(float64(depth), stateVal(outcome.InterruptPayload, "depth"))
 
-		// Resume on the root descends to the leaf (interruptedSubgraphChain) and bubbles completion back up.
-		if !assert.NoError(eng.Resume(ctx, flowKey, map[string]any{"answer": "ok"})) {
+		// Answering the leaf wakes the levels above it, and completion bubbles back up.
+		if !assert.NoError(enginetest.ResumeOnly(ctx, eng, flowKey, map[string]any{"answer": "ok"})) {
 			return
 		}
 		outcome, err = eng.Await(ctx, flowKey)

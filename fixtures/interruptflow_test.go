@@ -22,6 +22,7 @@ import (
 
 	"github.com/microbus-io/dwarf/engine"
 	"github.com/microbus-io/dwarf/hosts"
+	"github.com/microbus-io/dwarf/internal/enginetest"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/testarossa"
 )
@@ -77,7 +78,7 @@ func TestInterruptflow(t *testing.T) {
 		}
 		assert.Equal(workflow.StatusInterrupted, outcome.Status)
 
-		err = eng.Resume(ctx, flowKey, map[string]any{"userInput": "world"})
+		err = enginetest.ResumeOnly(ctx, eng, flowKey, map[string]any{"userInput": "world"})
 		if !assert.NoError(err) {
 			return
 		}

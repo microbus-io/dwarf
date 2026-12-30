@@ -32,6 +32,7 @@ import (
 
 	"github.com/microbus-io/dwarf/engine"
 	"github.com/microbus-io/dwarf/hosts"
+	"github.com/microbus-io/dwarf/internal/enginetest"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/testarossa"
 )
@@ -162,7 +163,7 @@ func TestInterruptpayloadflow_AskAgain(t *testing.T) {
 				return questions
 			}
 			questions = append(questions, outcome.InterruptPayload.GetString("question"))
-			assert.MustNoError(eng.Resume(ctx, flowKey, nil))
+			assert.MustNoError(enginetest.ResumeOnly(ctx, eng, flowKey, nil))
 		}
 		t.Fatal("the flow is still interrupted after three resumes")
 		return nil

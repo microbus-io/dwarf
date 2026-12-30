@@ -117,7 +117,7 @@ func TestSubgraphInterruptFailflow(t *testing.T) {
 
 	// Resume the root: the interrupted inner branch completes, the cohort resolves with a failure, the child
 	// fails, and the failure is delivered to the parent, which fails.
-	err = eng.Resume(ctx, flowKey, map[string]any{"approved": true})
+	err = enginetest.ResumeOnly(ctx, eng, flowKey, map[string]any{"approved": true})
 	assert.NoError(err)
 	final, err := eng.Await(ctx, flowKey)
 	assert.NoError(err)

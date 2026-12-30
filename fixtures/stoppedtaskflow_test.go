@@ -106,10 +106,10 @@ func TestStoppedTask_FanOutInterrupts(t *testing.T) {
 	assert.Equal("A", listedTask(t, eng, flowKey), "a later interrupt must not replace the first")
 
 	// Resuming A leaves the flow interrupted at B.
-	assert.NoError(eng.Resume(ctx, flowKey, nil))
+	assert.NoError(enginetest.ResumeTask(ctx, eng, flowKey, "A", nil))
 	assert.Equal("B", listedTask(t, eng, flowKey))
 
-	assert.NoError(eng.Resume(ctx, flowKey, nil))
+	assert.NoError(enginetest.ResumeOnly(ctx, eng, flowKey, nil))
 	final, err := eng.Await(ctx, flowKey)
 	assert.NoError(err)
 	assert.Equal(workflow.StatusCompleted, final.Status)

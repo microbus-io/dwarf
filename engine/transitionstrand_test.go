@@ -554,7 +554,7 @@ func TestOrphanSweep_RecoversLostTransitionBesideLiveSibling(t *testing.T) {
 			// A is replayed and arrives at Join; B then finishes and the flow completes with both contributions.
 			assert.NoError(e.processStep(ctx, jobFor(shard, aID)))
 			if sibling == "interrupted" {
-				assert.NoError(e.Resume(ctx, fk, nil))
+				assert.NoError(enginetest.ResumeOnly(ctx, e, fk, nil))
 			} else {
 				_, err = db.ExecContext(ctx, "UPDATE dwarf_steps SET not_before=NOW_UTC(), parked=0 WHERE step_id=?", bID)
 				assert.NoError(err)

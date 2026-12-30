@@ -149,7 +149,7 @@ func TestLostbranchflow(t *testing.T) {
 		assert.MustNoError(err)
 		assert.Must(assert.Equal(workflow.StatusInterrupted, outcome.Status))
 		assert.MustNoError(eng.Cancel(ctx, flowKey, "stop"))
-		assert.MustNoError(eng.Resume(ctx, flowKey, nil))
+		assert.MustNoError(enginetest.ResumeOnly(ctx, eng, flowKey, nil))
 		outcome, err = enginetest.BoundedAwait(t, eng, flowKey)
 		assert.MustNoError(err)
 		assert.Equal(workflow.StatusCancelled, outcome.Status)

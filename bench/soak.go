@@ -313,7 +313,7 @@ func runInterruptResume(ctx context.Context, eng *engine.Engine, url string) err
 	if out.Status != workflow.StatusInterrupted {
 		return fmt.Errorf("expected interrupted, got %s", out.Status)
 	}
-	if err := eng.Resume(cctx, key, nil); err != nil {
+	if err := eng.Resume(cctx, key, "gate", nil); err != nil {
 		return err
 	}
 	out, err = eng.Await(cctx, key)

@@ -135,7 +135,7 @@ func TestInterruptResume_FullDepthChain(t *testing.T) {
 	}
 	assert.Equal(depth, stoppedRight, "every chain flow records the step it stopped at")
 
-	assert.MustNoError(e.Resume(ctx, keys.NewFlowKey(1, hour, rootID, token), map[string]any{"answer": "yes"}))
+	assert.MustNoError(enginetest.ResumeOnly(ctx, e, keys.NewFlowKey(1, hour, rootID, token), map[string]any{"answer": "yes"}))
 
 	assert.Equal(depth, count("SELECT COUNT(*) FROM dwarf_flows WHERE status='"+workflow.StatusRunning+"' AND stopped_step_id=0"))
 	assert.Equal(1, count("SELECT COUNT(*) FROM dwarf_steps WHERE step_id=? AND status='"+workflow.StatusPending+"'", leafStep))

@@ -52,7 +52,7 @@ func TestTerminating_TheOperationsOnAStoppingRoot(t *testing.T) {
 	var runs atomic.Int32
 	mux.HandleTask("stopping/ask", func(ctx context.Context, f *workflow.Flow) error {
 		runs.Add(1)
-		_, err := f.Interrupt("", map[string]any{"question": "go on?"}, nil)
+		_, err := f.Interrupt("ask", map[string]any{"question": "go on?"}, nil)
 		return err
 	})
 	e := NewEngineUnderTest(t.Name())
@@ -95,7 +95,7 @@ func TestTerminating_TheOperationsOnAStoppingRoot(t *testing.T) {
 		assert.False(polled.Stopped(), "Poll returns at its deadline")
 	}
 
-	assert.Equal(http.StatusConflict, errors.StatusCode(e.Resume(ctx, fk, nil)))
+	assert.Equal(http.StatusConflict, errors.StatusCode(e.Resume(ctx, fk, "ask", nil)))
 	assert.NoError(e.Cancel(ctx, fk, "second"))
 	assert.NoError(e.Terminate(ctx, fk, "third"))
 	assert.Equal(1, enginetest.CountRows(t, e, shard, "SELECT COUNT(*) FROM dwarf_flows WHERE flow_id=? AND cancel_reason='first' AND cancel_watermark=0 AND parked=?",
@@ -197,7 +197,7 @@ func awaitPastAnUnreadablePrompt(t *testing.T, dropWakes bool) {
 	g.AddTransition("Ask", workflow.End)
 	mux.HandleGraph("unreadable/g", g)
 	mux.HandleTask("unreadable/ask", func(ctx context.Context, f *workflow.Flow) error {
-		_, err := f.Interrupt("", map[string]any{"question": "go on?"}, nil)
+		_, err := f.Interrupt("ask", map[string]any{"question": "go on?"}, nil)
 		return err
 	})
 	e := NewEngineUnderTest(t.Name())

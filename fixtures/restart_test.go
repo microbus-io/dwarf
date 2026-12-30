@@ -260,7 +260,7 @@ func TestRestartSurvival(t *testing.T) {
 		defer func() { assert.NoError(e2.Shutdown(ctx)) }()
 
 		// Resume on the fresh engine drives the flow to completion.
-		assert.NoError(e2.Resume(ctx, flowKey, nil))
+		assert.NoError(enginetest.ResumeOnly(ctx, e2, flowKey, nil))
 		final := enginetest.AwaitAndAssertComplete(t, e2, flowKey)
 		if final != nil {
 			assert.Equal("yes", stateVal(final.State, "resumed"))

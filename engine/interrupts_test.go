@@ -164,7 +164,7 @@ func TestInterrupts_ListsTheLeavesOfTheTree(t *testing.T) {
 	}
 
 	// The position holds once its prompt is answered.
-	assert.MustNoError(e.Resume(ctx, rootKey, nil))
+	assert.MustNoError(e.Resume(ctx, all[2].FlowKey, all[2].Name, nil))
 	left := promptsOf(t, e, rootKey, 4)
 	waits := map[string]bool{}
 	for _, p := range left {
@@ -250,7 +250,7 @@ func TestInterrupts_ACallerThatAskedBeforeIsNoPrompt(t *testing.T) {
 	flowKey, err := e.Create(ctx, "askcall/g", nil, nil)
 	assert.MustNoError(err)
 	assert.Equal([]string{"parent"}, namesOf(promptsOf(t, e, flowKey, 1)))
-	assert.MustNoError(e.Resume(ctx, flowKey, nil))
+	assert.MustNoError(enginetest.ResumeOnly(ctx, e, flowKey, nil))
 	assert.Must(assert.True(enginetest.WaitUntil(t, 10*time.Second, func() bool {
 		prompts, err := e.Interrupts(ctx, flowKey, workflow.InterruptQuery{Limit: 10})
 		assert.MustNoError(err)
@@ -261,6 +261,8 @@ func TestInterrupts_ACallerThatAskedBeforeIsNoPrompt(t *testing.T) {
 	assert.MustNoError(err)
 	assert.Equal("parent", history[0].InterruptName, "the caller keeps its name")
 	assert.Equal(workflow.StatusInterrupted, history[0].Status)
+	assert.Equal(http.StatusConflict, errors.StatusCode(e.Resume(ctx, flowKey, "parent", nil)), "its name is not waiting")
+	assert.Equal([]string{"child"}, namesOf(promptsOf(t, e, flowKey, 1)))
 }
 
 // TestInterrupts_AnAnsweredPromptLeavesAFullPage pins that a prompt answered after Interrupts selected the waiting steps
@@ -309,7 +311,7 @@ func TestInterrupts_AnAnsweredPromptLeavesAFullPage(t *testing.T) {
 	case <-time.After(10 * time.Second * enginetest.TimeoutScale()):
 		t.Fatal("Interrupts never selected")
 	}
-	assert.MustNoError(e.Resume(ctx, flowKey, nil))
+	assert.MustNoError(e.Resume(ctx, flowKey, all[1].Name, nil))
 	e.diags.Seams().Resume(freeze)
 	got := <-listed
 	assert.MustNoError(got.err)

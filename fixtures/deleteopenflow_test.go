@@ -113,7 +113,7 @@ func TestDeleteOpenflow(t *testing.T) {
 	if assert.NoError(err) {
 		assert.Equal(workflow.StatusCompleted, outcome.Status)
 	}
-	assert.NoError(eng.Resume(ctx, parked, nil))
+	assert.NoError(enginetest.ResumeOnly(ctx, eng, parked, nil))
 	outcome, err = eng.Await(ctx, parked)
 	if assert.NoError(err) {
 		assert.Equal(workflow.StatusCompleted, outcome.Status)

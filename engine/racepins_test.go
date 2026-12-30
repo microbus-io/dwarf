@@ -101,7 +101,7 @@ func TestResumeLosesToTerminate_Deterministic(t *testing.T) {
 	// frozen there, whether it arrives before or after the wait is armed.
 	e.diags.Seams().Break(diagnostics.CheckpointResumeBeforeFlowWrite)
 	resumeDone := make(chan error, 1)
-	go func() { resumeDone <- e.Resume(ctx, fk, nil) }()
+	go func() { resumeDone <- enginetest.ResumeOnly(ctx, e, fk, nil) }()
 
 	assert.True(e.diags.Seams().WaitTimeout(ctx, diagnostics.CheckpointResumeBeforeFlowWrite, 10*time.Second), "Resume never reached the checkpoint")
 

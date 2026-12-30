@@ -17,6 +17,7 @@ limitations under the License.
 package engine
 
 import (
+	"cmp"
 	"context"
 	"encoding/json/v2"
 	"fmt"
@@ -174,7 +175,8 @@ type hRunner struct {
 	keptFlows map[*mFlow]bool     // the flows closed when they were recorded
 
 	mu       sync.Mutex
-	problems []string // what a task handler saw that the model did not predict
+	asks     map[string]string // the key of the flow each task last asked in
+	problems []string          // what a task handler saw that the model did not predict
 }
 
 func (r *hRunner) report(format string, args ...any) {
@@ -258,7 +260,7 @@ func (r *hRunner) handler(task string) func(ctx context.Context, f *workflow.Flo
 		tok := d.token
 		if d.resumed {
 			var out map[string]any
-			yield, err := f.Interrupt("", nil, &out)
+			yield, err := f.Interrupt(task, nil, &out)
 			if err != nil || yield {
 				r.report("%s: execution %s expected its resume data, got yield=%v err=%v", task, tok, yield, err)
 				return errors.New("no resume data")
@@ -321,7 +323,11 @@ func (r *hRunner) handler(task string) func(ctx context.Context, f *workflow.Flo
 				r.report("%s: execution %s could not retry: %v", task, tok, err)
 			}
 		case hInterrupt:
-			yield, err := f.Interrupt("", map[string]any{"ask": tok}, nil)
+			// Under its task's name, which a step that retries asks under again, in the flow the task runs in.
+			r.mu.Lock()
+			r.asks[task] = f.FlowKey()
+			r.mu.Unlock()
+			yield, err := f.Interrupt(task, map[string]any{"ask": tok}, nil)
 			if err != nil || !yield {
 				r.report("%s: execution %s could not interrupt: yield=%v err=%v", task, tok, yield, err)
 			}
@@ -462,7 +468,12 @@ func (r *hRunner) callOp(ctx context.Context, op hOp) error {
 	case hTerminate:
 		return r.e.Terminate(ctx, r.flowKey, hTerminateReason)
 	case hResume:
-		return r.e.Resume(ctx, r.flowKey, map[string]any{"answer": fmt.Sprintf("r%d", r.m.resumes)})
+		// A Resume that the model refuses names the prompt last answered, or the root's first task when none was.
+		task := cmp.Or(r.m.answered, hGraphs[r.h.Shape].tasks[0])
+		r.mu.Lock()
+		flowKey := cmp.Or(r.asks[task], r.flowKey)
+		r.mu.Unlock()
+		return r.e.Resume(ctx, flowKey, task, map[string]any{"answer": fmt.Sprintf("r%d", r.m.resumes)})
 	}
 	return nil
 }
@@ -1141,7 +1152,7 @@ func (r *hRunner) noStray(when string) {
 // runHistory drives a fresh engine through h and checks it against the model.
 func runHistory(t *testing.T, h hHistory, cov *hCoverage) {
 	assert := testarossa.For(t)
-	r := &hRunner{t: t, h: h, m: newHModel(h.Shape), cov: cov, arrivals: make(chan *hArrival), waiting: map[string]*hArrival{}, refs: map[*mStep][2]int{}, claims: map[*mStep]int{}, awaited: map[*mStep]bool{}, done: make(chan struct{}), keptFlows: map[*mFlow]bool{}}
+	r := &hRunner{t: t, h: h, m: newHModel(h.Shape), cov: cov, arrivals: make(chan *hArrival), waiting: map[string]*hArrival{}, refs: map[*mStep][2]int{}, claims: map[*mStep]int{}, awaited: map[*mStep]bool{}, done: make(chan struct{}), keptFlows: map[*mFlow]bool{}, asks: map[string]string{}}
 	t.Cleanup(func() {
 		if t.Failed() {
 			b, _ := json.Marshal(h)

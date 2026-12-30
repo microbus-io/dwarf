@@ -712,7 +712,7 @@ func TestLostCommit_Resume(t *testing.T) {
 	mux.HandleTask("lcresume/a", func(ctx context.Context, f *workflow.Flow) error {
 		a.Add(1)
 		var answer struct{ Answer string }
-		yield, err := f.Interrupt("", nil, &answer)
+		yield, err := f.Interrupt("ask", nil, &answer)
 		if yield || err != nil {
 			return err
 		}
@@ -729,7 +729,7 @@ func TestLostCommit_Resume(t *testing.T) {
 	_, _, flowID, _, _ := keys.ParseFlowKey(fk)
 	fault := diagnostics.Join(diagnostics.FaultResumeCommitLost, strconv.Itoa(flowID))
 	e.diags.Seams().Inject(fault)
-	err := e.Resume(ctx, fk, map[string]any{"Answer": "yes"})
+	err := e.Resume(ctx, fk, "ask", map[string]any{"Answer": "yes"})
 	assertTripped(t, e, fault)
 	assert.True(sequel.IsConnectionError(err), "a lost acknowledgement reads as a lost connection: %v", err)
 	committed := enginetest.CaptureOutcomes(t, e)
@@ -738,7 +738,7 @@ func TestLostCommit_Resume(t *testing.T) {
 	assert.Equal("yes", out.State.GetString("answer"))
 	assert.Equal(int32(2), a.Load(), "A ran other than to interrupt and to take its resume")
 	assert.Equal(int32(1), b.Load())
-	assert.Equal(http.StatusConflict, errors.StatusCode(e.Resume(ctx, fk, map[string]any{"Answer": "again"})),
+	assert.Equal(http.StatusConflict, errors.StatusCode(e.Resume(ctx, fk, "ask", map[string]any{"Answer": "again"})),
 		"a retried Resume resumed a flow that was no longer interrupted")
 	assertSettledClean(t, e, reader, committed)
 }

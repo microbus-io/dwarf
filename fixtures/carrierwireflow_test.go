@@ -217,7 +217,7 @@ func runCarrierWire(t *testing.T, name string, host engine.Host) (status string,
 		return "", nil
 	}
 	assert.Equal("ship it?", stateVal(out.InterruptPayload, "question"), name)
-	if !assert.NoError(eng.Resume(ctx, flowKey, map[string]any{"answer": "yes"})) {
+	if !assert.NoError(enginetest.ResumeOnly(ctx, eng, flowKey, map[string]any{"answer": "yes"})) {
 		return "", nil
 	}
 	out, err = enginetest.BoundedAwait(t, eng, flowKey)

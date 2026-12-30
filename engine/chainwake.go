@@ -34,6 +34,17 @@ type interruptChain struct {
 	callers []int
 }
 
+// chainOf is the chain of an interrupted leaf from the walk up from its flow (surgraphChain).
+func chainOf(flowIDs, callerIDs []any) (chain interruptChain) {
+	for _, id := range flowIDs {
+		chain.flows = append(chain.flows, id.(int))
+	}
+	for _, id := range callerIDs {
+		chain.callers = append(chain.callers, id.(int))
+	}
+	return chain
+}
+
 // nextInterruptedSQL reads a flow's earliest interrupted step, Snapshot's order, through idx_dwarf_steps_interrupted:
 // the stops job's walk wakes every interrupted leaf of a wide flow, one wake at a time, and read through the flow
 // index each lookup would read every step of the flow. The status is a literal, as a partial index needs.
@@ -72,14 +83,14 @@ func noInterruptSQL(driver string) (set string, arg string) {
 //
 // A caller is re-parked on its child - running, parkedSubgraph - only once the child holds no interrupted step, and a
 // flow is flipped running only once it holds none: an interrupt still waiting below a shared caller keeps that caller,
-// and every flow above it, interrupted, where the next Resume finds it. Re-parking every caller of the chain instead
-// leaves the root running with a leaf still waiting on its human, and every later Resume of the root a 409.
+// and every flow above it, interrupted, which a Resume of it requires of the root. Re-parking every caller of the chain
+// instead leaves the root running with a leaf still waiting on its human, and every later Resume a 409.
 //
 // The steps are written before the flows, the order an interrupt takes the same rows in: every step of the chain is
 // locked by the first statement, then the root's row. A concurrent interrupt or wake through a shared caller waits at
 // that caller, so each flow's interrupted steps are read with nothing on the chain changing under the read.
 //
-// A caller left interrupted keeps the prompt the next Resume addresses: its interrupt_payload is set to the payload of
+// A caller left interrupted keeps a prompt that still waits: its interrupt_payload is set to the payload of
 // the step its child flow now records it stopped at, bottom-up, so Snapshot of the root reports the interrupt still
 // waiting, never the one this wake answered.
 //

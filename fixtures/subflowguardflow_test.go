@@ -99,11 +99,7 @@ func TestSubflowGuardflow(t *testing.T) {
 
 	t.Run("mutations_rejected_on_child", func(t *testing.T) {
 		assert := testarossa.For(t)
-		err := eng.Resume(ctx, child, nil)
-		assert.Error(err)
-		assert.Equal(http.StatusBadRequest, errors.StatusCode(err))
-
-		err = eng.Terminate(ctx, child, "nope")
+		err := eng.Terminate(ctx, child, "nope")
 		assert.Error(err)
 		assert.Equal(http.StatusBadRequest, errors.StatusCode(err))
 
