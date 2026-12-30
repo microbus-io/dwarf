@@ -24,6 +24,7 @@ import (
 
 	"github.com/microbus-io/dwarf/internal/database"
 	"github.com/microbus-io/dwarf/internal/diagnostics"
+	"github.com/microbus-io/dwarf/internal/keys"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/errors"
 	"github.com/microbus-io/sequel"
@@ -130,7 +131,7 @@ func (e *Engine) expirePass(ctx context.Context, shard, after int) (next int, pr
 					e.metricExpireFailed(ctx, shard)
 				}
 				e.logExpireError(ctx, "Expiring flows: terminating an expired flow; the next sweep retries", "shard", shard,
-					"flow", r.flowID, "error", err)
+					"flow", keys.CorrelationID(shard, r.hour, r.flowID), "error", err)
 				continue
 			}
 			if done {
