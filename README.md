@@ -8,36 +8,37 @@
 [![Vulnerabilities](https://github.com/microbus-io/dwarf/actions/workflows/vulncheck.yaml/badge.svg?branch=main&event=push)](https://github.com/microbus-io/dwarf/actions/workflows/vulncheck.yaml)
 [![Discord](https://img.shields.io/badge/Discord-Join-5865F2?logo=discord&logoColor=white)](https://discord.gg/FAJHnGkNqJ)
 
-**Dwarf is an open source durable execution engine, written in pure Go and backed by Postgres: an alternative
+**Dwarf is an open source durable execution engine, written in pure Go and backed by Postgres. It is an alternative
 to Temporal and LangGraph that runs as a library, not a platform.** You describe a workflow as a graph of tasks,
-and Dwarf runs it, checkpointing every step to your SQL database. Your tasks can be written in any language: the
-engine reaches them through a small host you write.
+and Dwarf runs it, checkpointing every step to your SQL database. Your tasks can be written in any language, since the
+engine reaches them through a small host that you write.
 
-See **[www.dwarf.run](https://www.dwarf.run)** for the overview, and how Dwarf
+See **[www.dwarf.run](https://www.dwarf.run)** for an overview, and for how Dwarf
 [compares with Temporal and LangGraph](https://www.dwarf.run/compare/).
 
 ## Documentation
 
 Full documentation lives at **[docs.dwarf.run](https://docs.dwarf.run)**, including:
 
-- [Getting Started](https://docs.dwarf.run/getting-started/) — install Dwarf, write the two-method host, and run your first flow.
-- [Concepts](https://docs.dwarf.run/concepts/) — graph, task, flow, step, reducer, and the flow lifecycle.
-- [How Dwarf Works](https://docs.dwarf.run/how-dwarf-works/) — what runs where, a step's life, crash recovery and at-least-once execution.
-- [Building Workflows](https://docs.dwarf.run/building-workflows/) — graphs, tasks, driving flows, fan-out, scheduling, testing, and tasks in other languages.
-- [Operating Dwarf](https://docs.dwarf.run/operating/) — deployment, observability, upgrading, resharding, backup and the runbook.
-- [Performance](https://docs.dwarf.run/performance/) — cloud benchmarks against managed PostgreSQL, and how to size a deployment.
-- [Reference](https://docs.dwarf.run/reference/) — glossary, FAQ, and a concept map for people coming from Temporal or LangGraph.
-- [Release Notes](https://docs.dwarf.run/about/release-notes/) — per-release changes.
+- [Getting Started](https://docs.dwarf.run/getting-started/): install Dwarf, learn the two methods of a host, and run your first flow.
+- [Concepts](https://docs.dwarf.run/concepts/): graph, task, flow, step, reducer, and the flow lifecycle.
+- [How Dwarf Works](https://docs.dwarf.run/how-dwarf-works/): what runs where, a step's life, crash recovery and at-least-once execution.
+- [Building Workflows](https://docs.dwarf.run/building-workflows/): graphs, tasks, driving flows, fan-out, scheduling, testing, and tasks in other languages.
+- [Operating Dwarf](https://docs.dwarf.run/operating/): deployment, observability, upgrading, resharding, backup and the runbook.
+- [Performance](https://docs.dwarf.run/performance/): cloud benchmarks against managed PostgreSQL, and how to size a deployment.
+- [Reference](https://docs.dwarf.run/reference/): glossary, FAQ, and a concept map for people coming from Temporal or LangGraph.
+- [Release Notes](https://docs.dwarf.run/about/release-notes/): per-release changes.
 
 ## Quick Start
 
-You'll need [Go](https://go.dev/) 1.27.3+. Add Dwarf to your module:
+You'll need [Go](https://go.dev/) 1.27.3+. Add Dwarf to your Go module:
 
 ```sh
 go get github.com/microbus-io/dwarf
 ```
 
-A one-task workflow, run on the in-process test harness (SQLite in memory, no database to set up):
+The body of this test runs a one-task workflow on the in-process test harness, which keeps its data in an in-memory
+SQLite database, so there is nothing to set up:
 
 ```go
 // Define the workflow:
@@ -67,8 +68,8 @@ _, out, _ := eng.Run(ctx, "http://example/greet", map[string]any{"name": "ada"},
 fmt.Println(out.State.GetString("greeting")) // hello ada
 ```
 
-In production, point the engine at PostgreSQL with `SetShard` and give it your own host. See
-[Getting Started](https://docs.dwarf.run/getting-started/) for the full walkthrough.
+In production, [point the engine at PostgreSQL](https://docs.dwarf.run/getting-started/) with `SetShard`. If your tasks
+run in another process, also replace `hosts.Mux` with a host of your own.
 
 ## Community
 
@@ -82,4 +83,4 @@ In production, point the engine at PostgreSQL with `SetShard` and give it your o
 
 ## License
 
-Apache 2.0. See [LICENSE](./LICENSE).
+Apache 2.0. See the [license](./LICENSE).
