@@ -554,9 +554,11 @@ const maxWeight = 1 << 20
 // database).
 //
 // Construction-time only: shards are opened and migrated at Startup and the set is immutable for the
-// engine's life, so a call on a running engine is rejected. Changing the shard set requires a coordinated
-// restart of every replica (a maintenance window): a flow created on a shard unknown to a peer replica is
-// unroutable (404) there.
+// engine's life, so a call on a running engine is rejected. A change to the shard set takes effect as each replica
+// restarts, and needs no maintenance window if it is made in two rolling restarts of every replica, since a flow created
+// on a shard that a peer replica does not know is unroutable (404) there. To add a shard, restart every replica with the
+// shard Cordoned, and then again with it not Cordoned. To retire one, restart every replica with it Cordoned, and remove
+// it with another restart once none of its flows is needed.
 func (e *Engine) SetShard(spec ShardSpec) error {
 	if e.configFrozen() {
 		return errSetAfterStartup("shards")
@@ -622,7 +624,8 @@ func (e *Engine) SetMaxWorkers(n int) error {
 // returned nil. Until then the two share one registry entry and overwrite each other's.
 //
 // The id must be positive (0 is reserved) and UNIQUE among replicas concurrently sharing the same databases:
-// two live replicas with the same id register as one, under-counting replicas and over-sizing pools. Leave it
+// two live replicas with the same id register as one, under-counting replicas and over-sizing pools, and each takes
+// the other's running steps for those of its own previous run and takes them back, so their tasks run again. Leave it
 // unset (random) unless a stable, unique value is genuinely available - a wrong stable id is worse than the
 // random default. Construction-time only.
 func (e *Engine) SetEngineID(id int64) error {
@@ -1587,8 +1590,10 @@ func (e *Engine) Cancel(ctx context.Context, flowKey string, reason string) (err
 // The fork can run a task while the original's call to it is still going. A flow can close, after Terminate for example,
 // before a task it was running returns, and that task runs on until it returns or its time budget ends. Fork does not
 // wait for it. The fork's steps have keys of their own, so an idempotency key taken from Flow.StepKey does not match the
-// original's. If the overlap matters, wait out the step's time budget before you fork it, or have the task take its
-// idempotency key from the flow's state, which the fork keeps.
+// original's. If an effect must not happen twice, have the task take its idempotency key from the flow's state, which the
+// fork keeps, and have the system that receives it enforce the key. If the two runs must not overlap at all, check that
+// the original's work has stopped before you fork it. Waiting out the step's time budget is enough only if the host and
+// the task honor the deadline.
 //
 // An option out of range, or Baggage that is not a JSON object, is a 400, and Baggage over the size limit a 413. A flow
 // that is not closed, or is scheduled for deletion, is a 409. A 504 means the database did not confirm the commit in

@@ -5514,8 +5514,10 @@ prefix) and `engine/list_test.go` (each list reading its own tables, `ListOpen`'
 `Startup` (which opens+migrates exactly those shards) and is **rejected** on a running engine, so the set never
 changes after `Startup`. Callers therefore size per-shard state from `e.db.Indices()`/`NumShards()` with no
 concurrency concern - the sparse indices cannot index a slice directly, so per-shard scratch under `OnEach` uses
-`shardOrdinals()` (index -> ordinal position) and writes distinct slice elements, race-free. Changing the set needs a
-**coordinated restart** of every replica (a maintenance window), because it is not safe to grow live: a flow key
+`shardOrdinals()` (index -> ordinal position) and writes distinct slice elements, race-free. Changing the set
+takes **two rolling restarts** of every replica and no maintenance window: a shard is added cordoned, so that every
+replica can route to it, before any replica places a flow on it, and retired cordoned until none of its flows is needed
+([Resharding](https://docs.dwarf.run/operating/resharding/)). One restart is not enough: a flow key
 encodes its shard (`{shard}-{hour}-{id}-{token}`), so a flow created on a shard unknown to a peer replica is unroutable
 (404) there - and there is no cross-replica agreement on the set nor any rebalancing of existing flows (they stay on
 their original shard). Doing dynamic growth *correctly* - cross-replica agreement plus rollout sequencing - was

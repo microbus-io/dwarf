@@ -16,7 +16,7 @@ release may change the schema, because there are no production databases to prot
 window, and a database made by an earlier release does not pick up an edit. The other rules are written down now so
 that a change which breaks one is recognized as breaking every existing database. When a change does, tell the user,
 and give the statements an existing database needs by hand in the release notes, as
-[Upgrading](https://docs.dwarf.run/operating/upgrading/)'s "Upgrading From v0.14.0" does.
+[Upgrading](https://docs.dwarf.run/operating/upgrading/)'s "Upgrading From v0.18.0" does.
 
 - **`sequenceName` (`"github.com/microbus-io/dwarf"`) never changes, and is never derived from the module
   path.** A new name reads a watermark of 0 and replays `1.sql` against a database whose tables already exist -

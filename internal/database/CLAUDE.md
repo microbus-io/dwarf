@@ -138,7 +138,7 @@ differently under concurrent INSERT/UPDATE load. Pick by deployment shape.
 
 **PostgreSQL - recommended for production.** MVCC means concurrent INSERTs do not lock each other on secondary
 indexes; no gap locks at default `READ COMMITTED`; the fan-out/fan-in pattern runs deadlock-free at any worker
-concurrency. Use Postgres 13+. For throughput, give each server a
+concurrency. Use PostgreSQL 16 or later, which the engine is tested on. For throughput, give each server a
 `max_connections` of at least twice the connection budget of the shards it hosts (the engine clamps a derived
 budget to half the limit) and `shared_buffers` to ~25% of host RAM.
 
@@ -181,14 +181,14 @@ are the caller's choice, and the test suite's in-memory DSNs depend on theirs.
 ## Sharding guidance & topology
 
 Registering multiple shards with `SetShard(ShardSpec{Index, DSN, ...})` partitions flows across databases (or schemas).
-Size the shard count from measured per-shard throughput: one 32 vCPU PostgreSQL shard sustains about 18,000 steps/s
-of steps carrying little state, and shards add throughput linearly (four ran 3.87x one); once steps carry state,
+Size the shard count from measured per-shard throughput: one 32 vCPU PostgreSQL shard ran 18,900 to 24,300
+steps/s saturated, by instance, with steps carrying little state, and shards add throughput close to linearly (four ran 3.81x one); once steps carry state,
 throughput follows the payload bytes each step writes. The rates by payload size are on
 [Cloud Benchmarks](https://docs.dwarf.run/performance/benchmark-cloud/); no other dialect is measured at that scale.
 
-The shard set is fixed for the engine's life (`SetShard` is construction-time only); changing it requires a
-coordinated restart of every replica - see `engine/CLAUDE.md` §"Database Sharding" for why (flow keys encode the
-shard).
+The shard set is fixed for the engine's life (`SetShard` is construction-time only); changing it takes
+two rolling restarts of every replica, through a cordoned shard, and no maintenance window - see `engine/CLAUDE.md`
+§"Database Sharding" for why (flow keys encode the shard).
 
 **Shard-per-server is the recommended production topology.** Put each shard on its **own database server** - each
 `SetShard` names a different server (arbitrary hostnames, e.g. cloud-managed instances, need no naming pattern):

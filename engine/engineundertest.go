@@ -55,6 +55,13 @@ import (
 // independent deployments. So a test standing up several INDEPENDENT engines gives each its own name
 // (t.Name()+"#"+suffix), and a benchmark reused across warmup/measure passes gives each pass a fresh one.
 //
+// The engine's background jobs do not run in it: they archive, delete and expire flows, recover the steps of a crashed
+// replica, and wake steps that wait. So a Cancel or a Terminate of a flow that is interrupted, or that sleeps or backs
+// off for more than a minute, is recorded, but the flow never closes, and an Await of it runs out of time. The same goes
+// for a flow with several branches of which any waits like that. After a shorter sleep or backoff, the flow closes when
+// the wait ends. A Sleep or a Retry backoff of more than a minute never ends. ListClosed never shows a closed flow, and
+// Purge never removes one: list it with ListRecentlyClosed, or read it with Await or Snapshot.
+//
 // Logging default: stderr at Error, so a CI failure surfaces the engine's error-level alarms without the
 // Info-level play-by-play noise (stderr, not t.Log, because a `go test` timeout
 // panic drops buffered t.Log output but not stderr). DWARF_TESTING_LOG_LEVEL overrides the level (e.g. "info"
