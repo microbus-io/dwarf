@@ -244,6 +244,7 @@ const (
 	// Reads, each fired on every side it reads:
 	CheckpointFingerprintFlowRead = "fingerprintFlowRead" // Fingerprint, after the flow row and before it counts the steps
 	CheckpointHistoryFlowRead     = "historyFlowRead"     // History, after the flow row and before the tree
+	CheckpointInterruptsSelected  = "interruptsSelected"  // Interrupts, after it selected the waiting steps and before it reads their prompts
 	CheckpointStepRead            = "stepRead"            // Step, after the step row and before its refs and navigation
 
 	// Background recovery:

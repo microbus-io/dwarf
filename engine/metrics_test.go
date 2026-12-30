@@ -1334,6 +1334,8 @@ func TestMetrics_ShardOperationSeconds(t *testing.T) {
 	assert.NoError(err)
 	_, _, err = eng.Fingerprint(ctx, flowKey)
 	assert.NoError(err)
+	_, err = eng.Interrupts(ctx, flowKey, workflow.InterruptQuery{Limit: 1})
+	assert.NoError(err)
 	_, err = eng.Fork(ctx, hist[0].StepKey, nil, nil)
 	assert.NoError(err)
 	_, err = eng.Continue(ctx, flowKey, nil, nil)
@@ -1374,7 +1376,7 @@ func TestMetrics_ShardOperationSeconds(t *testing.T) {
 	if !assert.NoError(reader.Collect(ctx, &rm)) {
 		return
 	}
-	once := []string{"history", "step", "fingerprint", "fork", "continue", "list_open", "list_closed", "list_recently_closed", "summary", "shard_info", "delete",
+	once := []string{"history", "step", "interrupts", "fingerprint", "fork", "continue", "list_open", "list_closed", "list_recently_closed", "summary", "shard_info", "delete",
 		"purge_before", "resume", "terminate", "cancel"}
 	for _, op := range once {
 		n, ok := histCount(rm, "dwarf_shard_operation_seconds", map[string]string{"op": op, "shard": "1"})
@@ -1573,6 +1575,9 @@ func TestMetrics_IngressOperations(t *testing.T) {
 	_, err = e.Snapshot(ctx, flowKey)
 	assert.NoError(err)
 	called("snapshot", 200)
+	_, err = e.Interrupts(ctx, flowKey, workflow.InterruptQuery{Limit: 1})
+	assert.NoError(err)
+	called("interrupts", 200)
 	_, _, err = e.Fingerprint(ctx, flowKey)
 	assert.NoError(err)
 	called("fingerprint", 200)

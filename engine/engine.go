@@ -1456,7 +1456,7 @@ func (e *Engine) Create(ctx context.Context, workflowURL string, initialState an
 // Snapshot returns a flow's outcome as it stands: its status, and for a closed flow its final state and its error or
 // reason - a terminated flow has no final state, and its State is empty. For an interrupted flow, State is the state at
 // the interrupt and InterruptPayload what flow.Interrupt was passed - of the interrupt the next Resume resolves, when
-// several are pending. A running flow has an empty State: the state of work in progress is not assembled. An open flow
+// several are pending; Interrupts lists them all. A running flow has an empty State: the state of work in progress is not assembled. An open flow
 // whose tree is being terminated reports Terminating, and one whose tree a Cancel is still reaching reports
 // Cancelling. Any flow key works, a subgraph child's included, and so does an
 // archived flow's, or one marked for deletion until it is removed. Returns 404 for an unknown key, including a
@@ -1634,6 +1634,27 @@ func (e *Engine) Summary(ctx context.Context, flowKey string) (summary *workflow
 	return e.summary(ctx, flowKey)
 }
 
+// Interrupts lists the prompts that a flow waits on: the interrupts, in the flow and in every subgraph beneath it, that
+// have not been answered. A flow is interrupted from its first prompt on, while its other branches still run, so more
+// may follow. A step that called a subgraph is not listed; the subgraph's own prompts are.
+//
+// Any flow key works, a subgraph child's included. The list is empty for a flow that waits on nothing, and for one that
+// is being terminated, which takes no Resume. Prompts come in the order in which their steps were created. A page holds
+// at most query.Limit of them, and a shorter one is the last; the next page starts after the StepKey of the last prompt
+// (query.After). A branch that interrupts while you page can fall behind that position, so to be sure of every prompt,
+// start again from the beginning.
+//
+// Returns 404 for an unknown key, including a deleted flow, and 400 for a malformed key, a malformed After, or a Limit
+// that is missing or over 65,536.
+func (e *Engine) Interrupts(ctx context.Context, flowKey string, query workflow.InterruptQuery) (interrupts []workflow.Interrupt, err error) {
+	ctx, release, err := e.admitIngress(ctx, "interrupts")
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
+	defer release(&err)
+	return e.interrupts(ctx, flowKey, query)
+}
+
 // Step returns one step by its key, as History lists it but with its State, the input it ran on, and its Changes,
 // what it wrote. Step keys come from History, from FlowSummary.ParentStepKey, and from a task's own flow.StepKey.
 // Returns 404 for an unknown key, for a step of a flow marked for deletion once its deletion is due (at once after
@@ -1693,7 +1714,7 @@ func (e *Engine) ListClosed(ctx context.Context, query workflow.Query) (summarie
 		return nil, errors.Trace(err)
 	}
 	defer release(&err)
-	limit, err := listLimit(query)
+	limit, err := listLimit(query.Limit)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}

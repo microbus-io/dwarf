@@ -46,7 +46,7 @@ func (e *Engine) purge(ctx context.Context, query workflow.Query) (removed int, 
 	if query.Status != "" && workflow.IsValidStatus(query.Status) && !workflow.IsTerminalStatus(query.Status) {
 		return 0, false, errors.New("purge removes only closed flows; status %q is not closed", query.Status, http.StatusBadRequest)
 	}
-	limit, err := listLimit(query)
+	limit, err := listLimit(query.Limit)
 	if err != nil {
 		return 0, false, errors.Trace(err)
 	}

@@ -19,6 +19,7 @@ package engine
 import (
 	"context"
 	"database/sql"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -31,8 +32,8 @@ import (
 // TestInterruptedReads_ReadOnlyTheInterruptedSteps pins the index entries MySQL and MariaDB visit to find a tree's
 // interrupted steps, as many for a tree of 8,000 steps as for one of 1,000: the chain wake's next interrupted step
 // (nextInterruptedFor) - and its read of a flow that holds none any more, as the last wake of a flow makes -
-// Snapshot's prompt (snapshotPromptSQL) and Resume's selection (interruptedLeavesSQL), which joins the tree's eight
-// flows to their steps. Each flow holds one interrupted step after all its others, as a terminating tree's flows do
+// Snapshot's prompt (snapshotPromptSQL), Resume's selection (interruptedLeavesSQL) and Interrupts' (waitingPromptsSQL), which join the tree's
+// eight flows to their steps. Each flow holds one interrupted step after all its others, as a terminating tree's flows do
 // once the stops job's walk has re-parked most of its callers, and the shard holds 5,000 other waiting steps. The
 // reads are counted as the server's handler calls on one connection with index condition pushdown off: on, InnoDB
 // tests a condition on the index entries it visits and skips the failing ones uncounted, so a read that looks a
@@ -163,6 +164,11 @@ func TestInterruptedReads_ReadOnlyTheInterruptedSteps(t *testing.T) {
 		firsts, calls = read(interruptedLeavesSQL(driver), tree[0])
 		assert.Equal(tree, firsts, "Resume's selection at %d steps: one interrupted step a flow", width)
 		note("Resume's selection", width, calls)
+
+		firsts, calls = read(waitingPromptsSQL(driver), tree[0])
+		slices.Sort(firsts)
+		assert.Equal(tree, firsts, "Interrupts' selection at %d steps: one interrupted step a flow", width)
+		note("Interrupts' selection", width, calls)
 	}
 	for name, calls := range reads {
 		t.Logf("%s: handler calls by width %v", name, calls)

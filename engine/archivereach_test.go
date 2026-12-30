@@ -189,7 +189,7 @@ type reachTree struct {
 }
 
 // readOps are the reads TestArchiveReach runs, by their names in reachTree.want.
-var readOps = []string{"snapshot", "fingerprint", "history", "step", "await"}
+var readOps = []string{"snapshot", "fingerprint", "history", "interrupts", "step", "await"}
 
 // read runs op on key.
 func (tr *reachTree) read(ctx context.Context, e *Engine, op, key string) (any, error) {
@@ -201,6 +201,8 @@ func (tr *reachTree) read(ctx context.Context, e *Engine, op, key string) (any, 
 		return [2]string{fp, status}, err
 	case "history":
 		return e.History(ctx, key)
+	case "interrupts":
+		return e.Interrupts(ctx, key, workflow.InterruptQuery{Limit: 10})
 	case "step":
 		return e.Step(ctx, key)
 	case "await":
@@ -248,7 +250,7 @@ type reachLog struct {
 	t        *testing.T
 	clock    atomic.Int64 // ticks at the start and end of every read, and as a Delete begins
 	drains   atomic.Int64 // odd while the test drains the janitors
-	reads    [5]atomic.Int64
+	reads    [6]atomic.Int64
 	during   atomic.Int64 // reads that began and ended inside one drain
 	notFound atomic.Int64
 	failures atomic.Int64

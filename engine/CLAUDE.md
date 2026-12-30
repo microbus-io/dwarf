@@ -269,7 +269,7 @@ each has returned.
   Each operation takes one deadline per shard right after its `opTurn` (`opDeadline`), of the kind its work grows
   with: Short for Create, Continue, Delete, Summary and ShardInfo; Medium for Snapshot (so Await and Poll), Terminate,
   Cancel, Resume - its chain is at most 65 flows, but each level's statements read a flow's steps - Fork, History,
-  Step and Fingerprint; Long for the lists, Purge and PurgeBefore.
+  Interrupts, Step and Fingerprint; Long for the lists, Purge and PurgeBefore.
   - *The cause rides on the error of the call that failed.* The operation's deadline, at its end, marks its error
     with the shard's cause when that deadline passed (`database.Deadlined`), whatever the driver returned: SQL
     Server's stream error does not unwrap to the deadline. An error carrying a status the operation chose - Fork's 409
@@ -1049,7 +1049,7 @@ surprising blast radius, so the engine makes the caller name the root.
 History hands a child key out on its caller step (`FlowStep.SubgraphKey`, read from the tree scan History
 already makes). That grants a root-key holder nothing new: `History` already returns every child step's key, and
 `Step` reads any of them. What a subgraph-child key *is* good for: **introspection** - `Snapshot`, `Fingerprint`, `History`,
-`Step` all operate on that child's own subtree - and **`Fork`**, which intentionally accepts any recorded step,
+`Interrupts` and `Step` all operate on that child's own subtree - and **`Fork`**, which intentionally accepts any recorded step,
 including one deep inside a subgraph. `fixtures/subflowguardflow_test.go` pins both halves (the `Resume`/`Terminate`/`Delete`/`Continue`
 400 rejections, introspection + listing by subgraph URL still working); `fixtures/gracefulcancelflow_test.go` pins
 `Cancel`'s.
@@ -1085,6 +1085,19 @@ snapshot *at the time of the interrupt* and `InterruptPayload` as the raw payloa
 the payload into `State` would be lossy (the caller could not tell workflow state from the resume request). A caller that
 wants the two combined applies the payload onto the state itself, field by field - a resume request is not fan-in
 data, so it does not go through the graph's reducers.
+
+**`Interrupts` lists every prompt that waits in a flow and beneath it** (`interrupts.go`), where `Snapshot` shows one:
+- **A prompt is an interrupted step that owns no park** (`parked_child_flow_id=0`). A caller whose child waits is
+  interrupted too, and its `interrupt_name` does not tell it apart: a step that asked, retried and then called a
+  subgraph keeps its name (`TestInterrupts_ACallerThatAskedBeforeIsNoPrompt`).
+- **It reads the ids of every waiting step of the tree, then the rows of the page**, since a row holds a payload. A
+  prompt answered in between is left out and the next takes its place, so a page shorter than its limit is always the
+  last (`TestInterrupts_AnAnsweredPromptLeavesAFullPage`). A subflow's are picked from the tree's by its descendants.
+- **Do not put the page's position or order into the selection's SQL:** a range on `step_id` draws SQLite to
+  `idx_dwarf_steps_flow_id`, which reads every step of the tree
+  (`TestInterrupts_TheSelectionIsReadThroughItsIndex`).
+- A terminating tree's list is empty, since it takes no Resume. A cancelling tree's prompts are listed, as Snapshot
+  shows them: a Resume still wakes them, to be preempted by the claim.
 
 **`Terminating` and `Cancelling` are read from the root, and only for an open flow** (`FlowOutcome`, and `FlowSummary`
 in the lists and `Summary`): the flow's own row is not marked, only its root's. `Snapshot`, `Fingerprint` and the lists

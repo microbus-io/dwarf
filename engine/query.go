@@ -37,7 +37,7 @@ import (
 	"github.com/microbus-io/sequel"
 )
 
-// maxListLimit is the most flows a list returns in a call. It must stay above the janitor's batch
+// maxListLimit is the most flows a list returns in a call, and the most prompts Interrupts does. It must stay above the janitor's batch
 // (reapBatch roots, about reapBatchRows flows): a batch's trees share one archived_at, and a caller paging ListClosed
 // by window cannot page across a tie larger than its Limit (TestList_TheLimitIsAboveAJanitorBatch). A batch takes at
 // least one tree however large, so with IncludeSubgraphs one tree of more flows than this is a tie no walk pages across.
@@ -179,15 +179,15 @@ func (e *Engine) summary(ctx context.Context, flowKey string) (_ *workflow.FlowS
 	return &lr.summary, nil
 }
 
-// listLimit returns the query's Limit, required and at most maxListLimit.
-func listLimit(query workflow.Query) (int, error) {
-	if query.Limit <= 0 {
-		return 0, errors.New("Limit is required: at most how many flows to return", http.StatusBadRequest)
+// listLimit checks the Limit of a query, required and at most maxListLimit, and returns it.
+func listLimit(limit int) (int, error) {
+	if limit <= 0 {
+		return 0, errors.New("Limit is required: the most entries to return", http.StatusBadRequest)
 	}
-	if query.Limit > maxListLimit {
-		return 0, errors.New("Limit %d is over the most a call returns, %d", query.Limit, maxListLimit, http.StatusBadRequest)
+	if limit > maxListLimit {
+		return 0, errors.New("Limit %d is over the most a call returns, %d", limit, maxListLimit, http.StatusBadRequest)
 	}
-	return query.Limit, nil
+	return limit, nil
 }
 
 // listWindow is a query's time window: from lower, inclusive, to upper, exclusive. A bound the query leaves out is
@@ -265,7 +265,7 @@ func (e *Engine) listRecentlyClosed(ctx context.Context, query workflow.Query) (
 // newest updated first across shards, with listOpen's statement. op names the operation for its turn's metric. It
 // serves ListOpen, ListRecentlyClosed and the tests (accessors.ListLive), which list every status at once.
 func (e *Engine) listLive(ctx context.Context, query workflow.Query, statuses []string, op string) ([]workflow.FlowSummary, error) {
-	limit, err := listLimit(query)
+	limit, err := listLimit(query.Limit)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
