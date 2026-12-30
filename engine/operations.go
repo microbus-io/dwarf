@@ -1284,13 +1284,14 @@ func (e *Engine) awaitStopped(ctx context.Context, flowKey string) (*workflow.Fl
 // and the caller must 409 rather than falsely report success.
 var errResumeLost = errors.New("resume lost to a concurrent terminalization")
 
-// namedPromptSQL finds the steps of a flow that interrupted under a name, waiting or answered: one, as a name is one
-// step's (interruptNameTakenSQL). The literal filter beside the bound name lets it use the partial index.
-const namedPromptSQL = "SELECT step_id, lease_seq, status, parked_child_flow_id FROM dwarf_steps WHERE flow_id=? AND interrupt_name=? AND interrupt_name<>''"
+// resumeTries is how many times a Resume looks for its prompt. It looks again only when one was raised between its look
+// and the flow row's lock, and is answered the second time; only a step that asks, is answered by another and retries
+// over and over could keep a Resume at it.
+const resumeTries = 5
 
-// resume answers the prompt that waits in a flow under name, and wakes its step and the callers above it. The flow is
-// the one that asks, a subgraph's included, so the chain is the walk up from it: the cost is its depth, whatever the
-// size of the tree.
+// resume answers the prompt of a flow under name: it wakes the step that waits, and the callers above it, or stores the
+// answer for a step that has yet to ask (earlyresume.go). The flow is the one that asks, a subgraph's included, so the
+// chain is the walk up from it: the cost is its depth, whatever the size of the tree.
 func (e *Engine) resume(ctx context.Context, flowKey string, name string, data any) (err error) {
 	shardNum, flowHour, flowID, flowToken, err := keys.ParseFlowKey(flowKey)
 	if err != nil {
@@ -1346,15 +1347,38 @@ func (e *Engine) resume(ctx context.Context, flowKey string, name string, data a
 		return errors.New("flow is being terminated", http.StatusConflict)
 	}
 
-	leafStepID, leafLeaseSeq, err := waitingPrompt(ctx, db, flowID, name)
-	if err != nil {
-		return errors.Trace(err)
+	for range resumeTries {
+		prompt, err := findPrompt(ctx, db, flowID, name)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		switch prompt.state {
+		case promptWaits:
+			return e.wakePrompt(ctx, db, shardNum, flowID, name, prompt, resumeDataJSON)
+		case promptAnswered:
+			return errPromptAnswered(name)
+		}
+		e.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointResumeBeforeStore)
+		stored, err := e.storeEarlyResume(ctx, db, flowID, name, resumeDataJSON)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		if stored {
+			e.diags.Logger().InfoContext(ctx, "Resume stored for an interrupt not raised yet", "flow", keys.CorrelationID(shardNum, flowHour, flowID), "interrupt", name)
+			return nil
+		}
 	}
+	return errors.New("interrupt '%s' was raised and answered again and again while this call looked for it", name, http.StatusServiceUnavailable)
+}
+
+// wakePrompt gives resumeData to the prompt found waiting in a flow, and wakes its step and the callers above it.
+func (e *Engine) wakePrompt(ctx context.Context, db *sequel.DB, shardNum, flowID int, name string, prompt foundPrompt, resumeData []byte) error {
+	leafStepID, leafLeaseSeq := prompt.stepID, prompt.leaseSeq
 	// leafLeaseSeq, read by the query that selected the leaf, names the asking this Resume answers: the step row is
 	// reused by flow.Retry, which can ask again under the same name, and every asking follows a fresh claim, which
 	// raises it. The leaf flip below is fenced on it, never on a generation read again.
 	e.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointResumeLeafSelected)
-	flowIDs, callerIDs, _, err := e.surgraphChainIn(ctx, db, liveTables, shardNum, flowID, flowHour, flowToken)
+	flowIDs, callerIDs, _, err := e.surgraphChainIn(ctx, db, liveTables, shardNum, flowID, 0, "") // the keys it returns are not used
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -1384,7 +1408,7 @@ func (e *Engine) resume(ctx context.Context, flowKey string, name string, data a
 		//
 		// A lost wake does not look the name up again: the step may have asked again under it since, and this answer
 		// was given to the asking before.
-		if err := e.wakeChain(ctx, tx, chain, leafStepID, leafLeaseSeq, resumeDataJSON,
+		if err := e.wakeChain(ctx, tx, chain, leafStepID, leafLeaseSeq, resumeData,
 			"status='"+workflow.StatusInterrupted+"' AND (parked&"+strconv.Itoa(stopTerminate)+")=0", false); err != nil {
 			lost = errors.Is(err, errResumeLost)
 			return err
@@ -1395,7 +1419,7 @@ func (e *Engine) resume(ctx context.Context, flowKey string, name string, data a
 		err = e.commitLostErr(ctx, diagnostics.FaultResumeCommitLost, root)
 	}
 	if lost {
-		return errors.New("interrupt '%s' is no longer waiting", name, http.StatusConflict)
+		return errPromptAnswered(name)
 	}
 	if err != nil {
 		return errors.Trace(err)
@@ -1406,39 +1430,6 @@ func (e *Engine) resume(ctx context.Context, flowKey string, name string, data a
 	// while the flow was running is waiting for it to SETTLE, which resuming is the opposite of.
 	e.enqueueStep(ctx, shardNum, leafStepID)
 	return nil
-}
-
-// waitingPrompt finds the step of a flow that waits under name, and the lease_seq of its asking: interrupted, and owning
-// no park, since a step that asked, retried and then called a subgraph keeps its name while its child asks. It returns a
-// 409 when none waits.
-func waitingPrompt(ctx context.Context, db *sequel.DB, flowID int, name string) (stepID, leaseSeq int, err error) {
-	rows, err := db.QueryContext(ctx, namedPromptSQL, flowID, name)
-	if err != nil {
-		return 0, 0, errors.Trace(err)
-	}
-	defer rows.Close()
-	answered := false
-	for rows.Next() {
-		var id, seq, child int
-		var status string
-		if err := rows.Scan(&id, &seq, &status, &child); err != nil {
-			return 0, 0, errors.Trace(err)
-		}
-		if status == workflow.StatusInterrupted && child == 0 {
-			stepID, leaseSeq = id, seq
-		}
-		answered = true
-	}
-	if err := rows.Err(); err != nil {
-		return 0, 0, errors.Trace(err)
-	}
-	if stepID == 0 && answered {
-		return 0, 0, errors.New("interrupt '%s' is no longer waiting", name, http.StatusConflict)
-	}
-	if stepID == 0 {
-		return 0, 0, errors.New("the flow has no interrupt named '%s'", name, http.StatusConflict)
-	}
-	return stepID, leaseSeq, nil
 }
 
 func (e *Engine) continueFlow(ctx context.Context, flowKey string, additionalState any, opts *workflow.FlowOptions) (nextKey string, err error) {

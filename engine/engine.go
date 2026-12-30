@@ -1491,10 +1491,16 @@ func (e *Engine) Fingerprint(ctx context.Context, flowKey string) (fingerprint s
 // resumeData goes to the interrupted task, as what its flow.Interrupt call returns when the task runs again; it is not
 // written to the flow's state, so a task that needs it there sets it.
 //
-// An interrupt is answered once. Returns 409 if the flow has no interrupt under that name that waits, which includes one
-// already answered, and if the flow has closed or is being terminated. Returns 404 for an unknown key, 400 for a
-// malformed key, a name that is not valid (workflow.IsValidName), or resume data that is not JSON-marshalable or holds
-// text the database cannot store, and 413 for resume data over the size limit.
+// The answer can come before the interrupt. Resume then stores it, and the task's flow.Interrupt under that name takes it
+// without waiting, so whatever calls back need not know whether the flow has got that far. The engine cannot tell a
+// misspelled name from one not asked under yet, so it stores that answer too: the flow stays interrupted, and
+// Interrupts lists the name it waits on. The engine deletes an answer that nobody took some minutes after its flow has
+// closed.
+//
+// An interrupt is answered once. Returns 409 if the interrupt has been answered, if an answer is already stored under its
+// name, and if the flow has closed or is being terminated. Returns 404 for an unknown key, 400 for a malformed key, a
+// name that is not valid (workflow.IsValidName), or resume data that is not JSON-marshalable or holds text the database
+// cannot store, and 413 for resume data over the size limit.
 //
 // A 503 is safe to retry: if the first call did land, the second is a 409.
 func (e *Engine) Resume(ctx context.Context, flowKey string, name string, resumeData any) (err error) {

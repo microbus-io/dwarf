@@ -270,7 +270,7 @@ func TestInterruptSnapshotFollowsTheRecordedInterrupt(t *testing.T) {
 // TestInterruptParallelSubgraphResume pins that an answer reaches the subgraph it names. A parent fans out to two
 // parallel subgraph callers at the SAME depth, and each child interrupts under the same name. The two are answered in the
 // reverse of the order they are listed in, each with a token of its own, and the flow completes with each child's own
-// result. The parent's key does not stand for a child's: under it the name is a 409, and both keep waiting.
+// result. The parent's key does not stand for a child's: an answer under it is the parent's own, and both keep waiting.
 func TestInterruptParallelSubgraphResume(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
@@ -336,7 +336,7 @@ func TestInterruptParallelSubgraphResume(t *testing.T) {
 	prompts, err := eng.Interrupts(ctx, flowKey, workflow.InterruptQuery{Limit: 10})
 	assert.MustNoError(err)
 	assert.Must(assert.Len(prompts, 2))
-	assert.Equal(http.StatusConflict, errors.StatusCode(eng.Resume(ctx, flowKey, "approval", nil)), "the parent asked nothing")
+	assert.NoError(eng.Resume(ctx, flowKey, "approval", nil), "stored for the parent, which never asks")
 	assert.Equal(2, interruptedStepCount(t, eng, flowKey))
 
 	last, first := prompts[1], prompts[0]

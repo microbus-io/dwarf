@@ -224,6 +224,20 @@ and returning every row is what lets the freshness windows live in Go, gives the
 the same reading everything else is derived from, and keeps a row that is ABSENT distinguishable from one that is
 merely stale.
 
+#### `dwarf_early_resumes`
+
+The answers that came before their prompt (`engine/CLAUDE.md`, "An answer that comes first"). A live table only: never
+archived nor copied by `Fork`. Nearly always empty: the interrupt that takes an answer deletes its row, and the janitor's
+early-resumes job the rows of closed flows.
+
+| Column | Purpose |
+|---|---|
+| `early_resume_id` | PK, auto-increment. What the janitor's job pages and deletes by |
+| `flow_id` | The flow that will ask |
+| `interrupt_name` | The name it will ask under. Unique with `flow_id` (`idx_dwarf_early_resumes_name`), which the interrupt and `Resume` seek; a key apart from the primary one because on SQL Server the name's 1,024 bytes pass a clustered key's 900 |
+| `resume_data` / `resume_data_bytes` | What `Resume` was given, moved to the step's columns of the same names |
+| `created_at` | When it was stored |
+
 ## Database Indexing Strategy
 
 The `dwarf_flows` and `dwarf_steps` tables grow indefinitely. The indexing strategy keeps hot-path queries fast

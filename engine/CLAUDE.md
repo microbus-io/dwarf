@@ -428,8 +428,9 @@ live fan-out snapshot is a deliberately-deferred decision; confirm against produ
 **Resume** - Answers one interrupt, by the key of the flow that asks and the interrupt's name. The flow can be a
 subgraph child, the one lifecycle mutation that takes such a key: a name belongs to one flow, so the key says which
 prompt is meant, where the root's would stand for every flow beneath it. The name is not looked for in other flows of
-the tree. `waitingPrompt` finds the step (`namedPromptSQL`, through `idx_dwarf_steps_interrupt_name`): `interrupted` and
-owning no park, a 409 otherwise, and the chain is the walk up from the flow (`surgraphChainIn`), so the cost is the
+the tree. `findPrompt` finds the step (`namedPromptSQL`, through `idx_dwarf_steps_interrupt_name`): one that waits is
+`interrupted` and owns no park, one answered or ended is a 409, and with none the answer is stored ("An answer that
+comes first", below). The chain is the walk up from the flow (`surgraphChainIn`), so the cost is the
 flow's depth, whatever the size of the tree. Records resume data on the leaf's `resume_data` column (the leaf
 already has `interrupt_done=1`, set when the task armed `flow.Interrupt`); on re-dispatch the task's `flow.Interrupt`
 call returns that data with `yield=false`. Resume data is **not** merged into `state`/`changes` - the task receives it
@@ -447,7 +448,7 @@ as the return value. The chain is then woken from the leaf up (`wakeChain`, `cha
   the root would report the prompt just answered.
 - **The leaf flip requires a leaf** (`parked_child_flow_id=0`), beside its lease. A caller whose child waits is
   interrupted too, and can hold a name of its own, from before a `flow.Retry`. Only a caller owns a park - the interrupt
-  leaves the owner the spawn wrote - so `waitingPrompt` leaves it out, and the flip rolls back as a 409 if a selection
+  leaves the owner the spawn wrote - so `findPrompt` leaves it out, and the flip rolls back as a 409 if a selection
   did not: flipped pending, it would run while its child waits. Pinned by `TestWakeChain_ACallerIsNeverWokenAsALeaf`
   (fails without the guard) and `TestInterrupts_ACallerThatAskedBeforeIsNoPrompt`.
 - **The steps are locked before the flows**, the order `handleInterrupt` takes the same rows in: the first statement
@@ -469,6 +470,27 @@ follows a claim, which raises `lease_seq`. **Do not re-read the generation after
 name up again when the flip matches nothing**: either takes the later asking for the one selected. A zero-row flip rolls
 back with a 409. Pinned by `TestResume_ConcurrentResumesOfOneLeaf` and `TestResume_StaleResumeOfAReinterruptedLeaf`
 (frozen right after the selection and just before the transaction, with and without a sibling).
+
+**An answer that comes first is stored** (`earlyresume.go`), since a client called back cannot know whether the flow has
+asked yet, and the interrupt that asks under its name takes it. `dwarf_early_resumes` holds only such answers, by flow and
+name; one whose prompt waits goes straight to the step.
+- **The two meet under the lock of the asking flow's row.** `storeEarlyResume` locks it and looks for the prompt again;
+  the interrupt looks for an answer after its write of the flow rows. Whichever is second sees the first. Without the
+  second look an answer is stored beside a prompt already raised, which then waits for good. Pinned by
+  `TestEarlyResume_MeetsItsPrompt` (each order held at a checkpoint) and `TestEarlyResume_RacesItsPrompt`.
+- **Do not wake a step in the transaction that stores**: a wake locks the steps before the flows, the reverse order. A
+  prompt found there rolls it back (`errPromptRaised`) and the Resume starts over, a few times at most. It is the only
+  path that does: one that selected a prompt and lost it is a 409 (above).
+- **The interrupt that finds an answer interrupts its chain and wakes it again in its one transaction** (`wakeChain`),
+  so nobody sees the flow interrupted, and a sibling still waiting keeps its callers interrupted. It signals no stop. A
+  generated name is not looked up.
+- **`flow.Retry` keeps the name and clears `interrupt_done`**, which is how `findPrompt` tells a step that may ask again,
+  for which an answer is stored, from one answered. So a late duplicate of the first answer can answer the second
+  asking, under one name: the same question to the same person, accepted (`TestEarlyResume_AfterARetry`).
+- **A root's terminate bit is read without its lock:** an answer stored as a Terminate lands came before it.
+- **An answer nobody takes** - a misspelled name, another flow's key, a branch not taken - stays while its flow is open,
+  however long, and is the early-resumes job's once it has closed (`internal/janitor/CLAUDE.md`). There is no cap on how
+  many a flow holds; who may call `Resume` is the host's.
 
 **Terminate** - Stops a running or interrupted tree, forcefully and unconditionally: every step of it that comes up for
 dispatch is failed `terminated` without running, routed to no `onError`, and the tree closes `terminated` from the
@@ -2658,7 +2680,8 @@ has exactly one fenced write to the dispatched step, and everything after it is 
   snapshot it takes, and one taken before the flow row's lock would hide the name another branch committed meanwhile.
   **A chosen name that another step of the flow has** (`interruptNameTakenSQL`, read under that lock) rolls the interrupt
   back with a `permanentError`, so `settlePersist` fails the step without its `onError`: a reused name is a bug of the
-  workflow, as competing control signals are. A generated name cannot be taken, so it is not looked up. Do not make the
+  workflow, as competing control signals are. A generated name cannot be taken, so it is not looked up. An answer stored for the name is taken next, under the same
+  lock ("An answer that comes first", under **Resume**). Do not make the
   lookup a locking read: it would lock another branch's step after the flow row, the reverse order. Pinned by
   `fixtures/interruptnameflow_test.go`.
 - **recovery defer reset** — fenced with `AND lease_seq=?` so a zombie's `err`-path reset cannot rewind the

@@ -26,7 +26,8 @@ archived trees a Delete or a Purge marked, and archive retention (NewArchiveRete
 the days past the retention. A recovery job (NewRecovery) runs a repair the engine passes it on the shard every
 interval, and three more jobs run a pass the engine gives them: expiration (NewExpiration) ends the flows still open
 past the flow expiration, stops (NewStops) walks the trees of the roots asked to stop, and wake (NewWake) unparks the
-parked sleepers a lead before they are due.
+parked sleepers a lead before they are due. The early-resumes job (NewEarlyResumes) deletes the answers that no
+interrupt took, once their flow has closed.
 
 A Janitor serves one shard on one replica for the replica's run. It works only while it is active - while the replica
 dispatches the shard - and a paused one holds no goroutine and no connection:

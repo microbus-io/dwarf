@@ -228,6 +228,7 @@ const (
 	CheckpointLossRootRead           = "lossRootRead"           // inside a flow's loss transaction, its root's stops and reason read, before its closing write
 
 	// Resume, Cancel, Terminate, Fork, Continue and Delete:
+	CheckpointResumeBeforeStore         = "resumeBeforeStore"         // Resume, after it found no prompt under its name and before the transaction that stores its answer
 	CheckpointResumeLeafSelected        = "resumeLeafSelected"        // Resume, after it selected the leaf interrupt and before it reads the leaf's park record
 	CheckpointResumeBeforeFlowWrite     = "resumeBeforeFlowWrite"     // Resume, just before its transaction's flow-status gate write
 	CheckpointCancelBeforeWatermark     = "cancelBeforeWatermark"     // Cancel, after its read of the tree, before its watermark transaction

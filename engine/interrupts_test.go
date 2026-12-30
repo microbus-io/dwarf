@@ -261,7 +261,7 @@ func TestInterrupts_ACallerThatAskedBeforeIsNoPrompt(t *testing.T) {
 	assert.MustNoError(err)
 	assert.Equal("parent", history[0].InterruptName, "the caller keeps its name")
 	assert.Equal(workflow.StatusInterrupted, history[0].Status)
-	assert.Equal(http.StatusConflict, errors.StatusCode(e.Resume(ctx, flowKey, "parent", nil)), "its name is not waiting")
+	assert.NoError(e.Resume(ctx, flowKey, "parent", nil), "stored: the step may retry and ask under its name again")
 	assert.Equal([]string{"child"}, namesOf(promptsOf(t, e, flowKey, 1)))
 }
 

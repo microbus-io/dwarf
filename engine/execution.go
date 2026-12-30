@@ -114,7 +114,8 @@ const interruptNameTakenSQL = "SELECT COUNT(*) FROM dwarf_steps WHERE flow_id=? 
 
 // handleInterrupt pauses a flow for external input. An empty interruptName is generated. A chosen one that another
 // step of the flow has already used fails with a permanentError, nothing written: a bug of the workflow, which a retry
-// repeats, so the step fails without its onError, as for competing control signals (outcome).
+// repeats, so the step fails without its onError, as for competing control signals (outcome). An answer stored for a chosen name
+// before it was asked (storeEarlyResume) is taken at once, and the step is pending again rather than interrupted.
 func (e *Engine) handleInterrupt(ctx context.Context, d *dispatch, interruptName string, interruptPayload workflow.State) error {
 	shardNum, db, stepID, leaseSeq, changesJSON := d.shard, d.db, d.stepID, d.row.leaseSeq, d.changesJSON
 	flowID, flowHour, flowToken := d.row.flowID, d.row.createdHour, d.row.flowToken
@@ -132,10 +133,11 @@ func (e *Engine) handleInterrupt(ctx context.Context, d *dispatch, interruptName
 	}
 
 	payloadLen := 0
+	chain, answered := chainOf(chainFlowIDs, chainStepIDs), false
 	e.diags.CheckpointBy(ctx, diagnostics.CheckpointBeforeInterruptTx, shardNum, stepID)
 	dbCtx, dbCancel = d.sh.DeadlineShort(ctx)
 	err = db.Transact(dbCtx, func(tx *sequel.Tx) error {
-		payloadLen = 0
+		payloadLen, answered = 0, false
 		// Steps-first-then-flow lock ordering, matching resume and terminateSubtree (which walk this same surgraph
 		// chain). Interrupt is non-terminating, so it carries no write-first orphan obligation; the only
 		// requirement is that the first statement be a write (satisfied here, keeping SQLite's shared-lock
@@ -287,6 +289,23 @@ func (e *Engine) handleInterrupt(ctx context.Context, d *dispatch, interruptName
 			if taken != 0 {
 				return &permanentError{errors.New("task '%s' interrupted under the name '%s', which another step of the flow has used: an interrupt's name must be unique in its flow, so add what tells them apart, such as the item or the round, or leave the name empty", d.row.taskName, interruptName)}
 			}
+			// An answer that came first is taken here, in the transaction that would have waited for it, so nobody
+			// sees the flow interrupted. A generated name is not looked up: nobody can know it before now.
+			resumeData, found, err := takeEarlyResume(dbCtx, tx, flowID, interruptName)
+			if err != nil {
+				return errors.Trace(err)
+			}
+			if found {
+				// The chain above is interrupted and woken again in one transaction, by the routine that knows what a
+				// sibling still waiting leaves interrupted. A tree being terminated is no exception: the step's claim
+				// preempts it.
+				answered = true
+				err := e.wakeChain(dbCtx, tx, chain, stepID, leaseSeq, resumeData, "status='"+workflow.StatusInterrupted+"'", false)
+				if errors.Is(err, errResumeLost) {
+					return errLeaseFenced // the root closed under a step still running, which only a bug leaves
+				}
+				return err
+			}
 		}
 		return nil
 	})
@@ -300,6 +319,10 @@ func (e *Engine) handleInterrupt(ctx context.Context, d *dispatch, interruptName
 
 	e.metricStateWriteBytes(ctx, "changes", len(changesJSON))
 	e.metricStateWriteBytes(ctx, "interrupt_payload", payloadLen)
+	if answered {
+		e.enqueueStep(ctx, shardNum, stepID)
+		return nil
+	}
 	for _, compositeID := range chainCompositeIDs {
 		e.signalStop(ctx, compositeID, workflow.StatusInterrupted)
 	}

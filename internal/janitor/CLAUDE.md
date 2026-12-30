@@ -525,6 +525,23 @@ pass interval (`PassInterval`): hourly for a day of a day or longer, a twenty-fo
   `CheckpointArchivePassDone` is its catalog refresh's; a test waiting for a maintenance pass waits for
   `CheckpointArchiveMaintained`.
 
+## Early resumes (`earlyresumes.go`)
+
+The job that deletes the answers no interrupt took (`JobEarlyResumes`): the rows of `dwarf_early_resumes` whose flow is
+closed, or gone from the live tables. The interrupt that takes an answer deletes its row, so these are strays, and the
+table is nearly always empty.
+- **A pass every 5 minutes.** Nothing reads a row whose flow has closed, so nothing waits for it.
+- **A batch is bounded by the rows it reads**, 1,000 by id past the last batch's, not by those it finds: a search for
+  the first 1,000 strays reads every answer of an open flow that comes before them, again on every batch. It stays under
+  the ~5,000 row locks at which SQL Server takes the table.
+- **It cannot race with a Resume:** one stores only under its flow's lock with the flow open, a closed flow never opens
+  again, and a flow id is never used again.
+- **Do not delete them in the jobs that remove a flow instead.** The move, both deletions and the staged copy would each
+  need the statement, with a bound of its own, since one flow can hold any number. Nor at the flow's close, a statement
+  in every flow's last transaction for a table that holds nothing for nearly all of them.
+
+Pinned by `TestEarlyResumes_DeletesThoseOfClosedAndMissingFlows` and the engine's `TestEarlyResume_LeftoversAreDeleted`.
+
 ## Expiration (`expiration.go`)
 
 The job that ends the flows still open past the flow expiration (`JobExpiration`), added only while the expiration is

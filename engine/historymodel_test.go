@@ -84,8 +84,9 @@ import (
 //     flow closed under it - by a loss, a cohort or a completion - closes terminated; a child's close is delivered to its
 //     caller, which is preempted, so the tree closes from the bottom up.
 //   - Resume answers one interrupted step, by its flow and its name, in no fixed order, and re-pends it with the resume
-//     data, which its next execution receives; a flow runs again once none of its steps is interrupted. Resume of a
-//     tree that is not interrupted is refused. Cancel and Terminate of a closed tree change nothing.
+//     data, which its next execution receives; a flow runs again once none of its steps is interrupted. A Resume
+//     under a name nobody has asked under is stored, once, and the step that asks under it takes it and goes on without
+//     waiting; Resume of a closed or terminating tree is refused. Cancel and Terminate of a closed tree change nothing.
 //   - Lease recovery re-pends a running step whose lease lapsed, and the engine claims it again: a second execution,
 //     or a preemption if a Cancel covers the step. Every write the first execution makes after that claim is fenced. The
 //     orphan repair rewinds a completed step whose transition never committed and replays the transition without
@@ -145,6 +146,7 @@ const (
 	hSleep     hBehavior = "sleep"     // delays its successor by hSleep, and returns
 	hRetry     hBehavior = "retry"     // asks for an immediate retry
 	hInterrupt hBehavior = "interrupt" // interrupts the flow
+	hAnswered  hBehavior = "answered"  // interrupts with its answer stored already, so it takes it and never waits
 	hFail      hBehavior = "fail"      // returns an error
 	hSpawn     hBehavior = "spawn"     // runs its child, parking until the child closes
 )
@@ -299,7 +301,8 @@ type hModel struct {
 	steps       []*mStep // every step of the tree, in insertion order
 	inserted    int      // steps inserted, deleted ones included: the next step's index
 	resumes     int
-	answered    string   // the task whose prompt the last Resume answers
+	answered    string   // the task whose prompt the last Resume answers, or hNobody
+	strayed     bool     // an answer is stored under hNobody
 	ops         int      // Cancel and Terminate events applied
 	terminating bool     // the root carries the terminate bit: the tree drains
 	interrupts  []*mStep // interrupted steps, in the order they are addressed
@@ -751,6 +754,14 @@ func (m *hModel) finish(s *mStep, b hBehavior, tok string, rewindOp hOp) (comple
 		}
 		m.interrupts = append(m.interrupts, s)
 		m.settleStatus()
+	case hAnswered:
+		// The answer stored before it ran is taken as it asks: it is pending again, and nothing above it was
+		// interrupted.
+		s.changes = append(s.changes, tok)
+		s.status = workflow.StatusPending
+		s.interruptDone = true
+		s.resumeData = earlyAnswer(s.task, s.execs)
+		m.claim(s)
 	case hSpawn:
 		s.changes = append(s.changes, tok)
 		if m.spawnRefused(s) {
@@ -870,6 +881,14 @@ func (m *hModel) lose(s *mStep, cancelled bool) {
 	m.settleStatus()
 }
 
+// hNobody is an interrupt name that no task asks under.
+const hNobody = "nobody"
+
+// earlyAnswer is the answer stored for the run-th execution of task before it interrupts.
+func earlyAnswer(task string, run int) string {
+	return fmt.Sprintf("e%s%d", task, run)
+}
+
 // reaches reports whether an execution of s with behavior b reaches point p. A held caller takes no transition but
 // the route to its handler, whatever it returns.
 func reaches(s *mStep, b hBehavior, p hPoint) bool {
@@ -885,9 +904,9 @@ func reaches(s *mStep, b hBehavior, p hPoint) bool {
 	case hBeforeRewind:
 		return b == hRetry && !s.heldCancel
 	case hBeforeInterrupt:
-		return b == hInterrupt
+		return b == hInterrupt || b == hAnswered
 	case hAcross:
-		return true
+		return b != hAnswered // its answer is stored before the operation begins or not at all
 	}
 	return false
 }
@@ -971,8 +990,14 @@ func (m *hModel) op(op hOp) (refused bool) {
 		m.drain()
 		return false
 	case hResume:
-		if m.root.status != workflow.StatusInterrupted || m.terminating {
+		m.answered = hNobody
+		if m.closed() || m.terminating {
 			return true
+		}
+		if m.root.status != workflow.StatusInterrupted {
+			// An answer to a name nobody asks under is stored, once.
+			refused, m.strayed = m.strayed, true
+			return refused
 		}
 		m.resumes++
 		// The prompts are answered in no fixed order: from either end by turns, which a replay repeats.
@@ -1182,7 +1207,7 @@ func behaviorsFor(s *mStep) []hChoice {
 	if s.execs < 3 {
 		out = append(out, hChoice{hEvent{Behavior: hRetry}, 2})
 		if !s.interruptDone && !s.subgraphDone {
-			out = append(out, hChoice{hEvent{Behavior: hInterrupt}, 2})
+			out = append(out, hChoice{hEvent{Behavior: hInterrupt}, 2}, hChoice{hEvent{Behavior: hAnswered}, 1})
 		}
 	}
 	return out

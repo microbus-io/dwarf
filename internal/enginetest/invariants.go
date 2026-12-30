@@ -118,6 +118,11 @@ var invariantChecks = []invariantCheck{
 	{"interrupt name used by two steps of a flow",
 		"SELECT COUNT(*) FROM (SELECT flow_id FROM dwarf_steps WHERE interrupt_name<>'' GROUP BY flow_id, interrupt_name HAVING COUNT(*)>1) reused"},
 
+	// An answer is stored only for a prompt that does not wait: an interrupt takes the one stored for it.
+	{"answer stored for a prompt that waits",
+		"SELECT COUNT(*) FROM dwarf_early_resumes r WHERE EXISTS (SELECT 1 FROM dwarf_steps s WHERE s.flow_id=r.flow_id" +
+			" AND s.interrupt_name=r.interrupt_name AND s.interrupt_name<>'' AND s.status='" + workflow.StatusInterrupted + "' AND s.parked_child_flow_id=0)"},
+
 	// --- Tree links ---
 
 	{"dangling surgraph link",

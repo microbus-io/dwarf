@@ -394,6 +394,9 @@ On the first call (not yet resumed) it records the interrupt request with the gi
 awaiting caller so it can see what input the task needs - and returns yield=true. The task must return
 immediately.
 
+If Resume has already been called with that name, the answer is waiting: the call still returns yield=true, and the
+task is run again at once, without the flow being interrupted.
+
 On re-entry after Resume it unmarshals the resume data into out with yield=false and does not re-arm; the task
 proceeds. The name and the payload are ignored then. The payload is any JSON-marshalable value (a struct or a map[string]any); out is a pointer (a *struct or
 *map[string]any) the resume data is unmarshaled into by JSON tag, or nil to ignore it. The returned err is non-nil

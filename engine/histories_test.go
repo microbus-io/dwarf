@@ -175,7 +175,7 @@ type hRunner struct {
 	keptFlows map[*mFlow]bool     // the flows closed when they were recorded
 
 	mu       sync.Mutex
-	asks     map[string]string // the key of the flow each task last asked in
+	asks     map[string]string // the key of the flow each task last ran in
 	problems []string          // what a task handler saw that the model did not predict
 }
 
@@ -236,6 +236,9 @@ func (r *hRunner) handler(task string) func(ctx context.Context, f *workflow.Flo
 			return err
 		}
 		a := &hArrival{task: task, shard: shard, flowID: flowID, stepID: stepID, admit: make(chan hDirective, 1)}
+		r.mu.Lock()
+		r.asks[task] = f.FlowKey()
+		r.mu.Unlock()
 		select {
 		case r.arrivals <- a:
 		case <-r.done:
@@ -322,11 +325,8 @@ func (r *hRunner) handler(task string) func(ctx context.Context, f *workflow.Flo
 			if !yield || err != nil {
 				r.report("%s: execution %s could not retry: %v", task, tok, err)
 			}
-		case hInterrupt:
-			// Under its task's name, which a step that retries asks under again, in the flow the task runs in.
-			r.mu.Lock()
-			r.asks[task] = f.FlowKey()
-			r.mu.Unlock()
+		case hInterrupt, hAnswered:
+			// Under its task's name, which a step that retries asks under again.
 			yield, err := f.Interrupt(task, map[string]any{"ask": tok}, nil)
 			if err != nil || !yield {
 				r.report("%s: execution %s could not interrupt: yield=%v err=%v", task, tok, yield, err)
@@ -468,8 +468,7 @@ func (r *hRunner) callOp(ctx context.Context, op hOp) error {
 	case hTerminate:
 		return r.e.Terminate(ctx, r.flowKey, hTerminateReason)
 	case hResume:
-		// A Resume that the model refuses names the prompt last answered, or the root's first task when none was.
-		task := cmp.Or(r.m.answered, hGraphs[r.h.Shape].tasks[0])
+		task := r.m.answered // hNobody in the root when no prompt waits
 		r.mu.Lock()
 		flowKey := cmp.Or(r.asks[task], r.flowKey)
 		r.mu.Unlock()
@@ -602,6 +601,15 @@ func (r *hRunner) walkStops() {
 func (r *hRunner) admit(s *mStep, a *hArrival, d hDirective) {
 	r.refs[s] = [2]int{a.shard, a.stepID}
 	r.claims[s]++
+	if d.behavior == hAnswered {
+		// The step is running and has not asked, so its answer comes first and is stored.
+		r.mu.Lock()
+		flowKey := r.asks[s.task]
+		r.mu.Unlock()
+		if err := r.e.Resume(r.t.Context(), flowKey, s.task, map[string]any{"answer": "e" + d.token}); err != nil {
+			r.t.Fatalf("storing the answer of %s: %v", d.token, err)
+		}
+	}
 	a.admit <- d
 }
 
@@ -1353,7 +1361,7 @@ var hFloor = map[hShape][]string{
 		`the reply to its advance lost`, `the reply to its completeFlow lost`, `the reply to its failStep lost`,
 		`op resume on interrupted`, `op cancel on interrupted`, `op cancel on asleep`, `op terminate on interrupted`,
 		`op resume \(reply lost\)`, `op terminate \(reply lost\)`,
-		`run \w+ resumed`,
+		`run \w+ resumed`, `run answered$`, `run answered \+(cancel|terminate)@`,
 	},
 	hCohort: {
 		`closed completed`, `closed failed by cohort failed`, `closed cancelled by cohort cancelled`, `closed terminated`,
@@ -1369,7 +1377,7 @@ var hFloor = map[hShape][]string{
 		`a spawn refused by the cancellation`, `routed to a handler by a held caller`,
 		`run \w+ \+cancel@across`, `run ok \+leaseExpiry@midTask`, `run \w+ \+orphanRepair@beforeTransition`,
 		`the reply to its spawn lost`, `the reply to its completeFlow lost`,
-		`op resume on interrupted`, `op cancel on interrupted`, `op resume \(reply lost\)`,
+		`op resume on interrupted`, `op cancel on interrupted`, `op resume \(reply lost\)`, `run answered`,
 	},
 	hRecover: {
 		`closed completed`, `closed failed`, `closed cancelled`, `closed terminated`,
