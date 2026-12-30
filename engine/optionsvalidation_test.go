@@ -539,3 +539,23 @@ func TestSubgraph_PaddedURLFromAWireCarrierFailsTheSpawn(t *testing.T) {
 	}
 	assert.Equal(1, enginetest.CountRows(t, e, 1, "SELECT COUNT(*) FROM dwarf_flows"), "a child was created under the padded URL")
 }
+
+// refusingBaggage is a host's baggage type with a Validate method of its own, for a use that is not the engine's.
+type refusingBaggage struct {
+	Actor string `json:"actor"`
+}
+
+func (refusingBaggage) Validate(ctx context.Context) error {
+	return errors.New("not the engine's to call")
+}
+
+// TestCheckFlowOptions_BaggageNotValidated pins that the engine does not call a Validate method that the host's baggage
+// happens to have: baggage is opaque to it.
+func TestCheckFlowOptions_BaggageNotValidated(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+
+	e := NewEngine()
+	assert.NoError(e.checkFlowOptions(&workflow.FlowOptions{Baggage: refusingBaggage{Actor: "ada"}}))
+	assert.NoError(e.checkFlowOptions(&workflow.FlowOptions{Baggage: &refusingBaggage{Actor: "ada"}}))
+}

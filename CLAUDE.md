@@ -5,8 +5,9 @@
 Dwarf is a standalone workflow-orchestration engine (`github.com/microbus-io/dwarf`). It executes workflow graphs by
 dispatching tasks through an injected executor, managing state between steps, and handling fan-out/fan-in, interrupts,
 retries, subgraphs, and failure recovery. Its storage is `sequel` (SQL); beside it the module depends on `boolexp`
-(transition `when` expressions), `errors`, `seamster` (test-only fault and checkpoint seams, inert in production),
-the OpenTelemetry API, and `golang.org/x/sync`. The pure types live in the sub-package `dwarf/workflow`.
+(transition `when` expressions), `dv8` (field constraints as struct tags), `errors`, `seamster` (test-only fault and
+checkpoint seams, inert in production), the OpenTelemetry API, and `golang.org/x/sync`. The pure types live in the
+sub-package `dwarf/workflow`.
 
 This document captures the engine's internal design rationale - the *why* behind the mechanics, which godoc does not
 record. The engine is library code: it fetches graphs and reaches tasks through a single **injected `Host`

@@ -29,6 +29,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/microbus-io/dv8"
 	"github.com/microbus-io/dwarf/internal/archiver"
 	"github.com/microbus-io/dwarf/internal/candidates"
 	"github.com/microbus-io/dwarf/internal/database"
@@ -123,31 +124,29 @@ func (e *Engine) create(ctx context.Context, workflowURL string, initialState an
 
 // checkFlowOptions refuses the options a caller may not set, with a 400. A negative value is a caller bug: the zero
 // value is "unset", and a negative one taken for it would hide the bug.
+//
+// The fixed bounds are the dv8 tags on FlowOptions; what a tag cannot say is checked here. The fairness key is grouped
+// and matched in SQL as well as in Go, and its narrow alphabet keeps the two from disagreeing on what is one key: no
+// whitespace a PAD SPACE comparison drops, no accent or look-alike spelling a collation folds, no byte the planner's
+// JSON encoding rewrites, and a length that is the same count in bytes, characters and UTF-16 units, as each dialect
+// measures the column. Baggage is tagged "-" because dv8 otherwise calls a Validate method the host's value may have,
+// and the engine does not interpret baggage.
 func (e *Engine) checkFlowOptions(opts *workflow.FlowOptions) error {
 	if opts == nil {
 		return nil
 	}
-	if opts.Priority < 0 {
-		return errors.New("priority must be >= 0", http.StatusBadRequest)
+	if err := dv8.Validate(context.Background(), opts); err != nil {
+		return errors.Trace(err)
 	}
 	// The range is the contract callers configure: a priority beyond it would run, but only as the selection
 	// scan's overflow, after every level in the range.
 	if opts.Priority > e.maxPriority {
 		return errors.New("priority must be at most the maximum priority %d", e.maxPriority, http.StatusBadRequest)
 	}
-	if opts.FairnessWeight < 0 || opts.FairnessWeight > maxFairnessWeight {
-		return errors.New("fairness weight must be between 0 and %d", maxFairnessWeight, http.StatusBadRequest)
-	}
-	if !validFairnessKey(opts.FairnessKey) {
-		return errors.New("fairness key must be at most %d letters, digits, '-', '_' or '.'", maxFairnessKeyLen, http.StatusBadRequest)
-	}
 	// 0 means unset; anything else must survive the millisecond persistence, or the step is stamped with a 0 budget
 	// and its task's deadline has already passed when it is dispatched.
-	if opts.TimeBudget < 0 || (opts.TimeBudget > 0 && opts.TimeBudget < time.Millisecond) {
+	if opts.TimeBudget > 0 && opts.TimeBudget < time.Millisecond {
 		return errors.New("time budget must be 0 (unset) or at least 1ms", http.StatusBadRequest)
-	}
-	if opts.TimeBudget > maxTimeBudget {
-		return errors.New("time budget must be at most %v", maxTimeBudget, http.StatusBadRequest)
 	}
 	return nil
 }
@@ -1588,7 +1587,8 @@ func (e *Engine) continueFlow(ctx context.Context, flowKey string, additionalSta
 	return nextKey, nil
 }
 
-// maxFairnessKeyLen is the width of the fairness_key column.
+// maxFairnessKeyLen is the width of the fairness_key column. The tag on FlowOptions.FairnessKey enforces it; the tests
+// pin the tag to this value.
 const maxFairnessKeyLen = 256
 
 // defaultFairnessWeight is the weight of a flow whose options set none: the geometric middle of the range, so a key can
@@ -1597,22 +1597,5 @@ const defaultFairnessWeight = planner.DefaultWeight
 
 // maxFairnessWeight bounds a flow's fairness weight. The planner takes only the ratios of the weights at a band, so
 // the bound is how far above the default a key can go. An integer column on every dialect holds it with room to spare.
+// The tag on FlowOptions.FairnessWeight enforces it; the tests pin the tag to this value.
 const maxFairnessWeight = 1_000_000
-
-// validFairnessKey reports whether key is a fairness key Create accepts: empty, or up to maxFairnessKeyLen ASCII
-// letters, digits, '-', '_' and '.'. The key is grouped and matched in SQL as well as in Go, and the narrow alphabet
-// keeps the two from disagreeing on what is one key: no whitespace a PAD SPACE comparison drops, no accent or
-// look-alike spelling a collation folds, no byte the planner's JSON encoding rewrites, and a length that is the same
-// count in bytes, characters and UTF-16 units, as each dialect measures the column.
-func validFairnessKey(key string) bool {
-	if len(key) > maxFairnessKeyLen {
-		return false
-	}
-	for i := range len(key) {
-		c := key[i]
-		if !('a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || c == '-' || c == '_' || c == '.') {
-			return false
-		}
-	}
-	return true
-}

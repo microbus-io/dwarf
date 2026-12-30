@@ -32,17 +32,17 @@ type FlowOptions struct {
 	// Priority orders flows competing for workers: between 1 and the engine's maximum
 	// priority (5 by default), lower runs first. Zero means "unset": in Create and Run it takes the
 	// midpoint of the range (3 by default), and in Continue and Fork it inherits. A value outside the range is refused.
-	Priority int `json:"priority,omitzero"`
+	Priority int `json:"priority,omitzero" dv8:"val>=0"`
 	// FairnessKey groups flows for fair scheduling, typically a tenant.
 	// Empty uses the "" bucket. A key is at most 256 ASCII letters, digits, '-', '_'
 	// and '.'; Create rejects any other. Continue and Fork cannot move a flow back to the "" bucket, since an empty
 	// key inherits.
-	FairnessKey string `json:"fairnessKey,omitzero"`
+	FairnessKey string `json:"fairnessKey,omitzero" dv8:"len<=256,regexp ^[A-Za-z0-9_.-]*$"`
 	// FairnessWeight is the relative dispatch share of the fairness key, a whole number from 1 to
 	// 1,000,000: a key at weight 4000 gets about 4x the share of a key at weight 1000. Zero uses a weight
 	// of 1000. Create rejects a negative weight and one above 1,000,000. In Continue and Fork a zero weight inherits,
 	// unless FairnessKey names a different key: the weight is then the default, as in Create.
-	FairnessWeight int `json:"fairnessWeight,omitzero"`
+	FairnessWeight int `json:"fairnessWeight,omitzero" dv8:"val>=0,val<=1000000"`
 	// TimeBudget overrides the engine's default per-task time budget for this flow, bounding every
 	// ExecuteTask call's context deadline. Subgraph descendants inherit it. Zero uses the engine's
 	// SetTimeBudget default in Create and Run, and inherits in Continue and Fork. Frozen when the flow is made
@@ -56,7 +56,7 @@ type FlowOptions struct {
 	// Interrupt instead.
 	//
 	// In JSON it is "timeBudgetMillis", an integer number of milliseconds, a positive fraction of one rounded up.
-	TimeBudget time.Duration `json:"-"`
+	TimeBudget time.Duration `json:"-" dv8:"val>=0,val<=576h"`
 	// DeleteOnCompletion marks the flow (and its subgraph subtree) for deletion once it completes
 	// successfully - for fire-and-forget jobs whose output is not retained. A failed, terminated or
 	// cancelled flow is archived like any other. Deletion is deferred: the flow lingers for a short grace window during
@@ -75,7 +75,7 @@ type FlowOptions struct {
 	// that carries its caller's identity here must therefore set it for a caller that has none: pass an empty object,
 	// such as map[string]any{}, which clears it. A nil map or pointer clears it too. In JSON an absent or null "baggage"
 	// inherits, so a client that writes the JSON itself sends {} to clear it.
-	Baggage any `json:"baggage,omitzero"`
+	Baggage any `json:"baggage,omitzero" dv8:"-"`
 }
 
 // flowOptionsJSON is FlowOptions' JSON form: its fields but TimeBudget, which goes as whole milliseconds.

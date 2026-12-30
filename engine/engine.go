@@ -33,6 +33,7 @@ import (
 
 	"log/slog"
 
+	"github.com/microbus-io/dv8"
 	"github.com/microbus-io/dwarf/internal/candidates"
 	"github.com/microbus-io/dwarf/internal/claimstracker"
 	"github.com/microbus-io/dwarf/internal/database"
@@ -503,7 +504,7 @@ type ShardSpec struct {
 	// 1 and 99 are fine). The index is encoded into every flow key created on the shard and drives
 	// routing, so the index-to-DSN mapping must be identical across all replicas and stable across
 	// restarts.
-	Index int `json:"index,omitzero"`
+	Index int `json:"index,omitzero" dv8:"val>=1"`
 	// DSN is the connection string of the shard's database (dialect auto-detected), used EXACTLY as
 	// given - the engine never formats or rewrites it, so a percent-encoded credential (a password
 	// "p@ss" written "p%40ss") survives intact. Each shard is declared with its own complete DSN. An empty
@@ -520,7 +521,7 @@ type ShardSpec struct {
 	// less. Shards that are databases on ONE server each take their own budget from that server's limit, so
 	// set it explicitly when shards share a server. Declare the SAME value for a shard on every replica, as
 	// with the shard set itself.
-	MaxConnections int `json:"maxConnections,omitzero"`
+	MaxConnections int `json:"maxConnections,omitzero" dv8:"val>=0"`
 	// Weight is the shard's share of new-flow placement, relative to the other shards. Left at 0, it is 1.
 	// SetShard rejects a weight above 1,048,576 (2^20); a fraction expresses a smaller share.
 	//
@@ -535,7 +536,7 @@ type ShardSpec struct {
 	// A shard the replica cannot currently read - no answer from it for about half a second - is left out of
 	// placement, whatever its weight, until it answers again; when no shard can be read, placement goes ahead
 	// over all of them. dwarf_placement_skipped counts the flows placed elsewhere.
-	Weight float64 `json:"weight,omitzero"`
+	Weight float64 `json:"weight,omitzero" dv8:"val>=0,val<=1048576"`
 	// Cordoned excludes the shard from new-flow placement. Everything already resident proceeds
 	// normally: existing flows keep executing, and subgraph children, continuations (Continue),
 	// and forks - all shard-pinned - are still created on it. Use for retiring or overloaded shards.
@@ -545,6 +546,7 @@ type ShardSpec struct {
 // maxWeight bounds a shard's placement weight. It feeds a weighted pick over a running sum, and finite weights can
 // still sum to infinity (two at 1e308), which sends every placement draw to whichever shard comes last in map
 // order. A share needs a ratio, not a magnitude, so the bound costs nothing; a fraction expresses a smaller share.
+// The tag on ShardSpec.Weight enforces it, and refuses a NaN; the tests pin the tag to this value.
 const maxWeight = 1 << 20
 
 // SetShard registers a database shard. Call once per shard; see ShardSpec for field semantics. When no
@@ -559,14 +561,8 @@ func (e *Engine) SetShard(spec ShardSpec) error {
 	if e.configFrozen() {
 		return errSetAfterStartup("shards")
 	}
-	if spec.Index < 1 {
-		return errors.New("shard index must be at least 1", http.StatusBadRequest)
-	}
-	if spec.MaxConnections < 0 {
-		return errors.New("max connections must be >= 0", http.StatusBadRequest)
-	}
-	if !(spec.Weight >= 0 && spec.Weight <= maxWeight) { // NaN fails both comparisons
-		return errors.New("weight must be between 0 and %d", maxWeight, http.StatusBadRequest)
+	if err := dv8.Validate(context.Background(), &spec); err != nil {
+		return errors.Trace(err)
 	}
 	e.shardsLock.Lock()
 	defer e.shardsLock.Unlock()
@@ -697,6 +693,7 @@ func (e *Engine) SetTimeBudget(d time.Duration) error {
 // budget within the margin of 2^31-1 ms is stored and then fails every claim with "integer out of range", the step
 // retried forever. Do not derive it from the margin: 24 days leaves about 0.85 days below 2^31-1 ms, so the margin can
 // grow without moving a limit flows already carry. maxTimeBudgetFits fails the build when it no longer fits.
+// The tag on FlowOptions.TimeBudget holds a flow's own budget to it; the tests pin the tag to this value.
 const maxTimeBudget = 24 * 24 * time.Hour
 
 // maxTimeBudgetFits does not compile when the longest budget, the margin and a minute more overflow the 32-bit sum.
