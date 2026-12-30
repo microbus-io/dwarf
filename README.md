@@ -11,7 +11,7 @@
 **Dwarf is an open source durable execution engine, written in pure Go and backed by Postgres. It is an alternative
 to Temporal and LangGraph that runs as a library, not a platform.** You describe a workflow as a graph of tasks,
 and Dwarf runs it, checkpointing every step to your SQL database. Your tasks can be written in any language, since the
-engine reaches them through a small host that you write.
+engine can reach them over HTTP, or through a small host that you write.
 
 See **[www.dwarf.run](https://www.dwarf.run)** for an overview, and for how Dwarf
 [compares with Temporal and LangGraph](https://www.dwarf.run/compare/).
@@ -69,7 +69,8 @@ fmt.Println(out.State.GetString("greeting")) // hello ada
 ```
 
 In production, [point the engine at PostgreSQL](https://docs.dwarf.run/getting-started/) with `SetShard`. If your tasks
-run in another process, also replace `hosts.Mux` with a host of your own.
+run in another process, also replace `hosts.Mux` with `hosts.Remote`, which reaches them over HTTP, or with a host of
+your own.
 
 ## Community
 
