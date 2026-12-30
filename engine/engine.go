@@ -1454,20 +1454,18 @@ func (e *Engine) Create(ctx context.Context, workflowURL string, initialState an
 }
 
 // Snapshot returns a flow's outcome as it stands: its status, and for a closed flow its final state and its error or
-// reason - a terminated flow has no final state, and its State is empty. For an interrupted flow, State is the state at
-// the interrupt and InterruptPayload what flow.Interrupt was passed - of one interrupt, when
-// several are pending; Interrupts lists them all. A running flow has an empty State: the state of work in progress is not assembled. An open flow
-// whose tree is being terminated reports Terminating, and one whose tree a Cancel is still reaching reports
-// Cancelling. Any flow key works, a subgraph child's included, and so does an
-// archived flow's, or one marked for deletion until it is removed. Returns 404 for an unknown key, including a
-// deleted flow, and 400 for a malformed one.
+// reason - a terminated flow has no final state, and its State is empty. An open flow, running or interrupted, has an empty
+// State too: the state of work in progress is not assembled. Interrupts lists what an interrupted flow waits on. An open
+// flow whose tree is being terminated reports Terminating, and one whose tree a Cancel is still reaching reports
+// Cancelling. Any flow key works, a subgraph child's included, and so does an archived flow's, or one marked for deletion
+// until it is removed. Returns 404 for an unknown key, including a deleted flow, and 400 for a malformed one.
 func (e *Engine) Snapshot(ctx context.Context, flowKey string) (outcome *workflow.FlowOutcome, err error) {
 	ctx, release, err := e.admitIngress(ctx, "snapshot")
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
 	defer release(&err)
-	return e.snapshot(ctx, flowKey, false)
+	return e.snapshot(ctx, flowKey)
 }
 
 // Fingerprint returns a short digest of a flow's progress and its status, for a caller polling for change: the
@@ -1502,7 +1500,12 @@ func (e *Engine) Fingerprint(ctx context.Context, flowKey string) (fingerprint s
 // name that is not valid (workflow.IsValidName), or resume data that is not JSON-marshalable or holds text the database
 // cannot store, and 413 for resume data over the size limit.
 //
-// A 503 is safe to retry: if the first call did land, the second is a 409.
+// You can retry a 503: if the first call did land, the second is a 409, unless the task has called flow.Retry since. What
+// a repeated call does then depends on the name the task asks under the second time. Under the same name, the repeated
+// call can answer the second asking, since the name does not tell the two apart. Under another, a generated one included,
+// nobody asks under the old name any more: the call returns nil, its answer is stored and never taken, and the second
+// asking still waits. A task that must not take the first answer for the second passes an empty name, or one that changes
+// with each attempt.
 func (e *Engine) Resume(ctx context.Context, flowKey string, name string, resumeData any) (err error) {
 	ctx, release, err := e.admitIngress(ctx, "resume")
 	if err != nil {
@@ -1850,8 +1853,7 @@ func (e *Engine) Await(ctx context.Context, flowKey string) (outcome *workflow.F
 // Poll returns a flow's current outcome, blocking up to the ctx deadline for it to stop. Unlike Await, a ctx
 // timeout is not an error: it returns the current outcome, which has not stopped (Stopped() reports false), so a
 // caller bridging a long-running flow to a bounded request (e.g. an HTTP poll) can answer within its budget and
-// re-poll. An interrupted flow being terminated comes back that way without its State and InterruptPayload, which no
-// Resume will answer; Snapshot reads them. A real failure still returns an error.
+// re-poll. An interrupted flow being terminated comes back that way. A real failure still returns an error.
 //
 // The ctx deadline IS the budget, so pass one; without it Poll blocks on the same long fallback budget as
 // Await before answering, which is rarely what a polling caller wants.

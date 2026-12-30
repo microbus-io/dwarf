@@ -113,7 +113,7 @@ func TestSubgraphinterruptflow(t *testing.T) {
 			return
 		}
 		assert.Equal(workflow.StatusInterrupted, outcome.Status)
-		assert.Equal("input", stateVal(outcome.InterruptPayload, "need"))
+		assert.Equal("input", stateVal(enginetest.OnlyPrompt(t, eng, flowKey).Payload, "need"))
 
 		// Resuming the root propagates the answer down to the inner leaf.
 		if !assert.NoError(enginetest.ResumeOnly(ctx, eng, flowKey, map[string]any{"answer": "42"})) {

@@ -522,7 +522,7 @@ func (e *Engine) outermostSpawn(ctx context.Context, db sequel.Executor, shardNu
 }
 
 // completeFlow transitions a flow to completed and, for a subgraph child, revives its parked caller in the same
-// transaction. stepID is the step that completed it, recorded as the step the flow stopped at, and leaseSeq the
+// transaction. stepID is the step that completed it, and leaseSeq the
 // generation of the dispatch that completed it.
 //
 // A cancelling flow completes like any other: a step running when the Cancel landed completes as its own, and with no
@@ -666,8 +666,8 @@ func (e *Engine) completeFlow(ctx context.Context, shardNum int, flowID int, ste
 			unparkAfterMs = int(e.deletionGrace.Milliseconds())
 		}
 		res, err := tx.ExecContext(dbCtx,
-			"UPDATE dwarf_flows SET status=?, final_state=?, final_state_bytes=?, unpark_after_ms=?, stopped_step_id=?, updated_at=NOW_UTC(), touch=1-touch, parked=0 WHERE flow_id=? AND status NOT IN ("+database.TerminalStatusesSQL+")",
-			workflow.StatusCompleted, finalStateJSON, len(finalStateJSON), closedUnpark(stops, unparkAfterMs), stepID, flowID,
+			"UPDATE dwarf_flows SET status=?, final_state=?, final_state_bytes=?, unpark_after_ms=?, updated_at=NOW_UTC(), touch=1-touch, parked=0 WHERE flow_id=? AND status NOT IN ("+database.TerminalStatusesSQL+")",
+			workflow.StatusCompleted, finalStateJSON, len(finalStateJSON), closedUnpark(stops, unparkAfterMs), flowID,
 		)
 		if err != nil {
 			return errors.Trace(err)

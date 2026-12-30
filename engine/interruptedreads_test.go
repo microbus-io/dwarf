@@ -32,7 +32,7 @@ import (
 // TestInterruptedReads_ReadOnlyTheInterruptedSteps pins the index entries MySQL and MariaDB visit to find a tree's
 // interrupted steps, as many for a tree of 8,000 steps as for one of 1,000: the chain wake's next interrupted step
 // (nextInterruptedFor) - and its read of a flow that holds none any more, as the last wake of a flow makes -
-// Snapshot's prompt (snapshotPromptSQL) and Interrupts' selection (waitingPromptsSQL), which joins the tree's
+// and Interrupts' selection (waitingPromptsSQL), which joins the tree's
 // eight flows to their steps. Each flow holds one interrupted step after all its others, as a terminating tree's flows do
 // once the stops job's walk has re-parked most of its callers, and the shard holds 5,000 other waiting steps. The
 // reads are counted as the server's handler calls on one connection with index condition pushdown off: on, InnoDB
@@ -157,10 +157,6 @@ func TestInterruptedReads_ReadOnlyTheInterruptedSteps(t *testing.T) {
 		assert.Len(firsts, 0, "the wake's read of a flow with none left at %d steps", width)
 		note("the wake's read of a flow with none left", width, calls)
 
-		firsts, calls = read(snapshotPromptSQL(driver), tree[0])
-		assert.Len(firsts, 1, "Snapshot's prompt at %d steps", width)
-		note("Snapshot's prompt", width, calls)
-
 		firsts, calls = read(waitingPromptsSQL(driver), tree[0])
 		slices.Sort(firsts)
 		assert.Equal(tree, firsts, "Interrupts' selection at %d steps: one interrupted step a flow", width)
@@ -180,7 +176,7 @@ func TestInterruptedReads_ReadOnlyTheInterruptedSteps(t *testing.T) {
 // under interrupted_flow_id's 0, so the statistics price a read by it at a large share of the table, and left to them
 // both servers read the whole table for Interrupts' selection under either. The sample is random, so the reads are made
 // under eight samples, an ANALYZE each: the plan the statement states holds under every one, where a plan left to
-// the estimates reads the table under some. Each read - the chain wake's, Snapshot's prompt and Interrupts' selection of
+// the estimates reads the table under some. Each read - the chain wake's and Interrupts' selection of
 // an eight-flow tree, one interrupted step a flow - reads the tree's steps, against a bound far under the table.
 // Counted as TestInterruptedReads_ReadOnlyTheInterruptedSteps counts, with index condition pushdown off.
 func TestInterruptedReads_TheTreesStepsWhateverTheShardHolds(t *testing.T) {
@@ -286,7 +282,6 @@ func TestInterruptedReads_TheTreesStepsWhateverTheShardHolds(t *testing.T) {
 					rows int
 				}{
 					{"the wake's next interrupted step", nextInterruptedFor(driver), 1},
-					{"Snapshot's prompt", snapshotPromptSQL(driver), 1},
 					{"Interrupts' selection", waitingPromptsSQL(driver), len(tree)},
 				} {
 					n, calls := read(r.stmt)

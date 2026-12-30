@@ -118,6 +118,19 @@ func ResumeTask(ctx context.Context, e Resumer, flowKey string, task string, res
 	return e.Resume(ctx, prompts[0].FlowKey, prompts[0].Name, resumeData)
 }
 
+// OnlyPrompt returns the one prompt that waits in a flow and beneath it, and fails the test if there is not exactly one.
+func OnlyPrompt(t *testing.T, e Resumer, flowKey string) workflow.Interrupt {
+	t.Helper()
+	prompts, err := e.Interrupts(t.Context(), flowKey, workflow.InterruptQuery{Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(prompts) != 1 {
+		t.Fatalf("the flow waits on %d prompts, not on one", len(prompts))
+	}
+	return prompts[0]
+}
+
 // Snapshotter is an Engine whose flows a helper reads the outcome of.
 type Snapshotter interface {
 	Engine

@@ -779,8 +779,8 @@ func (e *Engine) forkWriteFlow(ctx context.Context, tx *sequel.Tx, fk *forkCopy,
 }
 
 // forkWriteChainStep writes the chain step's copy: the leaf reset to run again on its merged input, or a caller
-// re-parked to wait for its re-run child, either one's state resolved whole. Neither keeps a prompt: an interrupt in
-// the fork writes its payload onto every step of its chain that holds none, so a kept prompt would hide the fork's own.
+// re-parked to wait for its re-run child, either one's state resolved whole. Neither keeps a prompt,
+// which is the source's.
 func (e *Engine) forkWriteChainStep(ctx context.Context, tx *sequel.Tx, fk *forkCopy, fl *forkFlowCopy, predecessor, lineage int) error {
 	set := fk.forkRowSet(fl, predecessor, lineage)
 	for k, v := range map[string]any{

@@ -322,7 +322,7 @@ func TestCancelling_AwaitReturnsARecoveredPromptOnceTheWorkEnds(t *testing.T) {
 	}
 	assert.Equal(workflow.StatusInterrupted, out.Status, "the handler's prompt is a stop once the work ends")
 	assert.False(out.Cancelling)
-	assert.Equal("carry on?", out.InterruptPayload.GetString("q"))
+	assert.Equal("carry on?", enginetest.OnlyPrompt(t, e, fk).Payload.GetString("q"))
 	after, _, err := e.Fingerprint(ctx, fk)
 	assert.MustNoError(err)
 	assert.NotEqual(before, after, "the work's end changes the Fingerprint")

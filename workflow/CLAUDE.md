@@ -64,7 +64,7 @@ replay (whose carrier is the recorded changes) makes visible at once - pinned by
 **A write replaces the field, whatever its reducer; a reducer acts only where branches meet.** A field's reducer
 combines the values a cohort's branches hand their fan-in, and `Continue`'s `additionalState` with the final state it
 continues (`engine/CLAUDE.md`, "Fan-in"). Everywhere else - a successor's state, a re-run's view, the final state's
-tails, an interrupted Snapshot - a step's `changes` apply onto its input as plain values (`State.Apply`). So a task
+tails - a step's `changes` apply onto its input as plain values (`State.Apply`). So a task
 that accumulates (an agent loop) reads the field, appends and writes it back, on a field with or without a reducer;
 and inside a fan-out branch a task writes the branch's own value, which the fan-in combines. **A branch that writes back
 the value it was handed counts it once per branch at the fan-in** - documented as the anti-pattern, not detected: the
@@ -589,8 +589,8 @@ Tasks signal the engine via control methods on the `Flow` carrier (distinct from
 - **`flow.Interrupt(name, payload, out) (yield bool, err error)`** - pause and park the flow, or return the resume data
   once it has arrived. The name is unique in its flow, one step's alone: the engine generates one when it is empty, and
   fails a step that reuses another's. A chosen one passes `IsValidName`; the engine checks again, for a carrier
-  that did not come through the call. On the first call the payload is stored in `interrupt_payload` and propagated up the surgraph
-  chain, and `yield` is true: the task returns at once. On re-dispatch after `Resume` it unmarshals the resume data
+  that did not come through the call. On the first call the name and the payload are stored on the
+  step, the callers above it are interrupted with it, and `yield` is true: the task returns at once. On re-dispatch after `Resume` it unmarshals the resume data
   into `out` with `yield` false and does not re-arm. The engine sets the flow `interrupted`; a caller wanting to be
   told uses `Await` or an orchestrating workflow (the engine has no stop callback).
 

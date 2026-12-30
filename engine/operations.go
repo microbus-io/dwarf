@@ -40,7 +40,6 @@ import (
 	"github.com/microbus-io/dwarf/internal/latch"
 	"github.com/microbus-io/dwarf/internal/migrations"
 	"github.com/microbus-io/dwarf/internal/planner"
-	"github.com/microbus-io/dwarf/internal/staterefs"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/errors"
 	"github.com/microbus-io/sequel"
@@ -490,24 +489,8 @@ func splitTerminateCancelReason(status, reason string) (terminateReason, cancelR
 	return "", ""
 }
 
-// snapshot returns the current outcome of a flow. A wait reads it for its stop alone, so for a wait (waiting) an
-// interrupted flow of a terminating tree, or of one Cancel's work is under way on, is not read past its row: it is no
-// stop, and a wait releases on every stop of the tree's flows, reading again each time.
-// snapshotPromptSQL reads, on driver, the payload of the interrupted step that Snapshot reports of a flow: the
-// step the flow row records it stopped at, then the earliest interrupted. MySQL and MariaDB find the flow's
-// interrupted steps by interrupted_flow_id (nextInterruptedMySQL).
-func snapshotPromptSQL(driver string) string {
-	steps, interrupted := "dwarf_steps s", "s.flow_id=? AND s.status='"+workflow.StatusInterrupted+"'"
-	if driver == "mysql" || driver == "mariadb" {
-		steps, interrupted = "dwarf_steps s FORCE INDEX (idx_dwarf_steps_interrupted)", "s.interrupted_flow_id=?"
-	}
-	return "SELECT s.state, s.changes, s.state_refs, s.interrupt_payload FROM " + steps +
-		" JOIN dwarf_flows f ON f.flow_id=s.flow_id" +
-		" WHERE " + interrupted +
-		" ORDER BY CASE WHEN s.step_id=f.stopped_step_id THEN 0 ELSE 1 END, s.updated_at, s.step_id LIMIT_OFFSET(1, 0)"
-}
-
-func (e *Engine) snapshot(ctx context.Context, flowKey string, waiting bool) (_ *workflow.FlowOutcome, err error) {
+// snapshot returns the current outcome of a flow, from its row alone: an open flow's state is not assembled.
+func (e *Engine) snapshot(ctx context.Context, flowKey string) (_ *workflow.FlowOutcome, err error) {
 	shardNum, flowHour, flowID, flowToken, err := keys.ParseFlowKey(flowKey)
 	if err != nil {
 		return nil, errors.Trace(err)
@@ -532,18 +515,18 @@ func (e *Engine) snapshot(ctx context.Context, flowKey string, waiting bool) (_ 
 	// cancel_reason is the one column both Terminate and Cancel write their reason into. Which FlowOutcome
 	// field it surfaces as is decided below, by status.
 	var flowCancelReason string
-	var flowPayloadVer, rootStops, rootUnpark int
+	var rootStops, rootUnpark int
 	var archived bool
 	found, err := e.queryLiveOrArchive(ctx, db, shardNum, flowID, flowHour, closeNone, func(t flowTables) (bool, error) {
 		// The root's stops and due time ride the read of an open flow, joined as the lists join the root (summaryJoins):
 		// a root looks none up, nor does a closed flow, which is never stopping. Joined for a closed child, its read
 		// would wait behind a lock on its root on SQL Server without READ_COMMITTED_SNAPSHOT.
 		err := db.QueryRowContext(ctx,
-			"SELECT f.status, f.final_state, f.error, f.cancel_reason, f.payload_ver, COALESCE(r.parked, f.parked), COALESCE(r.unpark_after_ms, f.unpark_after_ms) FROM "+t.flows+" f"+
+			"SELECT f.status, f.final_state, f.error, f.cancel_reason, COALESCE(r.parked, f.parked), COALESCE(r.unpark_after_ms, f.unpark_after_ms) FROM "+t.flows+" f"+
 				" LEFT JOIN "+t.flows+" r ON f.status NOT IN ("+database.TerminalStatusesSQL+") AND r.flow_id=NULLIF(f.root_flow_id, f.flow_id)"+
 				" WHERE f.flow_id=? AND f.flow_token=? AND f.created_hour=?",
 			flowID, flowToken, flowHour,
-		).Scan(&flowStatus, &finalStateJSON, &flowErrorMsg, &flowCancelReason, &flowPayloadVer, &rootStops, &rootUnpark)
+		).Scan(&flowStatus, &finalStateJSON, &flowErrorMsg, &flowCancelReason, &rootStops, &rootUnpark)
 		if err == sql.ErrNoRows {
 			return false, nil
 		}
@@ -582,59 +565,7 @@ func (e *Engine) snapshot(ctx context.Context, flowKey string, waiting bool) (_ 
 	case workflow.StatusTerminated, workflow.StatusCancelled:
 		out.State, decodeErr = workflow.NewState(finalStateJSON)
 		out.TerminateReason, out.CancelReason = splitTerminateCancelReason(flowStatus, flowCancelReason)
-	case workflow.StatusInterrupted:
-		if (out.Terminating || out.Cancelling) && waiting {
-			// No stop: a terminating tree is on its way to terminated, and no Resume is taken; a Cancel's work may yet
-			// withdraw this prompt. A wait reads this outcome on every release until it stops, so the prompt is not
-			// rebuilt for it: a step state it cannot read would fail a wait for a tree the drain closes whatever its
-			// state holds. Snapshot still shows it, and a wait rebuilds it once it stops.
-			break
-		}
-		// For interrupted, query the leaf step's state and interrupt payload, from the live tables: an interrupted
-		// flow is never archived. One terminated between these reads stays live for archiveGrace after it ends,
-		// and its leaf no longer interrupted reads as an empty state.
-		var stepStateJSON, stepChangesJSON, stepRefsJSON, interruptPayloadJSON []byte
-		// Pick the step the flow row recorded as the one
-		// it stopped at (the interrupt whose flow-row write committed first, which StoppedTaskName also reports),
-		// then the earliest-updated - not by step_depth, which is only an informational ordering and varies with
-		// branch length (loops/gotos) without indicating which interrupt resolves next.
-		err = db.QueryRowContext(ctx, snapshotPromptSQL(db.DriverName()), flowID).Scan(&stepStateJSON, &stepChangesJSON, &stepRefsJSON, &interruptPayloadJSON)
-		// A missing interrupted step (ErrNoRows) is a tolerated race - report empty state; a real DB
-		// error must not masquerade as that empty state.
-		if err != nil && err != sql.ErrNoRows {
-			return nil, errors.Trace(err)
-		}
-		if err == nil {
-			// A closed flow's final_state is plain JSON, readable in any format; an interrupted one's state is
-			// read from its step rows.
-			if err := checkPayloadVer(flowPayloadVer); err != nil {
-				return nil, errors.Trace(err)
-			}
-			stepState, err := workflow.NewState(stepStateJSON)
-			if err != nil {
-				return nil, errors.Trace(err)
-			}
-			// The ref encoding is a storage detail, never API-visible: a caller sees the state the step
-			// actually saw. resolveStateRefs mutates the map in place, so it gets the live map.
-			stepRefs, rerr := staterefs.Parse(stepRefsJSON)
-			if rerr == nil {
-				rerr = e.inspectStateRefs(ctx, db, liveTables.steps, shardNum, flowToken, stepState, stepRefs)
-			}
-			if rerr != nil {
-				return nil, errors.Trace(rerr)
-			}
-			// The interrupted step's view: its changes so far applied to its state, as the task sees it on Resume.
-			stepChanges, cerr := changesOf(stepChangesJSON)
-			if cerr != nil {
-				return nil, errors.Trace(cerr)
-			}
-			if err := stepState.Apply(stepChanges); err != nil {
-				return nil, errors.Trace(err)
-			}
-			out.State = stepState
-			out.InterruptPayload, decodeErr = workflow.NewState(interruptPayloadJSON)
-		}
-	case workflow.StatusRunning:
+	case workflow.StatusRunning, workflow.StatusInterrupted:
 		out.State = workflow.State{}
 	}
 	if decodeErr != nil {
@@ -679,7 +610,7 @@ func (e *Engine) await(ctx context.Context, flowKey string) (*workflow.FlowOutco
 	// Registering AFTER the first read is safe for the same reason parking at all is: the board is POLLED,
 	// so a stop landing in the gap is reported by the next sweep rather than being an event the caller
 	// arrived too late to hear. A signal-driven board would have to arm first and read second.
-	outcome, err := e.snapshot(ctx, flowKey, true)
+	outcome, err := e.snapshot(ctx, flowKey)
 	if err != nil {
 		// A read that failed because the CALLER's ctx ended is the deadline this call is allowed to hit,
 		// not an infrastructure failure - so it degrades to the same not-stopped answer the park below
@@ -719,7 +650,7 @@ func (e *Engine) await(ctx context.Context, flowKey string) (*workflow.FlowOutco
 		if e.diags.Seams().Enabled() { // Enabled gates the assembled name in production
 			e.diags.Seams().Checkpoint(ctx, diagnostics.Join(diagnostics.CheckpointAwaitReleased, flowKey))
 		}
-		next, err := e.snapshot(ctx, flowKey, true)
+		next, err := e.snapshot(ctx, flowKey)
 		if err != nil {
 			// The caller's deadline, as at the first read. The read takes a turn, so a release landing just
 			// before the deadline on a saturated shard can straddle it; hand back the outcome in hand, as an
@@ -1409,7 +1340,7 @@ func (e *Engine) wakePrompt(ctx context.Context, db *sequel.DB, shardNum, flowID
 		// A lost wake does not look the name up again: the step may have asked again under it since, and this answer
 		// was given to the asking before.
 		if err := e.wakeChain(ctx, tx, chain, leafStepID, leafLeaseSeq, resumeData,
-			"status='"+workflow.StatusInterrupted+"' AND (parked&"+strconv.Itoa(stopTerminate)+")=0", false); err != nil {
+			"status='"+workflow.StatusInterrupted+"' AND (parked&"+strconv.Itoa(stopTerminate)+")=0"); err != nil {
 			lost = errors.Is(err, errResumeLost)
 			return err
 		}

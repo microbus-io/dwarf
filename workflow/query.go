@@ -32,10 +32,6 @@ type Query struct {
 	// NewGraph) equals this value. Distinct from WorkflowURL, which matches the resolve key. Empty
 	// disables the filter; composes with WorkflowURL.
 	WorkflowName string `json:"workflowName,omitzero"`
-	// StoppedTaskName filters to flows that stopped at the named task: the step that completed, failed or
-	// cancelled the flow, or the step it is interrupted at (which a Terminate of an interrupted flow keeps). It
-	// matches no running flow.
-	StoppedTaskName string `json:"stoppedTaskName,omitzero"`
 	// FairnessKey filters to flows with this scheduling fairness key. The host typically sets the
 	// fairness key to the tenant, so this is how "list flows for tenant X" is expressed. Empty
 	// disables the filter.
@@ -60,8 +56,7 @@ type Query struct {
 	// Zero queries all shards.
 	Shard int `json:"shard,omitzero"`
 	// Search is a case-insensitive substring matched against the flow's WorkflowURL, WorkflowName,
-	// StoppedTaskName (so a running flow never matches on a task), Error, TerminateReason, CancelReason, and
-	// the flow key. Any '%' or '_' in the value is matched literally, not as a wildcard, so "a_b" matches only
+	// Error, TerminateReason, CancelReason, and the flow key. Any '%' or '_' in the value is matched literally, not as a wildcard, so "a_b" matches only
 	// "a_b" (not "axb") and "50%" matches only a literal "50%".
 	Search string `json:"search,omitzero"`
 	// Limit is the most flows a list returns, and the most roots Purge removes: required, at most

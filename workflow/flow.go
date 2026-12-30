@@ -386,7 +386,8 @@ includes a name that a step used before it called Retry. The simplest way to kee
 the engine then generates one, such as "Approve [81234-3]", which is always unique. Choose a name when something outside
 the flow must know it in advance, and make each one distinct: a forEach adds its item ("approval-<item>") and a loop its
 round ("approval-<round>"). A subgraph is a flow of its own, so two subgraphs may use the same name. A step that calls
-Retry may interrupt again under its own name.
+Retry may interrupt again under its own name, but an answer to the first asking that is sent twice can then answer the
+second. To rule that out, pass an empty name or add the attempt to it.
 
 A chosen name is 1 to 512 printable ASCII characters, neither beginning nor ending with a space (IsValidName).
 

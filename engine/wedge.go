@@ -662,7 +662,6 @@ func (e *Engine) terminateOrphanedSubtree(ctx context.Context, shard int, childF
 // deliberately unindexed: it is set and cleared on every step, so indexing it adds two index changes per step on the
 // hottest table. A chunk that fails is skipped rather than ending the pass, so one bad chunk cannot hold back every
 // repair on the shard.
-// The flow row cannot shortcut the search: stopped_step_id is 0 while a flow runs.
 func (e *Engine) recoverOrphanedFlows(ctx context.Context, db *sequel.DB, shard int) error {
 	return e.sweepOpenFlows(ctx, db, shard, false)
 }

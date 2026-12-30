@@ -29,10 +29,6 @@ type FlowSummary struct {
 	// Status is the flow's status: running or interrupted while it is open; completed, failed, terminated or cancelled
 	// once it has closed.
 	Status string `json:"status,omitzero"`
-	// StoppedTaskName is the task the flow stopped at: the step that completed, failed or cancelled it, or the
-	// step it is interrupted at, which a Terminate of an interrupted flow keeps. It is empty while the flow is
-	// running, and for a stop with no single step.
-	StoppedTaskName string `json:"stoppedTaskName,omitzero"`
 	// Error is the task error string when Status is "failed". A message over 16 KB is cut to that size and ends
 	// with " ... [truncated]".
 	Error string `json:"error,omitzero"`

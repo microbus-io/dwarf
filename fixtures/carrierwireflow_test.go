@@ -216,7 +216,7 @@ func runCarrierWire(t *testing.T, name string, host engine.Host) (status string,
 	if !assert.NoError(err) || !assert.Equal(workflow.StatusInterrupted, out.Status, name) {
 		return "", nil
 	}
-	assert.Equal("ship it?", stateVal(out.InterruptPayload, "question"), name)
+	assert.Equal("ship it?", stateVal(enginetest.OnlyPrompt(t, eng, flowKey).Payload, "question"), name)
 	if !assert.NoError(enginetest.ResumeOnly(ctx, eng, flowKey, map[string]any{"answer": "yes"})) {
 		return "", nil
 	}

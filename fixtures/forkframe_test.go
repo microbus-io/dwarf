@@ -22,6 +22,7 @@ import (
 	"encoding/json/v2"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -417,8 +418,7 @@ func TestForkFrame_AnInnerFrameInAFailedForkFoldsOnce(t *testing.T) {
 }
 
 // TestFork_AReRaisedPromptIsTheForks pins that a fork re-running a step that interrupts shows the prompt the re-run
-// raises. A Terminate's wake keeps the source's prompt on the step, and an interrupt writes its payload only onto a
-// step of its chain that holds none, so a copied prompt would hide the new one.
+// raises, and that the step holds neither the source's prompt nor its name until it asks.
 func TestFork_AReRaisedPromptIsTheForks(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
@@ -429,8 +429,13 @@ func TestFork_AReRaisedPromptIsTheForks(t *testing.T) {
 	g.SetURL("Ask", "fpr/ask")
 	g.AddTransition("Ask", workflow.End)
 	mux.HandleGraph("fpr/g", g)
+	inside, release := make(chan struct{}), make(chan struct{})
 	mux.HandleTask("fpr/ask", func(ctx context.Context, f *workflow.Flow) error {
-		yield, err := f.Interrupt("", map[string]any{"q": f.GetString("question")}, nil)
+		if f.GetString("question") == "second" {
+			close(inside)
+			<-release
+		}
+		yield, err := f.Interrupt("approval", map[string]any{"q": f.GetString("question")}, nil)
 		if err != nil || yield {
 			return err
 		}
@@ -440,6 +445,8 @@ func TestFork_AReRaisedPromptIsTheForks(t *testing.T) {
 	defer eng.Shutdown(ctx)
 	eng.SetHost(mux)
 	assert.MustNoError(eng.Startup(t.Context()))
+	open := sync.OnceFunc(func() { close(release) })
+	defer open() // ahead of the Shutdown, which waits for the held task
 
 	flowKey, err := eng.Create(ctx, "fpr/g", map[string]any{"question": "first"}, nil)
 	assert.MustNoError(err)
@@ -449,10 +456,18 @@ func TestFork_AReRaisedPromptIsTheForks(t *testing.T) {
 
 	forkKey, err := eng.Fork(ctx, stepKeyByTask(t, eng, flowKey, "Ask"), map[string]any{"question": "second"}, nil)
 	assert.MustNoError(err)
-	enginetest.AwaitFlowStatus(t, eng, forkKey, workflow.StatusInterrupted, 10*time.Second)
-	out, err := eng.Snapshot(ctx, forkKey)
+	select {
+	case <-inside:
+	case <-time.After(10 * time.Second * enginetest.TimeoutScale()):
+		t.Fatal("the fork never ran its step")
+	}
+	copied, err := eng.Step(ctx, stepKeyByTask(t, eng, forkKey, "Ask"))
 	assert.MustNoError(err)
-	assert.Equal("second", out.InterruptPayload.GetString("q"))
+	assert.Equal("", copied.InterruptName)
+	assert.Equal(0, copied.InterruptPayload.Len())
+	open()
+	enginetest.AwaitFlowStatus(t, eng, forkKey, workflow.StatusInterrupted, 10*time.Second)
+	assert.Equal("second", enginetest.OnlyPrompt(t, eng, forkKey).Payload.GetString("q"))
 }
 
 // TestForkFrame_ACutInTheSecondOfTwoInnerFanOuts pins a cut inside the second of two fan-outs in sequence inside one

@@ -293,11 +293,10 @@ func TestList_RefusesAnUnstorableTextFilter(t *testing.T) {
 	ctx := t.Context()
 	e := archiveEngine(t, treeMux(), 30)
 	for name, q := range map[string]workflow.Query{
-		"WorkflowURL":     {WorkflowURL: "a\x00"},
-		"WorkflowName":    {WorkflowName: "a\xff"},
-		"StoppedTaskName": {StoppedTaskName: "a\x00"},
-		"FairnessKey":     {FairnessKey: "a\x00"},
-		"Search":          {Search: "a\x00"},
+		"WorkflowURL":  {WorkflowURL: "a\x00"},
+		"WorkflowName": {WorkflowName: "a\xff"},
+		"FairnessKey":  {FairnessKey: "a\x00"},
+		"Search":       {Search: "a\x00"},
 	} {
 		q = enginetest.Recent(q)
 		_, err := e.ListOpen(ctx, q)

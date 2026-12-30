@@ -35,8 +35,7 @@ import (
 
 // TestTerminating_TheOperationsOnAStoppingRoot pins what each operation answers about an interrupted root asked to
 // terminate, before its tree drains - the janitors run only when the test drives them, so the mark stays where
-// Terminate left it. Snapshot, Summary and the open list report it interrupted and Terminating, Snapshot with its
-// prompt, and its Fingerprint moves though no step did; Poll returns it not stopped; Resume refuses it with a 409; a Cancel and a second Terminate change nothing, the first
+// Terminate left it. Snapshot, Summary and the open list report it interrupted and Terminating, and its Fingerprint moves though no step did; Poll returns it not stopped; Resume refuses it with a 409; a Cancel and a second Terminate change nothing, the first
 // reason kept; Delete asks for the tree's deletion once it closes, and a second Delete changes nothing. Then the
 // stops job drains it: terminated, its task never run again, and the tree deleted.
 func TestTerminating_TheOperationsOnAStoppingRoot(t *testing.T) {
@@ -78,7 +77,6 @@ func TestTerminating_TheOperationsOnAStoppingRoot(t *testing.T) {
 		assert.Equal(workflow.StatusInterrupted, out.Status)
 		assert.True(out.Terminating)
 		assert.False(out.Stopped(), "a terminating flow waits for no one")
-		assert.Equal("go on?", out.InterruptPayload.GetString("question"), "Snapshot still shows the prompt")
 	}
 	summary, err := e.Summary(ctx, fk)
 	if assert.NoError(err) {
@@ -170,24 +168,24 @@ func TestTerminating_ACancelReadBeforeTheMarkKeepsTheTerminateReason(t *testing.
 	}
 }
 
-// TestTerminating_AWaitPassesAnUnreadablePrompt pins that a wait on a terminating tree does not read the prompt of an
-// interrupted root: its leaf's state is made unreadable, so Snapshot, which rebuilds the prompt, fails - and Poll still
-// answers not stopped, and an Await parked before the drain returns the close. The drain itself reads no step state.
+// TestTerminating_AWaitReturnsTheClose pins a wait on a terminating tree whose root is interrupted: Poll answers not
+// stopped, and an Await parked before the drain returns the close. Its leaf's state is made unreadable, which none of
+// them, nor the drain, reads.
 // It runs woken by the close's local stop signal, and with every signal dropped, so the latch detector's read alone
 // wakes it.
-func TestTerminating_AWaitPassesAnUnreadablePrompt(t *testing.T) {
+func TestTerminating_AWaitReturnsTheClose(t *testing.T) {
 	t.Parallel()
 	for _, dropWakes := range []bool{false, true} {
 		t.Run(map[bool]string{false: "signalled", true: "detected"}[dropWakes], func(t *testing.T) {
 			t.Parallel()
-			awaitPastAnUnreadablePrompt(t, dropWakes)
+			awaitTheClose(t, dropWakes)
 		})
 	}
 }
 
-// awaitPastAnUnreadablePrompt runs one arm of TestTerminating_AWaitPassesAnUnreadablePrompt: dropWakes drops every
+// awaitTheClose runs one arm of TestTerminating_AWaitReturnsTheClose: dropWakes drops every
 // local stop signal.
-func awaitPastAnUnreadablePrompt(t *testing.T, dropWakes bool) {
+func awaitTheClose(t *testing.T, dropWakes bool) {
 	assert := testarossa.For(t)
 	ctx := t.Context()
 
@@ -216,8 +214,6 @@ func awaitPastAnUnreadablePrompt(t *testing.T, dropWakes bool) {
 	_, err = sh.DB().ExecContext(ctx, "UPDATE dwarf_steps SET state=? WHERE flow_id=? AND task_name='Ask'", []byte(`{"broken":`), flowID)
 	assert.MustNoError(err)
 
-	_, err = e.Snapshot(ctx, fk)
-	assert.Error(err, "Snapshot rebuilds the prompt from the leaf's state")
 	pollCtx, cancelPoll := context.WithTimeout(ctx, 200*time.Millisecond)
 	polled, err := e.Poll(pollCtx, fk)
 	cancelPoll()
@@ -458,63 +454,5 @@ func TestTerminating_TheDetectorWaitsForTheClose(t *testing.T) {
 	if assert.NoError(err) {
 		assert.Equal(workflow.StatusTerminated, out.Status)
 		assert.False(out.Terminating)
-	}
-}
-
-// TestTerminating_ARunningFlowsKeptRecord pins the two readings of a record a running flow keeps - the shape a
-// terminating tree's wake leaves, a flow set running with the step it stopped at kept until it closes (wakeChain's
-// keepStopped). Forged on a running flow whose second step is held before its interrupt's transaction: while it
-// runs, the flow names no stopped task and matches no StoppedTaskName filter, and the interrupt that then lands keeps
-// the record rather than replacing it.
-func TestTerminating_ARunningFlowsKeptRecord(t *testing.T) {
-	t.Parallel()
-	assert := testarossa.For(t)
-	ctx := t.Context()
-
-	mux := hosts.NewMux()
-	g := workflow.NewGraph("KeptRecord")
-	g.SetURL("First", "keptrecord/first")
-	g.SetURL("Second", "keptrecord/second")
-	g.AddTransitionChain("First", "Second", workflow.End)
-	mux.HandleGraph("keptrecord/g", g)
-	mux.HandleTask("keptrecord/first", func(ctx context.Context, f *workflow.Flow) error { return nil })
-	mux.HandleTask("keptrecord/second", func(ctx context.Context, f *workflow.Flow) error {
-		_, err := f.Interrupt("", nil, nil)
-		return err
-	})
-	e := NewEngineUnderTest(t.Name())
-	defer e.Shutdown(context.Background())
-	e.SetHost(mux)
-	assert.MustNoError(e.Startup(ctx))
-	seams := e.diags.Seams()
-	seams.Break(diagnostics.CheckpointBeforeInterruptTx)
-	defer seams.Resume(diagnostics.CheckpointBeforeInterruptTx)
-
-	fk, err := e.Create(ctx, "keptrecord/g", nil, nil)
-	assert.MustNoError(err)
-	assert.Must(assert.True(seams.WaitTimeout(ctx, diagnostics.CheckpointBeforeInterruptTx, 30*time.Second*enginetest.TimeoutScale()),
-		"Second never reached its interrupt"))
-	_, _, flowID, _, err := keys.ParseFlowKey(fk)
-	assert.MustNoError(err)
-	db := firstShard(e).DB()
-	_, err = db.ExecContext(ctx, "UPDATE dwarf_flows SET stopped_step_id=(SELECT step_id FROM dwarf_steps WHERE flow_id=? AND task_name='First') WHERE flow_id=?", flowID, flowID)
-	assert.MustNoError(err)
-
-	listed := func(query workflow.Query) []workflow.FlowSummary {
-		query.Search, query.Limit = fk, 10
-		flows, err := e.ListOpen(ctx, query)
-		assert.NoError(err)
-		return flows
-	}
-	if flows := listed(workflow.Query{}); assert.Len(flows, 1) {
-		assert.Equal(workflow.StatusRunning, flows[0].Status)
-		assert.Equal("", flows[0].StoppedTaskName, "a running flow names no stopped task")
-	}
-	assert.Len(listed(workflow.Query{StoppedTaskName: "First"}), 0, "a running flow matches no stopped-task filter")
-
-	seams.Resume(diagnostics.CheckpointBeforeInterruptTx)
-	enginetest.AwaitFlowStatus(t, e, fk, workflow.StatusInterrupted, time.Minute)
-	if flows := listed(workflow.Query{}); assert.Len(flows, 1) {
-		assert.Equal("First", flows[0].StoppedTaskName, "the interrupt kept the record the flow held")
 	}
 }

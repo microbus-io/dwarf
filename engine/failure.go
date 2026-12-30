@@ -221,7 +221,7 @@ func (e *Engine) failStep(ctx context.Context, d *dispatch, taskErr error, held 
 		}
 		if failFlow {
 			var err error
-			loss, err = e.failFlowTx(dbCtx, tx, shardNum, flowID, flowHour, flowToken, flowCancelled, taskErr, parentStepID, stepID)
+			loss, err = e.failFlowTx(dbCtx, tx, shardNum, flowID, flowHour, flowToken, flowCancelled, taskErr, parentStepID)
 			if err != nil {
 				return errors.Trace(err)
 			}
@@ -260,18 +260,16 @@ type flowLoss struct {
 // failFlowTx terminalizes a flow as a loss inside tx: it records the flow's final state, status and error and, for
 // a subgraph child (parentStepID != 0), delivers the failure to the parked caller step. It is shared by failStep
 // and by a completing last arrival that resolves a cohort carrying failures, so the two cannot disagree on what a
-// lost flow looks like. lastLoss is the resolving step's own error, or nil for a completing arrival. stoppedStepID
-// is the step recorded as the one the flow stopped at: the failing step, or 0 for a completing arrival, which is not
-// the loss.
+// lost flow looks like. lastLoss is the resolving step's own error, or nil for a completing arrival.
 //
 // Under a terminating root the flow closes terminated, whatever its losses, with the root's reason, no error and no
-// final state, keeping the step it recorded, not stoppedStepID, and a child delivers the termination to its caller,
+// final state, and a child delivers the termination to its caller,
 // which is preempted at its claim. The root decides
 // that under its own row's lock (lockRootStops), and its closing write clears every stop bit: a stop's mark can land
 // any time before the lock, and a close decided from an earlier read would close the root failed after a Terminate
 // committed, or lose a deletion asked once it stopped, the tree archived instead. A child reads its root's bits with a plain read: one that closes
 // as the mark lands keeps its own outcome, a true one, and its root still closes terminated.
-func (e *Engine) failFlowTx(ctx context.Context, tx sequel.Executor, shardNum, flowID, flowHour int, flowToken string, cancelled bool, lastLoss error, parentStepID int, stoppedStepID int) (flowLoss, error) {
+func (e *Engine) failFlowTx(ctx context.Context, tx sequel.Executor, shardNum, flowID, flowHour int, flowToken string, cancelled bool, lastLoss error, parentStepID int) (flowLoss, error) {
 	loss := flowLoss{status: workflow.StatusFailed, parentStepID: parentStepID}
 	if cancelled {
 		loss.status = workflow.StatusCancelled
@@ -323,9 +321,9 @@ func (e *Engine) failFlowTx(ctx context.Context, tx sequel.Executor, shardNum, f
 	// The closing write clears a root's stop bits, parked last, since MySQL evaluates SET assignments left to right.
 	res, uerr := tx.ExecContext(ctx,
 		"UPDATE dwarf_flows SET final_state=?, final_state_bytes=?, status=?, error=?, cancel_reason=CASE WHEN ?=1 THEN ? ELSE cancel_reason END,"+
-			" stopped_step_id=?, unpark_after_ms=?, updated_at=NOW_UTC(), touch=1-touch, parked=0"+
+			" unpark_after_ms=?, updated_at=NOW_UTC(), touch=1-touch, parked=0"+
 			" WHERE flow_id=? AND status NOT IN ("+database.TerminalStatusesSQL+")",
-		finalStateJSON, len(finalStateJSON), loss.status, flowErrorText(cancelled, lossErr), writeReason, strings.TrimSpace(reason), stoppedStepID, rootUnpark(parentStepID, stops), flowID,
+		finalStateJSON, len(finalStateJSON), loss.status, flowErrorText(cancelled, lossErr), writeReason, strings.TrimSpace(reason), rootUnpark(parentStepID, stops), flowID,
 	)
 	if uerr == nil {
 		if n, _ := res.RowsAffected(); n == 0 {
@@ -342,8 +340,6 @@ func (e *Engine) failFlowTx(ctx context.Context, tx sequel.Executor, shardNum, f
 // terminateLostFlowTx closes, in tx, a flow of a terminating tree that resolved as a loss: terminated, with the root's
 // reason, no error and no final state - a terminated flow computes none. On the root it clears the stop bits and makes
 // the tree due for deletion if it was asked to be deleted once stopped; a child delivers the termination to its caller.
-// The flow keeps the step it records it stopped at: the interrupt it waited at when the tree was asked to stop, which
-// the stops job's wake leaves as it is, or none for a flow that was running (FlowSummary.StoppedTaskName).
 func (e *Engine) terminateLostFlowTx(ctx context.Context, tx sequel.Executor, flowID, stops int, reason string, parentStepID int) (flowLoss, error) {
 	loss := flowLoss{status: workflow.StatusTerminated, parentStepID: parentStepID}
 	res, err := tx.ExecContext(ctx,

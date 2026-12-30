@@ -22,7 +22,6 @@ package fixtures
 
 import (
 	"context"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -32,7 +31,6 @@ import (
 	"github.com/microbus-io/dwarf/internal/accessors"
 	"github.com/microbus-io/dwarf/internal/diagnostics"
 	"github.com/microbus-io/dwarf/internal/enginetest"
-	"github.com/microbus-io/dwarf/internal/keys"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/testarossa"
 )
@@ -105,18 +103,10 @@ func TestCompleteFlowVsTerminate_BothOrders(t *testing.T) {
 	})
 }
 
-// TestConcurrentInterrupt_FirstWriterWins pins the interrupt-payload first-writer-wins guard: when two
-// fan-out siblings inside a subgraph both interrupt, their propagations up the surgraph chain both target the
-// SHARED ancestor (the parent's subgraph-caller step), and the guard (interrupt_payload='{}') keeps the
-// second from clobbering the payload the first already wrote there.
-//
-// Unlike the two races above, the two interrupts hit the *same* payload-write site, and Resume releases every
-// arrival at that site together - so a breakpoint cannot order two arrivals there. The order is imposed at the
-// task level instead: branch IX interrupts immediately, branch IY holds on a channel until the test has seen
-// IX's propagation land, then interrupts - so IX is always the first writer and IY always the guarded no-op
-// writer. A held task is the right tool for that; what must NOT stand in for it is a wall-clock poll on the
-// ancestor row, so both waits here rendezvous with the propagation itself via awaitPropagatedInterrupts.
-func TestConcurrentInterrupt_FirstWriterWins(t *testing.T) {
+// TestConcurrentInterrupt_EachKeepsItsPrompt pins two fan-out siblings inside a subgraph that both interrupt, through one
+// SHARED caller: each prompt is listed with its own payload, and the caller, interrupted for both, holds none. IY
+// interrupts only once IX's propagation has landed, so the caller's second interrupt finds it interrupted.
+func TestConcurrentInterrupt_EachKeepsItsPrompt(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
 	ctx := context.Background()
@@ -155,12 +145,12 @@ func TestConcurrentInterrupt_FirstWriterWins(t *testing.T) {
 		return nil
 	})
 	mux.HandleTask("cip/split", func(ctx context.Context, f *workflow.Flow) error { return nil })
-	// IX interrupts immediately - the first writer.
+	// IX interrupts immediately.
 	mux.HandleTask("cip/ix", func(ctx context.Context, f *workflow.Flow) error {
 		_, err := f.Interrupt("", map[string]any{"branch": "X"}, nil)
 		return err
 	})
-	// IY interrupts only after the test releases it (once IX has committed) - the guarded no-op writer.
+	// IY interrupts only after the test releases it (once IX has committed).
 	mux.HandleTask("cip/iy", func(ctx context.Context, f *workflow.Flow) error {
 		<-yGate
 		_, err := f.Interrupt("", map[string]any{"branch": "Y"}, nil)
@@ -178,33 +168,20 @@ func TestConcurrentInterrupt_FirstWriterWins(t *testing.T) {
 
 	fk, err := e.Create(ctx, "cip/parent", nil, nil)
 	assert.NoError(err)
-	shard, _, parentFlowID, _, err := keys.ParseFlowKey(fk)
-	assert.NoError(err)
-	sh, err := accessors.DB(e).Shard(shard)
-	assert.MustNoError(err)
-	db := sh.DB()
-
-	callPayload := func() string {
-		var p string
-		db.QueryRowContext(ctx, "SELECT interrupt_payload FROM dwarf_steps WHERE flow_id=? AND task_name='Call'", parentFlowID).Scan(&p)
-		return strings.TrimSpace(p)
-	}
-
-	// IX's interrupt propagates its payload onto the shared Call step (the first writer wins it). The stop
-	// checkpoint fires POST-COMMIT, so one propagation counted on the parent means the payload is durable
-	// there - the fact the poll this replaces was spinning to sample.
 	awaitPropagatedInterrupts(t, e, fk, 1, time.Minute)
-	assert.True(strings.Contains(callPayload(), "X"), "first writer (IX) should own the ancestor payload")
-
-	// Release IY: its interrupt now reaches the payload write, but the guard (interrupt_payload='{}') matches
-	// zero rows on the already-written Call step - a no-op. Its propagation still signals a stop, so the
-	// second arrival on the parent is what says IY has been all the way through the write.
 	release()
 	awaitPropagatedInterrupts(t, e, fk, 2, time.Minute)
 
-	// The guard held: the shared ancestor still carries IX's payload, uncorrupted by IY.
-	p := callPayload()
-	assert.True(strings.Contains(p, "X"), "ancestor payload should still be IX's, got %q", p)
-	assert.True(!strings.Contains(p, "Y"), "IY must not have clobbered the shared ancestor payload, got %q", p)
+	prompts, err := e.Interrupts(ctx, fk, workflow.InterruptQuery{Limit: 10})
+	assert.MustNoError(err)
+	asked := map[string]string{}
+	for _, p := range prompts {
+		asked[p.TaskName] = p.Payload.GetString("branch")
+	}
+	assert.Equal(map[string]string{"IX": "X", "IY": "Y"}, asked)
+	caller, err := e.Step(ctx, stepKeyByTask(t, e, fk, "Call"))
+	assert.MustNoError(err)
+	assert.Equal(workflow.StatusInterrupted, caller.Status)
+	assert.Equal(0, caller.InterruptPayload.Len())
 	enginetest.AssertInvariants(t, e)
 }

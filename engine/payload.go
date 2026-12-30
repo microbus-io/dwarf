@@ -114,5 +114,6 @@ func fieldOfKey(key string) string {
 // outright: `Implicit conversion from data type varchar to varbinary(max) is not allowed`. Binding a []byte
 // sends the matching type and needs no per-driver branch at all - MySQL's `LONGTEXT`, PostgreSQL's and SQLite's
 // `TEXT`, and SQL Server's `VARBINARY` all accept it. (A *comparison* against a payload column is the one place
-// that still needs a per-driver form - see the `interrupt_payload` empty-guard in execution.go.)
+// that still needs a per-driver form: 0x7B7D on SQL Server, and `CAST(col AS TEXT)='{}'` on SQLite, which stores a
+// bound []byte as a BLOB.)
 var emptyJSON = []byte("{}")

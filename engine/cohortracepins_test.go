@@ -144,14 +144,14 @@ func (r *cohortRaceRig) awaitArrivals(t *testing.T, n int) {
 // committed.
 type flowRow struct {
 	status, finalState string
-	stepID, touch      int
+	touch              int
 }
 
 func (r *cohortRaceRig) flowRow(t *testing.T) flowRow {
 	assert := testarossa.For(t)
 	var row flowRow
 	assert.NoError(r.db.QueryRowContext(context.Background(),
-		"SELECT status, final_state, stopped_step_id, touch FROM dwarf_flows WHERE flow_id=?", r.flowID).Scan(&row.status, &row.finalState, &row.stepID, &row.touch))
+		"SELECT status, final_state, touch FROM dwarf_flows WHERE flow_id=?", r.flowID).Scan(&row.status, &row.finalState, &row.touch))
 	return row
 }
 

@@ -106,7 +106,7 @@ func TestDeepsubgraphflow(t *testing.T) {
 			return
 		}
 		assert.Equal(workflow.StatusInterrupted, outcome.Status)
-		assert.Equal(float64(depth), stateVal(outcome.InterruptPayload, "depth"))
+		assert.Equal(float64(depth), stateVal(enginetest.OnlyPrompt(t, eng, flowKey).Payload, "depth"))
 
 		// Answering the leaf wakes the levels above it, and completion bubbles back up.
 		if !assert.NoError(enginetest.ResumeOnly(ctx, eng, flowKey, map[string]any{"answer": "ok"})) {

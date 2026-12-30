@@ -32,7 +32,7 @@ import (
 // TestSharedCallerInterrupt_EachLeafIsResumedInTurn pins Resume of a tree whose two interrupted leaves share a caller:
 // a subgraph child whose two fan-out branches each wait on a human, called by the root's one step - directly, and
 // through a middle subgraph, two levels down. The first Resume answers one branch and leaves the caller, and every flow
-// above it, interrupted on the other, which Snapshot then reports; the second answers it, and the tree completes.
+// above it, interrupted on the other, which Interrupts then lists alone; the second answers it, and the tree completes.
 // Re-parking the caller on the first Resume left the root running with a branch still waiting, and the second Resume a
 // 409.
 func TestSharedCallerInterrupt_EachLeafIsResumedInTurn(t *testing.T) {
@@ -119,14 +119,13 @@ func TestSharedCallerInterrupt_EachLeafIsResumedInTurn(t *testing.T) {
 			out, err := eng.Snapshot(ctx, flowKey)
 			assert.NoError(err)
 			assert.Equal(workflow.StatusInterrupted, out.Status)
-			assert.Equal("A", stateVal(out.InterruptPayload, "branch"))
 
 			// The first Resume answers A. B still waits below the shared caller, so the root stays interrupted, on B.
 			assert.MustNoError(enginetest.ResumeTask(ctx, eng, flowKey, "A", map[string]any{"a": "yes"}))
 			out, err = eng.Snapshot(ctx, flowKey)
 			assert.NoError(err)
 			assert.Equal(workflow.StatusInterrupted, out.Status, "B still waits")
-			assert.Equal("B", stateVal(out.InterruptPayload, "branch"), "Snapshot reports the prompt still waiting")
+			assert.Equal("B", enginetest.OnlyPrompt(t, eng, flowKey).Payload.GetString("branch"))
 
 			assert.MustNoError(enginetest.ResumeOnly(ctx, eng, flowKey, map[string]any{"a": "no"}))
 			enginetest.AwaitFlowStatus(t, eng, flowKey, workflow.StatusCompleted, time.Minute)

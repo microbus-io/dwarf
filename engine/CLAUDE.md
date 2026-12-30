@@ -414,15 +414,11 @@ schedule), never the engine's.
 
 **Snapshot** - Returns a `*workflow.FlowOutcome` for a flow at the current moment. For terminal statuses
 (`completed`/`failed`/`terminated`/`cancelled`) it returns the flow's `final_state` (plus
-`Error`/`TerminateReason`/`CancelReason`) - a terminated flow has none, its `State` empty; for
-`interrupted` it returns the interrupted step's merged `state+changes` and its `interrupt_payload`. When the
-flow has several interrupted steps, Snapshot reports one - the one
-the flow row records (`stopped_step_id`), then the earliest-`updated_at` (`step_id` tiebreak), *not* by
-`step_depth` - which is the one `StoppedTaskName` names; `Interrupts` lists them all. **The record must come first:** the interrupt that commits its flow-row write first is
-recorded, and a sibling can write its step earlier (or in the same millisecond) yet commit later, so ordering by
-`updated_at` alone reports a different interrupt than `StoppedTaskName`. Pinned by
-`fixtures/interruptselectionflow_test.go`'s `TestInterruptSnapshotFollowsTheRecordedInterrupt`. For a `running` flow it returns the status with an **empty `State`** -
-dwarf does not reconstruct live in-flight merged state (a fan-out included). Exposing a
+`Error`/`TerminateReason`/`CancelReason`) - a terminated flow has none, its `State` empty. For an open flow,
+`running` or `interrupted`, it returns the status with an **empty `State`**, read from the flow's row alone: what an
+interrupted flow waits on is `Interrupts`' to list, since several steps can wait and the outcome of one reads as if it
+were the only one. **Do not add a count of prompts or their names to the outcome:** a flow reads `interrupted` from its
+first prompt on, while its siblings still run, so a count of 1 means "one so far". dwarf does not reconstruct live in-flight merged state (a fan-out included). Exposing a
 live fan-out snapshot is a deliberately-deferred decision; confirm against product intent before implementing.
 
 **Resume** - Answers one interrupt, by the key of the flow that asks and the interrupt's name. The flow can be a
@@ -442,10 +438,9 @@ as the return value. The chain is then woken from the leaf up (`wakeChain`, `cha
   step, so the root reads as running while the second leaf waits on its human, and every later Resume, which requires an
   interrupted root, is a 409. Walked from the leaf up, the walk stops at the first flow that still holds an interrupted
   step: its caller, and every flow above it, stay interrupted.
-- **A caller left interrupted takes the prompt still waiting:** each one's `interrupt_payload` is set, bottom-up, to
-  that of the step its child flow now records it stopped at (`repointPrompts`). An interrupt writes its payload onto
-  every caller of its chain whose payload is empty, so a shared caller holds the first leaf's prompt; kept, Snapshot of
-  the root would report the prompt just answered.
+- **A prompt is its own step's alone:** the callers above it are `interrupted` and hold no name and no payload of it, so a
+  wake that leaves a caller interrupted has nothing to correct there. The payload outlives the answer, as the name does,
+  until the step asks again.
 - **The leaf flip requires a leaf** (`parked_child_flow_id=0`), beside its lease. A caller whose child waits is
   interrupted too, and can hold a name of its own, from before a `flow.Retry`. Only a caller owns a park - the interrupt
   leaves the owner the spawn wrote - so `findPrompt` leaves it out, and the flip rolls back as a 409 if a selection
@@ -457,11 +452,11 @@ as the return value. The chain is then woken from the leaf up (`wakeChain`, `cha
   walk wakes every leaf of a wide flow one at a time, and through the flow index each wake would read the whole flow.
   MySQL and MariaDB, with no partial index, read it through `interrupted_flow_id` and `interrupted_at`
   (`nextInterruptedMySQL`), which the interrupt sets and every write out of `interrupted` clears, as they read
-  Snapshot's prompt and Interrupts' selection (`internal/migrations/CLAUDE.md`). Any other interrupt or wake through the
+  Interrupts' selection (`internal/migrations/CLAUDE.md`). Any other interrupt or wake through the
   chain shares a caller with it - the root's own caller of the subtree - and waits there.
 
 Pinned by `fixtures/sharedcallerinterruptflow_test.go` (two leaves under one caller, one level and two levels down,
-each resumed in turn; it fails with every caller re-parked, and with the prompts not re-pointed).
+each resumed in turn; it fails with every caller re-parked).
 
 **The leaf flip is fenced on the leaf's `lease_seq` as the query that SELECTED the leaf read it**, not on
 `status='interrupted'` and the name alone: `flow.Retry` re-runs the same step row, which can ask again under the same
@@ -482,8 +477,7 @@ name; one whose prompt waits goes straight to the step.
   prompt found there rolls it back (`errPromptRaised`) and the Resume starts over, a few times at most. It is the only
   path that does: one that selected a prompt and lost it is a 409 (above).
 - **The interrupt that finds an answer interrupts its chain and wakes it again in its one transaction** (`wakeChain`),
-  so nobody sees the flow interrupted, and a sibling still waiting keeps its callers interrupted. It signals no stop. A
-  generated name is not looked up.
+  so nobody sees the flow interrupted, and a sibling still waiting keeps its callers interrupted. It signals no stop.
 - **`flow.Retry` keeps the name and clears `interrupt_done`**, which is how `findPrompt` tells a step that may ask again,
   for which an answer is stored, from one answered. So a late duplicate of the first answer can answer the second
   asking, under one name: the same question to the same person, accepted (`TestEarlyResume_AfterARetry`).
@@ -674,13 +668,13 @@ one path that can split them.
 
 *The stops job wakes the covered waits, and does nothing else* (`cancelSteps`, under the cancel bit without the
 terminate bit; its discovery and pace are `internal/janitor/CLAUDE.md`'s): a sleep, a Retry's or a Redeliver's
-backoff made due and unparked (under "A long wait is parked"); an interrupted leaf woken with its chain as Resume wakes one, keeping no record, so its claim
+backoff made due and unparked (under "A long wait is parked"); an interrupted leaf woken with its chain as Resume wakes one, so its claim
 preempts it and its prompt is withdrawn. It never touches an executing step, and a parked caller is covered by its
 claim when its child revives it. An uncovered step is left alone - a recovered handler's sleep keeps its time and its
 interrupt waits for its human (`TestCancelWalk_LeavesARecoveredHandlersWaitsAlone`). A page's predecessors are read
 once, in one statement, and a page is half the round's remaining budget so both fit it
 (`TestCancelWalk_ReadsASharedPredecessorOnce`, `TestCancelWalk_KeepsAPageAndItsPredecessorsInTheBudget`). Pinned by
-`TestCancelWalk_WakesTheCoveredWaitsAndLeavesTheExecuting`, `TestCancelWalk_AWokenLeafLeavesNoRecord`,
+`TestCancelWalk_WakesTheCoveredWaitsAndLeavesTheExecuting`, `TestCancelWalk_TheHandlersPromptIsTheOneWaiting`,
 `TestCancelWalk_APartialWakeThroughASharedCaller`, and the generated histories, whose model wakes the covered waits at
 the walk (`historymodel_test.go`'s `cancelMark`).
 - **A subgraph caller its child revived is left at its time, covered or not** (`subgraph_done=1`). Its claim runs its
@@ -818,8 +812,7 @@ of the tree up, so the root closes last.
   `internal/janitor/CLAUDE.md`'s): a pending step due later or parked asleep - a Sleep, a Retry's or a Redeliver's
   backoff - made due and unparked; an
   interrupted leaf woken with its chain, from the leaf up, by Resume's routine (`wakeChain`), so each caller is
-  re-parked only once its child holds no interrupted step and a caller is never claimed before its child closes -
-  every flow keeping the step it records it stopped at and every caller its prompt (`keepStopped`); an
+  re-parked only once its child holds no interrupted step and a caller is never claimed before its child closes; an
   executing step taken back from its worker, with lease recovery's fence (`takeBack`: the run and the generation read,
   a new generation, and `parked=0`, so a park its worker lands first wins - a park bumps no generation, so without it
   the take-back writes the parked caller pending, which nothing claims or recovers:
@@ -946,9 +939,8 @@ interrupt or prompt, attempt 0 - and written `pending`. Each **ancestor caller**
 completion revives the caller and execution bubbles back to the root. **Clear the caller's `changes`**: the revived
 run re-executes the task from the top with `changes` as its prior changes, so keeping the origin's would hand the
 re-run the origin's post-`Subgraph` writes, and a read-append-write would extend them again
-(`TestForkflow_InsideSubgraphCallerFoldsOnce`). **Clear every chain step's prompt** (`interrupt_payload`): an interrupt
-writes its payload onto each step of its chain that holds none, and a Terminate's wake keeps a waiting prompt, so a
-kept one hides the prompt the re-run raises (`TestFork_AReRaisedPromptIsTheForks`). Every copied flow is `running`, with no outcome, and keeps its
+(`TestForkflow_InsideSubgraphCallerFoldsOnce`). **Clear every chain step's prompt** (`interrupt_name`,
+`interrupt_payload`), which is the source's (`TestFork_AReRaisedPromptIsTheForks`). Every copied flow is `running`, with no outcome, and keeps its
 origin's `depth` (see "Size and count limits").
 
 *One transaction, under the Medium deadline, and no size bound* (user, 2026-12-02). Nothing is visible until it
@@ -1081,7 +1073,6 @@ type FlowOutcome struct {
     Status           string
     State            workflow.State
     Error            string         // populated when Status == "failed"
-    InterruptPayload workflow.State // populated when Status == "interrupted"
     TerminateReason  string         // populated when Status == "terminated"
     CancelReason     string         // populated when Status == "cancelled"
     Terminating      bool           // its tree is being terminated, and the flow is still open
@@ -1097,13 +1088,8 @@ request and infrastructure failures (a bad request or unknown workflow, the data
 failure* surfaces as `Status == "failed"` with `Error` set, so
 callers don't disambiguate "the workflow rejected my input" from "the engine is down."
 
-The interrupt path is split from `State`: `Snapshot` of an `interrupted` flow returns `State` as the merged step
-snapshot *at the time of the interrupt* and `InterruptPayload` as the raw payload passed to `flow.Interrupt`. Folding
-the payload into `State` would be lossy (the caller could not tell workflow state from the resume request). A caller that
-wants the two combined applies the payload onto the state itself, field by field - a resume request is not fan-in
-data, so it does not go through the graph's reducers.
-
-**`Interrupts` lists every prompt that waits in a flow and beneath it** (`interrupts.go`), where `Snapshot` shows one:
+**`Interrupts` lists every prompt that waits in a flow and beneath it** (`interrupts.go`), each with its own payload; the state its
+task saw is `Step`'s:
 - **A prompt is an interrupted step that owns no park** (`parked_child_flow_id=0`). A caller whose child waits is
   interrupted too, and its `interrupt_name` does not tell it apart: a step that asked, retried and then called a
   subgraph keeps its name (`TestInterrupts_ACallerThatAskedBeforeIsNoPrompt`).
@@ -1113,8 +1099,8 @@ data, so it does not go through the graph's reducers.
 - **Do not put the page's position or order into the selection's SQL:** a range on `step_id` draws SQLite to
   `idx_dwarf_steps_flow_id`, which reads every step of the tree
   (`TestInterrupts_TheSelectionIsReadThroughItsIndex`).
-- A terminating tree's list is empty, since it takes no Resume. A cancelling tree's prompts are listed, as Snapshot
-  shows them: a Resume still wakes them, to be preempted by the claim.
+- A terminating tree's list is empty, since it takes no Resume. A cancelling tree's prompts are listed: a Resume
+  still wakes them, to be preempted by the claim.
 
 **`Terminating` and `Cancelling` are read from the root, and only for an open flow** (`FlowOutcome`, and `FlowSummary`
 in the lists and `Summary`): the flow's own row is not marked, only its root's. `Snapshot`, `Fingerprint` and the lists
@@ -1128,12 +1114,8 @@ cancel bit outlives the work: coverage reads it until the root closes.
   and the latch's detector settles no such key (`awaitStopped`), or it would wake its callers at every sweep only to
   park again. The detector's two reads join the root for an interrupted row alone - no other status's stop depends on
   the root - for the same SQL Server lock. Pinned by `TestTerminating_TheDetectorWaitsForTheClose` (the recent-stop scan
-  and the keyed lookup alike, a child and its root), the `detected` arm of `TestTerminating_AWaitPassesAnUnreadablePrompt`,
+  and the keyed lookup alike, a child and its root), the `detected` arm of `TestTerminating_AWaitReturnsTheClose`,
   `TestCancelling_TheDetectorWaitsForTheWork` and `TestCancelling_AwaitWaitsForTheWalkOnACoveredPrompt`.
-- **Snapshot still rebuilds its prompt; a wait does not** (`snapshot`'s `waiting`): a wait reads the outcome on every
-  release until the close, and a leaf state it cannot read would fail a wait for a tree the drain closes whatever its
-  state holds - the drain reads no step state. Pinned by `TestTerminating_AWaitPassesAnUnreadablePrompt` (Snapshot fails
-  on the unreadable leaf; Poll and Await do not) and `TestTerminating_TheOperationsOnAStoppingRoot`.
 
 ### Flow-stop notification is not an engine concern
 
@@ -1598,24 +1580,12 @@ not parallelism:
   - Never close batch results with a `defer`: on a driver that does not pipeline, `Close` runs every statement
     not read yet - every successor INSERT of a bailed transition, under the flow-row lock - while the rollback
     after an early return abandons them unrun.
-- **The flow row records only the step a flow STOPPED at** (`dwarf_flows.stopped_step_id`), set by writes the flow row
-  takes anyway: the completion and loss writes (`completeFlow`, `failFlowTx`) record the step that ended the flow
-  (0 for a completing arrival that resolves a failed cohort, which is not the loss); the interrupt write records
-  each chain flow's interrupted step, the FIRST interrupt winning; Resume clears it on the flow it sets running and
-  re-points a flow left interrupted at its earliest remaining interrupted step; Terminate leaves it, so a terminated
-  flow names the interrupt it waited at when the tree was asked to stop, or none: the stops job's wake keeps every
-  flow's record and every caller's prompt (`wakeChain`'s `keepStopped`), and a close under the mark writes none
-  (`terminateLostFlowTx`) - a flow it woke from `interrupted` reads `running` with its record until it closes, a
-  moment later. Recorded by the drain instead, a fan-out would name whichever branch was preempted last; the godoc
-  promises the interrupt (`TestStoppedTask_TerminateKeepsWhatWasRecorded`). `terminateSubtree` leaves it too. Two
-  rules keep a running flow's kept record from showing or moving: the summary joins the stopped step only for a flow
-  not running (`summaryJoins`), so a running flow names none and matches no `StoppedTaskName` filter, and an interrupt
-  records its step only on a running flow that holds none (`handleInterrupt`), so a late interrupt under the mark
-  leaves the record the stamp found. Every other running flow records 0. Pinned by
-  `TestTerminating_ARunningFlowsKeptRecord` (each rule fails it when removed). A running flow records 0. `FlowSummary.StoppedTaskName` and `Query.StoppedTaskName` read it. **Do not advance it per step:** on
+- **The flow row holds no pointer to a step**, neither the one it is at nor the one it stopped at. A stop has no single
+  step - several branches can wait, fail or be cancelled - so a record names one of them, and can disagree with the
+  flow's `error`; `Interrupts` and `History` have them all. **Nor may one be advanced per step:** on
   PostgreSQL every UPDATE writes a full new copy of the row, and the flow row is ~1.2 KB with the graph held inline
   (TOAST moves a value out of line only past a ~2 KB row), so a per-step advance is a row version per step on the
-  flow's hottest row - for a pointer the lists show and that is stale by the time anyone reads it.
+  flow's hottest row - for a pointer that is stale by the time anyone reads it.
 - **A fan-in arrival flushes the transition first**: the cohort bump runs alone, on no open batch, because whether
   the cohort resolved is decided from it. The ARRIVAL THAT RESOLVES the cohort then sends [the deferred flow-row
   grab + the spawn read + the cohort-members read (`queueCohortRead`)], folds them in Go (`fanInRow`), and queues
@@ -1771,7 +1741,7 @@ branches at once.
 **A step's changes apply onto its state as plain values everywhere but a fold (`State.Apply`).** That covers the
 dispatch view (input with the earlier runs' changes applied), the successor base (`successorBase`, which routing also
 reads), a fan-in's base (the spawn's changes applied to its state - the value every branch was handed),
-`fireFanInDirect`, the final state's tails (`mergeTerminalSteps`), and the interrupted `Snapshot`. Only the fan-in and
+`fireFanInDirect`, and the final state's tails (`mergeTerminalSteps`). Only the fan-in and
 `Continue` fold through the reducers. An apply that fails - an addition onto a field that holds no list - is a pure
 function of the data: a successor-base failure fails the step before anything is written. Pinned by
 `fixtures/terminalreducerflow_test.go`, `fixtures/emptyforeachreducerflow_test.go` (branches handed the spawn's 5,
@@ -2150,9 +2120,9 @@ its steps; `internal/piston`'s STEAL is the answer** (measured: a crippled peer 
 **Every fold reads the reducers from the flow's frozen graph** (`graph.Reducers()`), and no row stores them: the
 fan-in, the failed-cohort rebuild and `Continue` take them as an argument. No carrier carries them: a write replaces
 the field whatever its reducer, and a nil deletes it. A reducer stored on a row could go stale or be forged by a remote host; one read from the
-graph cannot. Every other apply - the successor base, a re-run's view, the interrupted `Snapshot`, the error route's
+graph cannot. Every other apply - the successor base, a re-run's view, the error route's
 `onErr` - is plain and reads none. Pinned by `TestChanges_ReducersComeFromTheGraph` (no dispatch carries them, and a
-remote host returning reducers changes nothing), `TestChanges_InterruptedSnapshotShowsTheTasksView` and `TestChanges_ErrorRouteReplacesEarlierWrites`.
+remote host returning reducers changes nothing), `TestChanges_AnInterruptedStepShowsTheTasksView` and `TestChanges_ErrorRouteReplacesEarlierWrites`.
 
 - **The `changes` column is `workflow.Changes` JSON** (`workflow/CLAUDE.md`): read it with `changesOf`, never
   `workflow.NewState`, and write it with `marshalPayload`; `Step` shows it as a `State` (`changesView`). An unreadable
@@ -2678,12 +2648,13 @@ has exactly one fenced write to the dispatched step, and everything after it is 
   same-table subquery, which MySQL rejects on an `UPDATE` target. **It comes after the write of the flow rows, and is
   the transaction's first plain read:** at REPEATABLE READ, MySQL and MariaDB serve every later plain read from the
   snapshot it takes, and one taken before the flow row's lock would hide the name another branch committed meanwhile.
-  **A chosen name that another step of the flow has** (`interruptNameTakenSQL`, read under that lock) rolls the interrupt
+  **A name that another step of the flow has** (`interruptNameTakenSQL`, read under that lock) rolls the interrupt
   back with a `permanentError`, so `settlePersist` fails the step without its `onError`: a reused name is a bug of the
-  workflow, as competing control signals are. A generated name cannot be taken, so it is not looked up. An answer stored for the name is taken next, under the same
+  workflow, as competing control signals are. An answer stored for the name is taken next, under the same
   lock ("An answer that comes first", under **Resume**). Do not make the
   lookup a locking read: it would lock another branch's step after the flow row, the reverse order. Pinned by
-  `fixtures/interruptnameflow_test.go`.
+  `fixtures/interruptnameflow_test.go`, and the read's place by
+  `TestEarlyResume_StoredWhileTheInterruptWaitsForItsFlow`, which only MySQL and MariaDB at REPEATABLE READ can fail.
 - **recovery defer reset** — fenced with `AND lease_seq=?` so a zombie's `err`-path reset cannot rewind the
   peer's freshly-claimed step. When no generation was captured, the reset itself is skipped: ownership is
   unknown, and a claim may have been superseded while its response was delayed. Lease expiry supplies the
@@ -4518,8 +4489,7 @@ and `TestTerminating_TheOperationsOnAStoppingRoot`.
 The lists and `History` exclude it; `Continue` and `Fork` **409** (each names a specific doomed flow); `Resume` 409s and `Terminate` is a nil no-op
 (terminal); `Delete` is idempotent-success.
 
-Both share filter clauses with the lists. The `Query.StoppedTaskName` filter joins `dwarf_steps` and matches the `task_name`
-of the step the flow stopped at, so it matches no running flow. `Query.FromTime`/`ToTime` filter `f.updated_at` on the live side and `f.archived_at` on the archive's,
+Both share filter clauses with the lists. `Query.FromTime`/`ToTime` filter `f.updated_at` on the live side and `f.archived_at` on the archive's,
 bound as text (`timeConditions`). `Query.FairnessKey` filters on the
 engine-native `f.fairness_key` (the host typically sets it to the tenant, so "list tenant X" is "list
 `fairness_key = X`"); `Query.Priority` narrows to one scheduling band. Empty key / zero priority disable their
@@ -4660,8 +4630,7 @@ as for any marked tree. **The pass reads no index of its own: it walks the prima
     a follow-up lookup can lose the live row to cleanup and misclassify a published source as deleted. `Delete` uses
     the locked mutation described above. Pinned by `TestPublished_*`.
   - **An archived flow that has not closed is a 500 from `Snapshot`**: only a bug leaves one, and reported as running
-    it would hold an `Await` until its deadline. An interrupted flow is never archived, so `Snapshot`'s interrupted
-    branch reads the live tables only.
+    it would hold an `Await` until its deadline.
   - **The latch detector reads only the live tables.** It settles a key naming no row as unresolved, and the woken
     caller's `Snapshot` finds the outcome in the archive. Do not add the archive to the sweep.
   - **State refs resolve from the table the step was read from** (`inspectStateRefs`): an anchor never crosses a
@@ -5216,8 +5185,7 @@ sized in the claim CAS - see "Time Budgets") lapses, and `recoverExpiredLeases` 
    (`sweepOpenFlows`), so each dispatcher scans the open flows six times every five minutes. The alarm's own test reads
    each flow newest first (`strandedFlowSQL`, whose comment gives what that costs).
    `advancing` remains deliberately unindexed because it is set and cleared on every step; indexing it trades
-   scan work for two index changes per step. The flow row offers no shortcut to the flagged step:
-   `stopped_step_id` is 0 while a flow runs.
+   scan work for two index changes per step. The flow row offers no shortcut to the flagged step.
 4. **Parked-step wedge sweep** (`recoverWedgedSubgraphParks` + `recoverOrphanedSubgraphChildren`, `wedge.go`,
    the janitor's `wedge_sweep` job with the stranded-flow alarm, `wedgeSweep`) - defense in depth for the
    `parkedSubgraph` park, whose releasing condition could in principle never fire (a parked step is invisible to

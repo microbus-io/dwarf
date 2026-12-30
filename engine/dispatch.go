@@ -2149,8 +2149,7 @@ func (e *Engine) transitionTx(ctx context.Context, d *dispatch, tx *sequel.Tx) e
 		}
 	}
 
-	// The flow row is not written here: its stopped_step_id records only the step a flow STOPPED at, written by the
-	// terminal and interrupt writes. A per-step advance is a row version on the flow's hottest row every step.
+	// The flow row is not written here: a per-step advance is a row version on the flow's hottest row every step.
 	return batch.flush()
 }
 
@@ -2359,7 +2358,7 @@ func (e *Engine) resolveCohort(ctx context.Context, d *dispatch, tx *sequel.Tx, 
 			return errors.Trace(rerr)
 		}
 		var lerr error
-		d.loss, lerr = e.failFlowTx(ctx, tx, d.shard, d.row.flowID, d.row.createdHour, d.row.flowToken, flowCancelled, nil, parentStepID, 0)
+		d.loss, lerr = e.failFlowTx(ctx, tx, d.shard, d.row.flowID, d.row.createdHour, d.row.flowToken, flowCancelled, nil, parentStepID)
 		if lerr != nil {
 			return errors.Trace(lerr)
 		}

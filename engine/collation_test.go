@@ -78,7 +78,6 @@ func TestQuery_FiltersMatchCaseExactly(t *testing.T) {
 		}{
 			{workflow.Query{WorkflowURL: "collation/Case"}, workflow.Query{WorkflowURL: "collation/case"}},
 			{workflow.Query{WorkflowName: "Case"}, workflow.Query{WorkflowName: "case"}},
-			{workflow.Query{StoppedTaskName: "Work"}, workflow.Query{StoppedTaskName: "work"}},
 			{workflow.Query{FairnessKey: "Acme"}, workflow.Query{FairnessKey: "acme"}},
 		} {
 			assert.Equal([]string{upper}, listed(c.upper), "%s: %+v", where, c.upper)

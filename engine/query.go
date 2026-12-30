@@ -59,9 +59,9 @@ type listRow struct {
 	day     int       // the archive day the flow was read from; 0 for a live one
 }
 
-// summaryColumns are what a list reads of a flow, f being its flows table, s its stopped step, ps its caller step
+// summaryColumns are what a list reads of a flow, f being its flows table, ps its caller step
 // and rf its root flow (summaryJoins). The names are unique, so a union of them can be selected from by name.
-const summaryColumns = "f.flow_id, f.flow_token, f.created_hour, f.workflow_url, f.workflow_name, f.status, s.task_name," +
+const summaryColumns = "f.flow_id, f.flow_token, f.created_hour, f.workflow_url, f.workflow_name, f.status," +
 	" f.error, f.cancel_reason, f.created_at, f.started_at, f.updated_at, f.priority, f.fairness_key, f.surgraph_flow_id," +
 	" f.trace_parent, f.archived_at, f.surgraph_step_id, ps.flow_created_hour AS parent_step_hour," +
 	" ps.step_token AS parent_step_token, f.root_flow_id, rf.created_hour AS root_flow_hour, rf.flow_token AS root_flow_token, f.depth," +
@@ -73,18 +73,16 @@ const summaryColumns = "f.flow_id, f.flow_token, f.created_hour, f.workflow_url,
 // published.
 var treeUnstamped = archiver.VisibleSQL("f", "rf")
 
-// summaryJoins joins what summaryColumns reads beside the flow row: the step it stopped at, a child's caller step and
-// a child's root flow. A running flow names no step it stopped at, and matches no StoppedTaskName filter, though a
-// flow a terminating tree's wake set running keeps its record until it closes (wakeChain's keepStopped). A tree lives in one table set - it is created on one shard and archived in one move - so the
-// caller and the root are in the tables the flow is. Each is a primary-key lookup.
+// summaryJoins joins what summaryColumns reads beside the flow row: a child's caller step and a child's root flow. A tree
+// lives in one table set - it is created on one shard and archived in one move - so the caller and the root are in the
+// tables the flow is. Each is a primary-key lookup.
 //
 // The caller and root joins compare with NULLIF, so a root - every row of a list without IncludeSubgraphs - looks
 // neither up: a NULL key matches no row and costs no index probe, where a key of 0 (a root has no caller) or of the
 // flow's own id (a root is its own root) is probed for each row. Measured on PostgreSQL 16, 100 archived roots: 446
 // buffers without the two joins, 1,153 with them keyed plainly.
 func summaryJoins(t flowTables) string {
-	return " LEFT JOIN " + t.steps + " s ON f.stopped_step_id=s.step_id AND f.status<>'" + workflow.StatusRunning + "'" +
-		" LEFT JOIN " + t.steps + " ps ON ps.step_id=NULLIF(f.surgraph_step_id, 0)" +
+	return " LEFT JOIN " + t.steps + " ps ON ps.step_id=NULLIF(f.surgraph_step_id, 0)" +
 		" LEFT JOIN " + t.flows + " rf ON rf.flow_id=NULLIF(f.root_flow_id, f.flow_id)"
 }
 
@@ -94,11 +92,11 @@ func scanListRow(rows *sequel.Rows, shardIdx int, withDay bool) (listRow, error)
 	lr := listRow{shard: shardIdx}
 	var flowToken, flowError, cancelReason, traceParent string
 	var flowHour, surgraphFlowID, surgraphStepID, rootFlowID, rootStops, rootUnpark int
-	var taskName, parentStepToken, rootFlowToken sql.NullString
+	var parentStepToken, rootFlowToken sql.NullString
 	var parentStepHour, rootFlowHour sql.NullInt64
 	var archivedAt time.Time
 	dest := []any{&lr.flowID, &flowToken, &flowHour, &lr.summary.WorkflowURL, &lr.summary.WorkflowName,
-		&lr.summary.Status, &taskName, &flowError, &cancelReason, &lr.summary.CreatedAt, &lr.summary.StartedAt,
+		&lr.summary.Status, &flowError, &cancelReason, &lr.summary.CreatedAt, &lr.summary.StartedAt,
 		&lr.summary.UpdatedAt, &lr.summary.Priority, &lr.summary.FairnessKey, &surgraphFlowID, &traceParent, &archivedAt,
 		&surgraphStepID, &parentStepHour, &parentStepToken, &rootFlowID, &rootFlowHour, &rootFlowToken, &lr.summary.Depth, &rootStops, &rootUnpark}
 	if withDay {
@@ -111,7 +109,6 @@ func scanListRow(rows *sequel.Rows, shardIdx int, withDay bool) (listRow, error)
 	lr.summary.Subgraph = surgraphFlowID != 0
 	lr.summary.TraceID = traceIDFromParent(traceParent)
 	lr.summary.FlowKey = keys.NewFlowKey(shardIdx, flowHour, lr.flowID, flowToken)
-	lr.summary.StoppedTaskName = taskName.String
 	lr.summary.Error = strings.TrimSpace(flowError)
 	// cancel_reason is the shared reason column both Terminate and Cancel write into; splitTerminateCancelReason is
 	// the one place that maps it onto the two reason fields, shared with snapshot()'s FlowOutcome.
@@ -517,8 +514,8 @@ func searchClause(driverName string, shardIdx int, search string) (string, []any
 		flowKeyExpr = fmt.Sprintf("'%d-' || f.created_hour || '-' || f.flow_id || '-' || TRIM(f.flow_token)", shardIdx)
 	}
 	e := " ESCAPE '" + likeEscape + "'"
-	sql := "(LOWER(f.workflow_url) LIKE ?" + e + " OR LOWER(f.workflow_name) LIKE ?" + e + " OR LOWER(s.task_name) LIKE ?" + e + " OR LOWER(f.error) LIKE ?" + e + " OR LOWER(f.cancel_reason) LIKE ?" + e + " OR LOWER(" + flowKeyExpr + ") LIKE ?" + e + ")"
-	return sql, []any{pattern, pattern, pattern, pattern, pattern, pattern}
+	sql := "(LOWER(f.workflow_url) LIKE ?" + e + " OR LOWER(f.workflow_name) LIKE ?" + e + " OR LOWER(f.error) LIKE ?" + e + " OR LOWER(f.cancel_reason) LIKE ?" + e + " OR LOWER(" + flowKeyExpr + ") LIKE ?" + e + ")"
+	return sql, []any{pattern, pattern, pattern, pattern, pattern}
 }
 
 // subgraphCondition maps Query.IncludeSubgraphs to the surgraph_flow_id predicate: the default excludes
@@ -532,7 +529,7 @@ func subgraphCondition(includeSubgraphs bool) string {
 
 // queryClauses builds the shared WHERE for the lists and purge, but for the time bounds (timeConditions), whose
 // column differs. subgraphCond is the surgraph_flow_id predicate the caller chose: the lists honor
-// Query.IncludeSubgraphs, purge always passes roots-only. A `s.` condition needs the caller's summaryJoins.
+// Query.IncludeSubgraphs, purge always passes roots-only.
 func (e *Engine) queryClauses(query workflow.Query, subgraphCond string) (where string, args []any, err error) {
 	if query.Shard != 0 && !e.db.Has(query.Shard) {
 		return "", nil, errors.New("invalid shard", http.StatusBadRequest)
@@ -542,7 +539,6 @@ func (e *Engine) queryClauses(query workflow.Query, subgraphCond string) (where 
 	for _, filter := range [...]struct{ name, value string }{
 		{"WorkflowURL", query.WorkflowURL},
 		{"WorkflowName", query.WorkflowName},
-		{"StoppedTaskName", query.StoppedTaskName},
 		{"FairnessKey", query.FairnessKey},
 		{"Search", query.Search},
 	} {
@@ -569,10 +565,6 @@ func (e *Engine) queryClauses(query workflow.Query, subgraphCond string) (where 
 	if query.WorkflowName != "" {
 		conditions = append(conditions, "f.workflow_name=?")
 		args = append(args, query.WorkflowName)
-	}
-	if query.StoppedTaskName != "" {
-		conditions = append(conditions, "s.task_name=?")
-		args = append(args, query.StoppedTaskName)
 	}
 	if query.FairnessKey != "" {
 		conditions = append(conditions, "f.fairness_key=?")

@@ -15,13 +15,9 @@ limitations under the License.
 */
 
 /*
-For an interrupted flow, the engine deliberately keeps the raw flow.Interrupt
-payload OUT of State: Snapshot/Await return State as the merged step snapshot at
-the interrupt point and InterruptPayload as the separate, raw payload. This
-asserts the split (the earlier folding-into-State behavior was lossy). A caller
-that wants the two combined applies the payload onto the state itself, field by
-field - a resume request is not fan-in data, so it does not go through the graph's
-reducers.
+An interrupted flow's outcome is its status alone: State is empty, and what it waits on
+comes from Interrupts, each prompt with the raw payload its task passed to flow.Interrupt.
+The state the task saw is its step's.
 */
 package fixtures
 
@@ -29,6 +25,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/microbus-io/dwarf/engine"
 	"github.com/microbus-io/dwarf/hosts"
@@ -82,21 +79,27 @@ func TestInterruptpayloadflow(t *testing.T) {
 		}
 		assert.Equal(workflow.StatusInterrupted, outcome.Status)
 
-		// The raw payload is exposed via InterruptPayload.
-		assert.Equal("pick one", stateVal(outcome.InterruptPayload, "question"))
+		assert.Equal(0, outcome.State.Len(), "an open flow's outcome carries no state")
 
-		// State is the workflow's own state at the interrupt point: it carries the
-		// task's prior output ("prompt") but NOT the interrupt payload fields.
-		assert.Equal("choose", stateVal(outcome.State, "prompt"))
-		_, hasQuestion := stateVal(outcome.State, "question"), outcome.State.Has("question")
-		assert.False(hasQuestion, "payload field leaked into State")
+		prompt := enginetest.OnlyPrompt(t, eng, flowKey)
+		assert.Equal("pick one", prompt.Payload.GetString("question"))
+		step, err := eng.Step(ctx, prompt.StepKey)
+		assert.MustNoError(err)
+		assert.Equal("choose", step.State.GetString("prompt"))
+		assert.False(step.State.Has("question"), "payload field leaked into State")
+		assert.Equal("pick one", step.InterruptPayload.GetString("question"))
+
+		// The step keeps what it asked once it is answered.
+		assert.MustNoError(eng.Resume(ctx, prompt.FlowKey, prompt.Name, nil))
+		enginetest.AwaitFlowStatus(t, eng, flowKey, workflow.StatusCompleted, 10*time.Second)
+		step, err = eng.Step(ctx, prompt.StepKey)
+		assert.MustNoError(err)
+		assert.Equal("pick one", step.InterruptPayload.GetString("question"))
 	})
 }
 
 // TestInterruptpayloadflow_AskAgain asks twice through the same row: a step that interrupts, is resumed, retries and
-// interrupts again, and a caller whose child interrupts twice. Resume empties the payload of every step on the
-// chain it resumes, and the next interrupt writes its payload only where the column is empty; each later prompt
-// must still reach Snapshot.
+// interrupts again, and a caller whose child interrupts twice. Each prompt is listed with its own payload.
 func TestInterruptpayloadflow_AskAgain(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
@@ -162,7 +165,7 @@ func TestInterruptpayloadflow_AskAgain(t *testing.T) {
 				assert.Equal(workflow.StatusCompleted, outcome.Status)
 				return questions
 			}
-			questions = append(questions, outcome.InterruptPayload.GetString("question"))
+			questions = append(questions, enginetest.OnlyPrompt(t, eng, flowKey).Payload.GetString("question"))
 			assert.MustNoError(enginetest.ResumeOnly(ctx, eng, flowKey, nil))
 		}
 		t.Fatal("the flow is still interrupted after three resumes")

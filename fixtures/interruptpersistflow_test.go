@@ -89,8 +89,10 @@ func TestInterruptpersistflow(t *testing.T) {
 			return
 		}
 		assert.Equal(workflow.StatusInterrupted, outcome.Status)
-		// The pre-park write is already persisted on the interrupted flow's state.
-		assert.Equal("TICKET-1", stateVal(outcome.State, "ticketID"))
+		// The pre-park write is already persisted on the interrupted step.
+		step, err := eng.Step(ctx, enginetest.OnlyPrompt(t, eng, flowKey).StepKey)
+		assert.MustNoError(err)
+		assert.Equal("TICKET-1", stateVal(step.Changes, "ticketID"))
 		assert.Equal(1, creations)
 
 		// Resume re-dispatches the same step; the body replays from the top.

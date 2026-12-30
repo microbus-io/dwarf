@@ -83,7 +83,7 @@ func TestPurge_EveryListFilterNarrows(t *testing.T) {
 	assert.Contains(keys, tenantB)
 
 	for _, q := range []workflow.Query{
-		{StoppedTaskName: "Work"}, {Priority: 99}, {FromTime: time.Now().Add(-time.Hour)}, {Search: "no-such-flow"},
+		{Priority: 99}, {FromTime: time.Now().Add(-time.Hour)}, {Search: "no-such-flow"},
 	} {
 		_, _, err := e.Purge(ctx, enginetest.Recent(q))
 		assert.NoError(err, "%+v", q)

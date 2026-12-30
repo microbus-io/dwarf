@@ -336,9 +336,9 @@ func TestChanges_RemoteResultIsChecked(t *testing.T) {
 	}
 }
 
-// TestChanges_InterruptedSnapshotShowsTheTasksView pins that an interrupted flow's Snapshot shows the interrupted
-// step's changes applied to its state, as the task sees them on Resume: a write replaces, whatever the reducer.
-func TestChanges_InterruptedSnapshotShowsTheTasksView(t *testing.T) {
+// TestChanges_AnInterruptedStepShowsTheTasksView pins that Step of an interrupted step shows its changes as the task will
+// see them when it is resumed: a write replaces, whatever the reducer.
+func TestChanges_AnInterruptedStepShowsTheTasksView(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	assert := testarossa.For(t)
@@ -370,7 +370,9 @@ func TestChanges_InterruptedSnapshotShowsTheTasksView(t *testing.T) {
 	}
 	outcome, err := e.Await(ctx, flowKey)
 	if assert.NoError(err) && assert.Equal(workflow.StatusInterrupted, outcome.Status, outcome.Error) {
-		assert.Equal([]string{"b"}, outcome.State.GetStrings("log"))
+		step, err := e.Step(ctx, enginetest.OnlyPrompt(t, e, flowKey).StepKey)
+		assert.MustNoError(err)
+		assert.Equal([]string{"b"}, step.Changes.GetStrings("log"))
 	}
 }
 
@@ -417,10 +419,8 @@ func TestChanges_ErrorRouteReplacesEarlierWrites(t *testing.T) {
 }
 
 // TestChanges_UnreadableColumnIsAnErrorNotNoChanges pins that a changes column that does not decode is reported,
-// never read as no changes. Read as none, the task's writes vanished silently: Snapshot of an interrupted flow
-// returned without them, a Resume re-ran the task without its earlier writes and completed cleanly, and a
-// Terminate's final state left them out. Now Snapshot and Step return the error, the resumed dispatch fails the
-// step without running the task, and Terminate still stops the flow, with an empty final state.
+// never read as no changes. Read as none, the task's writes vanish silently: a Resume re-runs the task without its earlier writes and completes cleanly.
+// Step returns the error, the resumed dispatch fails the step without running the task, and Terminate still stops the flow, with an empty final state.
 func TestChanges_UnreadableColumnIsAnErrorNotNoChanges(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
@@ -457,7 +457,6 @@ func TestChanges_UnreadableColumnIsAnErrorNotNoChanges(t *testing.T) {
 		if !assert.NoError(err) || !assert.Equal(workflow.StatusInterrupted, outcome.Status) {
 			t.FailNow()
 		}
-		assert.Equal(42, outcome.State.GetInt("x"))
 		history, err := e.History(ctx, flowKey)
 		if !assert.NoError(err) || !assert.Len(history, 2) {
 			t.FailNow()
@@ -472,8 +471,6 @@ func TestChanges_UnreadableColumnIsAnErrorNotNoChanges(t *testing.T) {
 	}
 
 	flowKey, stepKey := interrupted()
-	_, err = e.Snapshot(ctx, flowKey)
-	assert.Error(err, "Snapshot must not report the interrupted state without the step's writes")
 	_, err = e.Step(ctx, stepKey)
 	assert.Error(err, "Step must not report the step without its writes")
 

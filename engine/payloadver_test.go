@@ -173,7 +173,7 @@ func TestPayloadVer_DeferralBoundFailsTheStep(t *testing.T) {
 	assert.Equal(int32(1), runs.Load(), "a step past the bound fails without running")
 }
 
-// TestPayloadVer_ReadersRefuseNewerFlows pins the reads that are not a dispatch: Snapshot and Step of a newer flow
+// TestPayloadVer_ReadersRefuseNewerFlows pins the reads that are not a dispatch: Interrupts and Step of a newer flow
 // error rather than decode its rows, and a Terminate still stops it - its steps preempted before the format check,
 // and with an empty final state, as every terminated flow has.
 func TestPayloadVer_ReadersRefuseNewerFlows(t *testing.T) {
@@ -202,7 +202,7 @@ func TestPayloadVer_ReadersRefuseNewerFlows(t *testing.T) {
 	assert.NoError(db.QueryRowContext(ctx, "SELECT step_token FROM dwarf_steps WHERE step_id=?", stepID).Scan(&stepToken))
 	setFlowPayloadVer(t, db, flowID, payloadVer+1)
 
-	_, err = e.Snapshot(ctx, fk)
+	_, err = e.Interrupts(ctx, fk, workflow.InterruptQuery{Limit: 1})
 	if assert.Error(err) {
 		assert.Contains(err.Error(), "payload is in format")
 		assert.Equal(http.StatusNotImplemented, errors.StatusCode(err))

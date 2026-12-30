@@ -31,7 +31,7 @@ import (
 // TestInsertFlowTx_ConcurrentCreates pins flow creation, whose writes after an INSERT name the new row in SQL on
 // PostgreSQL rather than by a bind. Flows are created concurrently, so inserts from different sessions interleave:
 // an id that is not the session's own would point a flow at another flow's rows. Every new top-level flow must be
-// its own root, own exactly one entry step, and record no stopped step while it has not stopped.
+// its own root and own exactly one entry step.
 func TestInsertFlowTx_ConcurrentCreates(t *testing.T) {
 	ctx := context.Background()
 	assert := testarossa.For(t)
@@ -67,9 +67,9 @@ func TestInsertFlowTx_ConcurrentCreates(t *testing.T) {
 	assert.Equal(flows, created)
 	assert.NoError(db.QueryRowContext(ctx,
 		"SELECT COUNT(*) FROM dwarf_flows f"+
-			" WHERE f.root_flow_id<>f.flow_id OR f.stopped_step_id<>0"+
+			" WHERE f.root_flow_id<>f.flow_id"+
 			" OR (SELECT COUNT(*) FROM dwarf_steps s WHERE s.flow_id=f.flow_id AND s.task_name='Entry')<>1").Scan(&strays))
-	assert.Zero(strays, "every flow is its own root, owns its own entry step, and has not stopped")
+	assert.Zero(strays, "every flow is its own root, and owns its own entry step")
 }
 
 // TestInsertFlowTx_SelfColumnsInTheInsert pins how every creation path writes a flow's root id: a new tree's

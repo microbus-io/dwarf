@@ -20,7 +20,7 @@ A check excludes a legitimate shape by naming it, never by loosening the predica
   tree, and a child a Retry retired is a root at the depth it ran at.
 - **An interrupted caller**: an interrupt flips the surgraph chain's parked callers to `interrupted` with `parked=0`
   and keeps `parked_child_flow_id`, which Resume re-parks. Measured: the park checks without that arm failed
-  `TestConcurrentInterrupt_FirstWriterWins` and `TestFault_InterruptStaleWriteRollback`.
+  `TestConcurrentInterrupt_EachKeepsItsPrompt` and `TestFault_InterruptStaleWriteRollback`.
 - **A closed flow's tail still flagged `advancing`**: the transaction that closes a flow leaves the flag, never read.
 
 `CaptureOutcomes` and `AssertOutcomesKept` check what a snapshot cannot: that a closed outcome does not move. They
@@ -135,9 +135,9 @@ or call an operation between executions. What follows is what the code alone doe
   new generation; the next claim makes one, and fences every write the worker makes after. Measured: let go before
   the claim that preempted a covered branch, the worker's completion landed on the re-pended row.
 - **Two executions are admitted together only where the history's order decides.** Racing, two interrupts do not
-  lead to one place - the first to commit is the one Resume addresses first - so two interrupting branches are held
+  lead to one place - the model answers them in the order they were raised - so two interrupting branches are held
   before their transactions and released in order. A history that let them race was unreplayable when the engine
-  committed them the other way. The free race is `TestConcurrentInterrupt_FirstWriterWins`'s.
+  committed them the other way. The free race is `TestConcurrentInterrupt_EachKeepsItsPrompt`'s.
 - **The model is a set of rules over the shapes it knows, never a second engine.** Its header states the accepted
   contribution and cancellation policies. A disagreement is an engine defect or a policy the model failed to state;
   settle which before changing either. Extend it a rule at a time.
@@ -185,7 +185,7 @@ stop signal - so each post-commit action needs a backstop, named here.
 | Retry rewind (`retry`) | step `running`, this `lease_seq` | the step row | `status='running' AND lease_seq=?`: fenced, and nothing retired. It parks a backoff longer than the park lead (`parkFor`). Once it fires, the earlier child is retired (`retireSubgraphChildren`): a root stamped for deletion, every flow under it moved into its tree | the janitor's deletion of the retired tree, which the stamp keeps due until it is done | none yet |
 | Hand-back of an interrupted call (`handStepBack`, one statement) | step `running`, this `lease_seq`, `parked=0` | the step row | `status='running' AND parked=? AND lease_seq=?`: a Terminate's take-back, the stops job or lease recovery got there first; a no-op. Back to `pending` at the rerun time (`rerunAfterSQL`), attempt, redeliveries and changes as claimed. A call never made goes back due at once (`releaseLease`) | the piston at the rerun time | `FaultHandbackContention`, `TestHandback_ContentionOnTheHandback`: a write that never lands leaves the step running, for lease recovery |
 | Redeliver rewind (`redeliverStep`, one statement) | step `running`, this `lease_seq` | the step row | `status='running' AND lease_seq=?`: fenced. It parks a backoff longer than the park lead; a call the crew's interrupt cut waits for the later of its backoff and its rerun time (`redeliverAfterRerunSQL`) | none | none yet |
-| Interrupt (`handleInterrupt`) | leaf `running`, this `lease_seq` | the chain's step rows | the leaf must move to `interrupted` under its generation: roll back. No other step of the flow has the chosen name: roll back, and the step fails. An answer stored for the name is taken and the chain woken. Its flows write leaves a cancelling root's work alone | stop signal | none yet |
+| Interrupt (`handleInterrupt`) | leaf `running`, this `lease_seq` | the chain's step rows | the leaf must move to `interrupted` under its generation: roll back. No other step of the flow has the name: roll back, and the step fails. An answer stored for the name is taken and the chain woken. Its flows write leaves a cancelling root's work alone | stop signal | none yet |
 | Cancel's mark (`cancel`) | an open root | the root's row, then the cutoff read (a plain read, no lock) | root open, no stop bit and `cancel_watermark=0`: closed, gone, terminating or cancelled already, a nil no-op; it writes the cancel bit, the cutoff, the reason and its work due at once, and no step (`TestCancel_TakesNoStepLock`, `TestCancel_TheCutoffCoversAStepCommittedWhileItWaited`) | the stops job finds the mark within its idle wait (`janitor.Stops`); coverage is dispatch's | none yet |
 | Recovery reset (`recoverStep`) | step `running` (contention or a database deadline) or `completed` and still advancing (a transition or flow completion that did not commit) | the step row | `status=<from> AND parked=0 AND lease_seq=?`, and `advancing=1` from `completed`: no-op | re-poll | `TestDeadline_ALostCompletionReplyLeavesTheClosedStepClosed` |
 | Lease recovery (`recoverExpiredLeases`) | step `running`, lease expired | by id | the predicate repeated: no-op | the piston | none yet |

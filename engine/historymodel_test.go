@@ -99,8 +99,8 @@ import (
 //     its end under the mark - what it inserts and the child it spawns are preempted, and what it leaves interrupted or
 //     asleep the walk wakes.
 //   - Two executions admitted together are ordered by the model in the history's order. Racing, the generator admits
-//     together only combinations that lead to the same place in either order: two interrupts do not (the first to
-//     commit is the one Snapshot reports), nor a sleep (the fan-in takes the last arrival's). Two interrupts
+//     together only combinations that lead to the same place in either order: two interrupts do not (the model
+//     answers them by the order they were raised in), nor a sleep (the fan-in takes the last arrival's). Two interrupts
 //     held before their transactions are released in the history's order, and recorded in it.
 
 // hShape names a graph the model knows.
@@ -1105,16 +1105,6 @@ func (m *hModel) cancelMark() {
 	for _, s := range due {
 		m.claim(s)
 	}
-}
-
-// snapshotStep is the step an interrupted root's Snapshot reports: the first interrupted step, or, for one in a
-// child, the root's step on its chain.
-func (m *hModel) snapshotStep() *mStep {
-	s := m.interrupts[0]
-	for s.flow.caller != nil {
-		s = s.flow.caller
-	}
-	return s
 }
 
 // --- Situations ---

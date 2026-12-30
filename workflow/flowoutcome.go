@@ -18,20 +18,18 @@ package workflow
 
 // FlowOutcome carries the status and side-channel signals of a flow at a moment in time.
 // Returned by Snapshot, Await, and Run. Side-channel fields are populated only for the matching
-// Status; for example InterruptPayload is populated only when Status is "interrupted".
+// Status; for example Error is populated only when Status is "failed".
 type FlowOutcome struct {
 	// Status is the flow's current lifecycle status: running, interrupted, completed, failed, terminated, or
 	// cancelled.
 	Status string `json:"status,omitzero"`
 	// State is the flow's accumulated state. For a closed flow this is the flow's final state, which a terminated
-	// flow does not have; for an interrupted flow it is the merged snapshot of the interrupted step. For a running
-	// flow, and a terminated one, it is empty.
+	// flow does not have. It is empty for a flow that is still open, running or interrupted: Engine.Interrupts lists what
+	// an interrupted flow waits on.
 	State State `json:"state,omitzero"`
 	// Error is the task error string. Populated when Status is "failed". A message over 16 KB is cut to that
 	// size and ends with " ... [truncated]".
 	Error string `json:"error,omitzero"`
-	// InterruptPayload is the raw payload from flow.Interrupt. Populated when Status is "interrupted".
-	InterruptPayload State `json:"interruptPayload,omitzero"`
 	// TerminateReason is the reason string passed to Terminate(flowKey, reason). Populated when Status is
 	// "terminated".
 	TerminateReason string `json:"terminateReason,omitzero"`
@@ -39,15 +37,13 @@ type FlowOutcome struct {
 	CancelReason string `json:"cancelReason,omitzero"`
 	// Terminating is true while the flow's tree is being terminated: Terminate was called on its root, or its
 	// expiration passed, and the tree has not finished stopping. The flow is still running or interrupted; it closes
-	// terminated once everything beneath it has. An interrupted flow that is terminating waits for no one: Snapshot
-	// still reports its State and InterruptPayload, and an outcome Poll returns at its deadline carries neither.
+	// terminated once everything beneath it has. An interrupted flow that is terminating waits for no one.
 	Terminating bool `json:"terminating,omitzero"`
 	// Cancelling is true while Cancel's work on the flow's tree is under way: Cancel was called on its root, and the
 	// engine has not yet reached every waiting step the Cancel covers - a sleep to cut short, a prompt to withdraw. The
 	// flow is still running or interrupted, and it goes back to false once that work is done, though a flow that
 	// recovers from the cancellation may run on long after. An interrupted flow that is Cancelling may be waiting for no
-	// one: its prompt may be about to be withdrawn: Snapshot still reports its State and InterruptPayload, and an
-	// outcome Poll returns at its deadline carries neither. False does not mean nothing more will receive the
+	// one: its prompt may be about to be withdrawn. False does not mean nothing more will receive the
 	// cancellation: the step after a task still running receives it when that task finishes, and a sleep or backoff
 	// begun after the engine woke the waiting steps when it ends.
 	Cancelling bool `json:"cancelling,omitzero"`

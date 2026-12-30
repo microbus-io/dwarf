@@ -20,7 +20,6 @@ import (
 	"context"
 	"encoding/json/v2"
 	"strconv"
-	"strings"
 
 	"github.com/microbus-io/dwarf/internal/database"
 	"github.com/microbus-io/dwarf/internal/diagnostics"
@@ -100,7 +99,7 @@ var errTransitionFlowTerminal = errors.New("flow terminal at transition")
 // generatedInterruptName is the name of an interrupt whose task chose none: the task's name, cut so that the whole fits
 // its column, with the step's id and the generation of its claim. No two steps of a shard share an id, and every claim
 // raises the generation, so a step that asks again after a flow.Retry gets a new name. A chosen name could equal one only
-// by copying it, so nothing reserves the form.
+// by copying it, so nothing reserves the form, and an interrupt checks every name alike.
 func generatedInterruptName(taskName string, stepID, leaseSeq int) string {
 	suffix := " [" + strconv.Itoa(stepID) + "-" + strconv.Itoa(leaseSeq) + "]"
 	return taskName[:min(len(taskName), maxInterruptName-len(suffix))] + suffix // a task's name is ASCII
@@ -112,15 +111,14 @@ const maxInterruptName = 512
 // interruptNameTakenSQL finds another step of the flow that interrupted under a name, waiting or answered.
 const interruptNameTakenSQL = "SELECT COUNT(*) FROM dwarf_steps WHERE flow_id=? AND interrupt_name=? AND interrupt_name<>'' AND step_id<>?"
 
-// handleInterrupt pauses a flow for external input. An empty interruptName is generated. A chosen one that another
+// handleInterrupt pauses a flow for external input. An empty interruptName is generated. One that another
 // step of the flow has already used fails with a permanentError, nothing written: a bug of the workflow, which a retry
-// repeats, so the step fails without its onError, as for competing control signals (outcome). An answer stored for a chosen name
+// repeats, so the step fails without its onError, as for competing control signals (outcome). An answer stored for the name
 // before it was asked (storeEarlyResume) is taken at once, and the step is pending again rather than interrupted.
 func (e *Engine) handleInterrupt(ctx context.Context, d *dispatch, interruptName string, interruptPayload workflow.State) error {
 	shardNum, db, stepID, leaseSeq, changesJSON := d.shard, d.db, d.stepID, d.row.leaseSeq, d.changesJSON
 	flowID, flowHour, flowToken := d.row.flowID, d.row.createdHour, d.row.flowToken
-	chosen := interruptName != ""
-	if !chosen {
+	if interruptName == "" {
 		interruptName = generatedInterruptName(d.row.taskName, stepID, leaseSeq)
 	}
 	// Short: a chain is at most maxDepth+1 flows, read a query per level and written a statement per kind of row.
@@ -132,12 +130,17 @@ func (e *Engine) handleInterrupt(ctx context.Context, d *dispatch, interruptName
 		return errors.Trace(err)
 	}
 
-	payloadLen := 0
+	payloadJSON := emptyJSON
+	if interruptPayload.Len() > 0 {
+		if payloadJSON, err = e.marshalPayload("interrupt payload", interruptPayload); err != nil {
+			return err
+		}
+	}
 	chain, answered := chainOf(chainFlowIDs, chainStepIDs), false
 	e.diags.CheckpointBy(ctx, diagnostics.CheckpointBeforeInterruptTx, shardNum, stepID)
 	dbCtx, dbCancel = d.sh.DeadlineShort(ctx)
 	err = db.Transact(dbCtx, func(tx *sequel.Tx) error {
-		payloadLen, answered = 0, false
+		answered = false
 		// Steps-first-then-flow lock ordering, matching resume and terminateSubtree (which walk this same surgraph
 		// chain). Interrupt is non-terminating, so it carries no write-first orphan obligation; the only
 		// requirement is that the first statement be a write (satisfied here, keeping SQLite's shared-lock
@@ -148,8 +151,8 @@ func (e *Engine) handleInterrupt(ctx context.Context, d *dispatch, interruptName
 		// locks besides its own are a cohort's spawn and exit rows, and an interrupting leaf is a member that has
 		// not arrived, so its cohort cannot be resolving while it interrupts.
 		// A chain is at most maxDepth+1 flows, so each chain-wide write is one statement over the whole chain, its
-		// ids ascending (lockOrder). The largest, the flows write below, binds 231 at full depth (its IN list padded
-		// to 100), against SQL Server's 2,100-parameter ceiling.
+		// ids ascending (lockOrder), its IN list padded to 100 at full depth, far under SQL Server's 2,100-parameter
+		// ceiling.
 		allStepIDs := lockOrder(append([]any{stepID}, chainStepIDs...))
 		// diagnostics.FaultInterruptChainWrite reproduces a deadlock victim dialect-independently: the statement errors and
 		// applies NOTHING, so the leaf stays `running` - the shape that must not read back as a genuine fence.
@@ -158,79 +161,22 @@ func (e *Engine) handleInterrupt(ctx context.Context, d *dispatch, interruptName
 		} else {
 			ph, ids := inList(allStepIDs)
 			tx.ExecContext(dbCtx,
-				"UPDATE dwarf_steps SET changes=CASE WHEN step_id=? THEN ? ELSE changes END, changes_bytes=CASE WHEN step_id=? THEN ? ELSE changes_bytes END, interrupt_done=CASE WHEN step_id=? THEN 1 ELSE interrupt_done END, interrupt_name=CASE WHEN step_id=? THEN ? ELSE interrupt_name END, status=?, parked=?, lease_expires=NOW_UTC(), updated_at=NOW_UTC(), interrupted_flow_id=flow_id, interrupted_at=NOW_UTC()"+
+				"UPDATE dwarf_steps SET changes=CASE WHEN step_id=? THEN ? ELSE changes END, changes_bytes=CASE WHEN step_id=? THEN ? ELSE changes_bytes END, interrupt_done=CASE WHEN step_id=? THEN 1 ELSE interrupt_done END, interrupt_name=CASE WHEN step_id=? THEN ? ELSE interrupt_name END, interrupt_payload=CASE WHEN step_id=? THEN ? ELSE interrupt_payload END, interrupt_payload_bytes=CASE WHEN step_id=? THEN ? ELSE interrupt_payload_bytes END, status=?, parked=?, lease_expires=NOW_UTC(), updated_at=NOW_UTC(), interrupted_flow_id=flow_id, interrupted_at=NOW_UTC()"+
 					" SEEK_FROM(dwarf_steps, 1(step_id)) WHERE step_id IN ("+ph+") AND status IN ('"+workflow.StatusRunning+"', '"+workflow.StatusInterrupted+"')",
-				append([]any{stepID, changesJSON, stepID, len(changesJSON), stepID, stepID, interruptName, workflow.StatusInterrupted, parkedNone}, ids...)...,
+				append([]any{stepID, changesJSON, stepID, len(changesJSON), stepID, stepID, interruptName, stepID, payloadJSON, stepID, len(payloadJSON), workflow.StatusInterrupted, parkedNone}, ids...)...,
 			)
 		}
 
-		if interruptPayload.Len() > 0 {
-			payloadJSON, err := e.marshalPayload("interrupt payload", interruptPayload)
-			if err != nil {
-				return err
-			}
-			payloadLen = len(payloadJSON)
-			// Guard: write the payload only to chain steps still at the default empty object, so a
-			// concurrent fan-out interrupt does not clobber a payload already set on a shared ancestor
-			// (first-writer-wins). Three dialect forms, and each is load-bearing:
-			//   - SQL Server's column is VARBINARY (the payload columns are binary there so a Go []byte
-			//     binds as the matching type - see the migrations), so the literal must be the BYTE form:
-			//     0x7B7D is "{}". A varchar '{}' literal is accepted only in a comparison like this one;
-			//     SQL Server rejects the same implicit conversion outright in a DEFAULT or a SET
-			//     assignment, which is why every payload RESET binds emptyJSON instead of inlining '{}'.
-			//   - SQLite stores a bound []byte as a BLOB, whatever the column's declared type, and a BLOB never
-			//     equals a text literal: once Resume resets the column (it binds emptyJSON), a bare '{}' matches
-			//     nothing, and every later prompt on that row - a re-interrupt after a retry, or a parked caller
-			//     whose child interrupts again - is dropped. Compare its text form, which reads either storage
-			//     class as '{}' (fixtures/interruptpayloadflow_test.go's TestInterruptpayloadflow_AskAgain).
-			//   - PostgreSQL's TEXT and MySQL's LONGTEXT match the literal directly.
-			emptyGuard := "interrupt_payload='{}'"
-			switch db.DriverName() {
-			case "mssql":
-				emptyGuard = "interrupt_payload=0x7B7D"
-			case "sqlite":
-				emptyGuard = "CAST(interrupt_payload AS TEXT)='{}'"
-			}
-			ph, ids := inList(allStepIDs)
-			tx.ExecContext(dbCtx,
-				"UPDATE dwarf_steps SET interrupt_payload=?, interrupt_payload_bytes=? SEEK_FROM(dwarf_steps, 1(step_id)) WHERE step_id IN ("+ph+") AND "+emptyGuard,
-				append([]any{payloadJSON, len(payloadJSON)}, ids...)...,
-			)
-		}
-
-		// Each chain flow records the step it stopped at - the leaf in the leaf's flow, the parked caller in each
-		// ancestor (stoppedAt pairs each chain flow with its step) - unless it is already interrupted, where the first
-		// interrupt keeps its record, or it holds a record while running: a terminating tree's wake sets a flow running
-		// and keeps the step it stopped at (wakeChain's keepStopped), which a late interrupt under the mark must not
-		// replace. Every other running flow records 0. stopped_step_id is assigned BEFORE status: MySQL evaluates SET
-		// assignments left to right, so a CASE placed after status=? would read the new status.
-		// chainFlowIDs[0] is the leaf's flow and chainFlowIDs[i] the flow of the caller chainStepIDs[i-1].
-		//
 		// The write leaves a cancelling root's janitor work alone. A step whose claim read the root before the Cancel
 		// committed can interrupt after the walk passed: at or under the cutoff, so covered, its prompt waits for its
 		// human, and the Resume's claim preempts it. A walk that reaches the prompt after it is raised withdraws it.
 		// Neither order lets the step progress, and keeping a walk for it would need the prompt told apart from one
 		// that existed at the Cancel.
-		stoppedAt := make(map[int]any, len(chainFlowIDs))
-		for i, chainFlowID := range chainFlowIDs {
-			if i == 0 {
-				stoppedAt[chainFlowID.(int)] = stepID
-			} else {
-				stoppedAt[chainFlowID.(int)] = chainStepIDs[i-1]
-			}
-		}
-		flowIDs := lockOrder(chainFlowIDs)
-		ph, ids := inList(flowIDs)
-		args := make([]any, 0, 2*len(flowIDs)+1+len(ids))
-		for _, chainFlowID := range flowIDs {
-			args = append(args, chainFlowID, stoppedAt[chainFlowID.(int)])
-		}
-		args = append(args, workflow.StatusInterrupted)
-		args = append(args, ids...)
+		ph, ids := inList(lockOrder(chainFlowIDs))
 		tx.ExecContext(dbCtx,
-			"UPDATE dwarf_flows SET stopped_step_id=CASE WHEN status='"+workflow.StatusRunning+"' AND stopped_step_id=0 THEN CASE flow_id"+strings.Repeat(" WHEN ? THEN ?", len(flowIDs))+" ELSE stopped_step_id END ELSE stopped_step_id END, status=?, updated_at=NOW_UTC(), touch=1-touch"+
+			"UPDATE dwarf_flows SET status=?, updated_at=NOW_UTC(), touch=1-touch"+
 				" SEEK_FROM(dwarf_flows, 1(flow_id)) WHERE flow_id IN ("+ph+") AND status IN ('"+workflow.StatusRunning+"', '"+workflow.StatusInterrupted+"')",
-			args...,
+			append([]any{workflow.StatusInterrupted}, ids...)...,
 		)
 
 		// The first plain read of the transaction, and it comes after the flow rows' locks: at REPEATABLE READ, MySQL and
@@ -280,32 +226,30 @@ func (e *Engine) handleInterrupt(ctx context.Context, d *dispatch, interruptName
 			return errLeaseFenced
 		}
 
-		if chosen {
-			// Under the flow row's lock, so of two branches that ask under one name at once the second sees the first.
-			var taken int
-			if err := tx.QueryRowContext(dbCtx, interruptNameTakenSQL, flowID, interruptName, stepID).Scan(&taken); err != nil {
-				return errors.Trace(err)
+		// Under the flow row's lock, so of two branches that ask under one name at once the second sees the first.
+		var taken int
+		if err := tx.QueryRowContext(dbCtx, interruptNameTakenSQL, flowID, interruptName, stepID).Scan(&taken); err != nil {
+			return errors.Trace(err)
+		}
+		if taken != 0 {
+			return &permanentError{errors.New("task '%s' interrupted under the name '%s', which another step of the flow has used: an interrupt's name must be unique in its flow, so add what tells them apart, such as the item or the round, or leave the name empty", d.row.taskName, interruptName)}
+		}
+		// An answer that came first is taken here, in the transaction that would have waited for it, so nobody
+		// sees the flow interrupted.
+		resumeData, found, err := takeEarlyResume(dbCtx, tx, flowID, interruptName)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		if found {
+			// The chain above is interrupted and woken again in one transaction, by the routine that knows what a
+			// sibling still waiting leaves interrupted. A tree being terminated is no exception: the step's claim
+			// preempts it.
+			answered = true
+			err := e.wakeChain(dbCtx, tx, chain, stepID, leaseSeq, resumeData, "status='"+workflow.StatusInterrupted+"'")
+			if errors.Is(err, errResumeLost) {
+				return errLeaseFenced // the root closed under a step still running, which only a bug leaves
 			}
-			if taken != 0 {
-				return &permanentError{errors.New("task '%s' interrupted under the name '%s', which another step of the flow has used: an interrupt's name must be unique in its flow, so add what tells them apart, such as the item or the round, or leave the name empty", d.row.taskName, interruptName)}
-			}
-			// An answer that came first is taken here, in the transaction that would have waited for it, so nobody
-			// sees the flow interrupted. A generated name is not looked up: nobody can know it before now.
-			resumeData, found, err := takeEarlyResume(dbCtx, tx, flowID, interruptName)
-			if err != nil {
-				return errors.Trace(err)
-			}
-			if found {
-				// The chain above is interrupted and woken again in one transaction, by the routine that knows what a
-				// sibling still waiting leaves interrupted. A tree being terminated is no exception: the step's claim
-				// preempts it.
-				answered = true
-				err := e.wakeChain(dbCtx, tx, chain, stepID, leaseSeq, resumeData, "status='"+workflow.StatusInterrupted+"'", false)
-				if errors.Is(err, errResumeLost) {
-					return errLeaseFenced // the root closed under a step still running, which only a bug leaves
-				}
-				return err
-			}
+			return err
 		}
 		return nil
 	})
@@ -318,7 +262,9 @@ func (e *Engine) handleInterrupt(ctx context.Context, d *dispatch, interruptName
 	}
 
 	e.metricStateWriteBytes(ctx, "changes", len(changesJSON))
-	e.metricStateWriteBytes(ctx, "interrupt_payload", payloadLen)
+	if interruptPayload.Len() > 0 {
+		e.metricStateWriteBytes(ctx, "interrupt_payload", len(payloadJSON))
+	}
 	if answered {
 		e.enqueueStep(ctx, shardNum, stepID)
 		return nil

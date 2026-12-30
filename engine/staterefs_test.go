@@ -205,10 +205,9 @@ func TestStateRefs_UnreadableStateFailsTheStep(t *testing.T) {
 	}
 }
 
-// TestStateRefs_UnreadableInterruptedStateFailsSnapshot pins that Snapshot of an interrupted flow returns an
-// error for a step state it cannot read. Discarded, the decode left a nil map that folding the step's changes
-// onto panicked in the caller's goroutine, and with no changes it reported an empty State as the flow's.
-func TestStateRefs_UnreadableInterruptedStateFailsSnapshot(t *testing.T) {
+// TestStateRefs_UnreadableInterruptedStateFailsStep pins that Step of an interrupted step returns an error for a state it
+// cannot read, rather than an empty one.
+func TestStateRefs_UnreadableInterruptedStateFailsStep(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	assert := testarossa.For(t)
@@ -219,7 +218,6 @@ func TestStateRefs_UnreadableInterruptedStateFailsSnapshot(t *testing.T) {
 	g.AddTransition("B", workflow.End)
 	mux.HandleGraph("unreadablesnap/g", g)
 	mux.HandleTask("unreadablesnap/b", func(ctx context.Context, f *workflow.Flow) error {
-		// A change before the interrupt, so Snapshot has something to fold onto the state.
 		if err := f.Set("seen", true); err != nil {
 			return err
 		}
@@ -243,11 +241,11 @@ func TestStateRefs_UnreadableInterruptedStateFailsSnapshot(t *testing.T) {
 	_, err = db.ExecContext(ctx, "UPDATE dwarf_steps SET state=? WHERE step_id=?", []byte(`[1]`), bIDs[0])
 	assert.NoError(err)
 
-	outcome, err := e.Snapshot(ctx, flowKey)
+	step, err := e.Step(ctx, enginetest.OnlyPrompt(t, e, flowKey).StepKey)
 	if assert.Error(err) {
 		assert.Contains(err.Error(), "JSON object")
 	}
-	assert.Nil(outcome)
+	assert.Nil(step)
 }
 
 // TestStateRefs_UnreadableSideColumnFailsTheStep pins that a resume payload or baggage this replica cannot read

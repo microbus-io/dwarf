@@ -1017,8 +1017,25 @@ func (r *hRunner) settle() {
 		r.t.Fatalf("the flow is %s, the model has it %s", outcome.Status, r.m.root.status)
 	}
 	if r.m.root.status == workflow.StatusInterrupted {
-		assert.Equal(nonNil(r.m.snapshotStep().merged()), nonNil(outcome.State.GetStrings("trail")), "the interrupted step's state")
-		assert.Equal(r.m.interrupts[0].ask, outcome.InterruptPayload.GetString("ask"), "the interrupt payload")
+		// Every prompt that waits is listed, each under its task's name with its own payload, on a step that holds its
+		// runs so far.
+		prompts, err := r.e.Interrupts(ctx, r.flowKey, workflow.InterruptQuery{Limit: 100})
+		assert.MustNoError(err)
+		assert.Len(prompts, len(r.m.interrupts), "the prompts that wait")
+		for _, s := range r.m.interrupts {
+			i := slices.IndexFunc(prompts, func(p workflow.Interrupt) bool { return p.Name == s.task })
+			if !assert.True(i >= 0, "%s waits, and is not listed", s.task) {
+				continue
+			}
+			assert.Equal(s.ask, prompts[i].Payload.GetString("ask"), "the interrupt payload")
+			step, err := r.e.Step(ctx, prompts[i].StepKey)
+			assert.MustNoError(err)
+			trail := step.State
+			if step.Changes.Has("trail") {
+				trail = step.Changes
+			}
+			assert.Equal(nonNil(s.merged()), nonNil(trail.GetStrings("trail")), "the interrupted step's state")
+		}
 		return
 	}
 	assert.Equal(nonNil(r.m.root.final), nonNil(outcome.State.GetStrings("trail")), "the final state")

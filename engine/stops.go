@@ -364,22 +364,19 @@ func (e *Engine) makeDue(ctx context.Context, db *sequel.DB, stepIDs []int) erro
 // step, so every leaf of a terminating tree is woken and its chains all come down, each caller after its child. It
 // reports whether it woke the leaf: one a Resume or another walker woke first matches nothing.
 //
-// A terminating tree's wake keeps every flow's record and every caller's prompt (keepStopped): a terminated flow names
-// the interrupt it waited at. A cancelling tree's wakes only the leaves its Cancel covers, as Resume's does - a
-// recovered flow runs on, and its own next interrupt must be recorded - and only while the root is not terminating,
-// whose wake that is.
+// A cancelling tree's wake goes ahead only while the root is not terminating, whose wake that is.
 func (e *Engine) wakeStoppingLeaf(ctx context.Context, db *sequel.DB, shard int, s stoppingStep, cancel bool) (woken bool, err error) {
 	flowIDs, stepIDs, _, err := e.surgraphChainIn(ctx, db, liveTables, shard, s.flowID, s.hour, "")
 	if err != nil {
 		return false, errors.Trace(err)
 	}
 	chain := chainOf(flowIDs, stepIDs)
-	rootWhere, keepStopped := "status NOT IN ("+database.TerminalStatusesSQL+")", true
+	rootWhere := "status NOT IN (" + database.TerminalStatusesSQL + ")"
 	if cancel {
-		rootWhere, keepStopped = rootWhere+" AND (parked&"+strconv.Itoa(stopTerminate)+")=0", false
+		rootWhere += " AND (parked&" + strconv.Itoa(stopTerminate) + ")=0"
 	}
 	err = db.Transact(ctx, func(tx *sequel.Tx) error {
-		return e.wakeChain(ctx, tx, chain, s.stepID, s.leaseSeq, emptyJSON, rootWhere, keepStopped)
+		return e.wakeChain(ctx, tx, chain, s.stepID, s.leaseSeq, emptyJSON, rootWhere)
 	})
 	if errors.Is(err, errResumeLost) {
 		return false, nil

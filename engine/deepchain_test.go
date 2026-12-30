@@ -128,18 +128,13 @@ func TestInterruptResume_FullDepthChain(t *testing.T) {
 		assert.NoError(rows.Err())
 		return n
 	}
-	assert.Equal(depth, withPayload(), "every chain step carries the payload")
-	stoppedRight := 0
-	for i, flowID := range flowIDs {
-		stoppedRight += count("SELECT COUNT(*) FROM dwarf_flows WHERE flow_id=? AND stopped_step_id=?", flowID, stepIDs[i])
-	}
-	assert.Equal(depth, stoppedRight, "every chain flow records the step it stopped at")
+	assert.Equal(1, withPayload(), "only the step that asked holds the payload")
 
 	assert.MustNoError(enginetest.ResumeOnly(ctx, e, keys.NewFlowKey(1, hour, rootID, token), map[string]any{"answer": "yes"}))
 
-	assert.Equal(depth, count("SELECT COUNT(*) FROM dwarf_flows WHERE status='"+workflow.StatusRunning+"' AND stopped_step_id=0"))
+	assert.Equal(depth, count("SELECT COUNT(*) FROM dwarf_flows WHERE status='"+workflow.StatusRunning+"'"))
 	assert.Equal(1, count("SELECT COUNT(*) FROM dwarf_steps WHERE step_id=? AND status='"+workflow.StatusPending+"'", leafStep))
 	assert.Equal(depth-1, count("SELECT COUNT(*) FROM dwarf_steps WHERE status='"+workflow.StatusRunning+"' AND parked=?", parkedSubgraph))
 	assert.Zero(count("SELECT COUNT(*) FROM dwarf_steps WHERE status='" + workflow.StatusInterrupted + "'"))
-	assert.Zero(withPayload(), "Resume clears the payload on every chain step")
+	assert.Equal(1, withPayload(), "the payload stays on the step that asked")
 }

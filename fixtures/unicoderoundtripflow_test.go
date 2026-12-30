@@ -115,14 +115,17 @@ func TestUnicoderoundtripflow(t *testing.T) {
 	if !assert.Equal(workflow.StatusInterrupted, parked.Status, "the flow must park at the interrupt") {
 		return
 	}
-	assert.Equal(uniCJK, stateVal(parked.InterruptPayload, "question"), "interrupt_payload must round-trip CJK")
-	assert.Equal(uniAccents, stateVal(parked.InterruptPayload, "detail"), "interrupt_payload must round-trip accents")
+	prompt := enginetest.OnlyPrompt(t, eng, flowKey)
+	asked, err := eng.Step(ctx, prompt.StepKey)
+	assert.MustNoError(err)
+	assert.Equal(uniCJK, stateVal(prompt.Payload, "question"), "interrupt_payload must round-trip CJK")
+	assert.Equal(uniAccents, stateVal(prompt.Payload, "detail"), "interrupt_payload must round-trip accents")
 	// The state carried to the interrupt point must be intact too.
-	assert.Equal(uniAccents, stateVal(parked.State, "seed"), "the initial state must round-trip")
-	assert.Equal(uniCJK, stateVal(parked.State, "cjk"))
-	assert.Equal(uniRTL, stateVal(parked.State, "rtl"))
-	assert.Equal(uniAstral, stateVal(parked.State, "astral"), "an astral-plane char is a surrogate pair in UTF-16")
-	assert.Equal(uniEscaped, stateVal(parked.State, "escaped"))
+	assert.Equal(uniAccents, stateVal(asked.State, "seed"), "the initial state must round-trip")
+	assert.Equal(uniCJK, stateVal(asked.State, "cjk"))
+	assert.Equal(uniRTL, stateVal(asked.State, "rtl"))
+	assert.Equal(uniAstral, stateVal(asked.State, "astral"), "an astral-plane char is a surrogate pair in UTF-16")
+	assert.Equal(uniEscaped, stateVal(asked.State, "escaped"))
 
 	// --- resume_data: non-ASCII in, and the task reads it back out ---
 	if !assert.NoError(enginetest.ResumeOnly(ctx, eng, flowKey, map[string]any{"reply": uniRTL})) {

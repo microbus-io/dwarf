@@ -371,11 +371,9 @@ func TestCancelWalk_EndsAtItsFixedEnd(t *testing.T) {
 	assert.Zero(unpark, "and ends the root's work")
 }
 
-// TestCancelWalk_AWokenLeafLeavesNoRecord pins the Cancel wake's record: a covered interrupted leaf woken by the walk
-// takes its flow's record of the stop with it, as Resume's wake does, so when its handler catches the cancellation
-// and interrupts in turn, that interrupt is the one the flow records - where a Terminate's wake keeps the record for
-// the flow it closes.
-func TestCancelWalk_AWokenLeafLeavesNoRecord(t *testing.T) {
+// TestCancelWalk_TheHandlersPromptIsTheOneWaiting pins a covered interrupted leaf that the walk wakes: its prompt is
+// withdrawn, and when its handler catches the cancellation and interrupts in turn, that is the prompt the flow waits on.
+func TestCancelWalk_TheHandlersPromptIsTheOneWaiting(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
 	ctx := t.Context()
@@ -406,12 +404,9 @@ func TestCancelWalk_AWokenLeafLeavesNoRecord(t *testing.T) {
 	finishWalk(t, e, root, beginWalk(t, e, root, 4000))
 	awaitRows(t, e, fk, 1, "s.task_name='H' AND s.status='interrupted'", "the handler never interrupted")
 
-	summary, err := e.Summary(ctx, fk)
-	assert.MustNoError(err)
-	assert.Equal("H", summary.StoppedTaskName, "the handler's interrupt is the one recorded")
-	snap, err := e.Snapshot(ctx, fk)
-	assert.MustNoError(err)
-	assert.Equal("second", snap.InterruptPayload.GetString("q"), "and the prompt waiting")
+	prompt := enginetest.OnlyPrompt(t, e, fk)
+	assert.Equal("H", prompt.TaskName, "the handler's interrupt is the one waiting")
+	assert.Equal("second", prompt.Payload.GetString("q"))
 }
 
 // TestCancelWalk_ReadsASharedPredecessorOnce pins the walk's predecessor reads: a step completing before the job marked
@@ -465,7 +460,7 @@ func TestCancelWalk_ReadsASharedPredecessorOnce(t *testing.T) {
 
 // TestCancelWalk_APartialWakeThroughASharedCaller pins the walk's wake through a caller shared by two interrupted
 // leaves, one covered and one a recovered handler's: the covered leaf is woken and preempted, and the chain, woken from
-// that leaf up, leaves the caller and the root interrupted on the handler's prompt, which Snapshot reports and Resume
+// that leaf up, leaves the caller and the root interrupted on the handler's prompt, which Interrupts lists and Resume
 // reaches. Waking every leaf's chain whole would run the root with the handler still waiting, and every Resume would
 // then be a 409.
 func TestCancelWalk_APartialWakeThroughASharedCaller(t *testing.T) {
@@ -532,7 +527,7 @@ func TestCancelWalk_APartialWakeThroughASharedCaller(t *testing.T) {
 	snap, err := e.Snapshot(ctx, fk)
 	assert.MustNoError(err)
 	assert.Equal(workflow.StatusInterrupted, snap.Status, "the root waits on the handler")
-	assert.Equal("recovered", snap.InterruptPayload.GetString("q"), "and reports its prompt")
+	assert.Equal("recovered", enginetest.OnlyPrompt(t, e, fk).Payload.GetString("q"), "and its prompt is the one listed")
 	assert.NoError(enginetest.ResumeOnly(ctx, e, fk, map[string]any{"a": "yes"}), "Resume reaches the handler")
 
 	out, err := e.Await(ctx, fk)
