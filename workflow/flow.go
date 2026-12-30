@@ -464,7 +464,7 @@ On re-entry after the child terminates it unmarshals the child's final state int
 err if the child failed. Does not re-arm on re-entry. Like Interrupt, it returns an error without arming if in cannot
 be marshalled or this step already parked, and a 400 if workflowURL is not valid (IsValidURL).
 
-A child that could not be started comes back the same way, with no child flow created and nothing in out: err
+A child that could not be started comes back the same way, with no subflow created and nothing in out: err
 carries the host's error when the child's graph could not be loaded (a 503 when its source is unreachable), a 404
 when the graph does not exist, a 400 when it is invalid, a 408 when loading it did not finish within what was left of
 this task's time budget, or a 508 when this flow is already 64 subgraph levels below its root, the deepest subgraphs

@@ -40,7 +40,7 @@ func (e *Engine) purge(ctx context.Context, query workflow.Query) (removed int, 
 	// A subgraph child cannot be purged independently - it is removed as part of its root's subtree. Reject
 	// IncludeSubgraphs rather than silently ignoring it, so a caller is not surprised the flag did nothing.
 	if query.IncludeSubgraphs {
-		return 0, false, errors.New("purge cannot include subgraphs; a subgraph child is purged with its root", http.StatusBadRequest)
+		return 0, false, errors.New("purge cannot include subgraphs; a subflow is purged with its root", http.StatusBadRequest)
 	}
 	// Purge removes only closed flows, so a status filter naming any other status could only ever match nothing.
 	if query.Status != "" && workflow.IsValidStatus(query.Status) && !workflow.IsTerminalStatus(query.Status) {

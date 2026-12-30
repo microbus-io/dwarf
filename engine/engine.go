@@ -109,7 +109,7 @@ func (s *ShardSummary) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 }
 
 // The values of a step's parked column: why its dispatch is held. A step at parkedSubgraph is running and waits on a
-// child flow; one at parkedAsleep is pending and waits out a sleep or a backoff longer than the park lead, until the
+// subflow; one at parkedAsleep is pending and waits out a sleep or a backoff longer than the park lead, until the
 // wake job unparks it shortly before it is due.
 const (
 	parkedNone     = 0
@@ -538,7 +538,7 @@ type ShardSpec struct {
 	// over all of them. dwarf_placement_skipped counts the flows placed elsewhere.
 	Weight float64 `json:"weight,omitzero" dv8:"val>=0,val<=1048576"`
 	// Cordoned excludes the shard from new-flow placement. Everything already resident proceeds
-	// normally: existing flows keep executing, and subgraph children, continuations (Continue),
+	// normally: existing flows keep executing, and subflows, continuations (Continue),
 	// and forks - all shard-pinned - are still created on it. Use for retiring or overloaded shards.
 	Cordoned bool `json:"cordoned,omitzero"`
 }
@@ -1457,7 +1457,7 @@ func (e *Engine) Create(ctx context.Context, workflowURL string, initialState an
 // reason - a terminated flow has no final state, and its State is empty. An open flow, running or interrupted, has an empty
 // State too: the state of work in progress is not assembled. Interrupts lists what an interrupted flow waits on. An open
 // flow whose tree is being terminated reports Terminating, and one whose tree a Cancel is still reaching reports
-// Cancelling. Any flow key works, a subgraph child's included, and so does an archived flow's, or one marked for deletion
+// Cancelling. Any flow key works, a subflow's included, and so does an archived flow's, or one marked for deletion
 // until it is removed. Returns 404 for an unknown key, including a deleted flow, and 400 for a malformed one.
 func (e *Engine) Snapshot(ctx context.Context, flowKey string) (outcome *workflow.FlowOutcome, err error) {
 	ctx, release, err := e.admitIngress(ctx, "snapshot")
@@ -1483,8 +1483,12 @@ func (e *Engine) Fingerprint(ctx context.Context, flowKey string) (fingerprint s
 
 // Resume answers an interrupt: the one that the flow waits on under name, which is the name its task passed to
 // flow.Interrupt, or the generated one that Interrupts lists. flowKey is the key of the flow whose task asks, so for a
-// task inside a subgraph it is the subgraph's, as Interrupts gives it and as flow.FlowKey returns in the task. The flow
+// task inside a subgraph it is the subflow's, as Interrupts gives it and as flow.FlowKey returns in the task. The flow
 // runs again, and so does each flow above it that waits on nothing else.
+//
+// Resume acts on that flow alone, and never looks in its subflows. If the task that asks is in a subflow and you pass the
+// root's key, your answer goes to the root: to its own interrupt of that name if it waits on one, and otherwise it is
+// stored as an answer that came first (below). Either way Resume returns nil, and the subflow goes on waiting.
 //
 // resumeData goes to the interrupted task, as what its flow.Interrupt call returns when the task runs again; it is not
 // written to the flow's state, so a task that needs it there sets it.
@@ -1530,7 +1534,7 @@ func (e *Engine) Resume(ctx context.Context, flowKey string, name string, resume
 //
 // Terminating a flow already being terminated, or one that has already closed, is a no-op that returns nil: the first
 // reason stands, and a closed flow's outcome is left as it was, archived or not. So a Terminate whose response was
-// lost is safe to retry. An unknown or deleted flow is a 404, and a subgraph child's key a 400. The reason is a
+// lost is safe to retry. An unknown or deleted flow is a 404, and a subflow's key a 400. The reason is a
 // human-readable note of at most 4,096 bytes of UTF-8 text with no NUL; any other reason is refused with a 400.
 func (e *Engine) Terminate(ctx context.Context, flowKey string, reason string) (err error) {
 	ctx, release, err := e.admitIngress(ctx, "terminate")
@@ -1573,7 +1577,7 @@ func (e *Engine) Terminate(ctx context.Context, flowKey string, reason string) (
 // left alone. So a Cancel whose response was lost is safe to retry. To stop a flow that recovered from its
 // cancellation, Terminate it. Terminate is the unconditional alternative and wins over a Cancel: a Cancel of a flow
 // being terminated is a no-op that returns nil, and the flow ends terminated, with Terminate's reason. An unknown flow
-// is a 404, and a subgraph child's key a 400. The reason is a human-readable note of at most 4,096 bytes of UTF-8 text
+// is a 404, and a subflow's key a 400. The reason is a human-readable note of at most 4,096 bytes of UTF-8 text
 // with no NUL; any other reason is refused with a 400.
 func (e *Engine) Cancel(ctx context.Context, flowKey string, reason string) (err error) {
 	ctx, release, err := e.admitIngress(ctx, "cancel")
@@ -1623,7 +1627,7 @@ func (e *Engine) Fork(ctx context.Context, stepKey string, stateOverrides any, o
 
 // History returns a flow's steps, ordered by depth, each with its key, task, status, error, timing and links to
 // the steps before and after it. A step that ran a subgraph carries the child's key and steps in SubgraphKey and
-// SubHistory. The steps carry no State or Changes: Step returns one step's. Any flow key works, a subgraph child's
+// SubHistory. The steps carry no State or Changes: Step returns one step's. Any flow key works, a subflow's
 // included, and so does an archived flow's. Returns 404 for an unknown key, including a flow deleted or marked for
 // deletion, and 400 for a malformed one.
 func (e *Engine) History(ctx context.Context, flowKey string) (steps []workflow.FlowStep, err error) {
@@ -1636,7 +1640,7 @@ func (e *Engine) History(ctx context.Context, flowKey string) (steps []workflow.
 }
 
 // Summary returns one flow's summary by its key, as the lists return it: open or closed, archived or not.
-// FlowSummary.Subgraph tells a subgraph child from a root, RootFlowKey names the root, which the operations that change
+// FlowSummary.Subgraph tells a subflow from a root, RootFlowKey names the root, which the operations that change
 // a flow take, and ParentStepKey the step that called the child. Returns 404 for an unknown key, including a flow
 // deleted or marked for deletion, and 400 for a malformed one.
 func (e *Engine) Summary(ctx context.Context, flowKey string) (summary *workflow.FlowSummary, err error) {
@@ -1653,11 +1657,9 @@ func (e *Engine) Summary(ctx context.Context, flowKey string) (summary *workflow
 // while its other branches still run, so more may follow. A step that called a subgraph is not listed; the subflow's own
 // prompts are.
 //
-// Any flow key works, a subgraph child's included. The list is empty for a flow that waits on nothing, and for one that
-// is being terminated, which takes no Resume. Prompts come in the order in which their steps were created. A page holds
-// at most query.Limit of them, and a shorter one is the last; the next page starts after the StepKey of the last prompt
-// (query.After). A branch that interrupts while you page can fall behind that position, so to be sure of every prompt,
-// start again from the beginning.
+// Any flow key works, a subflow's included. The list is empty for a flow that waits on nothing, and for one that is being
+// terminated, which takes no Resume. It is not paged: a flow with a very wide fan-out that waits in every branch returns
+// all of them, each with its payload, at once.
 //
 // Returns 404 for an unknown key, including a deleted flow, and 400 for a malformed one.
 func (e *Engine) Interrupts(ctx context.Context, flowKey string) (interrupts []workflow.Interrupt, err error) {
@@ -1775,7 +1777,7 @@ func (e *Engine) ListRecentlyClosed(ctx context.Context, query workflow.Query) (
 // without archiving it: History, Summary and Step return 404 for it immediately, though Snapshot, Fingerprint and Await
 // still report its outcome until it is removed, and calling Delete on it again is success. The same holds for
 // a flow archived so recently that its copy in the live tables is still being removed. Returns 404 for an unknown key,
-// including a flow already deleted from the archive; 400 for a subgraph-child key (address the root instead); and 409
+// including a flow already deleted from the archive; 400 for a subflow's key (address the root instead); and 409
 // for an open flow: Terminate it first. A flow being terminated is deleted once it closes, not archived: Delete records
 // that and returns, and calling it again before the close is success. Deleting many flows this way costs the database
 // what Purge does: see Purge.
@@ -1795,7 +1797,7 @@ func (e *Engine) Delete(ctx context.Context, flowKey string) (err error) {
 // tree's rows are deleted in the background, so its storage is released later, or when its day drops.
 // dwarf_archive_deletions_pending counts marked trees the background deletion found and could not delete yet - held by
 // another transaction, or failing. A flow awaiting archival is not in ListClosed and Purge leaves it - ListRecentlyClosed lists it, and Delete schedules its removal by key. Open
-// flows are never touched, and a Query.Status that is not closed is a 400, as is IncludeSubgraphs (a subgraph child is
+// flows are never touched, and a Query.Status that is not closed is a 400, as is IncludeSubgraphs (a subflow is
 // removed with its root).
 //
 // Query.Limit (at most 65,536) and both bounds of the window are required; the window is ListClosed's, on when a flow
@@ -1918,7 +1920,7 @@ func (e *Engine) Run(ctx context.Context, workflowURL string, initialState any, 
 // chains flows continues the key each Continue returns. Like Create, it is not idempotent: a Continue retried
 // after a lost response makes a second flow, and a 504 means the database did not confirm its commit in time.
 //
-// It returns 404 for an unknown key, 400 for a subgraph child's key, an option out of range, Baggage that is not a JSON
+// It returns 404 for an unknown key, 400 for a subflow's key, an option out of range, Baggage that is not a JSON
 // object, or additionalState holding an invalid field name (workflow.IsValidFieldName) or text the database cannot
 // store, 413 for a state or Baggage over the size limit, and 409 for a flow that is not completed or is scheduled for
 // deletion.

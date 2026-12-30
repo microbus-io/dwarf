@@ -63,8 +63,8 @@ type FlowSummary struct {
 	// traceparent), or empty when no tracer was configured at Create. Surfaced for correlating a listed
 	// flow with its trace backend; it is a token-free correlation value, not a capability.
 	TraceID string `json:"traceID,omitzero"`
-	// Subgraph is true when this flow is a subgraph child (it has a parent caller step), false for a
-	// top-level/root flow. A list returns roots only unless Query.IncludeSubgraphs opts subgraph children in.
+	// Subgraph is true when this flow is a subflow (it has a parent caller step), false for a
+	// top-level/root flow. A list returns roots only unless Query.IncludeSubgraphs opts subflows in.
 	Subgraph bool `json:"subgraph,omitzero"`
 	// Depth is how many subgraph levels below its root the flow is: 0 for a root flow, 1 for a subgraph its root
 	// called, and so on. Subgraphs nest at most 64 levels deep.
@@ -73,6 +73,6 @@ type FlowSummary struct {
 	// root flow. Pass it to Engine.Step or Engine.Fork.
 	ParentStepKey string `json:"parentStepKey,omitzero"`
 	// RootFlowKey is the key of the root of this flow's tree: its own key for a root flow. Cancel, Terminate, Delete
-	// and Continue take the root's key and reject a subgraph child's.
+	// and Continue take the root's key and reject a subflow's.
 	RootFlowKey string `json:"rootFlowKey,omitzero"`
 }

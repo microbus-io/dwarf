@@ -858,7 +858,7 @@ func (e *Engine) terminate(ctx context.Context, flowKey string, reason string) (
 		return errors.Trace(err)
 	}
 	if surgraphFlowID != 0 {
-		return errors.New("cannot terminate a subgraph child; use the root flow key", http.StatusBadRequest)
+		return errors.New("cannot terminate a subflow; use the root flow key", http.StatusBadRequest)
 	}
 	if workflow.IsTerminalStatus(flowStatus) {
 		return nil // already closed: terminating a closed flow is a no-op, as for Cancel
@@ -934,7 +934,7 @@ func (e *Engine) cancel(ctx context.Context, flowKey string, reason string) (err
 		return errors.Trace(err)
 	}
 	if surgraphFlowID != 0 {
-		return errors.New("cannot cancel a subgraph child; use the root flow key", http.StatusBadRequest)
+		return errors.New("cannot cancel a subflow; use the root flow key", http.StatusBadRequest)
 	}
 	if workflow.IsTerminalStatus(status) {
 		return nil // already closed: cancelling a closed flow is a no-op. The mark below re-guards it.
@@ -1004,7 +1004,7 @@ func (e *Engine) deleteFlow(ctx context.Context, flowKey string) (err error) {
 	// A subgraph child cannot be deleted directly (its parent's surgraph step would dangle). Address the
 	// tree by the root key; the deletion removes descendants via root_flow_id. A child key is read-only.
 	if surgraphFlowID != 0 {
-		return errors.New("cannot delete a subgraph child; use the root flow key", http.StatusBadRequest)
+		return errors.New("cannot delete a subflow; use the root flow key", http.StatusBadRequest)
 	}
 	// The 409 guards only the ROOT's status; a running subgraph descendant of a closed root does not block the
 	// delete. The deletion later removes the whole root_flow_id tree regardless of descendant status - safe because
@@ -1163,7 +1163,7 @@ func (e *Engine) deleteArchivedFlow(ctx context.Context, db *sequel.DB, shardNum
 		return errors.Trace(err)
 	}
 	if surgraphFlowID != 0 {
-		return errors.New("cannot delete a subgraph child; use the root flow key", http.StatusBadRequest)
+		return errors.New("cannot delete a subflow; use the root flow key", http.StatusBadRequest)
 	}
 	n, err := e.markArchived(ctx, db, day, []int{flowID}, 1)
 	if err == nil && n == 0 {
@@ -1427,7 +1427,7 @@ func (e *Engine) continueFlow(ctx context.Context, flowKey string, additionalSta
 	// Continuing a subgraph child would spin up a detached top-level flow from the subgraph's final state, which
 	// is never what a caller means: Continue must be addressed by a root flow's key.
 	if surgraphFlowID != 0 {
-		return "", errors.New("cannot continue a subgraph child; use a root flow key", http.StatusBadRequest)
+		return "", errors.New("cannot continue a subflow; use a root flow key", http.StatusBadRequest)
 	}
 	if flowStatus != workflow.StatusCompleted {
 		return "", errors.New("flow is not completed (status: %s)", flowStatus, http.StatusConflict)

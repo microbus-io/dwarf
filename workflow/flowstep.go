@@ -51,13 +51,13 @@ type FlowStep struct {
 	SuccessorKey   string `json:"successorKey,omitzero"`
 	// PrevKey and NextKey are the step keys of the previous and next steps on a linear walk of the
 	// execution timeline. Unlike PredecessorKey and SuccessorKey, the walk passes through subgraphs:
-	// it skips the subgraph caller step, entering the child flow at its first step and leaving it to
+	// it skips the subgraph caller step, entering the subflow at its first step and leaving it to
 	// the caller's neighbor in the parent flow. Set only by Engine.Step; empty in History.
 	PrevKey string `json:"prevKey,omitzero"`
 	NextKey string `json:"nextKey,omitzero"`
-	// Subgraph reports that the step called a subgraph. SubgraphKey is the child flow's key, SubgraphURL and
+	// Subgraph reports that the step called a subgraph. SubgraphKey is the subflow's key, SubgraphURL and
 	// SubgraphName are the child workflow's URL and display name, SubgraphDepth is how many subgraph levels
-	// below its root the child is (as FlowSummary.Depth), and SubHistory is the child flow's own history, nested
+	// below its root the child is (as FlowSummary.Depth), and SubHistory is the subflow's own history, nested
 	// the same way. When the step called its subgraph more than once (a Retry), they describe the latest call. Set
 	// only by Engine.History; empty from Engine.Step.
 	//

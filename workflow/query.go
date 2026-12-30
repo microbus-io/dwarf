@@ -45,11 +45,11 @@ type Query struct {
 	// ToTime is the window's upper bound, exclusive: ListOpen and ListRecentlyClosed list flows last updated before it,
 	// ListClosed flows archived before it. Zero disables it.
 	ToTime time.Time `json:"toTime,omitzero"`
-	// IncludeSubgraphs adds subgraph-child flows to the results alongside roots. They are excluded by default -
-	// a subgraph child is an internal execution detail most callers never want in a list. Pair it with
+	// IncludeSubgraphs adds subflows to the results alongside roots. They are excluded by default -
+	// a subflow is an internal execution detail most callers never want in a list. Pair it with
 	// WorkflowURL (a graph that runs only as a subgraph has no root flows under that URL) to locate every run
 	// of a graph that executed as a subgraph; FlowSummary.Subgraph marks which kind each returned flow is.
-	// Purge rejects this flag with a 400 (a subgraph child is purged only as part of its root's subtree,
+	// Purge rejects this flag with a 400 (a subflow is purged only as part of its root's subtree,
 	// never directly - doing so would strand its parent); Purge always targets roots only.
 	IncludeSubgraphs bool `json:"includeSubgraphs,omitzero"`
 	// Shard restricts the query to the shard with this index, as declared in the engine's shard spec.

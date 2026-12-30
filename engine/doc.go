@@ -84,9 +84,18 @@ limitations under the License.
 // context. On MySQL, MariaDB and SQL Server, a database that stops answering as a transaction commits or rolls back,
 // or on SQL Server as a statement is sent, holds the operation past its deadline until its connection fails. An
 // operation the database did not finish in time returns a 503: try again. It returns a 504 instead where
-// trying again could do the work twice: Create, Continue, Fork and Resume when the deadline ended their commit, whose
-// outcome is then unknown - a retried Resume resolves the flow's next interrupt - and Run once its flow exists, which
+// trying again could do the work twice: Create, Continue and Fork when the deadline ended their commit, whose
+// outcome is then unknown, and Run once its flow exists, which
 // is awaited by the key Run returns.
+//
+// # Root flows and subflows
+//
+// A task that calls a subgraph starts a subflow: a flow of its own, with its own key, in the tree of the flow that called.
+// Which key an operation takes follows one rule. Reading takes any flow's key, and answers for that flow and what is
+// beneath it: Snapshot, Summary, Fingerprint, History, Interrupts, Await and Poll. Ending, deleting or continuing acts on
+// a whole tree, so it takes the root's key, and returns a 400 for a subflow's: Terminate, Cancel, Delete and Continue.
+// Resume takes the key of the flow whose task asked, root or subflow. Step and Fork take the key of a step in any of them.
+// FlowSummary.RootFlowKey, which Summary returns, leads from a subflow to its root.
 //
 // # Security model
 //
@@ -110,12 +119,11 @@ limitations under the License.
 // Query.Shard set, which returns nothing those lists do not already return; a log reader without that access
 // gains no key.
 //
-// ListOpen, ListRecentlyClosed and ListClosed return keys, tokens included — the only key-returning operations. Exposing them to a
-// principal is equivalent to granting the
-// write capability for every flow they return, so a host must gate them by ownership and never surface
-// them to less-than-fully-trusted callers. Key exposure is also transitive across an execution tree: Step
-// and History navigation resolve and return the keys of neighboring steps, crossing flow boundaries into
-// parent and subgraph-child flows, so a single step key reaches the whole tree (each neighbor key both
+// ListOpen, ListRecentlyClosed and ListClosed return the keys of flows that their caller did not name, tokens included.
+// Exposing them to a principal is equivalent to granting the write capability for every flow they return, so a host must gate them by ownership and never surface
+// them to less-than-fully-trusted callers. Key exposure is also transitive across an execution tree: Summary
+// returns the root's key, Interrupts those of subflows, and Step and History navigation resolve and return the keys of neighboring steps, crossing flow boundaries into
+// parent flows and subflows, so a single step key reaches the whole tree (each neighbor key both
 // discloses that step's state and can seed a Fork). Authorizing introspection by one flow's ownership is
 // therefore insufficient when the caller holds any step key in that tree; treat the tree (its root) as the
 // authorization unit, or restrict these surfaces to fully-trusted operators. Operations on an unknown or

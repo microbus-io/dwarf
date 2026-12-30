@@ -1043,7 +1043,8 @@ holds a snapshot for its whole run, feeding the vacuum slowdown below, on the ca
 A subgraph child flow has a real flowKey (a task inside it reads its own via `flow.FlowKey()`, and the lists with
 `IncludeSubgraphs` surfaces it), but that key is a **read** handle, not a write unit: a child cannot be mutated
 independently because its parent is parked waiting on it, and the unit for any lifecycle change is the whole tree.
-So the **lifecycle mutations reject a subgraph-child key with 400** (`surgraph_flow_id != 0`): `Terminate`,
+The rule (user, 2026-12-30): **reading takes any flow's key; ending, deleting or continuing takes the root's; `Resume` takes
+that of the flow whose task asked.** So the **lifecycle mutations reject a subgraph-child key with 400** (`surgraph_flow_id != 0`): `Terminate`,
 `Cancel`, `Delete` and `Continue`. `Resume` is the exception, since its name makes the key precise (under **Resume**). The rejection is folded into
 each operation's existing flow-row SELECT (no extra round-trip;
 the 404-not-found check still takes precedence). The caller addresses the tree by the **root** key instead - which
