@@ -4848,7 +4848,8 @@ running a handed-back step only at its rerun time.
 There is no timer goroutine and no wake channel to close (see "A cycle is UNCONDITIONAL"), so no send can
 race a close and panic a worker mid-`processStep`. The stop first **stops taking work, as one block, before anything
 that can wait** (`stopTakingWork`): a hung ingress call holds `closeIngress`, and idle pistons with no withdrawal would
-keep this replica's dispatcher slots meanwhile, so a standby outside the cut could not take them. Then `closeIngress`
+keep this replica's dispatcher slots meanwhile, so a standby outside the cut could not take them
+(`TestDispatchers_StopHeldByAnAPICallHandsItsSlotToAPeer`, fails with `closeIngress` first). Then `closeIngress`
 - every call to an exported operation it admitted is cancelled and returned (see "Every public operation is admitted")
 - and then `drainRuntime`:
 
@@ -4924,8 +4925,9 @@ once the cache closes, and a turning piston keeps the beat stamping `dispatched_
 every peer's work divisor: its residue class would reach a worker only through a peer's steal, after the steal
 grace, for as long as an in-flight task holds the drain open. Idle, its `Liveness` stops the stamp and the class
 passes within the dispatch window. Idling must follow the reconcile loop's stop, which is the only thing that
-re-derives the mode. Pinned by `TestDispatchers_DrainStopsClaimingDispatch` and, from the peer's side with its
-steal switched off, `TestDispatchers_DrainingReplicasClassPassesToAPeer`.
+re-derives the mode. Pinned by `TestDispatchers_DrainStopsClaimingDispatch`, from the peer's side with its steal
+switched off by `TestDispatchers_DrainingReplicasClassPassesToAPeer`, and with a recompute held across the stop by
+`TestDispatchers_ReconcileDuringTheStopLeavesThePistonIdle` (fails with the idling ahead of the loop's wait).
 
 A `cache.Refill` into an already-closed cache is a no-op. Dedicated stop signals, and no wake channels at all,
 keep the drain free of ordering hazards.

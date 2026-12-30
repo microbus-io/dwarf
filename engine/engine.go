@@ -1584,6 +1584,12 @@ func (e *Engine) Cancel(ctx context.Context, flowKey string, reason string) (err
 // the fan-in: fork the fork at that branch to re-run it as well, or fork at the fan-out step to re-run every branch.
 // An override at a step inside a branch counts as that branch's own write at the fan-in.
 //
+// The fork can run a task while the original's call to it is still going. A flow can close, after Terminate for example,
+// before a task it was running returns, and that task runs on until it returns or its time budget ends. Fork does not
+// wait for it. The fork's steps have keys of their own, so an idempotency key taken from Flow.StepKey does not match the
+// original's. If the overlap matters, wait out the step's time budget before you fork it, or have the task take its
+// idempotency key from the flow's state, which the fork keeps.
+//
 // An option out of range, or Baggage that is not a JSON object, is a 400, and Baggage over the size limit a 413. A flow
 // that is not closed, or is scheduled for deletion, is a 409. A 504 means the database did not confirm the commit in
 // time: the fork may exist, and a retry may make a second.
@@ -1699,11 +1705,14 @@ func (e *Engine) ListClosed(ctx context.Context, query workflow.Query) (summarie
 // window's bounds are not. A Query.Status that is not closed is a 400.
 //
 // A flow is listed here from when it closes until it is archived, about a minute later, longer while archiving lags or
-// fails, and then in ListClosed. To see every closed flow, call ListRecentlyClosed and then ListClosed, and drop duplicates by
-// FlowKey: a flow archived between the two calls is in both, while in the other order it would be in neither. A flow
-// marked for deletion is not listed. At a retention of 0 nothing is archived: a closed flow is listed here until it is
-// deleted, about a minute after it closes. Like ListOpen it has no pagination, and flows closed within the clock skew
-// between two shard servers may be listed out of order.
+// fails, and then in ListClosed. To combine the two lists, call ListRecentlyClosed and then ListClosed, and drop
+// duplicates by FlowKey: a flow archived between the two calls is in both, while in the other order it could be in
+// neither. Together they are not every flow that ever closed: each call returns at most Limit flows, ListClosed covers
+// only its window, and a flow deleted without archiving is never in it.
+//
+// A flow marked for deletion is not listed. At a retention of 0 nothing is archived: a closed flow is listed here until
+// it is deleted, about a minute after it closes. Like ListOpen it has no pagination, and flows closed within the clock
+// skew between two shard servers may be listed out of order.
 func (e *Engine) ListRecentlyClosed(ctx context.Context, query workflow.Query) (summaries []workflow.FlowSummary, err error) {
 	ctx, release, err := e.admitIngress(ctx, "list_recently_closed")
 	if err != nil {

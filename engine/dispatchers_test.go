@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/microbus-io/dwarf/hosts"
+	"github.com/microbus-io/dwarf/internal/diagnostics"
 	"github.com/microbus-io/dwarf/internal/enginetest"
 	"github.com/microbus-io/dwarf/internal/keys"
 	"github.com/microbus-io/dwarf/workflow"
@@ -1165,6 +1166,100 @@ func TestDispatchers_DrainingDispatcherHandsItsSlotToAPeer(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	t.Fatal("the peer was never promoted while the dispatcher drained")
+}
+
+// TestDispatchers_StopHeldByAnAPICallHandsItsSlotToAPeer pins that a stopping replica gives up its slot while an API
+// call holds the stop: a Create stuck in a host's LoadGraph that ignores its context holds closeIngress, before the
+// drain begins, so the withdrawal must be armed before anything that can wait.
+func TestDispatchers_StopHeldByAnAPICallHandsItsSlotToAPeer(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx := context.Background()
+	bound := 30 * time.Second * enginetest.TimeoutScale()
+
+	host := newHeldGraphHost(ingressSoloMux("dslot.held"), "dslot.held/held", false)
+	disp, reader := twoReplicaFleet(t, host, ingressSoloMux("dslot.held"))
+	defer reader.Shutdown(ctx)
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer host.Release() // below the wait, so it unwinds first: the held call holds the stop
+
+	wg.Go(func() { disp.Create(ctx, "dslot.held/held", nil, nil) })
+	select {
+	case <-host.entered:
+	case <-time.After(bound):
+		t.Fatal("Create never reached LoadGraph")
+	}
+	wg.Go(func() { disp.Shutdown(ctx) })
+	select {
+	case <-host.cancelled:
+	case <-time.After(bound):
+		t.Fatal("Shutdown never cancelled the call it admitted")
+	}
+
+	deadline := time.Now().Add(10 * time.Second * enginetest.TimeoutScale())
+	for !reader.dispatchesOn(1) {
+		if time.Now().After(deadline) {
+			t.Fatal("the peer was never promoted while an API call held the dispatcher's stop")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	assert.Equal(1, callsInFlight(disp), "the call must still be holding the stop when the peer takes the slot")
+}
+
+// TestDispatchers_ReconcileDuringTheStopLeavesThePistonIdle pins that the reconcile loop has stopped before the stop
+// idles the pistons: a recompute sets a piston's mode from the role it read, so one still in flight past the idling
+// would set the piston turning again, and the replica would go on proving it dispatches for the whole drain.
+//
+// The interleaving is forced: the loop's recompute is held once it has read that this replica dispatches, the stop
+// begins, and the recompute then goes on to apply what it read.
+func TestDispatchers_ReconcileDuringTheStopLeavesThePistonIdle(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx := context.Background()
+	bound := 30 * time.Second * enginetest.TimeoutScale()
+
+	e := NewEngineUnderTest(t.Name())
+	assert.NoError(e.SetHost(noopHost{}))
+	assert.MustNoError(e.Startup(t.Context()))
+	piston := e.actorsOn(1).piston
+	assert.False(piston.Idle(), "fixture: the replica dispatches the shard")
+
+	seams := e.diags.Seams()
+	seams.Break(diagnostics.CheckpointPoolPushHeld)
+	resume := sync.OnceFunc(func() { seams.Resume(diagnostics.CheckpointPoolPushHeld) })
+	stopped := make(chan struct{})
+	defer func() {
+		resume()
+		e.Shutdown(ctx)
+	}()
+	seams.InjectN(diagnostics.FaultSlowPoolPush, 1)
+	// Forget the role last applied, so the loop's next tick applies it again rather than finding nothing moved.
+	e.poolsLock.Lock()
+	delete(e.lastAppliedSlots, 1)
+	e.poolsLock.Unlock()
+	assert.Must(assert.True(seams.WaitTimeout(ctx, diagnostics.CheckpointPoolPushHeld, bound), "the reconcile loop never recomputed"))
+
+	go func() {
+		defer close(stopped)
+		e.Shutdown(ctx)
+	}()
+	select {
+	case <-e.reconcileStop:
+	case <-time.After(bound):
+		t.Fatal("the stop never reached the reconcile loop")
+	}
+	// A stop that idles the pistons without waiting for the loop does so here, ahead of the held recompute.
+	for window := time.Now().Add(200 * time.Millisecond); !piston.Idle() && time.Now().Before(window); {
+		time.Sleep(time.Millisecond)
+	}
+	resume()
+	select {
+	case <-stopped:
+	case <-time.After(bound):
+		t.Fatal("the stop did not finish once the recompute was released")
+	}
+	assert.True(piston.Idle(), "a recompute in flight as the stop began set the piston turning again")
 }
 
 // TestDispatchers_RecoverySweepSkipsShardsThisReplicaOnlyReads pins the recovery half of the sweep rule,
