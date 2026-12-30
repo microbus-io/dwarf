@@ -67,19 +67,25 @@ func awaitTreeRows(t *testing.T, e *Engine, rootKey string, steps bool, want int
 	}
 }
 
-// setNotBefore moves the not_before of rootKey's step of task to ms milliseconds from now, as time passing would.
+// setNotBefore moves the not_before of rootKey's step of task to ms milliseconds from now, as time passing would. It
+// updates the step by its id: at REPEATABLE READ, MySQL locks every row that an UPDATE by task name scans, and so
+// deadlocks with the transition of any other flow.
 func setNotBefore(t *testing.T, e *Engine, rootKey, task string, ms int64) {
 	t.Helper()
 	_, _, rootID, _, err := keys.ParseFlowKey(rootKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = firstShard(e).DB().ExecContext(t.Context(),
-		"UPDATE dwarf_steps SET not_before=DATE_ADD_MILLIS(NOW_UTC(), ?) WHERE task_name=? AND status='"+workflow.StatusPending+"'"+
-			" AND flow_id IN (SELECT flow_id FROM dwarf_flows WHERE root_flow_id=?)",
-		ms, task, rootID)
+	db := firstShard(e).DB()
+	ids, err := selectIDs(t.Context(), db, "SELECT s.step_id FROM dwarf_steps s JOIN dwarf_flows f ON f.flow_id=s.flow_id"+
+		" WHERE f.root_flow_id=? AND s.task_name=? AND s.status='"+workflow.StatusPending+"'", []any{rootID, task})
 	if err != nil {
 		t.Fatal(err)
+	}
+	for _, id := range ids {
+		if _, err := db.ExecContext(t.Context(), "UPDATE dwarf_steps SET not_before=DATE_ADD_MILLIS(NOW_UTC(), ?) WHERE step_id=?", ms, id); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
