@@ -104,7 +104,7 @@ func TestInterruptResume_FullDepthChain(t *testing.T) {
 		row: claimRow{leaseSeq: 1, flowID: leafFlow, createdHour: leafHour, flowToken: token, workflowURL: "deepchain/g"}}
 	payload, err := workflow.NewState(map[string]any{"question": "go on?"})
 	assert.MustNoError(err)
-	assert.MustNoError(e.handleInterrupt(ctx, d, payload))
+	assert.MustNoError(e.handleInterrupt(ctx, d, "approval", payload))
 
 	assert.Equal(depth, count("SELECT COUNT(*) FROM dwarf_flows WHERE status='"+workflow.StatusInterrupted+"'"))
 	assert.Equal(depth, count("SELECT COUNT(*) FROM dwarf_steps WHERE status='"+workflow.StatusInterrupted+"' AND parked=?", parkedNone))

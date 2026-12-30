@@ -53,7 +53,7 @@ func stopMux() *hosts.Mux {
 	})
 	mux.HandleTask("stop/ask", func(ctx context.Context, f *workflow.Flow) error {
 		var answer map[string]any
-		yield, err := f.Interrupt(map[string]any{"q": "go on?"}, &answer)
+		yield, err := f.Interrupt("", map[string]any{"q": "go on?"}, &answer)
 		if yield || err != nil {
 			return err
 		}

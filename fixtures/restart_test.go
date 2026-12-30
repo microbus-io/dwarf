@@ -233,7 +233,7 @@ func TestRestartSurvival(t *testing.T) {
 		mux.HandleTask("r4/gate", func(ctx context.Context, f *workflow.Flow) error {
 			gateCalls.Add(1)
 			var out map[string]any
-			yield, err := f.Interrupt(nil, &out)
+			yield, err := f.Interrupt("", nil, &out)
 			if yield || err != nil {
 				return err
 			}

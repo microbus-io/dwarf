@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS dwarf_steps (
     state_bytes       INT          NOT NULL DEFAULT 0,
     changes           LONGTEXT     NOT NULL DEFAULT ('{}'),
     changes_bytes     INT          NOT NULL DEFAULT 0,
+    interrupt_name    VARCHAR(512) NOT NULL DEFAULT '',
     interrupt_payload LONGTEXT     NOT NULL DEFAULT ('{}'),
     interrupt_payload_bytes INT    NOT NULL DEFAULT 0,
     state_refs        LONGTEXT     NOT NULL DEFAULT ('{}'),
@@ -75,6 +76,7 @@ CREATE TABLE IF NOT EXISTS dwarf_steps (
     PRIMARY KEY (step_id),
     INDEX idx_dwarf_steps_flow_id (flow_id, step_id),
     INDEX idx_dwarf_steps_interrupted (interrupted_flow_id, interrupted_at),
+    INDEX idx_dwarf_steps_interrupt_name (flow_id, interrupt_name),
     INDEX idx_dwarf_steps_exits (flow_id, lineage_id, branch_exit, fan_out_ordinal, step_id),
     INDEX idx_dwarf_steps_selection (status, parked, priority, fairness_key, created_at, step_id, not_before, lease_expires, fairness_weight, lineage_id),
     INDEX idx_dwarf_steps_due (status, parked, priority, not_before, fairness_key, created_at, step_id, lease_expires, fairness_weight, lineage_id),
@@ -96,6 +98,7 @@ CREATE TABLE IF NOT EXISTS dwarf_steps (
     state_bytes       INT              NOT NULL DEFAULT 0,
     changes           TEXT             NOT NULL DEFAULT '{}',
     changes_bytes     INT              NOT NULL DEFAULT 0,
+    interrupt_name    VARCHAR(512) COLLATE "C" NOT NULL DEFAULT '',
     interrupt_payload TEXT             NOT NULL DEFAULT '{}',
     interrupt_payload_bytes INT        NOT NULL DEFAULT 0,
     state_refs        TEXT             NOT NULL DEFAULT '{}',
@@ -163,6 +166,9 @@ CREATE INDEX idx_dwarf_steps_sleepers ON dwarf_steps (not_before) INCLUDE (step_
 CREATE INDEX idx_dwarf_steps_interrupted ON dwarf_steps (flow_id, updated_at, step_id) WHERE status = 'interrupted';
 
 -- DRIVER: pgx
+CREATE INDEX idx_dwarf_steps_interrupt_name ON dwarf_steps (flow_id, interrupt_name) WHERE interrupt_name <> '';
+
+-- DRIVER: pgx
 CREATE INDEX idx_dwarf_steps_exits ON dwarf_steps (flow_id, lineage_id, branch_exit, fan_out_ordinal, step_id) WHERE branch_exit = 1;
 
 -- DRIVER: pgx
@@ -180,6 +186,7 @@ CREATE TABLE dwarf_steps (
     state_bytes       INT            NOT NULL DEFAULT 0,
     changes           VARBINARY(MAX) NOT NULL DEFAULT 0x7B7D,
     changes_bytes     INT            NOT NULL DEFAULT 0,
+    interrupt_name    NVARCHAR(512) COLLATE Latin1_General_100_BIN2 NOT NULL DEFAULT '',
     interrupt_payload VARBINARY(MAX) NOT NULL DEFAULT 0x7B7D,
     interrupt_payload_bytes INT      NOT NULL DEFAULT 0,
     state_refs        VARBINARY(MAX) NOT NULL DEFAULT 0x7B7D,
@@ -247,6 +254,9 @@ CREATE INDEX idx_dwarf_steps_sleepers ON dwarf_steps (not_before) INCLUDE (statu
 CREATE INDEX idx_dwarf_steps_interrupted ON dwarf_steps (flow_id, updated_at) WHERE status = 'interrupted';
 
 -- DRIVER: mssql
+CREATE INDEX idx_dwarf_steps_interrupt_name ON dwarf_steps (flow_id, interrupt_name) WHERE interrupt_name <> '';
+
+-- DRIVER: mssql
 CREATE INDEX idx_dwarf_steps_exits ON dwarf_steps (flow_id, lineage_id, branch_exit, fan_out_ordinal, step_id) WHERE branch_exit = 1;
 
 -- DRIVER: sqlite
@@ -261,6 +271,7 @@ CREATE TABLE IF NOT EXISTS dwarf_steps (
     state_bytes       INTEGER  NOT NULL DEFAULT 0,
     changes           TEXT     NOT NULL DEFAULT '{}',
     changes_bytes     INTEGER  NOT NULL DEFAULT 0,
+    interrupt_name    TEXT     NOT NULL DEFAULT '',
     interrupt_payload TEXT     NOT NULL DEFAULT '{}',
     interrupt_payload_bytes INTEGER NOT NULL DEFAULT 0,
     state_refs        TEXT     NOT NULL DEFAULT '{}',
@@ -325,6 +336,9 @@ CREATE INDEX idx_dwarf_steps_sleepers ON dwarf_steps (not_before) WHERE status =
 
 -- DRIVER: sqlite
 CREATE INDEX idx_dwarf_steps_interrupted ON dwarf_steps (flow_id, updated_at, step_id) WHERE status = 'interrupted';
+
+-- DRIVER: sqlite
+CREATE INDEX idx_dwarf_steps_interrupt_name ON dwarf_steps (flow_id, interrupt_name) WHERE interrupt_name <> '';
 
 -- DRIVER: sqlite
 CREATE INDEX idx_dwarf_steps_exits ON dwarf_steps (flow_id, lineage_id, branch_exit, fan_out_ordinal, step_id) WHERE branch_exit = 1;

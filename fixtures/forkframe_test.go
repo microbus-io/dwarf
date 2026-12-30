@@ -430,7 +430,7 @@ func TestFork_AReRaisedPromptIsTheForks(t *testing.T) {
 	g.AddTransition("Ask", workflow.End)
 	mux.HandleGraph("fpr/g", g)
 	mux.HandleTask("fpr/ask", func(ctx context.Context, f *workflow.Flow) error {
-		yield, err := f.Interrupt(map[string]any{"q": f.GetString("question")}, nil)
+		yield, err := f.Interrupt("", map[string]any{"q": f.GetString("question")}, nil)
 		if err != nil || yield {
 			return err
 		}

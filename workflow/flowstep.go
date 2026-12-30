@@ -77,6 +77,10 @@ type FlowStep struct {
 	// forEach branch's also holds its element), the fan-in's State after a branch's last step, which combines the
 	// branches' values through the field's reducer, and the flow's final state after a terminal step.
 	Changes State `json:"changes,omitzero"`
+	// InterruptName is the name the step last interrupted under: the one the task passed to Flow.Interrupt, or the one
+	// the engine generated if that was empty. It stays once the interrupt is answered, and is empty if the step never
+	// interrupted.
+	InterruptName string `json:"interruptName,omitzero"`
 	// InterruptPayload is the payload the task passed to Flow.Interrupt, if it interrupted.
 	InterruptPayload State `json:"interruptPayload,omitzero"`
 	// Status is the step's status: one of the Status constants.

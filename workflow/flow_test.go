@@ -21,6 +21,7 @@ import (
 	"math"
 	"net/http"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -198,7 +199,7 @@ func TestFlow_Goto(t *testing.T) {
 func TestFlow_Interrupt(t *testing.T) {
 	assert := testarossa.For(t)
 	f := NewFlow()
-	f.Interrupt(map[string]any{"request": "ssn"}, nil)
+	f.Interrupt("", map[string]any{"request": "ssn"}, nil)
 	assert.True(f.interrupt)
 	assert.Equal("ssn", stateVal(f.interruptPayload, "request"))
 }
@@ -211,14 +212,14 @@ func TestFlow_SingleParkGuard(t *testing.T) {
 	yield, err := f.Subgraph("https://x/wf", nil, nil)
 	assert.True(yield)
 	assert.NoError(err)
-	yield, err = f.Interrupt(map[string]any{"request": "ssn"}, nil)
+	yield, err = f.Interrupt("", map[string]any{"request": "ssn"}, nil)
 	assert.False(yield)
 	assert.Error(err)
 	assert.False(f.interrupt)
 
 	// Interrupt armed this dispatch blocks a subsequent subgraph.
 	f = NewFlow()
-	yield, err = f.Interrupt(map[string]any{"request": "ssn"}, nil)
+	yield, err = f.Interrupt("", map[string]any{"request": "ssn"}, nil)
 	assert.True(yield)
 	assert.NoError(err)
 	yield, err = f.Subgraph("https://x/wf", nil, nil)
@@ -237,17 +238,17 @@ func TestFlow_SingleParkGuard(t *testing.T) {
 	// A resolved subgraph slot blocks arming an interrupt on re-entry.
 	f = NewFlow()
 	f.subgraphDone = true
-	yield, err = f.Interrupt(map[string]any{"request": "ssn"}, nil)
+	yield, err = f.Interrupt("", map[string]any{"request": "ssn"}, nil)
 	assert.False(yield)
 	assert.Error(err)
 	assert.False(f.interrupt)
 
 	// A second interrupt this dispatch is rejected and does not overwrite the first payload.
 	f = NewFlow()
-	yield, err = f.Interrupt(map[string]any{"request": "first"}, nil)
+	yield, err = f.Interrupt("", map[string]any{"request": "first"}, nil)
 	assert.True(yield)
 	assert.NoError(err)
-	yield, err = f.Interrupt(map[string]any{"request": "second"}, nil)
+	yield, err = f.Interrupt("", map[string]any{"request": "second"}, nil)
 	assert.False(yield)
 	assert.Error(err)
 	assert.Equal("first", stateVal(f.interruptPayload, "request"))
@@ -602,7 +603,7 @@ func TestFlow_MarshalUnmarshal(t *testing.T) {
 	original.Goto("next")
 	original.Retry(time.Second, 2.0, 30*time.Second, 0, 0)
 	original.Sleep(5 * time.Second)
-	original.Interrupt(map[string]any{"request": "ssn"}, nil)
+	original.Interrupt("", map[string]any{"request": "ssn"}, nil)
 	original.attempt = 2
 
 	data, err := json.Marshal(original)
@@ -899,4 +900,32 @@ func TestFlow_RetryBudgetBoundaries(t *testing.T) {
 	if yieldOf(f.Retry(time.Second, 1e300, 0, 0, time.Duration(math.MaxInt64))) {
 		t.Fatal("saturated delay overflow admitted a retry beyond the budget")
 	}
+}
+
+func TestFlow_InterruptName(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	for _, name := range []string{"", "approval", "Ask [7-1]", strings.Repeat("n", 512)} {
+		f := NewRawFlow()
+		yield, err := f.Interrupt(name, nil, nil)
+		assert.NoError(err)
+		assert.True(yield)
+		got, _, armed := f.InterruptRequested()
+		assert.True(armed)
+		assert.Equal(name, got)
+	}
+	for _, name := range []string{" approval", "approval ", "línea", "two\nlines", strings.Repeat("n", 513)} {
+		f := NewRawFlow()
+		yield, err := f.Interrupt(name, nil, nil)
+		assert.Equal(http.StatusBadRequest, errors.StatusCode(err), "%q", name)
+		assert.False(yield)
+		_, _, armed := f.InterruptRequested()
+		assert.False(armed, "%q was refused and armed the interrupt", name)
+	}
+	// Once answered, the name is ignored, as the payload is.
+	f := NewRawFlow()
+	f.SetInterruptResolution(State{})
+	yield, err := f.Interrupt(" approval", nil, nil)
+	assert.NoError(err)
+	assert.False(yield)
 }

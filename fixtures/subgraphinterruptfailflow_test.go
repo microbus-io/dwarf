@@ -53,7 +53,7 @@ func TestSubgraphInterruptFailflow(t *testing.T) {
 	mux.HandleTask("sgif.verify:900/work", func(ctx context.Context, f *workflow.Flow) error {
 		switch f.GetString("item") {
 		case "wait":
-			if y, _ := f.Interrupt(map[string]any{"need": "approval"}, nil); y {
+			if y, _ := f.Interrupt("", map[string]any{"need": "approval"}, nil); y {
 				return nil
 			}
 			return nil // resumed

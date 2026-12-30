@@ -125,7 +125,7 @@ func TestArchiving_OnlyClosedRootsPastTheGraceLeave(t *testing.T) {
 	ask.AddTransition("Ask", workflow.End)
 	mux.HandleGraph("arch/ask", ask)
 	mux.HandleTask("arch/ask", func(ctx context.Context, f *workflow.Flow) error {
-		yield, err := f.Interrupt(map[string]any{"q": "ok?"}, nil)
+		yield, err := f.Interrupt("", map[string]any{"q": "ok?"}, nil)
 		if yield || err != nil {
 			return err
 		}

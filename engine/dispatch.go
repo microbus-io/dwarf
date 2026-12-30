@@ -261,8 +261,8 @@ func (e *Engine) processStep(ctx context.Context, j *workers.Job) (err error) {
 	if done, err := e.outcome(ctx, d, execErr); done || err != nil {
 		return err
 	}
-	if interruptPayload, interrupted := d.result.InterruptRequested(); interrupted {
-		return e.parkInterrupt(ctx, d, interruptPayload)
+	if interruptName, interruptPayload, interrupted := d.result.InterruptRequested(); interrupted {
+		return e.parkInterrupt(ctx, d, interruptName, interruptPayload)
 	}
 	if subgraphURL, subgraphInput, subgraphRequested := d.result.SubgraphRequested(); subgraphRequested {
 		return e.parkSubgraph(ctx, d, subgraphURL, subgraphInput)
@@ -962,12 +962,12 @@ func (e *Engine) outcome(ctx context.Context, d *dispatch, execErr error) (done 
 		return true, errors.Trace(e.failAndReturn(ctx, d, err))
 	}
 
-	// Competing signals and a second park, like an invalid name in the changes above and a negative retry delay, are
+	// Competing signals, a second park and an invalid interrupt name, like an invalid name in the changes above and a negative retry delay, are
 	// the task breaking the carrier's contract - its own bug, which a retry repeats and a handler cannot repair - so
 	// they fail the step outright rather than take onError. A failure outside the task's code that it can act on,
 	// such as a subgraph that cannot be spawned, is delivered to the task instead (resolveFailedSpawn).
 	signalCount := 0
-	if _, interrupted := d.result.InterruptRequested(); interrupted {
+	if _, _, interrupted := d.result.InterruptRequested(); interrupted {
 		signalCount++
 	}
 	if _, _, _, retryRequested := d.result.RetryRequested(); retryRequested {
@@ -988,20 +988,26 @@ func (e *Engine) outcome(ctx context.Context, d *dispatch, execErr error) (done 
 	}
 
 	// Single-park guard
-	_, interruptArmed := d.result.InterruptRequested()
+	interruptName, _, interruptArmed := d.result.InterruptRequested()
 	_, _, subgraphArmed := d.result.SubgraphRequested()
 	if (interruptArmed || subgraphArmed) && (d.row.interruptDone || d.row.subgraphDone) {
 		err = errors.New("task '%s' armed a second park on an already-resolved step", taskName)
 		return true, errors.Trace(e.failAndReturn(ctx, d, err))
 	}
+	// Flow.Interrupt refuses such a name; one from the wire did not come through it.
+	if interruptArmed && interruptName != "" && !workflow.IsValidName(interruptName) {
+		err = errors.New("task '%s' interrupted under an invalid name %q", taskName, interruptName)
+		return true, errors.Trace(e.failAndReturn(ctx, d, err))
+	}
 	return false, nil
 }
 
-// parkInterrupt records the step's interrupt and parks the flow for external input.
-func (e *Engine) parkInterrupt(ctx context.Context, d *dispatch, interruptPayload workflow.State) error {
+// parkInterrupt records the step's interrupt, under a generated name if interruptName is empty, and parks the flow for
+// external input.
+func (e *Engine) parkInterrupt(ctx context.Context, d *dispatch, interruptName string, interruptPayload workflow.State) error {
 	e.diags.Logger().DebugContext(ctx, "Task interrupted", "task", d.row.taskName, "workflow", d.row.workflowURL)
 	landed, err := e.settlePersist(ctx, d, e.persistYielding(ctx, d, func() error {
-		return e.handleInterrupt(ctx, d, interruptPayload)
+		return e.handleInterrupt(ctx, d, interruptName, interruptPayload)
 	}), heldRunning)
 	if landed {
 		e.metricStepExecuted(ctx, workflow.StatusInterrupted, d.shard)

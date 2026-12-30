@@ -139,7 +139,7 @@ func TestCarrierGolden(t *testing.T) {
 			return nil
 		}},
 		{"interrupt", func(f *RawFlow) error {
-			_, err := f.Interrupt(map[string]any{"question": "approve?"}, nil)
+			_, err := f.Interrupt("manager-approval", map[string]any{"question": "approve?"}, nil)
 			return err
 		}},
 		{"subgraph", func(f *RawFlow) error {
@@ -149,7 +149,7 @@ func TestCarrierGolden(t *testing.T) {
 		{"resumed", func(f *RawFlow) error {
 			f.SetInterruptResolution(mustState(t, map[string]any{"answer": "yes"}))
 			var out map[string]any
-			if _, err := f.Interrupt(nil, &out); err != nil {
+			if _, err := f.Interrupt("", nil, &out); err != nil {
 				return err
 			}
 			return f.Set("answer", out["answer"])

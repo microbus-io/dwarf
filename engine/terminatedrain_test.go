@@ -162,7 +162,7 @@ func TestTerminateDrain_ATreeWaitingEverywhereCloses(t *testing.T) {
 	})
 	mux.HandleTask("drain/ASrc", noop)
 	ask := count("ask", func(ctx context.Context, f *workflow.Flow) error {
-		yield, err := f.Interrupt(map[string]any{"q": "ok?"}, nil)
+		yield, err := f.Interrupt("", map[string]any{"q": "ok?"}, nil)
 		if yield || err != nil {
 			return err
 		}

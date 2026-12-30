@@ -57,7 +57,7 @@ func recoveringCallerMux(c *counter) *hosts.Mux {
 		return err
 	})
 	mux.HandleTask("reason2/H", c.task("H", func(ctx context.Context, f *workflow.Flow) error {
-		_, err := f.Interrupt(map[string]any{"q": "after the child"}, nil)
+		_, err := f.Interrupt("", map[string]any{"q": "after the child"}, nil)
 		return err
 	}))
 	mux.HandleTask("reason2/Nap", func(ctx context.Context, f *workflow.Flow) error { f.Sleep(time.Hour); return nil })
@@ -205,7 +205,7 @@ func TestCancelling_AwaitWaitsForTheWalkOnACoveredPrompt(t *testing.T) {
 	assert.MustNoError(g.Validate())
 	mux.HandleGraph("coveredprompt/g", g)
 	mux.HandleTask("coveredprompt/Ask", func(ctx context.Context, f *workflow.Flow) error {
-		_, err := f.Interrupt(map[string]any{"q": "ok?"}, nil)
+		_, err := f.Interrupt("", map[string]any{"q": "ok?"}, nil)
 		return err
 	})
 	e := coverageEngine(t, mux)
@@ -280,7 +280,7 @@ func TestCancelling_AwaitReturnsARecoveredPromptOnceTheWorkEnds(t *testing.T) {
 	mux.HandleTask("recoveredprompt/Nap", func(ctx context.Context, f *workflow.Flow) error { f.Sleep(time.Hour); return nil })
 	mux.HandleTask("recoveredprompt/A", noopTask)
 	mux.HandleTask("recoveredprompt/H", func(ctx context.Context, f *workflow.Flow) error {
-		_, err := f.Interrupt(map[string]any{"q": "carry on?"}, nil)
+		_, err := f.Interrupt("", map[string]any{"q": "carry on?"}, nil)
 		return err
 	})
 	e := coverageEngine(t, mux)
@@ -350,7 +350,7 @@ func TestCancelling_TheDetectorWaitsForTheWork(t *testing.T) {
 		return err
 	})
 	mux.HandleTask("detectedcancel/ask", func(ctx context.Context, f *workflow.Flow) error {
-		_, err := f.Interrupt(nil, nil)
+		_, err := f.Interrupt("", nil, nil)
 		return err
 	})
 	e := coverageEngine(t, mux)

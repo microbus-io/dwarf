@@ -44,7 +44,7 @@ func expiryMux() *hosts.Mux {
 	ask.AddTransition("Ask", workflow.End)
 	mux.HandleGraph("exp/ask", ask)
 	mux.HandleTask("exp/ask", func(ctx context.Context, f *workflow.Flow) error {
-		yield, err := f.Interrupt(map[string]any{"q": "ok?"}, nil)
+		yield, err := f.Interrupt("", map[string]any{"q": "ok?"}, nil)
 		if yield || err != nil {
 			return err
 		}

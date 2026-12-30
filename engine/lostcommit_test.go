@@ -712,7 +712,7 @@ func TestLostCommit_Resume(t *testing.T) {
 	mux.HandleTask("lcresume/a", func(ctx context.Context, f *workflow.Flow) error {
 		a.Add(1)
 		var answer struct{ Answer string }
-		yield, err := f.Interrupt(nil, &answer)
+		yield, err := f.Interrupt("", nil, &answer)
 		if yield || err != nil {
 			return err
 		}

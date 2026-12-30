@@ -111,6 +111,13 @@ var invariantChecks = []invariantCheck{
 		"SELECT COUNT(*) FROM dwarf_steps WHERE (status='" + workflow.StatusInterrupted + "' AND (interrupted_flow_id<>flow_id OR interrupted_at>'9999-01-01'))" +
 			" OR (status<>'" + workflow.StatusInterrupted + "' AND (interrupted_flow_id<>0 OR interrupted_at<'9999-01-01'))"},
 
+	// An interrupted step that owns no park asked under a name, generated if the task chose none, and no two steps of a
+	// flow asked under one: an answer finds its prompt by the two.
+	{"interrupted leaf without a name",
+		"SELECT COUNT(*) FROM dwarf_steps WHERE status='" + workflow.StatusInterrupted + "' AND parked_child_flow_id=0 AND interrupt_name=''"},
+	{"interrupt name used by two steps of a flow",
+		"SELECT COUNT(*) FROM (SELECT flow_id FROM dwarf_steps WHERE interrupt_name<>'' GROUP BY flow_id, interrupt_name HAVING COUNT(*)>1) reused"},
+
 	// --- Tree links ---
 
 	{"dangling surgraph link",

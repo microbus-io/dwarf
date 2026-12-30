@@ -303,7 +303,7 @@ func registerChaosGraphs(t *testing.T, mux *hosts.Mux) {
 	mux.HandleTask("chaossoak.verify:428/child-ca", func(ctx context.Context, f *workflow.Flow) error { return nil })
 	mux.HandleTask("chaossoak.verify:428/child-cb", func(ctx context.Context, f *workflow.Flow) error {
 		if f.GetInt("mode") == 0 {
-			yield, err := f.Interrupt(nil, nil) // mode 0: park for external input
+			yield, err := f.Interrupt("", nil, nil) // mode 0: park for external input
 			if yield || err != nil {
 				return err
 			}

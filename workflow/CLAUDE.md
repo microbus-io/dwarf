@@ -496,6 +496,7 @@ Tasks signal the engine via control methods on the `Flow` carrier (distinct from
   clones a *terminal* flow into a new one). **A retry clears the park
   slot** (`interrupt_done`/`subgraph_done` -> 0, `resume_data`/`subgraph_result`/`subgraph_error` -> `'{}'`),
   so a retry after a resolved `flow.Subgraph` re-runs the child and after a resolved `flow.Interrupt` re-interrupts.
+  It keeps `interrupt_name`: the step may ask again under it, and no other step of the flow can take it meanwhile.
   **A retry of a step that launched a subgraph retires the prior attempt's child flow in the same transaction as the
   rewind** (`retireSubgraphChildren(stepID)`): the child and its subtree leave the caller's tree as a tree of their
   own, stamped for deletion, which the janitor deletes (`engine/CLAUDE.md`, "Denormalized root pointer"). The child is
@@ -585,8 +586,10 @@ Tasks signal the engine via control methods on the `Flow` carrier (distinct from
   up. In fan-out, only the last sibling's sleep affects the fan-in point.
 - **`flow.Goto(target)`** - override transition routing: skip normal evaluation and follow the `goto` transition
   to `target`, if registered. Goto transitions are never taken during normal evaluation.
-- **`flow.Interrupt(payload, out) (yield bool, err error)`** - pause and park the flow, or return the resume data
-  once it has arrived. On the first call the payload is stored in `interrupt_payload` and propagated up the surgraph
+- **`flow.Interrupt(name, payload, out) (yield bool, err error)`** - pause and park the flow, or return the resume data
+  once it has arrived. The name is unique in its flow, one step's alone: the engine generates one when it is empty, and
+  fails a step that reuses another's. A chosen one passes `IsValidName`; the engine checks again, for a carrier
+  that did not come through the call. On the first call the payload is stored in `interrupt_payload` and propagated up the surgraph
   chain, and `yield` is true: the task returns at once. On re-dispatch after `Resume` it unmarshals the resume data
   into `out` with `yield` false and does not re-arm. The engine sets the flow `interrupted`; a caller wanting to be
   told uses `Await` or an orchestrating workflow (the engine has no stop callback).

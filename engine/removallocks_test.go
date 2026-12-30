@@ -65,7 +65,7 @@ func testRemovalLeavesTheTablesUnlocked(t *testing.T, deleting bool) {
 	assert.NoError(spacer.Validate())
 	mux.HandleGraph("removallocks/spacer", spacer)
 	mux.HandleTask("removallocks/wait", func(ctx context.Context, f *workflow.Flow) error {
-		yield, err := f.Interrupt(nil, nil)
+		yield, err := f.Interrupt("", nil, nil)
 		if yield || err != nil {
 			return err
 		}

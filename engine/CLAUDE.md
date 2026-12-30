@@ -1081,7 +1081,7 @@ failure* surfaces as `Status == "failed"` with `Error` set, so
 callers don't disambiguate "the workflow rejected my input" from "the engine is down."
 
 The interrupt path is split from `State`: `Snapshot` of an `interrupted` flow returns `State` as the merged step
-snapshot *at the time of the interrupt* and `InterruptPayload` as the raw `flow.Interrupt(payload)` argument. Folding
+snapshot *at the time of the interrupt* and `InterruptPayload` as the raw payload passed to `flow.Interrupt`. Folding
 the payload into `State` would be lossy (the caller could not tell workflow state from the resume request). A caller that
 wants the two combined applies the payload onto the state itself, field by field - a resume request is not fan-in
 data, so it does not go through the graph's reducers.
@@ -2645,7 +2645,14 @@ has exactly one fenced write to the dispatched step, and everything after it is 
   re-park, which would otherwise flip callers out of `parkedSubgraph` and strand the parent revive) via the
   `errLeaseFenced` sentinel, which `persist` turns into a quiet abandon - the interrupt is neither counted in
   `dwarf_steps_executed` nor signalled. The check reads the leaf directly rather than a
-  same-table subquery, which MySQL rejects on an `UPDATE` target.
+  same-table subquery, which MySQL rejects on an `UPDATE` target. **It comes after the write of the flow rows, and is
+  the transaction's first plain read:** at REPEATABLE READ, MySQL and MariaDB serve every later plain read from the
+  snapshot it takes, and one taken before the flow row's lock would hide the name another branch committed meanwhile.
+  **A chosen name that another step of the flow has** (`interruptNameTakenSQL`, read under that lock) rolls the interrupt
+  back with a `permanentError`, so `settlePersist` fails the step without its `onError`: a reused name is a bug of the
+  workflow, as competing control signals are. A generated name cannot be taken, so it is not looked up. Do not make the
+  lookup a locking read: it would lock another branch's step after the flow row, the reverse order. Pinned by
+  `fixtures/interruptnameflow_test.go`.
 - **recovery defer reset** — fenced with `AND lease_seq=?` so a zombie's `err`-path reset cannot rewind the
   peer's freshly-claimed step. When no generation was captured, the reset itself is skipped: ownership is
   unknown, and a claim may have been superseded while its response was delayed. Lease expiry supplies the

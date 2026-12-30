@@ -501,7 +501,7 @@ func registerWorkloads(h *benchHost, ns string, payloadBytes int, payloadJSON bo
 	// proceeds to a no-op. Registered here (not lazily) so the shared registry is never mutated after
 	// the engines start. Not a sweep workload - the soak references "bench/interrupt" directly.
 	h.tasks[pre+"gate"] = func(ctx context.Context, f *workflow.Flow) error {
-		_, err := f.Interrupt(nil, nil)
+		_, err := f.Interrupt("", nil, nil)
 		return err
 	}
 	interrupt := workflow.NewGraph("Interrupt")
@@ -523,7 +523,7 @@ func registerWorkloads(h *benchHost, ns string, payloadBytes int, payloadJSON bo
 		return err
 	}
 	h.tasks[pre+"hold"] = func(ctx context.Context, f *workflow.Flow) error {
-		_, err := f.Interrupt(nil, nil)
+		_, err := f.Interrupt("", nil, nil)
 		return err
 	}
 	hold := workflow.NewGraph("Hold")

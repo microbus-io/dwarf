@@ -19,6 +19,7 @@ package engine
 import (
 	"context"
 	"encoding/json/v2"
+	"strconv"
 	"strings"
 
 	"github.com/microbus-io/dwarf/internal/database"
@@ -96,10 +97,31 @@ var errLeaseFenced = errors.New("dispatch lease fenced")
 // the same clean no-op as a bail before any write, so the transaction's caller maps it to nil.
 var errTransitionFlowTerminal = errors.New("flow terminal at transition")
 
-// handleInterrupt pauses a flow for external input.
-func (e *Engine) handleInterrupt(ctx context.Context, d *dispatch, interruptPayload workflow.State) error {
+// generatedInterruptName is the name of an interrupt whose task chose none: the task's name, cut so that the whole fits
+// its column, with the step's id and the generation of its claim. No two steps of a shard share an id, and every claim
+// raises the generation, so a step that asks again after a flow.Retry gets a new name. A chosen name could equal one only
+// by copying it, so nothing reserves the form.
+func generatedInterruptName(taskName string, stepID, leaseSeq int) string {
+	suffix := " [" + strconv.Itoa(stepID) + "-" + strconv.Itoa(leaseSeq) + "]"
+	return taskName[:min(len(taskName), maxInterruptName-len(suffix))] + suffix // a task's name is ASCII
+}
+
+// maxInterruptName is the width of dwarf_steps.interrupt_name.
+const maxInterruptName = 512
+
+// interruptNameTakenSQL finds another step of the flow that interrupted under a name, waiting or answered.
+const interruptNameTakenSQL = "SELECT COUNT(*) FROM dwarf_steps WHERE flow_id=? AND interrupt_name=? AND interrupt_name<>'' AND step_id<>?"
+
+// handleInterrupt pauses a flow for external input. An empty interruptName is generated. A chosen one that another
+// step of the flow has already used fails with a permanentError, nothing written: a bug of the workflow, which a retry
+// repeats, so the step fails without its onError, as for competing control signals (outcome).
+func (e *Engine) handleInterrupt(ctx context.Context, d *dispatch, interruptName string, interruptPayload workflow.State) error {
 	shardNum, db, stepID, leaseSeq, changesJSON := d.shard, d.db, d.stepID, d.row.leaseSeq, d.changesJSON
 	flowID, flowHour, flowToken := d.row.flowID, d.row.createdHour, d.row.flowToken
+	chosen := interruptName != ""
+	if !chosen {
+		interruptName = generatedInterruptName(d.row.taskName, stepID, leaseSeq)
+	}
 	// Short: a chain is at most maxDepth+1 flows, read a query per level and written a statement per kind of row.
 	dbCtx, dbCancel := e.deadlineShort(ctx, shardNum)
 	chainFlowIDs, chainStepIDs, chainCompositeIDs, err := e.surgraphChain(dbCtx, shardNum, flowID, flowHour, flowToken)
@@ -134,53 +156,10 @@ func (e *Engine) handleInterrupt(ctx context.Context, d *dispatch, interruptPayl
 		} else {
 			ph, ids := inList(allStepIDs)
 			tx.ExecContext(dbCtx,
-				"UPDATE dwarf_steps SET changes=CASE WHEN step_id=? THEN ? ELSE changes END, changes_bytes=CASE WHEN step_id=? THEN ? ELSE changes_bytes END, interrupt_done=CASE WHEN step_id=? THEN 1 ELSE interrupt_done END, status=?, parked=?, lease_expires=NOW_UTC(), updated_at=NOW_UTC(), interrupted_flow_id=flow_id, interrupted_at=NOW_UTC()"+
+				"UPDATE dwarf_steps SET changes=CASE WHEN step_id=? THEN ? ELSE changes END, changes_bytes=CASE WHEN step_id=? THEN ? ELSE changes_bytes END, interrupt_done=CASE WHEN step_id=? THEN 1 ELSE interrupt_done END, interrupt_name=CASE WHEN step_id=? THEN ? ELSE interrupt_name END, status=?, parked=?, lease_expires=NOW_UTC(), updated_at=NOW_UTC(), interrupted_flow_id=flow_id, interrupted_at=NOW_UTC()"+
 					" SEEK_FROM(dwarf_steps, 1(step_id)) WHERE step_id IN ("+ph+") AND status IN ('"+workflow.StatusRunning+"', '"+workflow.StatusInterrupted+"')",
-				append([]any{stepID, changesJSON, stepID, len(changesJSON), stepID, workflow.StatusInterrupted, parkedNone}, ids...)...,
+				append([]any{stepID, changesJSON, stepID, len(changesJSON), stepID, stepID, interruptName, workflow.StatusInterrupted, parkedNone}, ids...)...,
 			)
-		}
-
-		// Lease fence - on BOTH the generation AND the leaf's own transition. The combined UPDATE above locked
-		// and re-parked the whole chain (in PK order, before any flow row - the ordering the comment guards),
-		// but its leaf write is conditional on status IN ('running','interrupted'). There are two ways the leaf
-		// can fail to be ours, and committing the chain re-park WITHOUT the leaf strands the parent - the ancestor
-		// callers are flipped out of parkedSubgraph, so deliverFlowFailureToParent (which needs status='running'
-		// AND parked=parkedSubgraph) can no longer reach them:
-		//   - a PEER re-claimed the leaf: the combined UPDATE leaves lease_seq untouched, so the re-claim shows up
-		//     here as a bumped generation on the leaf;
-		//   - lease recovery reset the leaf to `pending`: recovery does NOT bump lease_seq, so the generation
-		//     still matches - but the combined UPDATE matched the leaf ZERO rows (pending is not in its status
-		//     list), leaving it pending/claimable with no interrupt_done/changes while the chain around it was
-		//     re-parked and the chain flows marked interrupted.
-		// So require that our UPDATE actually moved the leaf to `interrupted`, not merely that the generation
-		// matches. On either failure roll the entire interrupt back (undoing the ancestor re-park) and abandon;
-		// the peer that (re-)claims the pending leaf then performs the interrupt in full. The check reads the leaf
-		// inside the tx (not a same-table subquery, which MySQL rejects on an UPDATE target) after the lock.
-		// The fence read's error check is load-bearing in a way it is nowhere else, because this is the one
-		// site that turns a READ into a control decision the caller reports as SUCCESS. A failed chain UPDATE
-		// leaves the leaf `running` - EXACTLY what a genuine fence looks like - so a read that returned the
-		// pre-UPDATE row instead of the transaction's error would make the fence below trip on a merely-
-		// contended write and abandon: a leaf we still own, abandoned with no interrupt, no error and no
-		// retry, its flow stuck `running` until the lease lapses (minutes) - permanently if a Resume lands in
-		// that window, since the lost branch never marked its caller step interrupted. sequel's QueryRow
-		// reports the transaction's error like every other statement method, so the check below catches it and
-		// the write is retried. Observed on SQL Server, where two parallel subgraph callers interrupting at once deadlock:
-		// moving a step running->interrupted deletes keys from the status-filtered dwarf_steps indexes,
-		// so even disjoint row sets cycle. Never let this error go unchecked, and never decide the fence ahead
-		// of it.
-		var curLeaseSeq int
-		var curStatus string
-		if serr := tx.QueryRowContext(dbCtx, "SELECT lease_seq, status FROM dwarf_steps WHERE step_id=?", stepID).Scan(&curLeaseSeq, &curStatus); serr != nil {
-			return errors.Trace(serr)
-		}
-		// diagnostics.FaultInterruptStaleWrite forces the generation to look re-granted (as a real zombie would, after a peer
-		// re-claimed the leaf), so the fence trips and the WHOLE transaction rolls back - undoing the ancestor
-		// re-park - and the worker abandons. The only fence in the engine that rolls back rather than no-ops.
-		if e.diags.Seams().IsFault(diagnostics.FaultInterruptStaleWrite) {
-			curLeaseSeq = leaseSeq + 1
-		}
-		if curLeaseSeq != leaseSeq || curStatus != workflow.StatusInterrupted {
-			return errLeaseFenced
 		}
 
 		if interruptPayload.Len() > 0 {
@@ -251,6 +230,64 @@ func (e *Engine) handleInterrupt(ctx context.Context, d *dispatch, interruptPayl
 				" SEEK_FROM(dwarf_flows, 1(flow_id)) WHERE flow_id IN ("+ph+") AND status IN ('"+workflow.StatusRunning+"', '"+workflow.StatusInterrupted+"')",
 			args...,
 		)
+
+		// The first plain read of the transaction, and it comes after the flow rows' locks: at REPEATABLE READ, MySQL and
+		// MariaDB serve every later plain read from the snapshot this one takes, and a snapshot taken before the lock
+		// would hide a name that another branch committed while this one waited for it.
+		//
+		// Lease fence - on BOTH the generation AND the leaf's own transition. The combined UPDATE above locked
+		// and re-parked the whole chain (in PK order, before any flow row - the ordering the comment guards),
+		// but its leaf write is conditional on status IN ('running','interrupted'). There are two ways the leaf
+		// can fail to be ours, and committing the chain re-park WITHOUT the leaf strands the parent - the ancestor
+		// callers are flipped out of parkedSubgraph, so deliverFlowFailureToParent (which needs status='running'
+		// AND parked=parkedSubgraph) can no longer reach them:
+		//   - a PEER re-claimed the leaf: the combined UPDATE leaves lease_seq untouched, so the re-claim shows up
+		//     here as a bumped generation on the leaf;
+		//   - lease recovery reset the leaf to `pending`: recovery does NOT bump lease_seq, so the generation
+		//     still matches - but the combined UPDATE matched the leaf ZERO rows (pending is not in its status
+		//     list), leaving it pending/claimable with no interrupt_done/changes while the chain around it was
+		//     re-parked and the chain flows marked interrupted.
+		// So require that our UPDATE actually moved the leaf to `interrupted`, not merely that the generation
+		// matches. On either failure roll the entire interrupt back (undoing the ancestor re-park) and abandon;
+		// the peer that (re-)claims the pending leaf then performs the interrupt in full. The check reads the leaf
+		// inside the tx (not a same-table subquery, which MySQL rejects on an UPDATE target) after the lock.
+		// The fence read's error check is load-bearing in a way it is nowhere else, because this is the one
+		// site that turns a READ into a control decision the caller reports as SUCCESS. A failed chain UPDATE
+		// leaves the leaf `running` - EXACTLY what a genuine fence looks like - so a read that returned the
+		// pre-UPDATE row instead of the transaction's error would make the fence below trip on a merely-
+		// contended write and abandon: a leaf we still own, abandoned with no interrupt, no error and no
+		// retry, its flow stuck `running` until the lease lapses (minutes) - permanently if a Resume lands in
+		// that window, since the lost branch never marked its caller step interrupted. sequel's QueryRow
+		// reports the transaction's error like every other statement method, so the check below catches it and
+		// the write is retried. Observed on SQL Server, where two parallel subgraph callers interrupting at once deadlock:
+		// moving a step running->interrupted deletes keys from the status-filtered dwarf_steps indexes,
+		// so even disjoint row sets cycle. Never let this error go unchecked, and never decide the fence ahead
+		// of it.
+		var curLeaseSeq int
+		var curStatus string
+		if serr := tx.QueryRowContext(dbCtx, "SELECT lease_seq, status FROM dwarf_steps WHERE step_id=?", stepID).Scan(&curLeaseSeq, &curStatus); serr != nil {
+			return errors.Trace(serr)
+		}
+		// diagnostics.FaultInterruptStaleWrite forces the generation to look re-granted (as a real zombie would, after a peer
+		// re-claimed the leaf), so the fence trips and the WHOLE transaction rolls back - undoing the ancestor
+		// re-park - and the worker abandons. The only fence in the engine that rolls back rather than no-ops.
+		if e.diags.Seams().IsFault(diagnostics.FaultInterruptStaleWrite) {
+			curLeaseSeq = leaseSeq + 1
+		}
+		if curLeaseSeq != leaseSeq || curStatus != workflow.StatusInterrupted {
+			return errLeaseFenced
+		}
+
+		if chosen {
+			// Under the flow row's lock, so of two branches that ask under one name at once the second sees the first.
+			var taken int
+			if err := tx.QueryRowContext(dbCtx, interruptNameTakenSQL, flowID, interruptName, stepID).Scan(&taken); err != nil {
+				return errors.Trace(err)
+			}
+			if taken != 0 {
+				return &permanentError{errors.New("task '%s' interrupted under the name '%s', which another step of the flow has used: an interrupt's name must be unique in its flow, so add what tells them apart, such as the item or the round, or leave the name empty", d.row.taskName, interruptName)}
+			}
+		}
 		return nil
 	})
 	err = database.Deadlined(dbCtx, err)

@@ -127,7 +127,7 @@ func TestChanges_ReducersComeFromTheGraph(t *testing.T) {
 	mux.HandleTask("changes/join", func(ctx context.Context, f *workflow.Flow) error { return nil })
 	mux.HandleTask("changes/ask", func(ctx context.Context, f *workflow.Flow) error {
 		var answer map[string]any
-		yield, err := f.Interrupt(map[string]any{"q": 1}, &answer)
+		yield, err := f.Interrupt("", map[string]any{"q": 1}, &answer)
 		if yield || err != nil {
 			return err
 		}
@@ -360,7 +360,7 @@ func TestChanges_InterruptedSnapshotShowsTheTasksView(t *testing.T) {
 			return errors.New("the write did not replace")
 		}
 		var answer map[string]any
-		_, err := f.Interrupt(map[string]any{"q": 1}, &answer)
+		_, err := f.Interrupt("", map[string]any{"q": 1}, &answer)
 		return err
 	})
 
@@ -437,7 +437,7 @@ func TestChanges_UnreadableColumnIsAnErrorNotNoChanges(t *testing.T) {
 	mux.HandleTask("unreadablechanges/b", func(ctx context.Context, f *workflow.Flow) error {
 		bRuns.Add(1)
 		f.SetInt("x", 42)
-		_, err := f.Interrupt(nil, nil)
+		_, err := f.Interrupt("", nil, nil)
 		return err
 	})
 

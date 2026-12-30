@@ -258,7 +258,7 @@ func (r *hRunner) handler(task string) func(ctx context.Context, f *workflow.Flo
 		tok := d.token
 		if d.resumed {
 			var out map[string]any
-			yield, err := f.Interrupt(nil, &out)
+			yield, err := f.Interrupt("", nil, &out)
 			if err != nil || yield {
 				r.report("%s: execution %s expected its resume data, got yield=%v err=%v", task, tok, yield, err)
 				return errors.New("no resume data")
@@ -321,7 +321,7 @@ func (r *hRunner) handler(task string) func(ctx context.Context, f *workflow.Flo
 				r.report("%s: execution %s could not retry: %v", task, tok, err)
 			}
 		case hInterrupt:
-			yield, err := f.Interrupt(map[string]any{"ask": tok}, nil)
+			yield, err := f.Interrupt("", map[string]any{"ask": tok}, nil)
 			if err != nil || !yield {
 				r.report("%s: execution %s could not interrupt: yield=%v err=%v", task, tok, yield, err)
 			}

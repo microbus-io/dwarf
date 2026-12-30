@@ -65,7 +65,7 @@ func TestForkInterruptedCohortFlow(t *testing.T) {
 		return errors.New("branch A failed")
 	})
 	mux.HandleTask("forkinterruptedcohortflow.verify:428/b", func(ctx context.Context, f *workflow.Flow) error {
-		yield, err := f.Interrupt(map[string]any{"branch": "B"}, nil)
+		yield, err := f.Interrupt("", map[string]any{"branch": "B"}, nil)
 		if yield || err != nil {
 			return err
 		}

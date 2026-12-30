@@ -87,7 +87,7 @@ func TestUnicoderoundtripflow(t *testing.T) {
 		var resumed struct {
 			Reply string `json:"reply"`
 		}
-		yield, err := f.Interrupt(map[string]any{"question": uniCJK, "detail": uniAccents}, &resumed)
+		yield, err := f.Interrupt("", map[string]any{"question": uniCJK, "detail": uniAccents}, &resumed)
 		if yield || err != nil {
 			return err
 		}

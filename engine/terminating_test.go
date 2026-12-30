@@ -52,7 +52,7 @@ func TestTerminating_TheOperationsOnAStoppingRoot(t *testing.T) {
 	var runs atomic.Int32
 	mux.HandleTask("stopping/ask", func(ctx context.Context, f *workflow.Flow) error {
 		runs.Add(1)
-		_, err := f.Interrupt(map[string]any{"question": "go on?"}, nil)
+		_, err := f.Interrupt("", map[string]any{"question": "go on?"}, nil)
 		return err
 	})
 	e := NewEngineUnderTest(t.Name())
@@ -129,7 +129,7 @@ func TestTerminating_ACancelReadBeforeTheMarkKeepsTheTerminateReason(t *testing.
 	g.AddTransition("Ask", workflow.End)
 	mux.HandleGraph("cancelrace/g", g)
 	mux.HandleTask("cancelrace/ask", func(ctx context.Context, f *workflow.Flow) error {
-		_, err := f.Interrupt(nil, nil)
+		_, err := f.Interrupt("", nil, nil)
 		return err
 	})
 	e := NewEngineUnderTest(t.Name())
@@ -197,7 +197,7 @@ func awaitPastAnUnreadablePrompt(t *testing.T, dropWakes bool) {
 	g.AddTransition("Ask", workflow.End)
 	mux.HandleGraph("unreadable/g", g)
 	mux.HandleTask("unreadable/ask", func(ctx context.Context, f *workflow.Flow) error {
-		_, err := f.Interrupt(map[string]any{"question": "go on?"}, nil)
+		_, err := f.Interrupt("", map[string]any{"question": "go on?"}, nil)
 		return err
 	})
 	e := NewEngineUnderTest(t.Name())
@@ -272,7 +272,7 @@ func TestTerminating_ACancelWhoseRootLeftIsANoOp(t *testing.T) {
 	g.AddTransition("Ask", workflow.End)
 	mux.HandleGraph("cancelgone/g", g)
 	mux.HandleTask("cancelgone/ask", func(ctx context.Context, f *workflow.Flow) error {
-		_, err := f.Interrupt(nil, nil)
+		_, err := f.Interrupt("", nil, nil)
 		return err
 	})
 	e := NewEngineUnderTest(t.Name())
@@ -411,7 +411,7 @@ func TestTerminating_TheDetectorWaitsForTheClose(t *testing.T) {
 		return err
 	})
 	mux.HandleTask("detected/ask", func(ctx context.Context, f *workflow.Flow) error {
-		_, err := f.Interrupt(nil, nil)
+		_, err := f.Interrupt("", nil, nil)
 		return err
 	})
 	e := NewEngineUnderTest(t.Name())
@@ -479,7 +479,7 @@ func TestTerminating_ARunningFlowsKeptRecord(t *testing.T) {
 	mux.HandleGraph("keptrecord/g", g)
 	mux.HandleTask("keptrecord/first", func(ctx context.Context, f *workflow.Flow) error { return nil })
 	mux.HandleTask("keptrecord/second", func(ctx context.Context, f *workflow.Flow) error {
-		_, err := f.Interrupt(nil, nil)
+		_, err := f.Interrupt("", nil, nil)
 		return err
 	})
 	e := NewEngineUnderTest(t.Name())

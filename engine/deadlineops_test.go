@@ -88,7 +88,7 @@ func TestDeadline_AResumeCutShortBeforeItsTransactionIs503(t *testing.T) {
 	g.AddTransition("A", workflow.End)
 	mux.HandleGraph("dlresume/g", g)
 	mux.HandleTask("dlresume/a", func(ctx context.Context, f *workflow.Flow) error {
-		yield, err := f.Interrupt(nil, nil)
+		yield, err := f.Interrupt("", nil, nil)
 		if yield || err != nil {
 			return err
 		}
@@ -133,7 +133,7 @@ func TestDeadline_ALostResumeCommitIs504(t *testing.T) {
 	mux.HandleGraph("dltwo/g", g)
 	mux.HandleTask("dltwo/src", func(ctx context.Context, f *workflow.Flow) error { return nil })
 	mux.HandleTask("dltwo/ask", func(ctx context.Context, f *workflow.Flow) error {
-		yield, err := f.Interrupt(nil, nil)
+		yield, err := f.Interrupt("", nil, nil)
 		if yield || err != nil {
 			return err
 		}

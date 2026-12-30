@@ -93,7 +93,7 @@ func TestSharedCallerInterrupt_EachLeafIsResumedInTurn(t *testing.T) {
 						}
 					}
 					var answer map[string]any
-					yield, err := f.Interrupt(map[string]any{"branch": branch}, &answer)
+					yield, err := f.Interrupt("", map[string]any{"branch": branch}, &answer)
 					if yield || err != nil {
 						return err
 					}

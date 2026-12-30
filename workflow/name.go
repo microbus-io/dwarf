@@ -16,7 +16,7 @@ limitations under the License.
 
 package workflow
 
-// nameRule describes a valid graph name, task name, task URL or workflow URL, for error messages.
+// nameRule describes a valid graph name, task name, interrupt name, task URL or workflow URL, for error messages.
 const nameRule = "names and URLs are 1 to 512 printable ASCII characters, neither beginning nor ending with a space"
 
 // maxNameLen is the width of the columns a name or a URL is stored in (workflow_name, workflow_url, task_name,
@@ -24,7 +24,7 @@ const nameRule = "names and URLs are 1 to 512 printable ASCII characters, neithe
 // entry point comes in the middle of the flow, at the transition that inserts its step.
 const maxNameLen = 512
 
-// IsValidName reports whether name is a valid graph name or task name: 1 to 512 printable ASCII characters (a space
+// IsValidName reports whether name is a valid graph name, task name or interrupt name: 1 to 512 printable ASCII characters (a space
 // through '~'), neither beginning nor ending with a space. "Charge", "Pay Now" and "billing.charge" are valid; "",
 // " Charge", "Café" and "Line\nBreak" are not.
 func IsValidName(name string) bool {

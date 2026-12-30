@@ -84,7 +84,7 @@ func TestDeepsubgraphflow(t *testing.T) {
 	mux.HandleGraph("deepnest.verify:0/g"+strconv.Itoa(depth), leafG)
 	mux.HandleTask("deepnest.verify:0/leaf", func(ctx context.Context, f *workflow.Flow) error {
 		var rd map[string]any
-		yield, err := f.Interrupt(map[string]any{"depth": depth}, &rd)
+		yield, err := f.Interrupt("", map[string]any{"depth": depth}, &rd)
 		if yield || err != nil {
 			return err
 		}

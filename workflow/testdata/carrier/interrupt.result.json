@@ -6,6 +6,7 @@
     ]
   },
   "interrupt": true,
+  "interruptName": "manager-approval",
   "interruptPayload": {
     "question": "approve?"
   }

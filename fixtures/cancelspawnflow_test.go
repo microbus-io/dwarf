@@ -78,7 +78,7 @@ func TestCancelSpawnflow(t *testing.T) {
 		var asked atomic.Int32
 		mux.HandleTask("cancelspawnflow.verify:428/ask", func(ctx context.Context, f *workflow.Flow) error {
 			asked.Add(1)
-			_, err := f.Interrupt(map[string]any{"ask": "proceed?"}, nil)
+			_, err := f.Interrupt("", map[string]any{"ask": "proceed?"}, nil)
 			return err
 		})
 		g := workflow.NewGraph("Caller")

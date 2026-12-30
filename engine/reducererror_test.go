@@ -122,7 +122,7 @@ func TestTerminate_ReducerErrorDoesNotBlockTerminate(t *testing.T) {
 		case "bad":
 			f.SetString("total", "not a number")
 		case "wait":
-			_, err := f.Interrupt(nil, nil)
+			_, err := f.Interrupt("", nil, nil)
 			return err
 		}
 		return nil
@@ -168,7 +168,7 @@ func TestTerminate_UnreadableTailDoesNotBlockTerminate(t *testing.T) {
 		return nil
 	})
 	mux.HandleTask("reducererror.verify:429/b", func(ctx context.Context, f *workflow.Flow) error {
-		_, err := f.Interrupt(nil, nil)
+		_, err := f.Interrupt("", nil, nil)
 		return err
 	})
 
@@ -303,7 +303,7 @@ func TestTerminate_UnresolvableRefDoesNotBlockTerminate(t *testing.T) {
 	mux.HandleGraph("reducererror.verify:429/unresolvable", g)
 	mux.HandleTask("reducererror.verify:429/ua", func(ctx context.Context, f *workflow.Flow) error { return nil })
 	mux.HandleTask("reducererror.verify:429/ub", func(ctx context.Context, f *workflow.Flow) error {
-		_, err := f.Interrupt(nil, nil)
+		_, err := f.Interrupt("", nil, nil)
 		return err
 	})
 

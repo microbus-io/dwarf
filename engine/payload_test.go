@@ -357,7 +357,7 @@ func TestPayloadText_CreateAndResumeRefuseUnstorableText(t *testing.T) {
 	mux.HandleGraph("pt/door/wf", g)
 	mux.HandleTask("pt/door/ask", func(ctx context.Context, f *workflow.Flow) error {
 		var answer map[string]any
-		yield, err := f.Interrupt(nil, &answer)
+		yield, err := f.Interrupt("", nil, &answer)
 		if yield || err != nil {
 			return err
 		}
@@ -477,7 +477,7 @@ func TestPayloadText_ContinueForkAndInterruptRefuseUnstorableText(t *testing.T) 
 	park.AddTransition("Ask", workflow.End)
 	mux.HandleGraph("pt/later/park", park)
 	mux.HandleTask("pt/later/ask", func(ctx context.Context, f *workflow.Flow) error {
-		yield, err := f.Interrupt(map[string]any{"doc": jsontext.Value("\"a\xffb\"")}, nil)
+		yield, err := f.Interrupt("", map[string]any{"doc": jsontext.Value("\"a\xffb\"")}, nil)
 		if yield || err != nil {
 			return err
 		}

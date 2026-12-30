@@ -56,15 +56,15 @@ func TestFlow_PayloadIsValidatedCopiedAndUniform(t *testing.T) {
 		// failure from inside the orchestrator.
 		rf := NewRawFlow()
 		f := &rf.Flow
-		yield, err := f.Interrupt(map[string]any{"score": math.NaN()}, nil)
+		yield, err := f.Interrupt("", map[string]any{"score": math.NaN()}, nil)
 		assert.Error(err)
 		assert.False(yield)
-		_, armed := rf.InterruptRequested()
+		_, _, armed := rf.InterruptRequested()
 		assert.False(armed, "a rejected payload must not arm the interrupt")
 
 		// Same value, struct shape: same outcome.
 		f2 := NewFlow()
-		_, err = f2.Interrupt(struct {
+		_, err = f2.Interrupt("", struct {
 			Score float64 `json:"score"`
 		}{Score: math.Inf(1)}, nil)
 		assert.Error(err)
@@ -78,14 +78,14 @@ func TestFlow_PayloadIsValidatedCopiedAndUniform(t *testing.T) {
 		payload := map[string]any{"question": "approve?"}
 		rf := NewRawFlow()
 		f := &rf.Flow
-		yield, err := f.Interrupt(payload, nil)
+		yield, err := f.Interrupt("", payload, nil)
 		assert.NoError(err)
 		assert.True(yield)
 
 		payload["question"] = "MUTATED"
 		payload["injected"] = true
 
-		got, armed := rf.InterruptRequested()
+		_, got, armed := rf.InterruptRequested()
 		assert.True(armed)
 		assert.Equal("approve?", stateVal(got, "question"))
 		_, injected := stateVal(got, "injected"), got.Has("injected")

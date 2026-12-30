@@ -57,7 +57,7 @@ func TestCancelinterruptedflow(t *testing.T) {
 		return nil
 	})
 	mux.HandleTask("cancelinterruptedflow.verify:428/pause", func(ctx context.Context, f *workflow.Flow) error {
-		yield, err := f.Interrupt(map[string]any{"need": "input"}, nil)
+		yield, err := f.Interrupt("", map[string]any{"need": "input"}, nil)
 		if yield || err != nil {
 			return err
 		}

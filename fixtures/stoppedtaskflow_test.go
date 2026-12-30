@@ -71,7 +71,7 @@ func TestStoppedTask_FanOutInterrupts(t *testing.T) {
 
 	gateB := make(chan struct{})
 	interrupt := func(ctx context.Context, f *workflow.Flow) error {
-		yield, err := f.Interrupt(nil, nil)
+		yield, err := f.Interrupt("", nil, nil)
 		if yield || err != nil {
 			return err
 		}
@@ -145,7 +145,7 @@ func TestStoppedTask_TerminateKeepsWhatWasRecorded(t *testing.T) {
 
 	gateB := make(chan struct{})
 	interrupt := func(ctx context.Context, f *workflow.Flow) error {
-		yield, err := f.Interrupt(nil, nil)
+		yield, err := f.Interrupt("", nil, nil)
 		if yield || err != nil {
 			return err
 		}
@@ -228,7 +228,7 @@ func TestStoppedTask_Linear(t *testing.T) {
 				return ctx.Err()
 			}
 		case "ask":
-			yield, err := f.Interrupt(nil, nil)
+			yield, err := f.Interrupt("", nil, nil)
 			if yield || err != nil {
 				return err
 			}

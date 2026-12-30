@@ -47,7 +47,7 @@ func TestHighestID_AnIDAllocatedAfterTheReadIsAboveIt(t *testing.T) {
 	assert.MustNoError(g.Validate())
 	mux.HandleGraph("highestid/wf", g)
 	mux.HandleTask("highestid/wait", func(ctx context.Context, f *workflow.Flow) error {
-		_, err := f.Interrupt(nil, nil)
+		_, err := f.Interrupt("", nil, nil)
 		return err
 	})
 	e := NewEngineUnderTest(t.Name())

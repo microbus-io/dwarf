@@ -157,13 +157,13 @@ func TestConcurrentInterrupt_FirstWriterWins(t *testing.T) {
 	mux.HandleTask("cip/split", func(ctx context.Context, f *workflow.Flow) error { return nil })
 	// IX interrupts immediately - the first writer.
 	mux.HandleTask("cip/ix", func(ctx context.Context, f *workflow.Flow) error {
-		_, err := f.Interrupt(map[string]any{"branch": "X"}, nil)
+		_, err := f.Interrupt("", map[string]any{"branch": "X"}, nil)
 		return err
 	})
 	// IY interrupts only after the test releases it (once IX has committed) - the guarded no-op writer.
 	mux.HandleTask("cip/iy", func(ctx context.Context, f *workflow.Flow) error {
 		<-yGate
-		_, err := f.Interrupt(map[string]any{"branch": "Y"}, nil)
+		_, err := f.Interrupt("", map[string]any{"branch": "Y"}, nil)
 		return err
 	})
 	mux.HandleTask("cip/j", func(ctx context.Context, f *workflow.Flow) error { return nil })

@@ -165,7 +165,7 @@ func TestReducehandoffflow(t *testing.T) {
 			"Draft": func(f *workflow.Flow) error {
 				appendMessage(f, "draft")
 				var answer map[string]any
-				yield, err := f.Interrupt(map[string]any{"approve": "draft"}, &answer)
+				yield, err := f.Interrupt("", map[string]any{"approve": "draft"}, &answer)
 				if yield || err != nil {
 					return err
 				}

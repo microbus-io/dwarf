@@ -30,7 +30,7 @@ type FlowOutcome struct {
 	// Error is the task error string. Populated when Status is "failed". A message over 16 KB is cut to that
 	// size and ends with " ... [truncated]".
 	Error string `json:"error,omitzero"`
-	// InterruptPayload is the raw payload from flow.Interrupt(payload). Populated when Status is "interrupted".
+	// InterruptPayload is the raw payload from flow.Interrupt. Populated when Status is "interrupted".
 	InterruptPayload State `json:"interruptPayload,omitzero"`
 	// TerminateReason is the reason string passed to Terminate(flowKey, reason). Populated when Status is
 	// "terminated".

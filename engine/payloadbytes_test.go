@@ -91,7 +91,7 @@ func TestPayloadBytes_EveryWriterCountsWhatItWrites(t *testing.T) {
 	})
 	mux.HandleTask("bytes/ask", func(ctx context.Context, f *workflow.Flow) error {
 		var answer map[string]any
-		yield, err := f.Interrupt(map[string]any{"question": "proceed?"}, &answer)
+		yield, err := f.Interrupt("", map[string]any{"question": "proceed?"}, &answer)
 		if yield || err != nil {
 			return err
 		}

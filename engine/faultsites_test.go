@@ -242,7 +242,7 @@ func registerGate(mux *hosts.Mux, prefix string) {
 	g.AddTransition("Gate", workflow.End)
 	mux.HandleGraph(prefix+"/g", g)
 	mux.HandleTask(prefix+"/gate", func(ctx context.Context, f *workflow.Flow) error {
-		yield, err := f.Interrupt(nil, nil)
+		yield, err := f.Interrupt("", nil, nil)
 		if yield || err != nil {
 			return err
 		}
@@ -594,7 +594,7 @@ func TestFaultSite_InterruptWriteRetried(t *testing.T) {
 	var calls atomic.Int32
 	mux.HandleTask("ftbintr/gate", func(ctx context.Context, f *workflow.Flow) error {
 		calls.Add(1)
-		_, err := f.Interrupt(nil, nil)
+		_, err := f.Interrupt("", nil, nil)
 		return err
 	})
 

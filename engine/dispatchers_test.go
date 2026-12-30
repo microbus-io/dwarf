@@ -1097,7 +1097,7 @@ func TestDispatchers_ResumeOnAReaderRunsOnADispatcher(t *testing.T) {
 		g.AddTransition("B", workflow.End)
 		p.HandleGraph("ronr/g", g)
 		p.HandleTask("ronr/gate", func(ctx context.Context, f *workflow.Flow) error {
-			_, err := f.Interrupt(nil, nil)
+			_, err := f.Interrupt("", nil, nil)
 			return err
 		})
 		p.HandleTask("ronr/b", func(ctx context.Context, f *workflow.Flow) error { ran.Add(1); return nil })

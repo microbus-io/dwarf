@@ -44,7 +44,7 @@ func registerCountedGate(mux *hosts.Mux, prefix string, runs, lastAttempt *atomi
 	mux.HandleTask(prefix+"/gate", func(ctx context.Context, f *workflow.Flow) error {
 		runs.Add(1)
 		lastAttempt.Store(int32(f.Attempt()))
-		yield, err := f.Interrupt(nil, nil)
+		yield, err := f.Interrupt("", nil, nil)
 		if yield || err != nil {
 			return err
 		}

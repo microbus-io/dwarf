@@ -586,7 +586,7 @@ func (e *Engine) forkPlan(ctx context.Context, tx *sequel.Tx, fk *forkCopy) erro
 
 // forkStepColumns are the dwarf_steps columns a fork writes for a copied row, every one but the id.
 var forkStepColumns = []string{"flow_id", "step_depth", "step_token", "task_name", "task_url", "state", "state_bytes",
-	"changes", "changes_bytes", "interrupt_payload", "interrupt_payload_bytes", "state_refs", "lineage_changes", "status",
+	"changes", "changes_bytes", "interrupt_name", "interrupt_payload", "interrupt_payload_bytes", "state_refs", "lineage_changes", "status",
 	"error", "time_budget_ms", "attempt", "redeliveries", "lineage_id", "cohort_size", "cohort_arrivals",
 	"cohort_failures", "cohort_cancellations", "fan_out_ordinal", "predecessor_id", "successor_id", "branch_exit",
 	"fan_in_step_id", "priority", "fairness_key", "fairness_weight", "interrupt_done", "resume_data",
@@ -786,7 +786,7 @@ func (e *Engine) forkWriteChainStep(ctx context.Context, tx *sequel.Tx, fk *fork
 	for k, v := range map[string]any{
 		"state": fl.chainState, "state_bytes": len(fl.chainState), "state_refs": emptyJSON, "changes": emptyJSON,
 		"changes_bytes": len(emptyJSON), "error": "", "subgraph_done": 0, "subgraph_result": emptyJSON,
-		"subgraph_result_bytes": len(emptyJSON), "subgraph_error": emptyJSON, "interrupt_payload": emptyJSON,
+		"subgraph_result_bytes": len(emptyJSON), "subgraph_error": emptyJSON, "interrupt_name": "", "interrupt_payload": emptyJSON,
 		"interrupt_payload_bytes": len(emptyJSON), "branch_exit": 0, "cohort_size": 0,
 		"cohort_arrivals": 0, "cohort_failures": 0, "cohort_cancellations": 0, "advancing": 0, "not_before": forkNow,
 		"lease_expires": forkNow, "updated_at": forkNow,

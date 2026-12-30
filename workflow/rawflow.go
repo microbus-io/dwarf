@@ -256,9 +256,11 @@ func (f *RawFlow) SleepRequested() time.Duration {
 	return max(f.sleepDuration, 0)
 }
 
-// InterruptRequested returns the interrupt payload and true if Interrupt was called.
-func (f *RawFlow) InterruptRequested() (payload State, requested bool) {
-	return f.interruptPayload, f.interrupt
+// InterruptRequested returns the interrupt's name and payload, and true if Interrupt was called. The name is empty if
+// the task left it for the engine to generate. A Flow decoded off the wire from a remote task may carry a name that
+// Interrupt would have refused.
+func (f *RawFlow) InterruptRequested() (name string, payload State, requested bool) {
+	return f.interruptName, f.interruptPayload, f.interrupt
 }
 
 // SubgraphRequested returns the request URL, input state, and true if Subgraph was called. The engine

@@ -70,7 +70,7 @@ func TestResumeLosesToTerminate_Deterministic(t *testing.T) {
 	var runs atomic.Int32
 	mux.HandleTask("rld/gate", func(ctx context.Context, f *workflow.Flow) error {
 		runs.Add(1)
-		yield, err := f.Interrupt(nil, nil)
+		yield, err := f.Interrupt("", nil, nil)
 		if yield || err != nil {
 			return err
 		}

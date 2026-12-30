@@ -173,7 +173,7 @@ func TestStateRefs_UnreadableStateFailsTheStep(t *testing.T) {
 	mux.HandleGraph("unreadable/g", g)
 	mux.HandleTask("unreadable/b", func(ctx context.Context, f *workflow.Flow) error {
 		bRuns.Add(1)
-		yield, err := f.Interrupt(nil, nil)
+		yield, err := f.Interrupt("", nil, nil)
 		if yield || err != nil {
 			return err
 		}
@@ -223,7 +223,7 @@ func TestStateRefs_UnreadableInterruptedStateFailsSnapshot(t *testing.T) {
 		if err := f.Set("seen", true); err != nil {
 			return err
 		}
-		_, err := f.Interrupt(nil, nil)
+		_, err := f.Interrupt("", nil, nil)
 		return err
 	})
 
@@ -266,7 +266,7 @@ func TestStateRefs_UnreadableSideColumnFailsTheStep(t *testing.T) {
 	mux.HandleGraph("unreadableside/g", g)
 	mux.HandleTask("unreadableside/b", func(ctx context.Context, f *workflow.Flow) error {
 		runs.Add(1)
-		_, err := f.Interrupt(nil, nil)
+		_, err := f.Interrupt("", nil, nil)
 		return err
 	})
 

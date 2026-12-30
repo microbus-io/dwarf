@@ -127,7 +127,7 @@ func TestCancelWalk_WakesTheCoveredWaitsAndLeavesTheExecuting(t *testing.T) {
 	mux.HandleTask("cancelwalk/Nap", func(ctx context.Context, f *workflow.Flow) error { f.Sleep(time.Hour); return nil })
 	mux.HandleTask("cancelwalk/NapAfter", c.task("NapAfter", noopTask))
 	mux.HandleTask("cancelwalk/Ask", c.task("Ask", func(ctx context.Context, f *workflow.Flow) error {
-		_, err := f.Interrupt(map[string]any{"q": "ok?"}, nil)
+		_, err := f.Interrupt("", map[string]any{"q": "ok?"}, nil)
 		return err
 	}))
 	mux.HandleTask("cancelwalk/Hold", c.task("Hold", func(ctx context.Context, f *workflow.Flow) error { hold.run(); return nil }))
@@ -196,7 +196,7 @@ func TestCancelWalk_LeavesARecoveredHandlersWaitsAlone(t *testing.T) {
 					f.Sleep(time.Hour)
 					return nil
 				}
-				_, err := f.Interrupt(map[string]any{"q": "go on?"}, nil)
+				_, err := f.Interrupt("", map[string]any{"q": "go on?"}, nil)
 				return err
 			}))
 			mux.HandleTask("recovered/After", c.task("After", noopTask))
@@ -253,7 +253,7 @@ func TestCancelWalk_ARunningStepsPromptInEitherOrder(t *testing.T) {
 			mux.HandleTask("runningprompt/A", func(ctx context.Context, f *workflow.Flow) error {
 				a.run()
 				var out map[string]any
-				yield, err := f.Interrupt(map[string]any{"q": "still there?"}, &out)
+				yield, err := f.Interrupt("", map[string]any{"q": "still there?"}, &out)
 				if !yield && err == nil {
 					resumed.Store(true)
 				}
@@ -390,7 +390,7 @@ func TestCancelWalk_AWokenLeafLeavesNoRecord(t *testing.T) {
 	mux.HandleGraph("rerecord/g", g)
 	interrupt := func(q string) func(ctx context.Context, f *workflow.Flow) error {
 		return func(ctx context.Context, f *workflow.Flow) error {
-			_, err := f.Interrupt(map[string]any{"q": q}, nil)
+			_, err := f.Interrupt("", map[string]any{"q": q}, nil)
 			return err
 		}
 	}
@@ -496,7 +496,7 @@ func TestCancelWalk_APartialWakeThroughASharedCaller(t *testing.T) {
 	var c counter
 	interrupt := func(q string) func(ctx context.Context, f *workflow.Flow) error {
 		return func(ctx context.Context, f *workflow.Flow) error {
-			_, err := f.Interrupt(map[string]any{"q": q}, nil)
+			_, err := f.Interrupt("", map[string]any{"q": q}, nil)
 			return err
 		}
 	}

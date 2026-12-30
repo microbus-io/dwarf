@@ -183,7 +183,7 @@ func registerCarrierWire(mux *hosts.Mux) {
 		var out struct {
 			Answer string `json:"answer"`
 		}
-		yield, err := f.Interrupt(map[string]any{"question": "ship it?"}, &out)
+		yield, err := f.Interrupt("", map[string]any{"question": "ship it?"}, &out)
 		if yield || err != nil {
 			return err
 		}

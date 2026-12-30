@@ -60,7 +60,7 @@ func deepTreeMux() *hosts.Mux {
 	mux.HandleTask("sum/mid-task", call("sum/leaf"))
 	mux.HandleTask("sum/ask", func(ctx context.Context, f *workflow.Flow) error {
 		var answer map[string]any
-		yield, err := f.Interrupt(map[string]any{"q": "?"}, &answer)
+		yield, err := f.Interrupt("", map[string]any{"q": "?"}, &answer)
 		if yield || err != nil {
 			return err
 		}

@@ -62,7 +62,7 @@ func TestInterruptpersistflow(t *testing.T) {
 			creations++
 			f.SetString("ticketID", "TICKET-1")
 		}
-		yield, err := f.Interrupt(map[string]any{"awaiting": "resolution"}, nil)
+		yield, err := f.Interrupt("", map[string]any{"awaiting": "resolution"}, nil)
 		if yield || err != nil {
 			return err
 		}

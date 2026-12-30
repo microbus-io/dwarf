@@ -420,7 +420,7 @@ func TestWedgeSweep_OrphanedSubgraphChildTerminated(t *testing.T) {
 		return err
 	})
 	mux.HandleTask("orphanchild.verify:0/k", func(ctx context.Context, f *workflow.Flow) error {
-		yield, err := f.Interrupt(map[string]any{"awaiting": true}, nil)
+		yield, err := f.Interrupt("", map[string]any{"awaiting": true}, nil)
 		if yield || err != nil {
 			return err
 		}

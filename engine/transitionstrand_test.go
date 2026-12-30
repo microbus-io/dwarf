@@ -494,7 +494,7 @@ func TestOrphanSweep_RecoversLostTransitionBesideLiveSibling(t *testing.T) {
 			mux.HandleTask("livesibling/a", func(ctx context.Context, f *workflow.Flow) error { runsA.Add(1); return f.Set("a", 1) })
 			mux.HandleTask("livesibling/b", func(ctx context.Context, f *workflow.Flow) error {
 				if sibling == "interrupted" {
-					if yield, err := f.Interrupt(nil, nil); yield || err != nil {
+					if yield, err := f.Interrupt("", nil, nil); yield || err != nil {
 						return err
 					}
 				} else if f.Attempt() == 0 {

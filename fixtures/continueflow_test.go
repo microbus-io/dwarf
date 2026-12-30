@@ -198,7 +198,7 @@ func TestContinue_BuildsOnTheNamedFlow(t *testing.T) {
 		case "fail":
 			return errors.New("failed on purpose")
 		case "park":
-			if yield, err := f.Interrupt(nil, nil); yield || err != nil {
+			if yield, err := f.Interrupt("", nil, nil); yield || err != nil {
 				return err
 			}
 		case "block":

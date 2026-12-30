@@ -553,7 +553,7 @@ func TestGracefulCancelFlow(t *testing.T) {
 		mux.HandleTask("gracefulcancelflow.verify:428/irp-i", func(ctx context.Context, f *workflow.Flow) error {
 			iRuns.Add(1)
 			var resume map[string]any
-			yield, err := f.Interrupt(map[string]any{"ask": "approve?"}, &resume)
+			yield, err := f.Interrupt("", map[string]any{"ask": "approve?"}, &resume)
 			if yield || err != nil {
 				return err
 			}

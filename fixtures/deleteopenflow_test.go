@@ -54,7 +54,7 @@ func TestDeleteOpenflow(t *testing.T) {
 			started <- struct{}{}
 			<-release
 		case "park":
-			if yield, err := f.Interrupt(nil, nil); yield || err != nil {
+			if yield, err := f.Interrupt("", nil, nil); yield || err != nil {
 				return err
 			}
 		}

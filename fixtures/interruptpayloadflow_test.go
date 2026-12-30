@@ -58,7 +58,7 @@ func TestInterruptpayloadflow(t *testing.T) {
 		return nil
 	})
 	mux.HandleTask("interruptpayloadflow.verify:428/ask", func(ctx context.Context, f *workflow.Flow) error {
-		yield, err := f.Interrupt(map[string]any{
+		yield, err := f.Interrupt("", map[string]any{
 			"question": "pick one",
 			"options":  []string{"a", "b"},
 		}, nil)
@@ -112,7 +112,7 @@ func TestInterruptpayloadflow_AskAgain(t *testing.T) {
 	again.AddTransition("Ask", workflow.End)
 	mux.HandleGraph("interruptpayloadflow.verify:428/again", again)
 	mux.HandleTask("interruptpayloadflow.verify:428/askagain", func(ctx context.Context, f *workflow.Flow) error {
-		yield, err := f.Interrupt(map[string]any{"question": fmt.Sprintf("round %d", f.Attempt())}, nil)
+		yield, err := f.Interrupt("", map[string]any{"question": fmt.Sprintf("round %d", f.Attempt())}, nil)
 		if yield || err != nil {
 			return err
 		}
@@ -140,7 +140,7 @@ func TestInterruptpayloadflow_AskAgain(t *testing.T) {
 	})
 	for _, name := range []string{"first", "second"} {
 		mux.HandleTask("interruptpayloadflow.verify:428/"+name, func(ctx context.Context, f *workflow.Flow) error {
-			yield, err := f.Interrupt(map[string]any{"question": name}, nil)
+			yield, err := f.Interrupt("", map[string]any{"question": name}, nil)
 			if yield || err != nil {
 				return err
 			}

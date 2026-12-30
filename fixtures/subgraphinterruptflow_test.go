@@ -69,7 +69,7 @@ func TestSubgraphinterruptflow(t *testing.T) {
 	})
 	mux.HandleTask("subgraphinterruptflow.verify:428/pause", func(ctx context.Context, f *workflow.Flow) error {
 		var resumeData map[string]any
-		yield, err := f.Interrupt(map[string]any{"need": "input"}, &resumeData)
+		yield, err := f.Interrupt("", map[string]any{"need": "input"}, &resumeData)
 		if yield || err != nil {
 			return err
 		}

@@ -44,7 +44,7 @@ func TestListOpen_NewestFirstAcrossShards(t *testing.T) {
 	g.AddTransition("A", workflow.End)
 	mux.HandleGraph("listorder/g", g)
 	mux.HandleTask("listorder/a", func(ctx context.Context, f *workflow.Flow) error {
-		_, err := f.Interrupt(nil, nil)
+		_, err := f.Interrupt("", nil, nil)
 		return err
 	})
 

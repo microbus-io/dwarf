@@ -264,7 +264,7 @@ func startWideflow(t *testing.T, eng *engine.Engine) {
 		return nil
 	})
 	mux.HandleTask("wideflow.verify:428/wait", func(ctx context.Context, f *workflow.Flow) error {
-		yield, err := f.Interrupt(nil, nil)
+		yield, err := f.Interrupt("", nil, nil)
 		if yield || err != nil {
 			return err
 		}

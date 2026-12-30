@@ -79,7 +79,7 @@ func TestLostbranchflow(t *testing.T) {
 		// L contributes and interrupts; a Cancel lands while it waits, and the Resume after it is preempted.
 		"interrupted": func(ctx context.Context, f *workflow.Flow) error {
 			f.Set("trail", []string{"L asked"})
-			yield, err := f.Interrupt(map[string]any{"question": "?"}, nil)
+			yield, err := f.Interrupt("", map[string]any{"question": "?"}, nil)
 			if yield || err != nil {
 				return err
 			}

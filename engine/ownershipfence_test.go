@@ -285,7 +285,7 @@ func TestResume_ConcurrentResumesOfOneLeaf(t *testing.T) {
 			var in struct {
 				V int `json:"v"`
 			}
-			yield, err := f.Interrupt(nil, &in)
+			yield, err := f.Interrupt("", nil, &in)
 			if yield || err != nil {
 				return err
 			}
@@ -539,7 +539,7 @@ func staleResumeOfAReinterruptedLeaf(t *testing.T, freeze string, sibling bool) 
 	mux.HandleTask("reinterrupt/j", noop)
 	mux.HandleTask("reinterrupt/gate", func(ctx context.Context, f *workflow.Flow) error {
 		var r reply
-		yield, err := f.Interrupt(map[string]any{"round": f.Attempt()}, &r)
+		yield, err := f.Interrupt("", map[string]any{"round": f.Attempt()}, &r)
 		if yield || err != nil {
 			return err
 		}
@@ -557,7 +557,7 @@ func staleResumeOfAReinterruptedLeaf(t *testing.T, freeze string, sibling bool) 
 		if siblingRuns.Add(1) == 1 {
 			<-releaseSibling // interrupt after Gate, so Gate's interrupt is the recorded one
 		}
-		yield, err := f.Interrupt(nil, &r)
+		yield, err := f.Interrupt("", nil, &r)
 		if yield || err != nil {
 			return err
 		}
@@ -691,7 +691,7 @@ func TestResume_AChainIsSelectedFromOneRead(t *testing.T) {
 	}
 	mux.HandleTask("chainsel/gate", func(ctx context.Context, f *workflow.Flow) error {
 		var r reply
-		yield, err := f.Interrupt(map[string]any{"round": f.Attempt()}, &r)
+		yield, err := f.Interrupt("", map[string]any{"round": f.Attempt()}, &r)
 		if yield || err != nil {
 			return err
 		}
@@ -707,7 +707,7 @@ func TestResume_AChainIsSelectedFromOneRead(t *testing.T) {
 		if siblingRuns.Add(1) == 1 {
 			<-releaseSibling // interrupt after Gate, so the root records Gate's caller
 		}
-		yield, err := f.Interrupt(nil, &r)
+		yield, err := f.Interrupt("", nil, &r)
 		if yield || err != nil {
 			return err
 		}

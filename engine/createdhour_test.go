@@ -63,7 +63,7 @@ func createdHourGraphs(mux *hosts.Mux) {
 
 	noop := func(ctx context.Context, f *workflow.Flow) error { return nil }
 	mux.HandleTask("hour/gate", func(ctx context.Context, f *workflow.Flow) error {
-		yield, err := f.Interrupt(map[string]any{"q": "go?"}, nil)
+		yield, err := f.Interrupt("", map[string]any{"q": "go?"}, nil)
 		if yield || err != nil {
 			return err
 		}
@@ -266,7 +266,7 @@ func TestCreatedHour_WrongHourIsNotFound(t *testing.T) {
 	parked.AddTransition("Ask", workflow.End)
 	mux.HandleGraph("wronghour/parked", parked)
 	mux.HandleTask("wronghour/ask", func(ctx context.Context, f *workflow.Flow) error {
-		yield, err := f.Interrupt(map[string]any{"q": "?"}, nil)
+		yield, err := f.Interrupt("", map[string]any{"q": "?"}, nil)
 		if yield || err != nil {
 			return err
 		}

@@ -49,7 +49,7 @@ func TestInterruptflow(t *testing.T) {
 	})
 	mux.HandleTask("interruptflow.verify:428/await-input", func(ctx context.Context, f *workflow.Flow) error {
 		var resumeData map[string]any
-		yield, err := f.Interrupt(map[string]any{"requestedInput": "userInput"}, &resumeData)
+		yield, err := f.Interrupt("", map[string]any{"requestedInput": "userInput"}, &resumeData)
 		if yield || err != nil {
 			return err
 		}

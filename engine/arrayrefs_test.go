@@ -52,7 +52,7 @@ func registerLoop(mux *hosts.Mux, prefix string, steps int, gate bool) {
 		g.SetURL("Gate", prefix+"/gate")
 		chain = append(chain, "Gate")
 		mux.HandleTask(prefix+"/gate", func(ctx context.Context, f *workflow.Flow) error {
-			_, err := f.Interrupt(nil, nil)
+			_, err := f.Interrupt("", nil, nil)
 			return err
 		})
 	}

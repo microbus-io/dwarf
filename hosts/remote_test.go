@@ -250,7 +250,7 @@ func TestRemote_AWaitKeepsAResumedStepsAnswer(t *testing.T) {
 		var answer struct {
 			Approved bool `json:"approved"`
 		}
-		yield, err := f.Interrupt(map[string]any{"ask": "approve?"}, &answer)
+		yield, err := f.Interrupt("", map[string]any{"ask": "approve?"}, &answer)
 		if yield || err != nil {
 			asked.Add(1)
 			return err

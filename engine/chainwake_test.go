@@ -87,3 +87,28 @@ func TestWakeChain_TheNextInterruptIsReadThroughItsIndex(t *testing.T) {
 	plan := explainPlan(t, db, explain, priceOut, nextInterruptedSQL, 7)
 	assert.Contains(plan, "idx_dwarf_steps_interrupted", plan)
 }
+
+// TestInterrupt_ATakenNameIsReadThroughItsIndex pins the plan of an interrupt's search for another step of its flow
+// under its name (interruptNameTakenSQL) to idx_dwarf_steps_interrupt_name. It runs under the flow row's lock, so read
+// through the flow index, the branches of a wide forEach that each ask under a chosen name would read the square of its
+// width there.
+func TestInterrupt_ATakenNameIsReadThroughItsIndex(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	e := NewEngineUnderTest(t.Name())
+	defer e.Shutdown(context.Background())
+	e.SetHost(hosts.NewMux())
+	assert.MustNoError(e.Startup(t.Context()))
+	db := firstShard(e).DB()
+	var explain, priceOut string
+	switch db.DriverName() {
+	case "pgx":
+		explain, priceOut = "EXPLAIN ", "SET LOCAL enable_seqscan = off"
+	case "sqlite":
+		explain = "EXPLAIN QUERY PLAN "
+	default:
+		t.Skip("the plan shapes pinned here are PostgreSQL's and SQLite's")
+	}
+	plan := explainPlan(t, db, explain, priceOut, interruptNameTakenSQL, 7, "approval", 8)
+	assert.Contains(plan, "idx_dwarf_steps_interrupt_name", plan)
+}

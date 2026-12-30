@@ -51,7 +51,7 @@ func TestFinalState_AMissingSpawnIsLogged(t *testing.T) {
 	})
 	mux.HandleTask("finalstate.verify:0/work-or-wait", func(ctx context.Context, f *workflow.Flow) error {
 		if f.GetString("item") == "wait" {
-			_, err := f.Interrupt(nil, nil)
+			_, err := f.Interrupt("", nil, nil)
 			return err
 		}
 		return nil

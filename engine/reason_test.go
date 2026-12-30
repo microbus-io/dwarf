@@ -45,7 +45,7 @@ func TestReason_TerminateAndCancelRefuseAnUnstorableReason(t *testing.T) {
 	assert.NoError(g.Validate())
 	mux.HandleGraph("reason/wf", g)
 	mux.HandleTask("reason/wait", func(ctx context.Context, f *workflow.Flow) error {
-		_, err := f.Interrupt(nil, nil)
+		_, err := f.Interrupt("", nil, nil)
 		return err
 	})
 

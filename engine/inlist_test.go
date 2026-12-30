@@ -95,7 +95,7 @@ func TestLockOrder_TreeOperationsLockAscending(t *testing.T) {
 		return err
 	})
 	ask := func(ctx context.Context, f *workflow.Flow) error {
-		_, err := f.Interrupt(nil, nil)
+		_, err := f.Interrupt("", nil, nil)
 		return err
 	}
 	mux.HandleTask("lockorder/second/ask", ask)

@@ -73,6 +73,7 @@ type Flow struct {
 	redeliver        bool
 	sleepDuration    time.Duration
 	interrupt        bool
+	interruptName    string
 	interruptPayload State
 
 	// Dynamic subgraph request. subgraphURL holds the graph URL the engine LoadGraph's; subgraphInput is
@@ -379,26 +380,36 @@ func (f *Flow) Goto(taskName string) {
 /*
 Interrupt parks the flow to await external input, or returns the resume data once it has arrived.
 
+A name must be unique in its flow. If another step of the flow has already interrupted under the same name, whether it
+still waits or was answered, the step fails, and the failure does not go to the task's onError transition. Unique
+includes a name that a step used before it called Retry. The simplest way to keep to the rule is to pass an empty name:
+the engine then generates one, such as "Approve [81234-3]", which is always unique. Choose a name when something outside
+the flow must know it in advance, and make each one distinct: a forEach adds its item ("approval-<item>") and a loop its
+round ("approval-<round>"). A subgraph is a flow of its own, so two subgraphs may use the same name. A step that calls
+Retry may interrupt again under its own name.
+
+A chosen name is 1 to 512 printable ASCII characters, neither beginning nor ending with a space (IsValidName).
+
 On the first call (not yet resumed) it records the interrupt request with the given payload - surfaced to the
 awaiting caller so it can see what input the task needs - and returns yield=true. The task must return
 immediately.
 
 On re-entry after Resume it unmarshals the resume data into out with yield=false and does not re-arm; the task
-proceeds. The payload is any JSON-marshalable value (a struct or a map[string]any); out is a pointer (a *struct or
+proceeds. The name and the payload are ignored then. The payload is any JSON-marshalable value (a struct or a map[string]any); out is a pointer (a *struct or
 *map[string]any) the resume data is unmarshaled into by JSON tag, or nil to ignore it. The returned err is non-nil
-if the payload cannot be marshalled, if out fails to unmarshal, or if this step already parked: a step parks at
+if the name is not valid, if the payload cannot be marshalled, if out fails to unmarshal, or if this step already parked: a step parks at
 most once, so a second Interrupt in one dispatch, or an Interrupt after a Subgraph, is rejected. A rejected call
 does not arm the interrupt. The payload is copied, so
 mutating it after the call does not change what is persisted. Symmetric with Subgraph: any in, pointer out.
 
 	var resume ResumeData
-	yield, err := flow.Interrupt(map[string]any{"request": "userInput"}, &resume)
+	yield, err := flow.Interrupt("", map[string]any{"request": "userInput"}, &resume)
 	if yield {
 	    return nil // parked, awaiting Resume
 	}
 	// proceed with resume
 */
-func (f *Flow) Interrupt(payload any, out any) (yield bool, err error) {
+func (f *Flow) Interrupt(name string, payload any, out any) (yield bool, err error) {
 	if f.interruptDone {
 		if out != nil {
 			err := f.resumeData.Parse(out)
@@ -419,11 +430,15 @@ func (f *Flow) Interrupt(payload any, out any) (yield bool, err error) {
 	if f.interrupt {
 		return false, errors.New("cannot interrupt: step already armed an interrupt this dispatch")
 	}
+	if name != "" && !IsValidName(name) {
+		return false, errors.New("cannot interrupt: invalid name %q: %s", name, nameRule, http.StatusBadRequest)
+	}
 	payloadState, err := NewState(payload)
 	if err != nil {
 		return false, errors.Trace(err)
 	}
 	f.interrupt = true
+	f.interruptName = name
 	f.interruptPayload = payloadState
 	return true, nil
 }

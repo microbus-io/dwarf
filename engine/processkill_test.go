@@ -152,7 +152,7 @@ func newKillHost(child bool, point, runLog string) *killHost {
 	mux.HandleTask("kill/asker", func(ctx context.Context, f *workflow.Flow) error {
 		k.log("Asker", f, "run", 0)
 		var answer map[string]any
-		yield, err := f.Interrupt(map[string]any{"question": "go on?"}, &answer)
+		yield, err := f.Interrupt("", map[string]any{"question": "go on?"}, &answer)
 		if yield || err != nil {
 			return err
 		}

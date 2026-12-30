@@ -68,7 +68,7 @@ func RequestCarrier(f *Flow) Carrier {
 }
 
 // ResultCarrier returns the result direction of f's JSON format, from task server to host: the step's changes
-// and its control signals (Goto, Retry and its backoff, Sleep, Interrupt and its payload, Subgraph and its input).
+// and its control signals (Goto, Retry and its backoff, Sleep, Interrupt with its name and payload, Subgraph and its input).
 // Decoding sets those fields on f and leaves everything else it holds as it was. A reply that arms Redeliver decodes
 // too, so that the host's ValidateResult refuses it: Redeliver is the host's, never a task's.
 func ResultCarrier(f *Flow) Carrier {
@@ -91,6 +91,7 @@ type flowJSON struct {
 	Redeliver                 bool                `json:"redeliver,omitzero"`
 	SleepMillis               int64               `json:"sleepMillis,omitzero"`
 	Interrupt                 bool                `json:"interrupt,omitzero"`
+	InterruptName             string              `json:"interruptName,omitzero"`
 	InterruptPayload          State               `json:"interruptPayload,omitzero"`
 	SubgraphURL               string              `json:"subgraphURL,omitzero"`
 	SubgraphInput             State               `json:"subgraphInput,omitzero"`
@@ -221,6 +222,7 @@ func (f *Flow) putResult(w *flowJSON) {
 	w.Redeliver = f.redeliver
 	w.SleepMillis = f.sleepDuration.Milliseconds()
 	w.Interrupt = f.interrupt
+	w.InterruptName = f.interruptName
 	w.InterruptPayload = f.interruptPayload
 	w.SubgraphURL = f.subgraphURL
 	w.SubgraphInput = f.subgraphInput
@@ -258,6 +260,7 @@ func (f *Flow) takeResult(w *flowJSON) {
 	f.redeliver = w.Redeliver
 	f.sleepDuration = durationOfMillis(w.SleepMillis)
 	f.interrupt = w.Interrupt
+	f.interruptName = w.InterruptName
 	f.interruptPayload = w.InterruptPayload
 	f.subgraphURL = w.SubgraphURL
 	f.subgraphInput = w.SubgraphInput

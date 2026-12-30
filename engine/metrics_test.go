@@ -644,7 +644,7 @@ func TestBacklog_ResumeStampsNotBefore(t *testing.T) {
 	assert.NoError(g.Validate())
 	mux.HandleGraph("resumestamps/g", g)
 	mux.HandleTask("resumestamps/ask", func(ctx context.Context, f *workflow.Flow) error {
-		_, err := f.Interrupt(map[string]any{"q": 1}, nil)
+		_, err := f.Interrupt("", map[string]any{"q": 1}, nil)
 		return err
 	})
 	e := NewEngineUnderTest(t.Name())
@@ -1026,7 +1026,7 @@ func TestMetrics_ClosedCountsEveryTerminalStatus(t *testing.T) {
 	parking.AddTransition("wait", workflow.End)
 	mux.HandleGraph("termmetrics.verify:429/parking", parking)
 	mux.HandleTask("termmetrics.verify:429/wait", func(ctx context.Context, f *workflow.Flow) error {
-		_, _ = f.Interrupt(nil, nil)
+		_, _ = f.Interrupt("", nil, nil)
 		return nil
 	})
 
@@ -1183,7 +1183,7 @@ func TestMetrics_StartedAndClosedBalanceAcrossTrees(t *testing.T) {
 	})
 	mux.HandleTask("treemetrics.verify:429/inner", func(ctx context.Context, f *workflow.Flow) error {
 		if f.GetBool("park") {
-			_, err := f.Interrupt(nil, nil)
+			_, err := f.Interrupt("", nil, nil)
 			return err
 		}
 		return nil
@@ -1311,7 +1311,7 @@ func TestMetrics_ShardOperationSeconds(t *testing.T) {
 	assert.NoError(ask.Validate())
 	mux.HandleGraph("opmetric.verify:428/askg", ask)
 	mux.HandleTask("opmetric.verify:428/ask", func(ctx context.Context, f *workflow.Flow) error {
-		_, err := f.Interrupt(nil, nil)
+		_, err := f.Interrupt("", nil, nil)
 		return err
 	})
 
@@ -1539,7 +1539,7 @@ func TestMetrics_IngressOperations(t *testing.T) {
 	ask.AddTransition("Ask", workflow.End)
 	mux.HandleGraph(askURL, ask)
 	mux.HandleTask("opcalled.verify:428/ask", func(ctx context.Context, f *workflow.Flow) error {
-		_, err := f.Interrupt(nil, nil)
+		_, err := f.Interrupt("", nil, nil)
 		return err
 	})
 	release := make(chan struct{})

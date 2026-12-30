@@ -113,7 +113,7 @@ func TestInterruptSnapshotMatchesResume(t *testing.T) {
 	gateB := make(chan struct{})
 	mux.HandleTask("snapresume.verify:428/src", func(ctx context.Context, f *workflow.Flow) error { return nil })
 	mux.HandleTask("snapresume.verify:428/a", func(ctx context.Context, f *workflow.Flow) error {
-		yield, err := f.Interrupt(map[string]any{"branch": "A"}, nil)
+		yield, err := f.Interrupt("", map[string]any{"branch": "A"}, nil)
 		if yield || err != nil {
 			return err
 		}
@@ -128,7 +128,7 @@ func TestInterruptSnapshotMatchesResume(t *testing.T) {
 		case <-ctx.Done():
 			return ctx.Err()
 		}
-		yield, err := f.Interrupt(map[string]any{"branch": "B"}, nil)
+		yield, err := f.Interrupt("", map[string]any{"branch": "B"}, nil)
 		if yield || err != nil {
 			return err
 		}
@@ -212,7 +212,7 @@ func TestInterruptSnapshotFollowsTheRecordedInterrupt(t *testing.T) {
 					return ctx.Err()
 				}
 			}
-			yield, err := f.Interrupt(map[string]any{"branch": branch}, nil)
+			yield, err := f.Interrupt("", map[string]any{"branch": branch}, nil)
 			if yield || err != nil {
 				return err
 			}
@@ -299,7 +299,7 @@ func TestInterruptParallelSubgraphResume(t *testing.T) {
 	})
 	mux.HandleTask("psub.verify:428/inner", func(ctx context.Context, f *workflow.Flow) error {
 		var resume map[string]any
-		yield, err := f.Interrupt(map[string]any{"n": f.GetInt("n")}, &resume)
+		yield, err := f.Interrupt("", map[string]any{"n": f.GetInt("n")}, &resume)
 		if yield || err != nil {
 			return err
 		}

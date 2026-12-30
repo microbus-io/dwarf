@@ -79,7 +79,7 @@ func TestRedeliverflow(t *testing.T) {
 			var answer struct {
 				Approved bool `json:"approved"`
 			}
-			yield, err := f.Interrupt(map[string]any{"ask": "approve?"}, &answer)
+			yield, err := f.Interrupt("", map[string]any{"ask": "approve?"}, &answer)
 			if err != nil {
 				return err
 			}
@@ -240,7 +240,7 @@ func TestRedeliverflow(t *testing.T) {
 		g.AddTransition("Gate", workflow.End)
 		mux.HandleGraph("redeliverflow.verify:428/reset", g)
 		mux.HandleTask("redeliverflow.verify:428/gate", func(ctx context.Context, f *workflow.Flow) error {
-			_, err := f.Interrupt(nil, nil)
+			_, err := f.Interrupt("", nil, nil)
 			return err
 		})
 		var mu sync.Mutex

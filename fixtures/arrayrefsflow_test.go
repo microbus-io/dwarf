@@ -126,7 +126,7 @@ func TestArrayrefsflow(t *testing.T) {
 				if err != nil {
 					return err
 				}
-				if yield, err := f.Interrupt(map[string]any{"waiting": len(history)}, nil); err != nil || yield {
+				if yield, err := f.Interrupt("", map[string]any{"waiting": len(history)}, nil); err != nil || yield {
 					return err
 				}
 				return addMessage(f, history)

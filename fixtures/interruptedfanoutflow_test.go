@@ -61,7 +61,7 @@ func TestInterruptedfanoutflow(t *testing.T) {
 		return nil
 	})
 	mux.HandleTask("interruptedfanoutflow.verify:428/b", func(ctx context.Context, f *workflow.Flow) error {
-		yield, err := f.Interrupt(map[string]any{"branch": "B"}, nil)
+		yield, err := f.Interrupt("", map[string]any{"branch": "B"}, nil)
 		if yield || err != nil {
 			return err
 		}
