@@ -57,8 +57,13 @@ func hasArchiveDay(t *testing.T, e *Engine, day int) bool {
 
 // makeArchiveDay makes a day's archive tables on shard 1, as the archive does.
 func makeArchiveDay(t *testing.T, e *Engine, day int) error {
+	return makeArchiveDayOn(t, e, 1, day)
+}
+
+// makeArchiveDayOn is makeArchiveDay on the given shard.
+func makeArchiveDayOn(t *testing.T, e *Engine, shard, day int) error {
 	t.Helper()
-	sh, err := e.db.Shard(1)
+	sh, err := e.db.Shard(shard)
 	if err != nil {
 		return err
 	}

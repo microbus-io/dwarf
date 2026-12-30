@@ -94,7 +94,7 @@ func AwaitDrainedKinds(t *testing.T, e Engine, flowKey, want string, timeout tim
 
 // Resumer is an Engine whose interrupts a helper answers.
 type Resumer interface {
-	Interrupts(ctx context.Context, flowKey string, query workflow.InterruptQuery) ([]workflow.Interrupt, error)
+	Interrupts(ctx context.Context, flowKey string) ([]workflow.Interrupt, error)
 	Resume(ctx context.Context, flowKey string, name string, resumeData any) error
 }
 
@@ -107,7 +107,7 @@ func ResumeOnly(ctx context.Context, e Resumer, flowKey string, resumeData any) 
 // ResumeTask answers the one prompt of the named task that waits in a flow and beneath it, or, for an empty task, the one
 // prompt of any. It returns an error if there is not exactly one.
 func ResumeTask(ctx context.Context, e Resumer, flowKey string, task string, resumeData any) error {
-	prompts, err := e.Interrupts(ctx, flowKey, workflow.InterruptQuery{Limit: 1000})
+	prompts, err := e.Interrupts(ctx, flowKey)
 	if err != nil {
 		return err
 	}
@@ -121,7 +121,7 @@ func ResumeTask(ctx context.Context, e Resumer, flowKey string, task string, res
 // OnlyPrompt returns the one prompt that waits in a flow and beneath it, and fails the test if there is not exactly one.
 func OnlyPrompt(t *testing.T, e Resumer, flowKey string) workflow.Interrupt {
 	t.Helper()
-	prompts, err := e.Interrupts(t.Context(), flowKey, workflow.InterruptQuery{Limit: 10})
+	prompts, err := e.Interrupts(t.Context(), flowKey)
 	if err != nil {
 		t.Fatal(err)
 	}

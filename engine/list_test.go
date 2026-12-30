@@ -26,6 +26,7 @@ import (
 	"github.com/microbus-io/dwarf/internal/accessors"
 	"github.com/microbus-io/dwarf/internal/archiver"
 	"github.com/microbus-io/dwarf/internal/database"
+	"github.com/microbus-io/dwarf/internal/diagnostics"
 	"github.com/microbus-io/dwarf/internal/enginetest"
 	"github.com/microbus-io/dwarf/internal/janitor"
 	"github.com/microbus-io/dwarf/internal/keys"
@@ -218,6 +219,138 @@ func TestList_MergeOrdersAcrossShards(t *testing.T) {
 	assert.Equal([][2]int{{2, 2}, {1, 3}, {1, 9}, {2, 7}, {1, 4}}, key(mergeByTime(append([]listRow(nil), rows...), true)))
 }
 
+// TestListClosed_NeverSplitsAnArchiveTime pins the walk that a caller makes with the window alone: whatever its Limit, each
+// page ends with every flow of its last archive time, so the next window, ending at that time, continues with nothing
+// missed and nothing seen twice. The flows are on two shards and two days, most sharing their time with others, on their
+// shard and across the two. Purge's ascending selection keeps to its limit.
+func TestListClosed_NeverSplitsAnArchiveTime(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx := t.Context()
+	e := NewEngineUnderTest(t.Name())
+	defer e.Shutdown(context.Background())
+	e.SetHost(treeMux())
+	for i := 1; i <= 2; i++ {
+		assert.MustNoError(e.SetShard(ShardSpec{Index: i}))
+	}
+	e.archiveGrace = 0
+	assert.MustNoError(e.Startup(ctx))
+	e.drainJanitorKinds(ctx, janitor.JobArchiveRetention)
+
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	// Archive times by age, of the flows on each shard. The oldest two are of the day before.
+	ages := map[int][]time.Duration{
+		1: {time.Minute, 2 * time.Minute, 2 * time.Minute, 2 * time.Minute, 3 * time.Minute, 25 * time.Hour, 25 * time.Hour},
+		2: {2 * time.Minute, 2 * time.Minute, 3 * time.Minute, 3 * time.Minute, 25 * time.Hour},
+	}
+	for shard, at := range ages {
+		sh, err := e.db.Shard(shard)
+		assert.MustNoError(err)
+		for i, age := range at {
+			archived := now.Add(-age)
+			day := archiver.DayOf(archived, e.dayLength())
+			assert.MustNoError(makeArchiveDayOn(t, e, shard, day))
+			expr, arg := database.SQLTime(sh.DB().DriverName(), archived)
+			table := migrations.FlowsTable(day)
+			_, err := sh.DB().ExecContext(ctx, "INSERT INTO "+table+" (flow_id, flow_token, workflow_url, workflow_name, graph, graph_hash, status, root_flow_id, time_budget_ms, created_hour, archived_at)"+
+				" VALUES (?, 'tok', 'u', 'W', ?, '', '"+workflow.StatusCompleted+"', ?, 1000, 1, "+expr+")", 100+i, []byte("{}"), 100+i, arg)
+			assert.MustNoError(err)
+		}
+		assert.MustNoError(e.archiveOn(shard).Refresh(ctx))
+	}
+
+	window := workflow.Query{FromTime: now.Add(-48 * time.Hour), ToTime: now, Limit: 100}
+	all, err := e.ListClosed(ctx, window)
+	assert.MustNoError(err)
+	assert.Must(assert.Len(all, 12))
+	for limit := 1; limit <= 13; limit++ {
+		var walked []workflow.FlowSummary
+		q := window
+		q.Limit = limit
+		for {
+			page, err := e.ListClosed(ctx, q)
+			assert.MustNoError(err)
+			walked = append(walked, page...)
+			if len(page) < limit {
+				break
+			}
+			q.ToTime = page[len(page)-1].ArchivedAt
+		}
+		assert.Equal(all, walked, "limit %d", limit)
+	}
+	window.Limit = 1
+	first, err := e.ListClosed(ctx, window)
+	assert.NoError(err)
+	assert.Len(first, 1, "a time of its own is not padded")
+	window.Limit = 2
+	first, err = e.ListClosed(ctx, window)
+	assert.NoError(err)
+	assert.Len(first, 6, "the second flow's time is shared by five, over both shards")
+	rows, err := e.listArchived(ctx, window, 2, true, "purge")
+	assert.NoError(err)
+	assert.Len(rows, 2, "ascending keeps to the limit")
+
+	// A walk whose last full page ends at FromTime asks for an empty window next.
+	window.FromTime, window.Limit = all[11].ArchivedAt, 100
+	walked, err := e.ListClosed(ctx, window)
+	assert.NoError(err)
+	assert.Len(walked, 12, "FromTime is inclusive")
+	window.ToTime = walked[11].ArchivedAt
+	walked, err = e.ListClosed(ctx, window)
+	assert.NoError(err)
+	assert.Len(walked, 0)
+}
+
+// TestListClosed_AFlowDeletedMeanwhileDoesNotEndTheWalk pins that a flow deleted after a shard read its page, and before
+// it read the rest of the last archive time, leaves a page of the full Limit: a shorter one says the window holds no more.
+func TestListClosed_AFlowDeletedMeanwhileDoesNotEndTheWalk(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx := t.Context()
+	e := archiveEngine(t, treeMux(), 30)
+	a := e.archiveOn(1)
+	today, err := a.Today(ctx)
+	assert.MustNoError(err)
+	assert.MustNoError(a.EnsureToday(ctx))
+	roots := closedRoots(t, e, 2)
+	for i, age := range []time.Duration{2 * time.Second, time.Second} {
+		moveInto(t, e, roots[i], today)
+		stampArchived(t, e, today, roots[i], time.Now().Add(-age))
+	}
+	q := workflow.Query{FromTime: time.Now().Add(-time.Hour), ToTime: time.Now().Add(time.Hour), Limit: 1}
+	newest, err := e.ListClosed(ctx, q)
+	assert.MustNoError(err)
+	assert.Must(assert.Equal([]int{roots[1]}, idsOf(t, newest)))
+
+	const freeze = diagnostics.CheckpointListClosedPage
+	e.diags.Seams().Break(freeze)
+	defer e.diags.Seams().Resume(freeze)
+	reached := e.diags.Seams().Waiter(freeze)
+	type result struct {
+		flows []workflow.FlowSummary
+		err   error
+	}
+	listed := make(chan result, 1)
+	go func() {
+		flows, err := e.ListClosed(ctx, q)
+		listed <- result{flows, err}
+	}()
+	select {
+	case <-reached:
+	case <-time.After(10 * time.Second * enginetest.TimeoutScale()):
+		t.Fatal("ListClosed never read its page")
+	}
+	assert.MustNoError(e.Delete(ctx, newest[0].FlowKey))
+	e.diags.Seams().Resume(freeze)
+	page := <-listed
+	assert.MustNoError(page.err)
+	assert.Must(assert.Len(page.flows, 1, "the walk goes on"))
+	q.ToTime = page.flows[0].ArchivedAt
+	next, err := e.ListClosed(ctx, q)
+	assert.NoError(err)
+	assert.Equal([]int{roots[0]}, idsOf(t, next), "and reaches the older flow")
+}
+
 // TestListClosed_ADayAPeerDroppedIsReadAgain pins the list over a stale record of the days: a day a peer dropped since
 // this replica's last catalog read fails the shard's statement on its missing table, and the list reads the catalog
 // and runs it again, without the day.
@@ -311,7 +444,7 @@ func TestList_RefusesAnUnstorableTextFilter(t *testing.T) {
 }
 
 // TestList_RequiredInputsAndStatuses pins what the two lists refuse with a 400: no Limit, a Limit over the most a call
-// returns, an empty window, a negative duration, and an unknown status or shard; ListClosed a missing bound on either
+// returns, an inverted window, and an unknown status or shard; ListClosed a missing bound on either
 // side, which ListOpen takes as no bound there; and each list a status of the other's.
 func TestList_RequiredInputsAndStatuses(t *testing.T) {
 	t.Parallel()
@@ -323,7 +456,6 @@ func TestList_RequiredInputsAndStatuses(t *testing.T) {
 	bad := map[string]workflow.Query{
 		"no limit":        {FromTime: time.Now().Add(-time.Hour), ToTime: now.Add(time.Hour)},
 		"limit over":      {FromTime: time.Now().Add(-time.Hour), ToTime: now.Add(time.Hour), Limit: maxListLimit + 1},
-		"empty window":    {FromTime: now, ToTime: now, Limit: 10},
 		"inverted window": {FromTime: time.Now().Add(-time.Hour), ToTime: time.Now().Add(-(2 * time.Hour)), Limit: 10},
 		"unknown status":  {FromTime: time.Now().Add(-time.Hour), ToTime: now.Add(time.Hour), Limit: 10, Status: "bogus"},
 		"invalid shard":   {FromTime: time.Now().Add(-time.Hour), ToTime: now.Add(time.Hour), Limit: 10, Shard: 99},
@@ -347,6 +479,15 @@ func TestList_RequiredInputsAndStatuses(t *testing.T) {
 		assert.NoError(err, "ListOpen: %s", name)
 		_, err = e.ListRecentlyClosed(ctx, q)
 		assert.NoError(err, "ListRecentlyClosed: %s", name)
+	}
+	empty := ok
+	empty.ToTime = empty.FromTime
+	for name, list := range map[string]func(context.Context, workflow.Query) ([]workflow.FlowSummary, error){
+		"ListOpen": e.ListOpen, "ListRecentlyClosed": e.ListRecentlyClosed, "ListClosed": e.ListClosed,
+	} {
+		flows, err := list(ctx, empty)
+		assert.NoError(err, "%s: a window that holds nothing", name)
+		assert.Len(flows, 0, name)
 	}
 	max := ok
 	max.Limit = maxListLimit
@@ -377,17 +518,6 @@ func TestList_RequiredInputsAndStatuses(t *testing.T) {
 		_, err = e.ListRecentlyClosed(ctx, q)
 		assert.Equal(http.StatusBadRequest, errors.StatusCode(err), "ListRecentlyClosed of %s", status)
 	}
-}
-
-// TestList_TheLimitIsAboveAJanitorBatch pins that the lists' maximum Limit stays above the janitor's batch: a batch's
-// trees share one archive time, and a caller paging ListClosed by window cannot page across a tie larger than its Limit.
-func TestList_TheLimitIsAboveAJanitorBatch(t *testing.T) {
-	t.Parallel()
-	assert := testarossa.For(t)
-	e := NewEngine()
-	assert.True(maxListLimit > e.reapBatchRows, "the most a list returns (%d) must exceed a janitor batch (%d rows)", maxListLimit, e.reapBatchRows)
-	assert.True(maxListLimit > e.reapBatch, "and its roots (%d)", e.reapBatch)
-	assert.True(maxListLimit > janitor.MaxBatchFlows, "and an archiving batch's flows (%d)", janitor.MaxBatchFlows)
 }
 
 // TestListClosed_TheDayAfterTodayIsRead pins the one day past today a window reaching past now reads, for a database

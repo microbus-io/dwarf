@@ -19,6 +19,7 @@ package engine
 import (
 	"context"
 	"net/http"
+	"slices"
 	"testing"
 	"time"
 
@@ -37,7 +38,7 @@ func promptsOf(t *testing.T, e *Engine, flowKey string, n int) (prompts []workfl
 	assert := testarossa.For(t)
 	assert.Must(assert.True(enginetest.WaitUntil(t, 10*time.Second, func() bool {
 		var err error
-		prompts, err = e.Interrupts(t.Context(), flowKey, workflow.InterruptQuery{Limit: 1000})
+		prompts, err = e.Interrupts(t.Context(), flowKey)
 		assert.MustNoError(err)
 		return len(prompts) == n
 	}), "waited for %d prompts of %s", n, flowKey))
@@ -141,48 +142,19 @@ func TestInterrupts_ListsTheLeavesOfTheTree(t *testing.T) {
 		if want == 0 {
 			continue
 		}
-		under, err := e.Interrupts(ctx, p.FlowKey, workflow.InterruptQuery{Limit: 10})
+		under, err := e.Interrupts(ctx, p.FlowKey)
 		assert.MustNoError(err)
 		assert.Len(under, want, "under the flow of %s", p.TaskName)
 		assert.Contains(namesOf(under), "approval")
 	}
 
-	// Pages of every size put together are the whole list, and a page shorter than its limit is the last.
-	for limit := 1; limit <= 6; limit++ {
-		var paged []workflow.Interrupt
-		after := ""
-		for {
-			page, err := e.Interrupts(ctx, rootKey, workflow.InterruptQuery{After: after, Limit: limit})
-			assert.MustNoError(err)
-			paged = append(paged, page...)
-			if len(page) < limit {
-				break
-			}
-			after = page[len(page)-1].StepKey
-		}
-		assert.Equal(all, paged, "in pages of %d", limit)
-	}
-
-	// The position holds once its prompt is answered.
 	assert.MustNoError(e.Resume(ctx, all[2].FlowKey, all[2].Name, nil))
-	left := promptsOf(t, e, rootKey, 4)
-	waits := map[string]bool{}
-	for _, p := range left {
-		waits[p.StepKey] = true
-	}
-	for i, p := range all {
-		if waits[p.StepKey] {
-			continue
-		}
-		page, err := e.Interrupts(ctx, rootKey, workflow.InterruptQuery{After: p.StepKey, Limit: 10})
-		assert.MustNoError(err)
-		assert.Len(page, len(all)-1-i, "after the answered prompt")
-	}
+	assert.Equal(slices.Delete(slices.Clone(all), 2, 3), promptsOf(t, e, rootKey, 4), "the answered one is gone, and the rest are as they were")
 
 	// None once the tree is being terminated, nor once it has closed.
 	assert.MustNoError(e.Terminate(ctx, rootKey, "test"))
 	for range 2 {
-		prompts, err := e.Interrupts(ctx, rootKey, workflow.InterruptQuery{Limit: 10})
+		prompts, err := e.Interrupts(ctx, rootKey)
 		assert.NoError(err)
 		assert.NotNil(prompts)
 		assert.Len(prompts, 0)
@@ -190,25 +162,14 @@ func TestInterrupts_ListsTheLeavesOfTheTree(t *testing.T) {
 	}
 	closedKey, _, err := e.Run(ctx, "prompts/closes", nil, nil)
 	assert.MustNoError(err)
-	prompts, err := e.Interrupts(ctx, closedKey, workflow.InterruptQuery{Limit: 10})
+	prompts, err := e.Interrupts(ctx, closedKey)
 	assert.NoError(err)
 	assert.Len(prompts, 0)
 
-	for name, tc := range map[string]struct {
-		key    string
-		query  workflow.InterruptQuery
-		status int
-	}{
-		"no limit":          {rootKey, workflow.InterruptQuery{}, http.StatusBadRequest},
-		"a limit over":      {rootKey, workflow.InterruptQuery{Limit: maxListLimit + 1}, http.StatusBadRequest},
-		"a malformed key":   {"nonsense", workflow.InterruptQuery{Limit: 1}, http.StatusBadRequest},
-		"a malformed After": {rootKey, workflow.InterruptQuery{After: rootKey, Limit: 1}, http.StatusBadRequest},
-		"another shard's":   {rootKey, workflow.InterruptQuery{After: "2" + all[0].StepKey[1:], Limit: 1}, http.StatusBadRequest},
-		"an unknown flow":   {rootKey[:len(rootKey)-16] + "0123456789abcdef", workflow.InterruptQuery{Limit: 1}, http.StatusNotFound},
-	} {
-		_, err := e.Interrupts(ctx, tc.key, tc.query)
-		assert.Equal(tc.status, errors.StatusCode(err), "%s: %v", name, err)
-	}
+	_, err = e.Interrupts(ctx, "nonsense")
+	assert.Equal(http.StatusBadRequest, errors.StatusCode(err))
+	_, err = e.Interrupts(ctx, rootKey[:len(rootKey)-16]+"0123456789abcdef")
+	assert.Equal(http.StatusNotFound, errors.StatusCode(err))
 }
 
 // TestInterrupts_ACallerThatAskedBeforeIsNoPrompt pins that a step is told from its child by the park it owns, not by its
@@ -252,7 +213,7 @@ func TestInterrupts_ACallerThatAskedBeforeIsNoPrompt(t *testing.T) {
 	assert.Equal([]string{"parent"}, namesOf(promptsOf(t, e, flowKey, 1)))
 	assert.MustNoError(enginetest.ResumeOnly(ctx, e, flowKey, nil))
 	assert.Must(assert.True(enginetest.WaitUntil(t, 10*time.Second, func() bool {
-		prompts, err := e.Interrupts(ctx, flowKey, workflow.InterruptQuery{Limit: 10})
+		prompts, err := e.Interrupts(ctx, flowKey)
 		assert.MustNoError(err)
 		return len(prompts) > 0
 	}), "the child never asked"))
@@ -265,9 +226,9 @@ func TestInterrupts_ACallerThatAskedBeforeIsNoPrompt(t *testing.T) {
 	assert.Equal([]string{"child"}, namesOf(promptsOf(t, e, flowKey, 1)))
 }
 
-// TestInterrupts_AnAnsweredPromptLeavesAFullPage pins that a prompt answered after Interrupts selected the waiting steps
-// is left out and the next one takes its place, so a short page still means the last.
-func TestInterrupts_AnAnsweredPromptLeavesAFullPage(t *testing.T) {
+// TestInterrupts_APromptAnsweredMeanwhileIsLeftOut pins that a prompt answered after Interrupts selected the waiting steps,
+// and before it read them, is left out.
+func TestInterrupts_APromptAnsweredMeanwhileIsLeftOut(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
 	ctx := t.Context()
@@ -303,7 +264,7 @@ func TestInterrupts_AnAnsweredPromptLeavesAFullPage(t *testing.T) {
 	}
 	listed := make(chan result, 1)
 	go func() {
-		prompts, err := e.Interrupts(ctx, flowKey, workflow.InterruptQuery{Limit: 3})
+		prompts, err := e.Interrupts(ctx, flowKey)
 		listed <- result{prompts, err}
 	}()
 	select {

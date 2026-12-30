@@ -202,7 +202,7 @@ func TestPayloadVer_ReadersRefuseNewerFlows(t *testing.T) {
 	assert.NoError(db.QueryRowContext(ctx, "SELECT step_token FROM dwarf_steps WHERE step_id=?", stepID).Scan(&stepToken))
 	setFlowPayloadVer(t, db, flowID, payloadVer+1)
 
-	_, err = e.Interrupts(ctx, fk, workflow.InterruptQuery{Limit: 1})
+	_, err = e.Interrupts(ctx, fk)
 	if assert.Error(err) {
 		assert.Contains(err.Error(), "payload is in format")
 		assert.Equal(http.StatusNotImplemented, errors.StatusCode(err))

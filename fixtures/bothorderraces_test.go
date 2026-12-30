@@ -172,7 +172,7 @@ func TestConcurrentInterrupt_EachKeepsItsPrompt(t *testing.T) {
 	release()
 	awaitPropagatedInterrupts(t, e, fk, 2, time.Minute)
 
-	prompts, err := e.Interrupts(ctx, fk, workflow.InterruptQuery{Limit: 10})
+	prompts, err := e.Interrupts(ctx, fk)
 	assert.MustNoError(err)
 	asked := map[string]string{}
 	for _, p := range prompts {

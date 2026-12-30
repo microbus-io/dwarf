@@ -1648,9 +1648,10 @@ func (e *Engine) Summary(ctx context.Context, flowKey string) (summary *workflow
 	return e.summary(ctx, flowKey)
 }
 
-// Interrupts lists the prompts that a flow waits on: the interrupts, in the flow and in every subgraph beneath it, that
-// have not been answered. A flow is interrupted from its first prompt on, while its other branches still run, so more
-// may follow. A step that called a subgraph is not listed; the subgraph's own prompts are.
+// Interrupts returns the prompts that a flow waits on: the interrupts, in the flow and in every subflow beneath it, that
+// have not been answered, in the order in which their steps were created. A flow is interrupted from its first prompt on,
+// while its other branches still run, so more may follow. A step that called a subgraph is not listed; the subflow's own
+// prompts are.
 //
 // Any flow key works, a subgraph child's included. The list is empty for a flow that waits on nothing, and for one that
 // is being terminated, which takes no Resume. Prompts come in the order in which their steps were created. A page holds
@@ -1658,15 +1659,14 @@ func (e *Engine) Summary(ctx context.Context, flowKey string) (summary *workflow
 // (query.After). A branch that interrupts while you page can fall behind that position, so to be sure of every prompt,
 // start again from the beginning.
 //
-// Returns 404 for an unknown key, including a deleted flow, and 400 for a malformed key, a malformed After, or a Limit
-// that is missing or over 65,536.
-func (e *Engine) Interrupts(ctx context.Context, flowKey string, query workflow.InterruptQuery) (interrupts []workflow.Interrupt, err error) {
+// Returns 404 for an unknown key, including a deleted flow, and 400 for a malformed one.
+func (e *Engine) Interrupts(ctx context.Context, flowKey string) (interrupts []workflow.Interrupt, err error) {
 	ctx, release, err := e.admitIngress(ctx, "interrupts")
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
 	defer release(&err)
-	return e.interrupts(ctx, flowKey, query)
+	return e.interrupts(ctx, flowKey)
 }
 
 // Step returns one step by its key, as History lists it but with its State, the input it ran on, and its Changes,
@@ -1687,8 +1687,9 @@ func (e *Engine) Step(ctx context.Context, stepKey string) (step *workflow.FlowS
 // first, ties broken by shard and then newest flow. Query.Limit is required; the window's bounds are not. A
 // Query.Status that is not open is a 400.
 //
-// It has no pagination: an open flow changes under the caller, so a caller wanting other flows narrows the filters or
-// the window. The order across shards compares the times recorded by each shard's own database, so flows updated
+// It shows the latest flows as of now, and is not for paging: a flow that changes moves to the front, so a second call
+// for older flows could miss it. To see more of them, raise the Limit or narrow the filters.
+// The order across shards compares the times recorded by each shard's own database, so flows updated
 // within the clock skew between two shard servers may be listed out of order. A flow that closes leaves this list at
 // once for ListRecentlyClosed, and moves on to ListClosed when it is archived, about a minute later, longer while
 // archiving lags or fails. A flow deleted without archiving - DeleteOnCompletion, a retention of 0 - is never in ListClosed.
@@ -1702,10 +1703,14 @@ func (e *Engine) ListOpen(ctx context.Context, query workflow.Query) (summaries 
 }
 
 // ListClosed returns the closed flows - completed, failed, terminated or cancelled - matching query's filters within
-// its window on when each was archived (FlowSummary.ArchivedAt): at most Query.Limit of them, the most recently
-// archived first, ties broken by shard and then newest flow. A flow is archived, and so listed here, about a minute
-// after it closes, longer while archiving lags or fails; until then it is in ListRecentlyClosed. Query.Limit and
-// both of the window's bounds are required, and a Query.Status that is not closed is a 400.
+// its window on when each was archived (FlowSummary.ArchivedAt): the most recently archived first, ties broken by shard
+// and then newest flow. It returns the first Query.Limit of them and every other one archived in the same millisecond as
+// the last, so it can return more than Query.Limit. Flows are archived in batches that share a time, so on a busy
+// system that is often a few hundred more; with IncludeSubgraphs, a flow with a very large tree can add the whole tree.
+//
+// A flow is archived, and so listed here, about a minute after it closes, longer while archiving lags or fails; until then
+// it is in ListRecentlyClosed. Query.Limit and both of the window's bounds are required, and a Query.Status that is not
+// closed is a 400.
 //
 // A window is cut to what the archive can hold: nothing before the retention's first day (SetRetention), nothing
 // archived after now; a window outside both returns no flows. What is left may reach at most 31 days of the archive -
@@ -1714,9 +1719,11 @@ func (e *Engine) ListOpen(ctx context.Context, query workflow.Query) (summaries 
 // compare to the millisecond. At a retention of 0 nothing
 // is archived, so nothing new is listed.
 //
-// It has no pagination and no cursor. An archived flow never changes, so a caller can walk a time range in windows,
-// each ending just after the oldest ArchivedAt it holds, dropping the flows already held: flows archived together
-// share one ArchivedAt. A caller polling forward from its last check up to now sees each flow once, provided its newest
+// An archived flow never changes, so a caller can walk a time range: while a call returns Query.Limit flows or more, call
+// again with ToTime set to the ArchivedAt of the last one. ToTime is exclusive and no call splits a millisecond, so the
+// walk returns each flow once.
+//
+// A caller polling forward from its last check up to now sees each flow once, provided its newest
 // bound stays behind now by more than archiving a tree takes: flows archived together are stamped with their batch's
 // start, so they can appear after a later stamp has. That is seconds, but a tree too large for one batch is copied
 // over many and listed once the copy is done, stamped with the time it began - minutes, or hours for the very largest.
@@ -1728,7 +1735,7 @@ func (e *Engine) ListClosed(ctx context.Context, query workflow.Query) (summarie
 		return nil, errors.Trace(err)
 	}
 	defer release(&err)
-	limit, err := listLimit(query.Limit)
+	limit, err := listLimit(query)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -1751,8 +1758,8 @@ func (e *Engine) ListClosed(ctx context.Context, query workflow.Query) (summarie
 // only its window, and a flow deleted without archiving is never in it.
 //
 // A flow marked for deletion is not listed. At a retention of 0 nothing is archived: a closed flow is listed here until
-// it is deleted, about a minute after it closes. Like ListOpen it has no pagination, and flows closed within the clock
-// skew between two shard servers may be listed out of order.
+// it is deleted, about a minute after it closes. Like ListOpen it shows the latest flows as of now and is not for
+// paging, and flows closed within the clock skew between two shard servers may be listed out of order.
 func (e *Engine) ListRecentlyClosed(ctx context.Context, query workflow.Query) (summaries []workflow.FlowSummary, err error) {
 	ctx, release, err := e.admitIngress(ctx, "list_recently_closed")
 	if err != nil {

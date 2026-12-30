@@ -154,7 +154,7 @@ func TestInterruptParallelSubgraphResume(t *testing.T) {
 
 	awaitPropagatedInterrupts(t, eng, flowKey, 2, time.Minute)
 	assert.Equal(2, interruptedStepCount(t, eng, flowKey))
-	prompts, err := eng.Interrupts(ctx, flowKey, workflow.InterruptQuery{Limit: 10})
+	prompts, err := eng.Interrupts(ctx, flowKey)
 	assert.MustNoError(err)
 	assert.Must(assert.Len(prompts, 2))
 	assert.NoError(eng.Resume(ctx, flowKey, "approval", nil), "stored for the parent, which never asks")

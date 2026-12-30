@@ -1088,15 +1088,14 @@ request and infrastructure failures (a bad request or unknown workflow, the data
 failure* surfaces as `Status == "failed"` with `Error` set, so
 callers don't disambiguate "the workflow rejected my input" from "the engine is down."
 
-**`Interrupts` lists every prompt that waits in a flow and beneath it** (`interrupts.go`), each with its own payload; the state its
+**`Interrupts` returns every prompt that waits in a flow and beneath it, unpaged as `History` is** (`interrupts.go`), each with its own payload; the state its
 task saw is `Step`'s:
 - **A prompt is an interrupted step that owns no park** (`parked_child_flow_id=0`). A caller whose child waits is
   interrupted too, and its `interrupt_name` does not tell it apart: a step that asked, retried and then called a
   subgraph keeps its name (`TestInterrupts_ACallerThatAskedBeforeIsNoPrompt`).
-- **It reads the ids of every waiting step of the tree, then the rows of the page**, since a row holds a payload. A
-  prompt answered in between is left out and the next takes its place, so a page shorter than its limit is always the
-  last (`TestInterrupts_AnAnsweredPromptLeavesAFullPage`). A subflow's are picked from the tree's by its descendants.
-- **Do not put the page's position or order into the selection's SQL:** a range on `step_id` draws SQLite to
+- **It reads the ids of every waiting step of the tree, then their rows in chunks.** A prompt answered in between is left
+  out (`TestInterrupts_APromptAnsweredMeanwhileIsLeftOut`). A subflow's are picked from the tree's by its descendants.
+- **Do not order the selection in SQL, nor bound its `step_id`:** a range on `step_id` draws SQLite to
   `idx_dwarf_steps_flow_id`, which reads every step of the tree
   (`TestInterrupts_TheSelectionIsReadThroughItsIndex`).
 - A terminating tree's list is empty, since it takes no Resume. A cancelling tree's prompts are listed: a Resume
@@ -4394,7 +4393,7 @@ the engine's:
 - **`dwarf_flows_removed`**, recorded once per shard per Purge call from the roots its statements marked, what
   committed before a failure included (`TestJanitorContract_APartialPurgeCountsWhatItRemoved`), and per Delete.
 - **Two invariants cross the boundary.** Fork's `lockRows` must keep conflicting with the janitor's root lock (see
-  `lockRows`), and `maxListLimit` must stay above a janitor batch (`TestList_TheLimitIsAboveAJanitorBatch`).
+  `lockRows`).
 - **The `TestJanitorContract_*` tests** pin what the engine relies on: the readings forgotten at a restart and a failed
   Startup, every sweep kind reported from the start, and no turn taken on a shard this replica only reads.
 
@@ -5451,7 +5450,7 @@ merges the shards in Go (`mergeByTime`) and keeps the first `Limit`. Both are st
 call (the per-shard debug path is `ShardInfo` + `Query.Shard`). `Limit` is required, at most `maxListLimit` (65,536).
 - **`ListOpen`** reads the live tables only, the open statuses only. Ordered by `updated_at DESC`, ties by shard,
   then `flow_id DESC`. Its window, optional (one table per shard however wide), filters `updated_at`.
-- **Every list's row joins three things beside the flow row** (`summaryJoins`): the step it stopped at, its caller
+- **Every list's row joins two things beside the flow row** (`summaryJoins`): its caller
   step (`ParentStepKey`) and its root flow (`RootFlowKey`), each a primary-key lookup in the same table set, since a
   tree is created on one shard and archived in one move. They are left joins, so they never drop a row, and the
   caller and root joins key on `NULLIF` so a root looks neither up: a list without `IncludeSubgraphs` reads what it
@@ -5494,14 +5493,20 @@ call (the per-shard debug path is `ShardInfo` + `Query.Shard`). `Limit` is requi
   `Limit` on the wire.
 - **The merge compares two servers' clocks**, so flows within the skew of each other can swap, or swap across the
   cut; the godocs say so. And `ListClosed`'s days are cut by this process's clock while its bounds compare the
-  database's, so a tree archived in the skew at the window's newer edge can be missed. **A tie is a janitor batch**
-  (`archived_at` is the move's transaction start), which is why `maxListLimit` must stay above `reapBatchRows`
-  (`TestList_TheLimitIsAboveAJanitorBatch`): a caller paging by window cannot page across a tie larger than its
-  `Limit`. That bounds a roots-only list (`reapBatch`, 500 roots); with `IncludeSubgraphs` a batch's one tree, which it
-  takes however large, can be a tie of more flows than any `Limit`. On the dialects storing milliseconds (all but PostgreSQL) batches on different shards can share one, so a
-  tie can reach shards x a batch's flow cap (`janitor.MaxBatchFlows`, 4,096): at 16 shards, the whole maximum. And **commit order is not stamp order** - a
-  long batch stamped earlier can commit after a later one - so the godoc tells a walk to keep its newest bound a few
-  seconds behind now. Neither list has a cursor or a promise of a stable walk.
+  database's, so a tree archived in the skew at the window's newer edge can be missed.
+- **`ListClosed` never splits a tie, so its window alone walks the archive.** A janitor's batch shares one `archived_at`
+  (the move's transaction start), so a page cut at `Limit` can end inside one, and a caller moving `ToTime` back would
+  then lose the rest or see some twice. Each shard that fills its `Limit` reads all the flows of its last archive time
+  and **adds** the ones its page lacked. Do not replace the page's with that read's: a flow deleted between the two would
+  shorten the page, and a page under `Limit` ends the walk
+  (`TestListClosed_AFlowDeletedMeanwhileDoesNotEndTheWalk`). The merge keeps every flow of the time it cuts at. A shard's own cut is never newer than the merge's, so no shard lacks a flow the merge
+  needs. The page is then larger than `Limit`: by up to a batch a job (`reapBatch`, 500 roots), and with
+  `IncludeSubgraphs` by a tree however large. **Commit order is not stamp order** - a long batch stamped earlier can
+  commit after a later one - so the godoc tells a walk to keep its newest bound a few seconds behind now. A
+  window of equal bounds is empty and not an error, since a walk that ends on `FromTime` asks for it. Pinned by
+  `TestListClosed_NeverSplitsAnArchiveTime`.
+- **The live lists are not for walking, and have no cursor:** a flow that changes moves to the front, so a walk by time
+  misses it. A walk by creation would not, but no index has that order, so every call would sort every open flow.
 - **`Purge` takes the exact oldest `Limit` across shards from the archive only**, through the same merge (ascending),
   so it removes what `ListClosed` lists, and inherits the 31-day cap: a retention purge goes a month at a time, as the godoc and [Driving Flows](https://docs.dwarf.run/building-workflows/flows/) say, rather than `Purge`
   walking a longer window itself - the cap bounds what one call touches.

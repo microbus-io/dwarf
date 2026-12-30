@@ -264,7 +264,7 @@ func TestInterruptNameFlow_NotReused(t *testing.T) {
 			}
 			prompts++
 			assert.Must(assert.True(prompts < 10))
-			waiting, err := eng.Interrupts(ctx, flowKey, workflow.InterruptQuery{Limit: 10})
+			waiting, err := eng.Interrupts(ctx, flowKey)
 			assert.MustNoError(err)
 			assert.Must(assert.True(len(waiting) > 0))
 			assert.MustNoError(eng.Resume(ctx, waiting[0].FlowKey, waiting[0].Name, nil))

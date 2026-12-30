@@ -59,8 +59,8 @@ type Query struct {
 	// Error, TerminateReason, CancelReason, and the flow key. Any '%' or '_' in the value is matched literally, not as a wildcard, so "a_b" matches only
 	// "a_b" (not "axb") and "50%" matches only a literal "50%".
 	Search string `json:"search,omitzero"`
-	// Limit is the most flows a list returns, and the most roots Purge removes: required, at most
-	// 65,536. The result is the first Limit in the call's order across every shard queried. A search over many days
-	// wants a low Limit; a walk through a time range wants short windows.
+	// Limit is the most flows ListOpen and ListRecentlyClosed return, and the most roots Purge removes: required, at most
+	// 65,536. ListClosed returns that many and every other flow archived in the same millisecond as the last. The result
+	// is the first in the call's order across every shard queried. A search over many days wants a low Limit.
 	Limit int `json:"limit,omitzero"`
 }

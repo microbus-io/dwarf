@@ -34,13 +34,3 @@ type Interrupt struct {
 	// InterruptedAt is when the step interrupted.
 	InterruptedAt time.Time `json:"interruptedAt,omitzero"`
 }
-
-// InterruptQuery is one page of the prompts that Engine.Interrupts lists.
-type InterruptQuery struct {
-	// After is the StepKey of the last prompt of the page before. Empty starts from the beginning. It is a position only,
-	// so it can be used after that prompt has been answered.
-	After string `json:"after,omitzero"`
-	// Limit is the most prompts to return: required, at most 65,536. A payload can be up to the engine's payload limit
-	// and nothing bounds a page's total, so keep the limit low when payloads are large.
-	Limit int `json:"limit,omitzero"`
-}

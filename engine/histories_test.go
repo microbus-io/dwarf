@@ -1019,7 +1019,7 @@ func (r *hRunner) settle() {
 	if r.m.root.status == workflow.StatusInterrupted {
 		// Every prompt that waits is listed, each under its task's name with its own payload, on a step that holds its
 		// runs so far.
-		prompts, err := r.e.Interrupts(ctx, r.flowKey, workflow.InterruptQuery{Limit: 100})
+		prompts, err := r.e.Interrupts(ctx, r.flowKey)
 		assert.MustNoError(err)
 		assert.Len(prompts, len(r.m.interrupts), "the prompts that wait")
 		for _, s := range r.m.interrupts {

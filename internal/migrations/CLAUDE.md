@@ -513,7 +513,7 @@ row's width; check on PostgreSQL that the table does not grow far past `n_live_t
 **Indexes here are earned by load-bearing hot-path queries** - candidate selection, the claim CAS, fan-in, the
 tree walks, the janitor - and each is paid for on every INSERT and every status transition of the busiest tables
 in the system. The lists and `Purge` are the opposite: an **arbitrary query surface** (status, workflow URL/name,
-task name, fairness key, priority, age range, free-text search, in any combination). There is no index
+fairness key, priority, age range, free-text search, in any combination). There is no index
 set that covers a cross-product, and adding one per filter would tax the write path to speed up an operator
 screen. So most list filters are deliberately unindexed (see the `fairness_key` catalog row), and that is a
 decision, not an omission.

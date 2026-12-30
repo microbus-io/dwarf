@@ -202,7 +202,7 @@ func (tr *reachTree) read(ctx context.Context, e *Engine, op, key string) (any, 
 	case "history":
 		return e.History(ctx, key)
 	case "interrupts":
-		return e.Interrupts(ctx, key, workflow.InterruptQuery{Limit: 10})
+		return e.Interrupts(ctx, key)
 	case "step":
 		return e.Step(ctx, key)
 	case "await":

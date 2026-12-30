@@ -35,9 +35,9 @@ import (
 // interrupted step that owns no park. A caller whose child waits is interrupted too, and its interrupt_name does not
 // tell it apart, since a step that asked, retried and then called a subgraph keeps its name. The flow rows are read by
 // root_flow_id and their interrupted steps through idx_dwarf_steps_interrupted, on MySQL and MariaDB by
-// interrupted_flow_id with the index named (nextInterruptedMySQL). It takes no position, order or limit: no index
-// holds a tree's prompts in step order, so they would save no read, and a range or an order on step_id draws a planner
-// to idx_dwarf_steps_flow_id or the primary key, which read the steps that do not wait too (SQLite took the first).
+// interrupted_flow_id with the index named (nextInterruptedMySQL). It takes no order: no index holds a tree's
+// prompts in step order, and an order or a range on step_id draws a planner to idx_dwarf_steps_flow_id or the primary
+// key, which read the steps that do not wait too (SQLite took the first).
 func waitingPromptsSQL(driver string) string {
 	const where = " f.root_flow_id=? AND s.parked_child_flow_id=0"
 	if driver == "mysql" || driver == "mariadb" {
@@ -48,28 +48,12 @@ func waitingPromptsSQL(driver string) string {
 		" WHERE s.status='" + workflow.StatusInterrupted + "' AND" + where
 }
 
-// interrupts lists the prompts that wait in a flow and its subflows, by step id. It reads the ids of all of them, then
-// the rows of the page alone, since each holds a payload. A prompt answered between the two reads is left out and the
-// next one takes its place, so a page shorter than its limit is always the last.
-func (e *Engine) interrupts(ctx context.Context, flowKey string, query workflow.InterruptQuery) (_ []workflow.Interrupt, err error) {
-	limit, err := listLimit(query.Limit)
-	if err != nil {
-		return nil, errors.Trace(err)
-	}
+// interrupts returns the prompts that wait in a flow and its subflows, by step id. It reads the ids of all of them, then
+// their rows in chunks. A prompt answered between the two reads is left out.
+func (e *Engine) interrupts(ctx context.Context, flowKey string) (_ []workflow.Interrupt, err error) {
 	shardNum, flowHour, flowID, flowToken, err := keys.ParseFlowKey(flowKey)
 	if err != nil {
 		return nil, errors.Trace(err)
-	}
-	after := 0
-	if query.After != "" {
-		afterShard, _, _, afterStep, _, err := keys.ParseStepKey(query.After)
-		if err != nil {
-			return nil, errors.Trace(err)
-		}
-		if afterShard != shardNum {
-			return nil, errors.New("After is not a step of the flow", http.StatusBadRequest)
-		}
-		after = afterStep
 	}
 	sh, err := e.db.Shard(shardNum)
 	if err != nil {
@@ -120,26 +104,25 @@ func (e *Engine) interrupts(ctx context.Context, flowKey string, query workflow.
 			within[id] = true
 		}
 	}
-	stepIDs, err := waitingPrompts(ctx, db, rootID, after, within)
+	stepIDs, err := waitingPrompts(ctx, db, rootID, within)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
 	e.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointInterruptsSelected)
 	prompts := []workflow.Interrupt{}
-	for len(stepIDs) > 0 && len(prompts) < limit {
-		n := min(len(stepIDs), limit-len(prompts), inListChunk)
-		page, err := readPrompts(ctx, db, shardNum, stepIDs[:n])
+	for chunk := range slices.Chunk(stepIDs, inListChunk) {
+		read, err := readPrompts(ctx, db, shardNum, chunk)
 		if err != nil {
 			return nil, errors.Trace(err)
 		}
-		prompts, stepIDs = append(prompts, page...), stepIDs[n:]
+		prompts = append(prompts, read...)
 	}
 	return prompts, nil
 }
 
-// waitingPrompts returns the ids of a tree's steps that wait on a prompt, past after, ascending: those of the flows in
-// within, or of every flow if it is nil.
-func waitingPrompts(ctx context.Context, db *sequel.DB, rootID, after int, within map[int]bool) ([]int, error) {
+// waitingPrompts returns the ids of a tree's steps that wait on a prompt, ascending: those of the flows in within, or
+// of every flow if it is nil.
+func waitingPrompts(ctx context.Context, db *sequel.DB, rootID int, within map[int]bool) ([]int, error) {
 	rows, err := db.QueryContext(ctx, waitingPromptsSQL(db.DriverName()), rootID)
 	if err != nil {
 		return nil, errors.Trace(err)
@@ -151,7 +134,7 @@ func waitingPrompts(ctx context.Context, db *sequel.DB, rootID, after int, withi
 		if err := rows.Scan(&flowID, &stepID); err != nil {
 			return nil, errors.Trace(err)
 		}
-		if stepID > after && (within == nil || within[flowID]) {
+		if within == nil || within[flowID] {
 			stepIDs = append(stepIDs, stepID)
 		}
 	}

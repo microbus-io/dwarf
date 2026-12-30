@@ -220,8 +220,8 @@ per archived step: at 20 GB they came every 35-45 s and most of a step's WAL was
   happens when this job is behind. By the time a slow peer's roots are overdue, a job keeping up has passed them: they
   are a sweep's.
 - **An atomic batch holds at most `MaxBatchFlows` (4,096) flows**, whatever its rows and bytes allow: every flow of a
-  batch gets one archive time, and `ListClosed` cannot page across a tie larger than its `Limit`, so the lists'
-  maximum must stay above it. A tree of more goes alone (`TestMove_ABatchHoldsAtMostMaxBatchFlows`).
+  batch gets one archive time, and `ListClosed` returns a time's flows whole, so this bounds by how much a page passes its
+  `Limit`. A tree of more goes alone (`TestMove_ABatchHoldsAtMostMaxBatchFlows`).
 - **The job reports its own gauges** - its series of `dwarf_archive_lag_seconds` and of `dwarf_archive_failing_seconds`
   (labelled with the job's name, `job="fast_archiving_1"`) - registered on the meter when it is added, observed only
   while its janitor is active, and unregistered when it is removed or the janitor stops. The engine reads nothing of

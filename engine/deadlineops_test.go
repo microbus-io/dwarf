@@ -155,7 +155,7 @@ func TestDeadline_ALostResumeCommitIs503(t *testing.T) {
 	}
 	assert.Must(assert.True(enginetest.WaitUntil(t, 10*time.Second, func() bool { return interrupted() == 2 }), "both branches never interrupted"))
 
-	prompts, err := e.Interrupts(t.Context(), fk, workflow.InterruptQuery{Limit: 10})
+	prompts, err := e.Interrupts(t.Context(), fk)
 	assert.MustNoError(err)
 	assert.Must(assert.Len(prompts, 2))
 	fault := diagnostics.Join(diagnostics.FaultResumeCommitLost, strconv.Itoa(flowID))

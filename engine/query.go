@@ -30,6 +30,7 @@ import (
 
 	"github.com/microbus-io/dwarf/internal/archiver"
 	"github.com/microbus-io/dwarf/internal/database"
+	"github.com/microbus-io/dwarf/internal/diagnostics"
 	"github.com/microbus-io/dwarf/internal/keys"
 	"github.com/microbus-io/dwarf/internal/migrations"
 	"github.com/microbus-io/dwarf/workflow"
@@ -37,10 +38,7 @@ import (
 	"github.com/microbus-io/sequel"
 )
 
-// maxListLimit is the most flows a list returns in a call, and the most prompts Interrupts does. It must stay above the janitor's batch
-// (reapBatch roots, about reapBatchRows flows): a batch's trees share one archived_at, and a caller paging ListClosed
-// by window cannot page across a tie larger than its Limit (TestList_TheLimitIsAboveAJanitorBatch). A batch takes at
-// least one tree however large, so with IncludeSubgraphs one tree of more flows than this is a tie no walk pages across.
+// maxListLimit is the greatest Limit of a list and of Purge.
 const maxListLimit = 65536
 
 // maxArchiveWindowDays is the most archive days a ListClosed window may reach, after clamping: today and the 30 before
@@ -177,14 +175,14 @@ func (e *Engine) summary(ctx context.Context, flowKey string) (_ *workflow.FlowS
 }
 
 // listLimit checks the Limit of a query, required and at most maxListLimit, and returns it.
-func listLimit(limit int) (int, error) {
-	if limit <= 0 {
-		return 0, errors.New("Limit is required: the most entries to return", http.StatusBadRequest)
+func listLimit(query workflow.Query) (int, error) {
+	if query.Limit <= 0 {
+		return 0, errors.New("Limit is required: at most how many flows to return", http.StatusBadRequest)
 	}
-	if limit > maxListLimit {
-		return 0, errors.New("Limit %d is over the most a call returns, %d", limit, maxListLimit, http.StatusBadRequest)
+	if query.Limit > maxListLimit {
+		return 0, errors.New("Limit %d is over the most a call returns, %d", query.Limit, maxListLimit, http.StatusBadRequest)
 	}
-	return limit, nil
+	return query.Limit, nil
 }
 
 // listWindow is a query's time window: from lower, inclusive, to upper, exclusive. A bound the query leaves out is
@@ -193,15 +191,15 @@ type listWindow struct {
 	lower, upper time.Time
 }
 
-// listWindowOf returns the query's window, the lower bound before the upper. With bounds required, it needs both
-// FromTime and ToTime.
+// listWindowOf returns the query's window. With bounds required, it needs both FromTime and ToTime. Equal bounds are a
+// window that holds nothing, not an error: a walk of ListClosed whose last page ends at FromTime asks for it.
 func listWindowOf(query workflow.Query, required bool) (listWindow, error) {
 	if required && (query.FromTime.IsZero() || query.ToTime.IsZero()) {
 		return listWindow{}, errors.New("the call needs a window: a lower bound (FromTime) and an upper bound (ToTime)", http.StatusBadRequest)
 	}
 	w := listWindow{lower: query.FromTime, upper: query.ToTime}
-	if !w.lower.IsZero() && !w.upper.IsZero() && !w.lower.Before(w.upper) {
-		return listWindow{}, errors.New("the time window is empty: FromTime is not before ToTime", http.StatusBadRequest)
+	if !w.lower.IsZero() && !w.upper.IsZero() && w.lower.After(w.upper) {
+		return listWindow{}, errors.New("the time window is inverted: FromTime is after ToTime", http.StatusBadRequest)
 	}
 	return w, nil
 }
@@ -262,7 +260,7 @@ func (e *Engine) listRecentlyClosed(ctx context.Context, query workflow.Query) (
 // newest updated first across shards, with listOpen's statement. op names the operation for its turn's metric. It
 // serves ListOpen, ListRecentlyClosed and the tests (accessors.ListLive), which list every status at once.
 func (e *Engine) listLive(ctx context.Context, query workflow.Query, statuses []string, op string) ([]workflow.FlowSummary, error) {
-	limit, err := listLimit(query.Limit)
+	limit, err := listLimit(query)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -329,9 +327,14 @@ func (e *Engine) listLive(ctx context.Context, query workflow.Query, statuses []
 	return summariesOf(merged[:min(len(merged), limit)]), nil
 }
 
-// listArchived lists the archived flows - ListClosed, and Purge's selection - at most limit of them across shards, in
-// mergeByTime's order on archived_at: newest first, or ascending. op names the operation for its turn's metric. Each shard reads every archive day the window reaches in one UNION ALL, each table's
-// newest (or oldest) limit under an outer limit; the live tables are never read.
+// listArchived lists the archived flows - ListClosed, and Purge's selection - in mergeByTime's order on archived_at:
+// newest first, or ascending. op names the operation for its turn's metric. Each shard reads every archive day the window
+// reaches in one UNION ALL, each table's newest (or oldest) limit under an outer limit; the live tables are never read.
+//
+// Ascending, it returns at most limit flows. Newest first, it never splits the flows of one archive time: it returns
+// the first limit and every other flow of the last one's time, so a caller goes on with that time as its window's
+// exclusive end, and neither misses a flow nor sees one twice. Each shard does the same, and that is enough for the merge:
+// the limit-th time over every shard is no older than any one shard's limit-th.
 func (e *Engine) listArchived(ctx context.Context, query workflow.Query, limit int, ascending bool, op string) ([]listRow, error) {
 	now := time.Now()
 	w, err := listWindowOf(query, true)
@@ -397,8 +400,8 @@ func (e *Engine) listArchived(ctx context.Context, query workflow.Query, limit i
 			conds[0] = strings.Replace(conds[0], "f.status='", "+f.status='", 1)
 		}
 		timeConds, timeArgs := timeConditions(db.DriverName(), "f.archived_at", query)
-		branchWhere := strings.Join(append(conds, timeConds...), " AND ")
-		branchArgs := append(condArgs, timeArgs...)
+		branchWhere := strings.Join(append(slices.Clone(conds), timeConds...), " AND ")
+		branchArgs := append(slices.Clone(condArgs), timeArgs...)
 		read := func() ([]listRow, error) {
 			days := a.DaysIn(fromDay, toDay)
 			if len(days) == 0 {
@@ -410,8 +413,7 @@ func (e *Engine) listArchived(ctx context.Context, query workflow.Query, limit i
 				// Each branch is a derived table so it can carry its own ORDER BY and limit on every dialect: SQLite
 				// allows neither on a compound member, and SQL Server allows an ORDER BY in a derived table only with
 				// OFFSET/FETCH, which LIMIT_OFFSET is there.
-				// The branch names its own day, so a caller acting on a row (Purge) finds its table without reading the
-				// day back from archived_at as the driver parsed it, which on MySQL follows the DSN's loc.
+				// The branch names its own day, so a caller acting on a row (Purge) finds its table.
 				branches[i] = "SELECT * FROM (SELECT " + summaryColumns + ", " + strconv.Itoa(d) + " AS archive_day FROM " +
 					migrations.FlowsTable(d) + " f" +
 					summaryJoins(flowTables{flows: migrations.FlowsTable(d), steps: migrations.StepsTable(d)}) +
@@ -433,7 +435,42 @@ func (e *Engine) listArchived(ctx context.Context, query workflow.Query, limit i
 				}
 				got = append(got, lr)
 			}
-			return got, errors.Trace(rows.Err())
+			if err := rows.Err(); err != nil || ascending || len(got) < limit {
+				return got, errors.Trace(err)
+			}
+			rows.Close()
+			// The limit may have split the flows of the last archive time, which are all in one day, so the rest of them
+			// are added. Do not replace the ones read above with this read's: a flow deleted between the two would leave
+			// fewer than limit, which tells the caller that the window holds no more.
+			e.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointListClosedPage)
+			last := got[len(got)-1]
+			have := map[int]bool{}
+			for _, lr := range got {
+				if lr.at.Equal(last.at) {
+					have[lr.flowID] = true
+				}
+			}
+			tie := query
+			tie.FromTime, tie.ToTime = last.at, last.at.Add(time.Millisecond)
+			tieConds, tieArgs := timeConditions(db.DriverName(), "f.archived_at", tie)
+			tied, err := db.QueryContext(ctx, "SELECT "+summaryColumns+", "+strconv.Itoa(last.day)+" AS archive_day FROM "+
+				migrations.FlowsTable(last.day)+" f"+
+				summaryJoins(flowTables{flows: migrations.FlowsTable(last.day), steps: migrations.StepsTable(last.day)})+
+				" WHERE "+strings.Join(append(slices.Clone(conds), tieConds...), " AND "), append(slices.Clone(condArgs), tieArgs...)...)
+			if err != nil {
+				return nil, errors.Trace(err)
+			}
+			defer tied.Close()
+			for tied.Next() {
+				lr, err := scanListRow(tied, shardIdx, true)
+				if err != nil {
+					return nil, errors.Trace(err)
+				}
+				if !have[lr.flowID] {
+					got = append(got, lr)
+				}
+			}
+			return got, errors.Trace(tied.Err())
 		}
 		got, err := read()
 		// The archive's record of its days is its last catalog read, so a day a peer has dropped since fails the
@@ -450,7 +487,11 @@ func (e *Engine) listArchived(ctx context.Context, query workflow.Query, limit i
 		return nil, errors.Trace(err)
 	}
 	merged := mergeByTime(slices.Concat(perShard...), ascending)
-	return merged[:min(len(merged), limit)], nil
+	n := min(len(merged), limit)
+	for !ascending && n > 0 && n < len(merged) && merged[n].at.Equal(merged[n-1].at) {
+		n++
+	}
+	return merged[:n], nil
 }
 
 // mergeByTime orders a list's rows from every shard by their time (updated_at for ListOpen, archived_at for
