@@ -21,10 +21,12 @@ import (
 	jsonv1 "encoding/json"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"maps"
 	"math"
 	"math/rand/v2"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -582,8 +584,8 @@ const maxWeight = 1 << 20
 //
 // It returns a 400 for a spec with a value out of range, and a 409 for an index that is already registered, which
 // cannot be replaced. While Startup runs, once the engine has started, or after Shutdown, it returns a 409. The
-// connection string is checked only at Startup, which fails if it is empty, or with a 400 if two shards have the same
-// one. Never point two shards at one database.
+// connection string is checked only at Startup, which returns a 400 if it is empty or if two shards have the same one.
+// Never point two shards at one database.
 //
 // To change the shards of a running deployment without a maintenance window, restart every replica twice, since a
 // replica that does not know a shard answers a 404 for the flows on it:
@@ -887,10 +889,10 @@ func (e *Engine) SetDebugLogger() error {
 // Startup connects to every shard, applies the schema migrations that each one is missing, and starts running tasks.
 // Until it has returned nil, every operation returns a 503.
 //
-// Startup fails if any shard does. It returns a 400 without a host, or if two shards have the same connection string.
-// On PostgreSQL, it fails unless it connects as the role that owns the dwarf tables. After a failure you can call
-// Startup again. The migrations that completed stay, and the shards that you registered cannot be replaced: to correct
-// one, create a new engine.
+// Startup fails if any shard does. It returns a 400 without a host, without a shard, if a shard has no connection
+// string, or if two shards have the same one. On PostgreSQL, it fails unless it connects as the role that owns the
+// dwarf tables. After a failure you can call Startup again. The migrations that completed stay, and the shards that you
+// registered cannot be replaced: to correct one, create a new engine.
 //
 // ctx bounds Startup only, not the engine that it starts. If ctx ends during a migration, Startup fails, and the
 // migration runs again at the next one. A release can bring a migration that takes long on your data, so give Startup a
@@ -939,6 +941,16 @@ func (e *Engine) Startup(ctx context.Context) error {
 		shards[idx] = database.ShardConfig{DSN: spec.DSN, MaxIdleConns: startupBootstrapConns, MaxOpenConns: startupBootstrapConns}
 	}
 	e.shardsLock.Unlock()
+	if e.testHashedID == "" { // in test mode, no shard and an empty DSN have defaults
+		if len(shards) == 0 {
+			return errors.New("no shard is registered", http.StatusBadRequest)
+		}
+		for _, idx := range slices.Sorted(maps.Keys(shards)) {
+			if shards[idx].DSN == "" {
+				return errors.New("shard %d has no DSN", idx, http.StatusBadRequest)
+			}
+		}
+	}
 	if len(shards) == 0 {
 		// No shard registered: the single default shard, opened at the same bootstrap size.
 		shards[1] = database.ShardConfig{MaxIdleConns: startupBootstrapConns, MaxOpenConns: startupBootstrapConns}
