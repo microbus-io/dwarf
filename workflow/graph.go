@@ -461,12 +461,14 @@ func (g *Graph) Reducers() map[string]Reducer {
 //
 // A valid graph has at least one task and a transition to [End], and every task can be reached from the entry point.
 // Every transition connects tasks of the graph, and its kind, condition and forEach fit together as [Transition]
-// describes. All branches of a fan-out converge at one task marked with [Graph.SetFanIn] before they reach End, and no
-// task can be reached both inside and outside a fan-out, or from two different ones.
+// describes. All branches of a fan-out converge at one task marked with [Graph.SetFanIn] before they reach End, so every
+// task of a branch has a transition. No task can be reached both inside and outside a fan-out, or from two different
+// ones.
 //
 // Validate also checks names, URLs, field names, reducers and the syntax of every condition. It does not find
-// everything that can go wrong in a flow: a branch that ends at a task with no transitions, or whose conditions do not
-// hold, passes Validate but fails the flow. Nor can it tell whether the host serves the tasks' URLs.
+// everything that can go wrong in a flow: a branch passes Validate but fails the flow if none of a task's conditions
+// hold, or if a task that has only an error transition succeeds. Nor can it tell whether the host serves the tasks'
+// URLs.
 func (g *Graph) Validate() error {
 	if !IsValidName(g.name) {
 		return errors.New("invalid graph name %q: %s", g.name, nameRule)
@@ -737,6 +739,17 @@ func (g *Graph) validateLineage(outgoing map[string][]Transition) error {
 			return errors.New(
 				"fan-out source '%s' in graph '%s' has no fan-in task downstream; mark the convergence task with SetFanIn",
 				stripProto(source), g.name,
+			)
+		}
+	}
+
+	// A task of a branch without transitions fails every flow that reaches it. Outside a fan-out, it ends the flow. Do not
+	// ask for a transition other than an error transition: a task that always fails goes on by that one.
+	for _, t := range g.tasks {
+		if stack := stacks[t.Name]; len(stack) > 0 && len(outgoing[t.Name]) == 0 {
+			return errors.New(
+				"task '%s' in graph '%s' is in a branch of fan-out source '%s' and has no transitions; every branch must reach a fan-in task",
+				stripProto(t.Name), g.name, stripProto(stack[len(stack)-1]),
 			)
 		}
 	}

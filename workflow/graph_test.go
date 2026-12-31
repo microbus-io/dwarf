@@ -1659,3 +1659,53 @@ func TestGraph_MermaidLeavesOutAnEmptyColor(t *testing.T) {
 		assert.NotContains(mmd, "stroke:\n")
 	}
 }
+
+// TestGraph_ValidateRejectsABranchThatDeadEnds pins that a task of a fan-out branch needs a transition: without one it
+// fails every flow that reaches it. That holds for a nested fan-in too. An error transition alone is enough, since a
+// task that always fails goes on by it, and outside a fan-out a task without transitions ends the flow.
+func TestGraph_ValidateRejectsABranchThatDeadEnds(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	fanOut := func() *Graph {
+		g := NewGraph("DeadEnd")
+		g.AddTransition("A", "B")
+		g.AddTransition("A", "C")
+		g.AddTransition("B", "Join")
+		g.AddTransition("Join", End)
+		g.SetFanIn("Join")
+		return g
+	}
+	refused := func(g *Graph, task string) {
+		t.Helper()
+		err := g.Validate()
+		if assert.Error(err) {
+			assert.Contains(err.Error(), "task '"+task+"' in graph 'DeadEnd' is in a branch of fan-out source 'A'")
+		}
+	}
+
+	refused(fanOut(), "C")
+	g := fanOut()
+	g.AddTransition("C", "D")
+	refused(g, "D")
+	g = fanOut() // C fans out in turn, and its fan-in goes nowhere
+	g.AddTransition("C", "X")
+	g.AddTransition("C", "Y")
+	g.AddTransition("X", "Inner")
+	g.AddTransition("Y", "Inner")
+	g.SetFanIn("Inner")
+	refused(g, "Inner")
+
+	g = fanOut()
+	g.AddTransitionOnError("C", "Join")
+	assert.NoError(g.Validate())
+	g = fanOut()
+	g.AddTransitionGoto("C", "Join")
+	assert.NoError(g.Validate())
+	g = fanOut()
+	g.AddTransitionWhen("C", "Join", "x > 0")
+	assert.NoError(g.Validate())
+	g = NewGraph("Trunk")
+	g.AddTransitionGoto("A", End)
+	g.AddTransition("A", "B")
+	assert.NoError(g.Validate())
+}
