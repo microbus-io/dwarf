@@ -223,13 +223,16 @@ engine:
   the budget is clamped to, are measured by the shard set as each shard opens (`database.Shard.RTT`, `MaxConnections`)
   and fixed for the run; `shardFacts` derives every shard's sizing and ceiling RTT from them and the specs whenever a
   recompute needs them.
-- **Construction-time only** (return an error if called after `Startup` or `Shutdown`): `SetShard(ShardSpec)`,
+- **Construction-time only** (return an error if called while `Startup` runs, or after `Startup` or `Shutdown`): `SetShard(ShardSpec)`,
   `SetMaxWorkers`, `SetEngineID`, `SetStateCacheSize`, `SetMaxPriority`, `SetRetention`, `SetFlowExpiration`, `SetHost`,
   `SetLogger`, `SetMeterProvider`, `SetTracerProvider` (plus the `SetDebugLogger` convenience). Applying
   these on a running engine would mean opening live connections and mutating a shard set that flow keys already
   encode (`SetShard` - see "Database Sharding"), resizing the worker Crew + candidate
   cache (`SetMaxWorkers`), or re-resolving a frozen provider - so the setter **rejects** it with an explicit error rather
-  than silently no-op'ing. The error is a 409, worded `"<what> cannot be changed after Startup"`.
+  than silently no-op'ing. The error is a 409, worded `"<what> cannot be changed during or after Startup"`. A call while
+  `Startup` runs is refused because `Startup` may have read the value already: a shard registered then would take new
+  flows and never be opened. After a `Startup` that failed the setters work again
+  (`TestSetters_RefuseWhileStartupRuns`).
 
 For the observability providers specifically (`SetLogger`/`SetMeterProvider`/`SetTracerProvider`): the engine
 resolves the logger/tracer/meter once at startup (the logger feeds the worker hot path and is read lock-free; the
@@ -4847,7 +4850,7 @@ before its own bounded wait.
 - **No call is admitted once Shutdown has been called** (`admitIngress` reads `stopRequested` beside `started`, under
   `ingressMu`): `started` stays true until the stop reaches `closeIngress`, so a call arriving during a Startup's
   tail, or while the stop waits on the lock, would otherwise run.
-- **The construction-time setters refuse once Shutdown has been called** (`configFrozen`), on an engine never
+- **The construction-time setters refuse once Shutdown has been called** (`lockConfig`), on an engine never
   started too.
 
 Pinned by `engine/lifecycle_test.go`: a Startup during a stop refused at once; a failed Startup retried; a

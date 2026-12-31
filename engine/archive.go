@@ -47,12 +47,13 @@ const defaultRetentionDays = 30
 // the day on which it was due, the flow is deleted without being archived. Database failures can also delay a deletion.
 //
 // Replicas that run a shard's tasks apply its retention, so use the same value on every replica that shares the
-// database. It returns a 400 if days is negative. Call it before Startup. Once the engine has started, or Shutdown
-// has been called, it returns a 409.
+// database. It returns a 400 if days is negative. Call it before Startup. While Startup runs, once the engine has
+// started, or after Shutdown, it returns a 409.
 func (e *Engine) SetRetention(days int) error {
-	if e.configFrozen() {
-		return errSetAfterStartup("retention")
+	if err := e.lockConfig("retention"); err != nil {
+		return err
 	}
+	defer e.configMu.Unlock()
 	if days < 0 {
 		return errors.New("retention must not be negative", http.StatusBadRequest)
 	}
@@ -283,9 +284,10 @@ func archiveFlowVisible(ctx context.Context, db *sequel.DB, t flowTables, flowID
 // where a day of minutes shows day rollover and retention under load in one run, and reached through
 // accessors.SetArchiveDay, since the engine's test seams are inert in a bench binary. Construction-time only.
 func (e *Engine) setArchiveDay(d time.Duration) error {
-	if e.configFrozen() {
-		return errSetAfterStartup("the archive day")
+	if err := e.lockConfig("the archive day"); err != nil {
+		return err
 	}
+	defer e.configMu.Unlock()
 	if d < time.Second || d%time.Second != 0 {
 		return errors.New("the archive day must be a whole number of seconds, at least 1s, not %s", d, http.StatusBadRequest)
 	}
@@ -297,9 +299,10 @@ func (e *Engine) setArchiveDay(d time.Duration) error {
 // benchmark that measures the archive's cost, which needs every closed flow archived within its window, or one that
 // measures the live tables, which needs them held longer. Construction-time only; production keeps the minute.
 func (e *Engine) setArchiveGrace(d time.Duration) error {
-	if e.configFrozen() {
-		return errSetAfterStartup("the archive grace")
+	if err := e.lockConfig("the archive grace"); err != nil {
+		return err
 	}
+	defer e.configMu.Unlock()
 	if d < 0 {
 		return errors.New("the archive grace must be at least 0, not %s", d, http.StatusBadRequest)
 	}
@@ -319,9 +322,10 @@ func (e *Engine) setStageBytes(n int) error {
 }
 
 func (e *Engine) setStageThreshold(what string, field *int, n int) error {
-	if e.configFrozen() {
-		return errSetAfterStartup(what)
+	if err := e.lockConfig(what); err != nil {
+		return err
 	}
+	defer e.configMu.Unlock()
 	if n < 0 {
 		return errors.New("%s must be at least 0, not %d", what, n, http.StatusBadRequest)
 	}

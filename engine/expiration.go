@@ -46,11 +46,12 @@ import (
 //
 // Replicas that run a shard's tasks apply its expiration, so use the same value on every replica that shares the
 // database. It returns a 400 if d is negative, and a positive d under a millisecond counts as one. Call it before
-// Startup. Once the engine has started, or Shutdown has been called, it returns a 409.
+// Startup. While Startup runs, once the engine has started, or after Shutdown, it returns a 409.
 func (e *Engine) SetFlowExpiration(d time.Duration) error {
-	if e.configFrozen() {
-		return errSetAfterStartup("flow expiration")
+	if err := e.lockConfig("flow expiration"); err != nil {
+		return err
 	}
+	defer e.configMu.Unlock()
 	if d < 0 {
 		return errors.New("flow expiration must not be negative", http.StatusBadRequest)
 	}

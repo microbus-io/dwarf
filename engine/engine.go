@@ -367,6 +367,11 @@ type Engine struct {
 	// other is under way. started cannot say so: it is false throughout a stop, and true inside a Startup that can
 	// still fail. No Shutdown caller takes it: each waits on stopped instead, bounded by its own context.
 	lifecycleMu sync.Mutex
+	// starting is whether a Startup is under way. configMu guards it, and each construction-time setter holds configMu
+	// from its check to its write (lockConfig). Startup holds it only to set starting, so a setter called meanwhile is
+	// refused at once rather than waiting for Startup to end.
+	configMu sync.Mutex
+	starting bool
 	// stopRequested is set by the first Shutdown and never cleared. From then on nothing is claimed, Startup refuses,
 	// and the construction-time setters refuse. stopped is closed when the stop that Shutdown started has finished.
 	stopRequested atomic.Bool
@@ -493,17 +498,27 @@ func NewEngine() *Engine {
 
 // --- Configuration setters ---
 //
-// Setters split into Live (callable any time) and construction-time-only (rejected after Startup, and after Shutdown).
+// Setters split into Live (callable any time) and construction-time-only (lockConfig).
 
-// configFrozen reports whether the construction-time-only setters refuse: once the engine has started, and for good
-// once Shutdown has been called, since an engine does not start again.
-func (e *Engine) configFrozen() bool {
-	return e.started.Load() || e.stopRequested.Load()
+// lockConfig begins the write of a construction-time-only setter: it returns nil with configMu held, for the setter to
+// release once it has written, or a 409 without it. It refuses while a Startup runs, which may have read the value
+// already, once the engine has started, and for good once Shutdown has been called, since an engine does not start
+// again. After a Startup that failed the setters work again. The check and the write are under one lock, so a Startup
+// that begins beside a setter either reads what the setter wrote or has the setter refused.
+func (e *Engine) lockConfig(what string) error {
+	e.configMu.Lock()
+	if e.starting || e.started.Load() || e.stopRequested.Load() {
+		e.configMu.Unlock()
+		return errors.New("%s cannot be changed during or after Startup", what, http.StatusConflict)
+	}
+	return nil
 }
 
-// errSetAfterStartup is the error the construction-time-only setters return on an engine that is not new.
-func errSetAfterStartup(what string) error {
-	return errors.New("%s cannot be changed after Startup", what, http.StatusConflict)
+// setStarting records whether a Startup is under way, for lockConfig.
+func (e *Engine) setStarting(starting bool) {
+	e.configMu.Lock()
+	defer e.configMu.Unlock()
+	e.starting = starting
 }
 
 // ShardSpec declares one database shard: what the engine cannot find out about it by itself. [Engine.SetShard]
@@ -566,9 +581,9 @@ const maxWeight = 1 << 20
 // database.
 //
 // It returns a 400 for a spec with a value out of range, and a 409 for an index that is already registered, which
-// cannot be replaced. Once the engine has started, or Shutdown has been called, it returns a 409. The connection string
-// is checked only at Startup, which fails if it is empty, or with a 400 if two shards have the same one. Never point
-// two shards at one database.
+// cannot be replaced. While Startup runs, once the engine has started, or after Shutdown, it returns a 409. The
+// connection string is checked only at Startup, which fails if it is empty, or with a 400 if two shards have the same
+// one. Never point two shards at one database.
 //
 // To change the shards of a running deployment without a maintenance window, restart every replica twice, since a
 // replica that does not know a shard answers a 404 for the flows on it:
@@ -577,9 +592,10 @@ const maxWeight = 1 << 20
 //   - To retire a shard, restart every replica with it Cordoned. Once none of its flows is needed any more, archived
 //     ones included, restart them without it.
 func (e *Engine) SetShard(spec ShardSpec) error {
-	if e.configFrozen() {
-		return errSetAfterStartup("shards")
+	if err := e.lockConfig("shards"); err != nil {
+		return err
 	}
+	defer e.configMu.Unlock()
 	if err := dv8.Validate(context.Background(), &spec); err != nil {
 		return errors.Trace(err)
 	}
@@ -606,12 +622,13 @@ func (e *Engine) SetShard(spec ShardSpec) error {
 // With SetMaxWorkers(0) the engine serves operations and holds up to two connections per shard. Other replicas must
 // run that shard's tasks, expire flows and maintain its archive.
 //
-// It returns a 400 if n is negative or over 2,147,483,647. Call it before Startup: once the engine has started, or
-// Shutdown has been called, it returns a 409.
+// It returns a 400 if n is negative or over 2,147,483,647. Call it before Startup: while Startup runs, once the engine
+// has started, or after Shutdown, it returns a 409.
 func (e *Engine) SetMaxWorkers(n int) error {
-	if e.configFrozen() {
-		return errSetAfterStartup("workers")
+	if err := e.lockConfig("workers"); err != nil {
+		return err
 	}
+	defer e.configMu.Unlock()
 	if n < 0 {
 		return errors.New("workers must be >= 0", http.StatusBadRequest)
 	}
@@ -640,11 +657,12 @@ func (e *Engine) SetMaxWorkers(n int) error {
 // the previous one with that id has stopped: its process is gone, or its Shutdown returned nil. If you do not have a
 // value that is certain to be stable and unique, such as the ordinal of a stateful set, keep the random default.
 //
-// Call it before Startup: once the engine has started, or Shutdown has been called, it returns a 409.
+// Call it before Startup: while Startup runs, once the engine has started, or after Shutdown, it returns a 409.
 func (e *Engine) SetEngineID(id int64) error {
-	if e.configFrozen() {
-		return errSetAfterStartup("engine id")
+	if err := e.lockConfig("engine id"); err != nil {
+		return err
 	}
+	defer e.configMu.Unlock()
 	if id <= 0 {
 		return errors.New("engine id must be positive", http.StatusBadRequest)
 	}
@@ -669,12 +687,13 @@ func (e *Engine) SetEngineID(id int64) error {
 // twice what is in use before it collects garbage, so a full cache can take up to about twice its size. GOMEMLIMIT sets
 // a soft limit for the memory of the Go runtime.
 //
-// It returns a 400 if bytes is not positive. Call it before Startup: once the engine has started, or Shutdown has been
-// called, it returns a 409.
+// It returns a 400 if bytes is not positive. Call it before Startup: while Startup runs, once the engine has started,
+// or after Shutdown, it returns a 409.
 func (e *Engine) SetStateCacheSize(bytes int64) error {
-	if e.configFrozen() {
-		return errSetAfterStartup("state cache size")
+	if err := e.lockConfig("state cache size"); err != nil {
+		return err
 	}
+	defer e.configMu.Unlock()
 	if bytes <= 0 {
 		return errors.New("state cache size must be positive", http.StatusBadRequest)
 	}
@@ -741,12 +760,13 @@ const maxPriorityCeiling = 100
 // Use the same value on every replica that shares a database. If you lower it, or a replica with a higher one creates
 // flows, the flows with a priority above max still run, after all others.
 //
-// It returns a 400 if max is not from 1 to 100. Call it before Startup: once the engine has started, or Shutdown has
-// been called, it returns a 409.
+// It returns a 400 if max is not from 1 to 100. Call it before Startup: while Startup runs, once the engine has
+// started, or after Shutdown, it returns a 409.
 func (e *Engine) SetMaxPriority(max int) error {
-	if e.configFrozen() {
-		return errSetAfterStartup("max priority")
+	if err := e.lockConfig("max priority"); err != nil {
+		return err
 	}
+	defer e.configMu.Unlock()
 	if max < 1 || max > maxPriorityCeiling {
 		return errors.New("max priority must be between 1 and %d", maxPriorityCeiling, http.StatusBadRequest)
 	}
@@ -793,11 +813,12 @@ func (e *Engine) setClaimsTrackerEnabled(enabled bool) {
 // SetHost registers the host, through which the engine loads graphs and runs tasks. It is required: without one, or
 // with nil, Startup returns a 400.
 //
-// Call SetHost before Startup: once the engine has started, or Shutdown has been called, it returns a 409.
+// Call SetHost before Startup: while Startup runs, once the engine has started, or after Shutdown, it returns a 409.
 func (e *Engine) SetHost(h Host) error {
-	if e.configFrozen() {
-		return errSetAfterStartup("host")
+	if err := e.lockConfig("host"); err != nil {
+		return err
 	}
+	defer e.configMu.Unlock()
 	e.host = h
 	return nil
 }
@@ -807,11 +828,12 @@ func (e *Engine) SetHost(h Host) error {
 // service. The default, also for nil, is the global provider that otel.GetMeterProvider returns, which records nothing
 // until your application installs one.
 //
-// Call it before Startup: once the engine has started, or Shutdown has been called, it returns a 409.
+// Call it before Startup: while Startup runs, once the engine has started, or after Shutdown, it returns a 409.
 func (e *Engine) SetMeterProvider(mp metric.MeterProvider) error {
-	if e.configFrozen() {
-		return errSetAfterStartup("meter provider")
+	if err := e.lockConfig("meter provider"); err != nil {
+		return err
 	}
+	defer e.configMu.Unlock()
 	e.meterProvider = mp
 	return nil
 }
@@ -824,11 +846,12 @@ func (e *Engine) SetMeterProvider(mp metric.MeterProvider) error {
 // The default, also for nil, is the global provider that otel.GetTracerProvider returns. Install your OpenTelemetry SDK
 // before Startup: if there is none by then, the engine does not trace, even if you install one later.
 //
-// Call it before Startup: once the engine has started, or Shutdown has been called, it returns a 409.
+// Call it before Startup: while Startup runs, once the engine has started, or after Shutdown, it returns a 409.
 func (e *Engine) SetTracerProvider(tp trace.TracerProvider) error {
-	if e.configFrozen() {
-		return errSetAfterStartup("tracer provider")
+	if err := e.lockConfig("tracer provider"); err != nil {
+		return err
 	}
+	defer e.configMu.Unlock()
 	e.tracerProvider = tp
 	return nil
 }
@@ -839,11 +862,12 @@ func (e *Engine) SetTracerProvider(tp trace.TracerProvider) error {
 // What the engine logs while it runs a task carries a context with the task's span. A handler that reads the context,
 // such as OpenTelemetry's otelslog bridge, can therefore link the record to the trace.
 //
-// Call it before Startup: once the engine has started, or Shutdown has been called, it returns a 409.
+// Call it before Startup: while Startup runs, once the engine has started, or after Shutdown, it returns a 409.
 func (e *Engine) SetLogger(l *slog.Logger) error {
-	if e.configFrozen() {
-		return errSetAfterStartup("logger")
+	if err := e.lockConfig("logger"); err != nil {
+		return err
 	}
+	defer e.configMu.Unlock()
 	e.diags.SetLogger(l)
 	return nil
 }
@@ -853,7 +877,7 @@ func (e *Engine) SetLogger(l *slog.Logger) error {
 //
 //	eng.SetLogger(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug})))
 //
-// Call it before Startup: once the engine has started, or Shutdown has been called, it returns a 409.
+// Call it before Startup: while Startup runs, once the engine has started, or after Shutdown, it returns a 409.
 func (e *Engine) SetDebugLogger() error {
 	return e.SetLogger(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug})))
 }
@@ -889,6 +913,9 @@ func (e *Engine) Startup(ctx context.Context) error {
 	if e.stopRequested.Load() {
 		return errors.New("engine has been shut down; create a new engine", http.StatusConflict)
 	}
+	// Before anything of the configuration is read.
+	e.setStarting(true)
+	defer e.setStarting(false)
 	if e.host == nil {
 		return errors.New("host is required", http.StatusBadRequest)
 	}

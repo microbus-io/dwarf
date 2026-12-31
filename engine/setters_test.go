@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/microbus-io/dwarf/hosts"
+	"github.com/microbus-io/dwarf/internal/diagnostics"
 	"github.com/microbus-io/dwarf/internal/enginetest"
 	"github.com/microbus-io/dwarf/internal/memlimit"
 	"github.com/microbus-io/dwarf/workflow"
@@ -64,6 +65,80 @@ func TestSetters_ConstructionTimeOnly(t *testing.T) {
 
 	// Live: succeed after Startup.
 	assert.NoError(e.SetTimeBudget(30 * time.Second))
+}
+
+// TestSetters_RefuseWhileStartupRuns pins that the construction-time-only setters refuse as soon as Startup runs, which
+// may have read their value already - a shard registered then would take new flows and never be opened - and that they
+// work again after a Startup that failed, so the caller can correct the configuration.
+func TestSetters_RefuseWhileStartupRuns(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx := t.Context()
+
+	e := NewEngineUnderTest(t.Name())
+	defer e.Shutdown(context.Background())
+	assert.MustNoError(e.SetShard(ShardSpec{Index: 1}))
+	assert.Equal(http.StatusBadRequest, errors.StatusCode(e.Startup(ctx))) // no host
+	assert.MustNoError(e.SetHost(noopHost{}))
+	assert.MustNoError(e.SetMaxPriority(7))
+
+	seams := e.diags.Seams()
+	seams.Break(diagnostics.CheckpointBeforeLaunch)
+	defer seams.Resume(diagnostics.CheckpointBeforeLaunch)
+	held := seams.Waiter(diagnostics.CheckpointBeforeLaunch)
+	started := make(chan error, 1)
+	go func() { started <- e.Startup(ctx) }()
+	select {
+	case <-held:
+	case <-time.After(30 * time.Second * enginetest.TimeoutScale()):
+		t.Fatal("Startup never reached its launch")
+	}
+	for _, err := range []error{
+		e.SetShard(ShardSpec{Index: 2, Weight: 1000}),
+		e.SetMaxWorkers(8),
+		e.SetEngineID(12345),
+		e.SetStateCacheSize(1 << 20),
+		e.SetMaxPriority(9),
+		e.SetRetention(3),
+		e.SetFlowExpiration(time.Hour),
+		e.SetHost(noopHost{}),
+		e.SetLogger(nil),
+		e.SetDebugLogger(),
+		e.SetMeterProvider(nil),
+		e.SetTracerProvider(nil),
+	} {
+		assert.Equal(http.StatusConflict, errors.StatusCode(err), "%v", err)
+	}
+	assert.NoError(e.SetTimeBudget(30 * time.Second)) // live
+	seams.Resume(diagnostics.CheckpointBeforeLaunch)
+	assert.MustNoError(<-started)
+	assert.Equal(1, len(e.shardSpecs), "the refused shard was registered")
+	assert.Equal(7, e.maxPriority)
+}
+
+// TestSetters_StartupWaitsForASetterUnderWay pins the start of a Startup beside a setter: Startup reads nothing of the
+// configuration while a setter that was let through is still writing, so a shard whose SetShard returned nil is opened.
+func TestSetters_StartupWaitsForASetterUnderWay(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+
+	e := NewEngineUnderTest(t.Name())
+	defer e.Shutdown(context.Background())
+	assert.MustNoError(e.SetHost(noopHost{}))
+	assert.MustNoError(e.SetShard(ShardSpec{Index: 1}))
+
+	// SetShard, held between its check and its write.
+	assert.MustNoError(e.lockConfig("shards"))
+	started := make(chan error, 1)
+	go func() { started <- e.Startup(t.Context()) }()
+	time.Sleep(100 * time.Millisecond) // time for a Startup that does not wait to read the shards
+	e.shardsLock.Lock()
+	e.shardSpecs[2] = ShardSpec{Index: 2}
+	e.shardsLock.Unlock()
+	e.configMu.Unlock()
+
+	assert.MustNoError(<-started)
+	assert.Equal([]int{1, 2}, e.db.Indices(), "a shard registered as Startup began was not opened")
 }
 
 // TestSetShard_RejectsBadSpecs pins the status codes of construction-time configuration mistakes: an invalid
