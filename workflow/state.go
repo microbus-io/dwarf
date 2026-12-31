@@ -523,9 +523,12 @@ func (s *State) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 
 // UnmarshalJSON replaces the State's fields with those of a JSON object. An empty input and a JSON null give an empty
 // State. Anything else, such as an array, a number or malformed JSON, is an error, and leaves the State as it was. The
-// whole input is checked, down to a string that is not valid UTF-8 and an object that names a member twice, but field
-// names are not checked to be valid state field names. After a successful call, the State is ready to use, even if it
-// was the zero State.
+// Unmarshal function of encoding/json/v2 can change the State before it returns an error for what follows the object, so
+// after an error from it, do not use the State.
+//
+// A string that is not valid UTF-8 and an object that names a member twice are errors, at any depth. Field names are
+// not checked to be valid state field names, and white space around the object is ignored. After a successful call, the
+// State is ready to use, even if it was the zero State.
 func (s *State) UnmarshalJSON(data []byte) error {
 	data = bytes.TrimSpace(data)
 	if len(data) == 0 || bytes.Equal(data, []byte("null")) {
