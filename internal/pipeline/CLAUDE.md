@@ -207,6 +207,14 @@ Being outranked (this shard holds only work past `Plan.Reach`, because better ba
 travels this same empty-plan path and returns `Err == nil`. It is ordinary strict priority, never a fault — and
 it costs no fetch at all.
 
+**An empty plan clears the limit too (`NoBand`, not `Plan.Reach`), by design (user: throughput over strict order).**
+The doorbell of an outranked shard is then admitted at any band. A worker takes the best band cached on any shard, so
+such a step runs only while there is momentary room for it: the cache holds nothing better that a worker could take,
+or the better shard's permits are all out. What it can pass is better work due but not cached yet, for less than a
+cycle, and that work then finds a worker of its own unless the crew stands at its Max. Do not pass `Plan.Reach` here to
+make the order strict: the worker would idle until the next refill beside work it could run, and a sequential chain on
+the shard would wait a part of a cycle at every hop.
+
 **`Reconciled` is not `Err == nil`, and a caller waiting on the partition must use it.** Two paths hold
 everything and only one of them is an error, so a waiter gated on the error would be told the partition
 reflects the plan when it does not. `internal/piston` fires `CheckpointRefillCycleDone` on `Reconciled` for

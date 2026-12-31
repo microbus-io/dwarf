@@ -196,8 +196,8 @@ Jobs carry `Priority` - set by the plan for a batch, stamped by `Offer` for an a
 order and the floor read; a popped candidate is self-describing (the worker logs it).
 
 **`limit` is the worst band `Offer` admits, and it is NOT the floor.** `Refill` sets it to the plan's reach -
-the band where the fill ran out of capacity, `math.MaxInt` when capacity was left over - and a partition no `Refill`
-has planned starts at `math.MaxInt`. It is frozen until the next `Refill`, so the admission bar does not move as
+the band where the fill ran out of capacity, `math.MaxInt` when capacity was left over or the plan gave the shard no
+slots (`internal/pipeline/CLAUDE.md` has why) - and a partition no `Refill` has planned starts at `math.MaxInt`. It is frozen until the next `Refill`, so the admission bar does not move as
 the partition drains. **Do not let an arrival into an empty partition set it.** The partition draining says
 nothing about what the plan left uncached, and the arrival's band moves the bar in either direction: a worse one
 widens it, admitting worse successors ahead of the reach's uncached work every cycle, and a better one narrows
@@ -265,8 +265,8 @@ the plan chose. A band worse than the reach is declined: the plan ran out of cap
 there is still waiting uncached, and admitting a worse band would run it first — a strict priority inversion,
 not the soft cross-shard staleness the design accepts. **Do not bar at the partition's best band.** It is the
 starvation shape the spill exists to remove: with a sparse better band at the head, every successor of the
-worse band the plan spilled into would be declined and wait a cycle per hop. An **empty** partition holds to the
-same bar: a worse-band sequential chain keeps moving at every hop the plan's reach covers, and past it waits for
+worse band the plan spilled into would be declined and wait a cycle per hop. A partition that **drained** since its
+`Refill` holds to the same bar: a worse-band sequential chain keeps moving at every hop the plan's reach covers, and past it waits for
 the next `Refill`, which raises the reach once the better band has drained.
 
 Which callers can even bring a better band is worth knowing, because it is not the successor case:

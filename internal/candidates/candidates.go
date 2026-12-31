@@ -419,7 +419,8 @@ func (c *Cache) PeekShard() (shard int, ok bool) {
 // that the workers have.
 //
 // The limit is the worst band that [Cache.Offer] accepts for the shard until the next Refill. Pass the worst band that
-// the plan had capacity for, or math.MaxInt if the plan covered everything due.
+// the plan had capacity for, or math.MaxInt if the plan covered everything due. Pass math.MaxInt with an empty batch as
+// well, so that a step that comes due on the shard can run if there is nothing better in the cache.
 //
 // Candidates of a lineage that [Cache.HoldLineage] holds are replaced too, and those in the batch are held back in
 // turn.

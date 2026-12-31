@@ -146,6 +146,7 @@ func (s *Supplier) run(ctx context.Context, r *SupplyResult) {
 		return
 	}
 	if len(plan.Slots) == 0 {
+		// Not plan.Reach: a shard with no slots takes any step its doorbell brings, for a worker that would idle.
 		s.push(r, nil, NoBand)
 		return
 	}

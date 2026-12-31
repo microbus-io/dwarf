@@ -1205,9 +1205,10 @@ merely slow shard keeps its tally. The policy table is in `internal/pipeline/CLA
 **Strict priority is over CAPACITY: a worse band gets exactly what the better bands leave unused.** Do not draw the
 plan from the best band alone - a sparse but continuous better band then idles the rest of the batch every cycle
 (`internal/planner/CLAUDE.md`; pinned end to end by `fixtures/bandspillflow_test.go`). The plan's `Reach`, the band
-where the fill ran out of capacity, is the cache's bar for the doorbell and the dispatch-lag gauge's bar for what is
-held back. A shard holding only work past the reach, or winning no slots, plans an empty slice and its partition is
-cleared; `planner.Plan` does not say which case it was, since every case takes the same action.
+where the fill ran out of capacity, is the cache's bar for the doorbell of a shard that won slots and the dispatch-lag
+gauge's bar for what is held back. A shard holding only work past the reach, or winning no slots, plans an empty slice
+and its partition is cleared, its bar with it; `planner.Plan` does not say which case it was, since every case takes
+the same action.
 
 `created_at` (read as an age, comparable across shards) does two things per
 key: gives the key its age (its oldest due step's) and orders dispatch oldest-first within the key. (The key's
@@ -1301,7 +1302,9 @@ Otherwise the step is offered to its own shard's PARTITION (an `Offer` routes by
 it, within the plan's reach, into a **vacated slot**: an empty partition always, otherwise while the cache is
 under its bound, in BAND ORDER - behind everything cached at its own band or better, so nothing the plan chose there is reordered, and
 ahead of everything worse. The one priority test is against a band **worse than the plan's reach**, which is
-declined - work at the reach is still waiting uncached, and running a worse band first is a strict inversion.
+declined - work at the reach is still waiting uncached, and running a worse band first is a strict inversion. **A shard
+whose plan held no slots has no such bar, by design**: its arrival runs only if a worker finds nothing better cached
+(`internal/pipeline/CLAUDE.md`, "The error policy, and its asymmetry").
 Admissions are counted as `dwarf_steps_offered` and subtracted from the refiller's discard signal, so waste
 stays attributed to whoever caused it.
 
