@@ -20,7 +20,8 @@ A check excludes a legitimate shape by naming it, never by loosening the predica
 
 - **A doomed tree** (its root stamped for deletion: `unpark_after_ms > 0` with no stop bit in `parked`): a
   large one is deleted a chunk a transaction, so it can be read with part of its rows gone, and a child a Retry retired
-  is a root at the depth it ran at.
+  is a root at the depth it ran at. Only the one-tail and the depth check leave such a tree out: every flow of it is
+  closed, so the others hold for it.
 - **An interrupted caller**: an interrupt flips the surgraph chain's parked callers to `interrupted` with `parked=0`
   and keeps `parked_child_flow_id`, which Resume re-parks. Measured: the park checks without that arm failed
   `TestConcurrentInterrupt_EachKeepsItsPrompt` and `TestFault_InterruptStaleWriteRollback`.

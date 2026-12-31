@@ -36,12 +36,10 @@ const (
 	nonTerminalSQL = "('" + workflow.StatusPending + "', '" + workflow.StatusRunning + "', '" + workflow.StatusInterrupted + "')"
 	openFlowSQL    = "('" + workflow.StatusRunning + "', '" + workflow.StatusInterrupted + "')"
 
-	// notDoomedStep and notDoomedFlow exclude the rows of a tree whose root is scheduled for deletion, which
-	// legitimately holds shapes a live one may not: chunked deletion takes a large tree's rows a chunk at a time, and
-	// a child that a Retry retired is a root at the depth it ran at. A root's unpark_after_ms is a
-	// deletion stamp only with no stop bit set (dr.parked, qualified: the subqueries read the steps' parked too).
-	notDoomedStep = " AND NOT EXISTS (SELECT 1 FROM dwarf_flows df JOIN dwarf_flows dr ON dr.flow_id=df.root_flow_id" +
-		" WHERE df.flow_id=s.flow_id AND dr.unpark_after_ms>0 AND dr.parked=0)"
+	// notDoomedFlow excludes the flows of a tree whose root is scheduled for deletion. Only a check that such a tree can
+	// fail takes it: chunked deletion takes a large tree's rows a chunk at a time, and a child that a Retry retired is a
+	// root at the depth it ran at. Every flow of such a tree is closed, so a check of what a closed flow retains, or of
+	// what waits, holds for it too. A root's unpark_after_ms is a deletion stamp only with no stop bit set.
 	notDoomedFlow = " AND NOT EXISTS (SELECT 1 FROM dwarf_flows dr WHERE dr.flow_id=f.root_flow_id AND dr.unpark_after_ms>0 AND dr.parked=0)"
 )
 
@@ -56,10 +54,10 @@ type invariantCheck struct {
 // a child completed and its caller not yet revived), which is why AssertInvariants must run after the workload has
 // quiesced.
 var invariantChecks = []invariantCheck{
-	// A closed flow retains no non-terminal step. A closed root stamped for deletion is excluded.
+	// A closed flow retains no non-terminal step.
 	{"closed flow with a non-terminal step",
 		"SELECT COUNT(*) FROM dwarf_steps s JOIN dwarf_flows f ON s.flow_id=f.flow_id" +
-			" WHERE f.status IN " + terminalSQL + " AND f.unpark_after_ms=0 AND s.status IN " + nonTerminalSQL},
+			" WHERE f.status IN " + terminalSQL + " AND s.status IN " + nonTerminalSQL},
 
 	{"terminal step with parked<>0",
 		"SELECT COUNT(*) FROM dwarf_steps WHERE status IN " + terminalSQL + " AND parked<>0"},
@@ -198,14 +196,14 @@ var invariantChecks = []invariantCheck{
 		"SELECT COUNT(*) FROM dwarf_steps s WHERE (s.parked=1 AND s.status IN " + nonTerminalSQL + "" +
 			" OR s.parked_child_flow_id<>0 AND s.status='" + workflow.StatusInterrupted + "')" +
 			" AND NOT EXISTS (SELECT 1 FROM dwarf_flows c WHERE c.flow_id=s.parked_child_flow_id" +
-			" AND c.surgraph_step_id=s.step_id AND c.status IN " + openFlowSQL + ")" + notDoomedStep},
+			" AND c.surgraph_step_id=s.step_id AND c.status IN " + openFlowSQL + ")"},
 
 	// An open child has a caller waiting on it, by its own id: the orphaned child the mirror sweep exists for (a
 	// caller terminal, or settled by another child) fails this, as does a second open child of one caller.
 	{"open child whose caller does not hold its park",
 		"SELECT COUNT(*) FROM dwarf_flows f WHERE f.surgraph_step_id<>0 AND f.status IN " + openFlowSQL +
 			" AND NOT EXISTS (SELECT 1 FROM dwarf_steps s WHERE s.step_id=f.surgraph_step_id AND s.parked_child_flow_id=f.flow_id" +
-			" AND (s.parked=1 OR s.status='" + workflow.StatusInterrupted + "'))" + notDoomedFlow},
+			" AND (s.parked=1 OR s.status='" + workflow.StatusInterrupted + "'))"},
 
 	// The delivery that consumes a park clears its owner, as does the Retry rewind, so a step that is neither waiting
 	// nor terminal names no child: a stale owner would let a late delivery from that child settle a later park.
