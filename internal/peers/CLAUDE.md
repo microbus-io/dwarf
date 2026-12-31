@@ -471,7 +471,12 @@ every other moves nothing. The shards tile the order, so:
   keeps a demoted replica's in-flight steps on a share until they finish. **The one exception is a Sonar's
   first reading:** `New` seeds both the published standing and `lastRaw` in the cut (rank 0 of 1, so a Sonar
   dispatches before it has read anything), and a first reading that places it in the cut is therefore
-  believed at once. The roles settle even again once the fleet does - pinned by
+  believed at once. **So a replica whose read in `Join` fails sizes itself as alone**, taking the shard's whole budget on
+  top of its peers' shares, until a read succeeds. Accepted: a database that cannot answer this read can hardly be
+  dispatched from either, the next read is a cadence away, and a surplus dispatcher costs duplicate candidates, not
+  correctness. Do not hold such a replica out of the cut instead: the engine sizes its candidate cache once, at
+  `Startup`, from the shards it dispatches then, so one that is alone would keep the minimum until it restarts.
+  The roles settle even again once the fleet does - pinned by
   `TestPeerRollingRestart_ShardsStayOnBudgetAndRebalance` (three replicas over two shards, the wrapping case:
   every sample stays within the budget plus one dispatcher share plus the reader pools, and after the roll
   every replica carries one or two of the four roles), and the handoff order by
