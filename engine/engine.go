@@ -1459,6 +1459,9 @@ func (e *Engine) resolveFlowOptions(opts *workflow.FlowOptions) *workflow.FlowOp
 // initialState accepts the same single argument as [workflow.NewState], such as a struct, map or JSON object.
 // Pass nil for empty state or nil opts for the default [workflow.FlowOptions].
 //
+// Do not put credentials in workflowURL, initialState or Baggage: they are stored in the clear, and the URL also
+// appears in errors, logs and traces.
+//
 // Create returns a 400, without calling the host, for a workflowURL that is not valid ([workflow.IsValidURL]), an
 // option out of range, or Baggage that is not a JSON object. So it does for an initial state that is not a JSON object,
 // has an invalid field name ([workflow.IsValidFieldName]) or holds text that the database cannot store. An error from

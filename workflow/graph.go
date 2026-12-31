@@ -157,6 +157,9 @@ func (g *Graph) Transitions() []Transition {
 // identifies the task in the graph. The URL is what the host's ExecuteTask receives to find the code to run. To run the
 // same code at several places in a graph, give several names the same URL. Each name then has transitions of its own.
 //
+// Do not put credentials in the URL. It is stored in the clear with every flow of the graph, and can appear in errors.
+// Authenticate the calls to a task server in the host instead.
+//
 // SetURL is optional: a task that an AddTransition method adds has its own name as its URL.
 //
 // The first task added to the graph, here or by an AddTransition method, is the entry point unless

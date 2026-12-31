@@ -70,6 +70,9 @@ type FlowOptions struct {
 	// locale. The engine does not interpret it. Every call of the host's LoadGraph and ExecuteTask for this flow has it on
 	// its context, where BaggageFrom reads it as a State. The subgraphs that the flow calls inherit it.
 	//
+	// Do not put credentials in it, such as an access token. It is stored in the clear for as long as the flow. Carry
+	// who the caller is, and have the host make a token for each call.
+	//
 	// Baggage is any value that encodes to a JSON object, such as a struct or a map with string keys. A string, a list or
 	// a []byte is refused.
 	//

@@ -140,6 +140,13 @@ limitations under the License.
 // fully-trusted operators. Operations on an unknown or mismatched key return a uniform not-found (no existence oracle),
 // but that is a hardening detail, not a substitute for host authorization.
 //
+// Do not put passwords, API keys or other credentials in a flow. The engine does not encrypt what it stores: the state
+// after every step, interrupt payloads and resume data, baggage, errors, and the workflow and task URLs stay in the
+// database until the flow is deleted, and whoever holds a key of the flow can read its state. Keep a reference to the
+// secret in the state, such as its name in a secret manager, and have the task fetch the secret when it needs it.
+// Workflow URLs also appear in errors, logs and traces, so authenticate the calls to a graph server or a task server in
+// the host, and not with credentials in a URL.
+//
 // # Resource limits
 //
 // No single JSON value the engine writes may exceed 256 MB (256,000,000 bytes). The limit is the same on every
