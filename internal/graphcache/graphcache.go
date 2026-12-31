@@ -17,13 +17,13 @@ limitations under the License.
 // Package graphcache holds parsed workflow graphs in two layers, so a dispatch need not read or parse a flow's
 // stored graph JSON.
 //
-// The shared layer owns one Entry per distinct graph, keyed by the flow's workflow URL and graph hash. The
-// per-flow layer maps a flow to its graph's Entry, so a flow that this replica has seen is found by its key alone.
-// Nothing invalidates an entry, because the graph stored for a flow never changes. A typical dispatch:
+// The shared layer owns one Entry per distinct graph, keyed by the hash of the graph's stored JSON. The per-flow layer
+// maps a flow to its graph's Entry, so a flow that this replica has seen is found by its key alone. Nothing invalidates
+// an entry, because the graph stored for a flow never changes. A typical dispatch:
 //
 //	entry, perFlow := c.Flow(key)
 //	if !perFlow {
-//		entry, ok = c.Shared(workflowURL, graphHash)
+//		entry, ok = c.Shared(graphHash)
 //		if !ok {
 //			// read the graph column
 //			entry, err = c.Intern(graphJSON, workflowURL, graphHash)
@@ -104,16 +104,11 @@ func (c Conditions) Eval(when string, symbols map[string]any) (bool, error) {
 	return match, errors.Trace(err)
 }
 
-// sharedKey names a parsed graph in the shared layer.
-type sharedKey struct {
-	workflowURL string
-	graphHash   string
-}
-
 // Cache is the two-layer cache of parsed graphs. Create one with [New]. It is safe for concurrent use.
 type Cache struct {
-	flows  *lru.Cache[Key, weak.Pointer[Entry]]
-	graphs *lru.Cache[sharedKey, *Entry]
+	flows *lru.Cache[Key, weak.Pointer[Entry]]
+	// graphs is keyed by graph hash.
+	graphs *lru.Cache[string, *Entry]
 }
 
 // New returns a cache whose per-flow layer holds up to flows entries, and whose shared layer holds up to graphs parsed
@@ -123,7 +118,7 @@ type Cache struct {
 func New(flows, graphs int) *Cache {
 	return &Cache{
 		flows:  lru.New[Key, weak.Pointer[Entry]](flows, flowTTL),
-		graphs: lru.New[sharedKey, *Entry](graphs, 0),
+		graphs: lru.New[string, *Entry](graphs, 0),
 	}
 }
 
@@ -144,13 +139,13 @@ func (c *Cache) Point(k Key, e *Entry) {
 	c.flows.Store(k, weak.Make(e))
 }
 
-// Shared returns the entry of the graph with the given workflow URL and hash, and reports false if the shared layer
-// does not hold it. An empty hash is never found.
-func (c *Cache) Shared(workflowURL, graphHash string) (*Entry, bool) {
+// Shared returns the entry of the graph with the given hash, whatever workflow URL it was interned under, and reports
+// false if the shared layer does not hold it. An empty hash is never found.
+func (c *Cache) Shared(graphHash string) (*Entry, bool) {
 	if graphHash == "" {
 		return nil, false
 	}
-	return c.graphs.Load(sharedKey{workflowURL: workflowURL, graphHash: graphHash})
+	return c.graphs.Load(graphHash)
 }
 
 // Intern returns the shared entry of a flow's stored graph JSON, and parses the JSON only if the shared layer does not
@@ -159,13 +154,12 @@ func (c *Cache) Shared(workflowURL, graphHash string) (*Entry, bool) {
 //
 // The graphJSON must be the bytes stored for the flow, and not an encoding of a graph that the caller can still change.
 // The graphHash must be [HashOf] of those bytes, which Intern does not check. If it is empty, Intern computes it. A
-// graph that cannot be parsed is an error, and is not cached. The graph is not validated.
+// graph that cannot be parsed is an error, which names the workflowURL, and is not cached. The graph is not validated.
 func (c *Cache) Intern(graphJSON []byte, workflowURL, graphHash string) (*Entry, error) {
 	if graphHash == "" {
 		graphHash = HashOf(graphJSON)
 	}
-	key := sharedKey{workflowURL: workflowURL, graphHash: graphHash}
-	if e, ok := c.graphs.Load(key); ok {
+	if e, ok := c.graphs.Load(graphHash); ok {
 		return e, nil
 	}
 	parsed := &workflow.Graph{}
@@ -173,7 +167,7 @@ func (c *Cache) Intern(graphJSON []byte, workflowURL, graphHash string) (*Entry,
 		return nil, errors.New("stored graph of %s: %v", workflowURL, err)
 	}
 	e := &Entry{Graph: parsed, FanIn: faninmap.New(parsed), Conditions: parseConditions(parsed)}
-	c.graphs.Store(key, e)
+	c.graphs.Store(graphHash, e)
 	return e, nil
 }
 

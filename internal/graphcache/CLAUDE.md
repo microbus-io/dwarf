@@ -18,7 +18,7 @@ is an opaque name to the engine; the hash is the graph's identity.
 
 **The two layers.**
 
-- The **shared layer** holds one parsed `Entry` per distinct graph, keyed by `(workflowURL, graph_hash)`. Every
+- The **shared layer** holds one parsed `Entry` per distinct graph, keyed by its `graph_hash`. Every
   flow of that graph shares the one parse - hence "shared". Bounded at 4,096 parses, which bounds memory.
 - The **per-flow layer** maps a flow, `(shard, flow_id, flow_token)`, to a weak pointer at its graph's shared
   entry. Bounded at 65,536 flows, ~150 bytes each.
@@ -26,7 +26,7 @@ is an opaque name to the engine; the hash is the graph's identity.
 **A dispatch's lookup**, in order:
 
 1. `Flow(key)` - this replica has run the flow before. Nothing is read.
-2. `Shared(url, hash)` - the claim's flow read already returned the row's `graph_hash`, so a flow this replica has
+2. `Shared(hash)` - the claim's flow read already returned the row's `graph_hash`, so a flow this replica has
    never seen, of a graph it has, is found with no graph read. The common case for a flow created on another
    replica: `Create` seeds the cache only on a replica that dispatches the shard, so where frontends create and
    do not dispatch (an HA deployment) every flow's first dispatch misses step 1. Without the hash that is one
@@ -45,9 +45,10 @@ they get a new hash and a new shared entry under the same URL. The two versions 
 one is dispatched; its parse then stops being touched and the LRU evicts it. A host that returns a different
 graph on every call (per actor) gives every flow its own hash: correct, with no sharing.
 
-**The URL in the shared key separates nothing that must be separate.** The hash alone identifies the bytes, and an
-`Entry` holds only what is parsed from them, never the URL. Byte-identical graphs stored under two URLs therefore cost
-one parse each.
+**The workflow URL is not part of the shared key.** The hash alone identifies the bytes, and an `Entry` holds only what
+is parsed from them, so a host that serves one graph under many URLs (one per tenant, say) has one parse of it. With the
+URL in the key each would take a place of the 4,096. Do not put anything on an `Entry` that depends on the URL. Pinned by
+`TestCache_FlowsOfOneGraphShareOneParse`.
 
 **Eviction.** The shared layer is a plain LRU with no TTL; the per-flow layer expires an entry 15 minutes after it
 was stored. An evicted parse is released once no dispatch holds it, and every flow pointing at it then reads as a
@@ -55,8 +56,8 @@ miss at step 1 and finds or re-parses the graph at step 2 or 3.
 
 ### Two layers: the per-flow layer is sized for flows IN FLIGHT, the shared layer for memory
 
-- **The shared layer** owns the parses, one per distinct graph, keyed by `(workflowURL, graph_hash)`. The flows
-  of one graph share one parse, which is the whole point: a fleet runs many flows of few graphs.
+- **The shared layer** owns the parses, one per distinct graph, keyed by `graph_hash`. The flows of one graph
+  share one parse, which is the whole point: a fleet runs many flows of few graphs.
 - **The per-flow layer** maps `(shard, flow_id, flow_token)` to a weak pointer into the shared layer, so a flow
   this replica has seen is found by its key, with no hash in hand. An entry is ~150 bytes.
 

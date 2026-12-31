@@ -36,8 +36,8 @@ func graphJSON(t *testing.T, name string) []byte {
 	return b
 }
 
-// TestCache_FlowsOfOneGraphShareOneParse pins the shared layer's key: the same bytes under the same workflow URL
-// are one entry, found by their hash, while other bytes or another URL are another entry.
+// TestCache_FlowsOfOneGraphShareOneParse pins the shared layer's key: the same bytes are one entry, found by their hash,
+// under any workflow URL, while other bytes under the same URL are another entry.
 func TestCache_FlowsOfOneGraphShareOneParse(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
@@ -49,7 +49,7 @@ func TestCache_FlowsOfOneGraphShareOneParse(t *testing.T) {
 	again, err := c.Intern(g, "cache/g", HashOf(g))
 	assert.NoError(err)
 	assert.True(first == again, "the same graph is parsed once")
-	shared, ok := c.Shared("cache/g", HashOf(g))
+	shared, ok := c.Shared(HashOf(g))
 	assert.True(ok)
 	assert.True(shared == first, "the hash finds the parse")
 	assert.NotNil(first.FanIn)
@@ -60,7 +60,7 @@ func TestCache_FlowsOfOneGraphShareOneParse(t *testing.T) {
 	assert.True(o != first, "a different graph is a different entry")
 	u, err := c.Intern(g, "cache/other", HashOf(g))
 	assert.NoError(err)
-	assert.True(u != first, "the workflow URL is part of the key")
+	assert.True(u == first, "a graph served under two URLs is parsed once")
 }
 
 // TestCache_EmptyHash pins the two readings of an empty graph hash: Shared misses on it, and Intern computes it
@@ -73,9 +73,9 @@ func TestCache_EmptyHash(t *testing.T) {
 	g := graphJSON(t, "First")
 	e, err := c.Intern(g, "cache/g", "")
 	assert.NoError(err)
-	_, ok := c.Shared("cache/g", "")
+	_, ok := c.Shared("")
 	assert.False(ok, "an empty hash names no graph")
-	found, ok := c.Shared("cache/g", HashOf(g))
+	found, ok := c.Shared(HashOf(g))
 	assert.True(ok)
 	assert.True(found == e)
 }
@@ -109,7 +109,7 @@ func TestCache_UnparseableGraphIsNotCached(t *testing.T) {
 
 	_, err := c.Intern([]byte(`[1]`), "cache/g", "")
 	assert.Error(err)
-	_, ok := c.Shared("cache/g", HashOf([]byte(`[1]`)))
+	_, ok := c.Shared(HashOf([]byte(`[1]`)))
 	assert.False(ok)
 }
 

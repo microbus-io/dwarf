@@ -81,8 +81,8 @@ func TestCreate_SeedsGraphCache(t *testing.T) {
 }
 
 // TestGraphCache_FlowsShareOneParse pins the shared layer: the flows of one graph point at one parsed entry,
-// whether seeded by Create or read back from the column under the flow's graph_hash, while a different graph or
-// a different workflow URL never shares one.
+// whether seeded by Create or read back from the column under the flow's graph_hash, and whatever workflow URL serves the
+// graph, while a different graph never shares one.
 func TestGraphCache_FlowsShareOneParse(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -128,7 +128,7 @@ func TestGraphCache_FlowsShareOneParse(t *testing.T) {
 	sameJSON := mustGraphJSON(t, entries[0].Graph)
 	sameBytesOtherURL, err := e.internGraph(sameJSON, "sharecache/other", graphcache.HashOf(sameJSON))
 	if assert.NoError(err) {
-		assert.True(sameBytesOtherURL != entries[0], "the workflow URL is part of the key")
+		assert.True(sameBytesOtherURL == entries[0], "a graph served under two URLs is parsed once")
 	}
 }
 

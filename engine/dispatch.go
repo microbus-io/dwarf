@@ -622,7 +622,7 @@ func (e *Engine) load(ctx context.Context, d *dispatch) (done bool, err error) {
 	cg, perFlow := e.graphs.Flow(graphKey)
 	cached := perFlow
 	if !cached {
-		cg, cached = e.graphs.Shared(d.row.workflowURL, d.row.graphHash)
+		cg, cached = e.graphs.Shared(d.row.graphHash)
 	}
 	if !cached {
 		var graphJSON []byte
