@@ -63,9 +63,10 @@ func (e *Engine) SetRetention(days int) error {
 // PurgeBefore drops the archive's records of every UTC day before the one containing before, on every shard, whatever
 // the retention; a before within today keeps only today's. Closed flows still awaiting archival are unaffected.
 //
-// A shard returns a 400 if before falls after today on that shard's database clock. After an error, some days may
-// already have been dropped on one or more shards. Call it again with the same time to drop the rest once that time
-// is valid on every shard.
+// It first reads the database clock of every shard, and returns a 400, dropping nothing, if before falls after today on
+// one that it could read. After any other error, some days may be dropped and others not, on one shard or several: call
+// it again with the same time to drop the rest. If a shard finds only as it drops that before falls after its today,
+// because its clock could not be read at first or was set back since, the error is a 503.
 func (e *Engine) PurgeBefore(ctx context.Context, before time.Time) (err error) {
 	ctx, release, err := e.admitIngress(ctx, "purge_before")
 	if err != nil {
@@ -73,6 +74,27 @@ func (e *Engine) PurgeBefore(ctx context.Context, before time.Time) (err error) 
 	}
 	defer release(&err)
 	day := archiver.DayOf(before, e.dayLength())
+	// Every shard is asked before any drops, since each has a clock of its own and a refusal must mean that nothing was
+	// dropped. A shard that cannot be read is left to the drop, which reports it without holding back the others.
+	err = e.db.OnEach(ctx, func(ctx context.Context, db *sequel.DB, shard int) (err error) {
+		a := e.archiveOn(shard)
+		if a == nil {
+			return nil
+		}
+		ctx, doneTurn := e.dbTurn(ctx, shard)
+		defer doneTurn()
+		ctx, cancel := e.deadlineShort(ctx, shard)
+		defer cancel()
+		today, err := a.Today(ctx)
+		if err == nil && day > today {
+			return errors.New("the time is after today on shard %d", shard, http.StatusBadRequest)
+		}
+		return nil
+	})
+	if err != nil {
+		return errors.Trace(err)
+	}
+	e.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointPurgeBeforeDrop)
 	return errors.Trace(e.db.OnEach(ctx, func(ctx context.Context, db *sequel.DB, shard int) (err error) {
 		ctx, doneTurn := e.opTurn(ctx, shard, "purge_before")
 		defer doneTurn()
@@ -83,6 +105,11 @@ func (e *Engine) PurgeBefore(ctx context.Context, before time.Time) (err error) 
 			return errors.New("shard %d has no archive in this run; the engine is restarting", shard, http.StatusServiceUnavailable)
 		}
 		_, err = a.DropBefore(ctx, day)
+		if errors.StatusCode(err) == http.StatusBadRequest {
+			// The shard could not be read above, or its clock was set back since. Another shard may have dropped by now,
+			// which a 400 would deny; called again, it is a 400 if the time is still after today.
+			return errors.New("the time is after today on shard %d; other shards may have dropped days", shard, http.StatusServiceUnavailable)
+		}
 		return errors.Trace(err)
 	}))
 }

@@ -153,6 +153,51 @@ func TestRetention_PurgeBeforeDropsTheOlderDays(t *testing.T) {
 	assert.Equal(http.StatusBadRequest, errors.StatusCode(e.PurgeBefore(ctx, dayStart(today+2, dayLength))))
 }
 
+// TestRetention_ARefusedPurgeBeforeDropsNothing pins that a time after today on one shard's clock is refused before any
+// other shard drops a day. The clocks are told apart by the length of the first shard's day: at twice the length, its
+// today is half the number. A shard whose clock falls behind only once the drops have begun is a 503, not a 400.
+func TestRetention_ARefusedPurgeBeforeDropsNothing(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	assert := testarossa.For(t)
+	e := NewEngineUnderTest(t.Name())
+	defer e.Shutdown(ctx)
+	e.SetHost(hosts.NewMux())
+	assert.NoError(e.SetShard(ShardSpec{Index: 1}))
+	assert.NoError(e.SetShard(ShardSpec{Index: 2}))
+	assert.MustNoError(e.Startup(ctx))
+	today, err := e.archiveOn(2).Today(ctx)
+	assert.MustNoError(err)
+	assert.MustNoError(makeArchiveDayOn(t, e, 2, today-3))
+	assert.MustNoError(e.archiveOn(2).Refresh(ctx))
+
+	sh, err := e.db.Shard(1)
+	assert.MustNoError(err)
+	a := e.actorsOn(1)
+	behind, whole := archiver.New(sh.DB(), 2*e.dayLength(), migrations.Archive()), a.archive
+	a.archive = behind
+	before := dayStart(today-1, e.dayLength())
+	assert.Equal(http.StatusBadRequest, errors.StatusCode(e.PurgeBefore(ctx, before)))
+	assert.MustNoError(e.archiveOn(2).Refresh(ctx))
+	assert.True(e.archiveOn(2).Whole(today-3), "the other shard dropped a day although the call was refused")
+
+	a.archive = whole
+	seams := e.diags.Seams()
+	seams.Break(diagnostics.CheckpointPurgeBeforeDrop)
+	defer seams.Resume(diagnostics.CheckpointPurgeBeforeDrop)
+	done := make(chan error, 1)
+	go func() { done <- e.PurgeBefore(ctx, before) }()
+	assert.Must(assert.True(seams.WaitTimeout(ctx, diagnostics.CheckpointPurgeBeforeDrop, 10*time.Second*enginetest.TimeoutScale())))
+	a.archive = behind
+	seams.Resume(diagnostics.CheckpointPurgeBeforeDrop)
+	err = <-done
+	assert.Equal(http.StatusServiceUnavailable, errors.StatusCode(err), "%v", err)
+	assert.False(e.archiveOn(2).Whole(today-3), "the shard whose clock allows it dropped its day")
+
+	a.archive = whole
+	assert.NoError(e.PurgeBefore(ctx, before))
+}
+
 // TestRetention_TheLoopDropsExpiredDays pins archive retention running in the background on short days: a day
 // past the retention is dropped, and the days ahead are made, without anyone asking.
 func TestRetention_TheLoopDropsExpiredDays(t *testing.T) {

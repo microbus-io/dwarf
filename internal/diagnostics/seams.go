@@ -533,6 +533,9 @@ const (
 	// flows with the page's last archive time.
 	CheckpointListClosedPage = "listClosedPage"
 
+	// CheckpointPurgeBeforeDrop is passed when PurgeBefore has asked every shard for its day, before any shard drops one.
+	CheckpointPurgeBeforeDrop = "purgeBeforeDrop"
+
 	// CheckpointInterruptsSelected is passed when Interrupts has found the waiting steps, before it reads their
 	// prompts.
 	CheckpointInterruptsSelected = "interruptsSelected"
