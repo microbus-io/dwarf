@@ -758,16 +758,17 @@ func (s *Sonar) register(ctx context.Context) (err error) {
 	return errors.Trace(err)
 }
 
-// pass is one cycle: beat if a beat is due or the dispatch evidence has changed, then read and publish.
+// pass is one cycle: beat if a beat is due or this replica began to serve, then read and publish.
 //
 // A beat that fails is due again on the next pass. After an outage past the fresh window, the first pass that
 // reaches the database then refreshes this replica's row before reading it, so the replica does not read its
 // own row stale and step down until the next scheduled beat.
 //
-// The beat rides the READ's cadence when the evidence bit flips, which is what keeps a starting replica out
+// The beat rides the READ's cadence when the evidence bit turns on, which is what keeps a starting replica out
 // of its own fleet's dispatcher count for at most a scan interval rather than a whole beat interval - its
-// first turn lands milliseconds after Run starts, long before the next beat would. The same early publish
-// applies when a replica STOPS serving, which is the direction that strands work.
+// first turn lands milliseconds after Run starts, long before the next beat would. Do not beat early when
+// the bit turns off: such a beat only leaves dispatched_at as it is, so it tells the peers nothing, and a healthy
+// dispatcher whose turns take longer than a read would flip the bit, and write, on every read.
 func (s *Sonar) pass(ctx context.Context) {
 	if sm := s.diags.Seams(); sm.Enabled() { // Enabled gates the assembled name in production
 		sm.Checkpoint(ctx, diagnostics.Join(diagnostics.CheckpointPeerPass, strconv.Itoa(s.shard)))
@@ -789,7 +790,7 @@ func (s *Sonar) pass(ctx context.Context) {
 	// the value Withdraw replaced.
 	s.rowMu.Lock()
 	draining := s.draining.Load()
-	beat := !now.Before(s.nextBeat) || dispatched != s.beatDispatched || draining != s.beatDraining
+	beat := !now.Before(s.nextBeat) || (dispatched && !s.beatDispatched) || draining != s.beatDraining
 	landed := false
 	if beat {
 		landed = s.publishBeat(ctx, dispatched, draining)

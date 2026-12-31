@@ -849,12 +849,11 @@ func TestPeers_EvidenceIsNotConsumedByLooking(t *testing.T) {
 	}
 }
 
-// TestPeers_BeatRidesTheReadCadenceWhenEvidenceFlips pins the early publish. A starting replica's first turn
+// TestPeers_BeatRidesTheReadCadenceWhenServingStarts pins the early publish. A starting replica's first turn
 // lands milliseconds after it starts, long before its next beat would be due, and until that turn is
-// published the replica is absent from its own fleet's dispatcher count. Beating on the flip bounds that to a
-// scan interval instead of a beat interval - and does the same for a replica that STOPS serving, which is the
-// direction that strands work.
-func TestPeers_BeatRidesTheReadCadenceWhenEvidenceFlips(t *testing.T) {
+// published the replica is absent from its own fleet's dispatcher count. Beating on the first turn bounds that to a
+// scan interval instead of a beat interval.
+func TestPeers_BeatRidesTheReadCadenceWhenServingStarts(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
 	ctx := context.Background()
@@ -873,12 +872,41 @@ func TestPeers_BeatRidesTheReadCadenceWhenEvidenceFlips(t *testing.T) {
 	r.s.pass(ctx)
 	assert.Equal(due, r.s.nextBeat, "an unremarkable pass does not beat")
 
-	// The evidence bit flips, so the beat rides this pass rather than waiting out the cadence.
+	// The evidence bit turns on, so the beat rides this pass rather than waiting out the cadence.
 	turns.Store(1)
 	r.clk.advance(r.s.scan)
 	r.s.pass(ctx)
-	assert.True(r.s.nextBeat.After(due), "a flip in the evidence beats off-cadence")
+	assert.True(r.s.nextBeat.After(due), "the first turn beats off-cadence")
 	assert.True(r.row(t, selfID).dispatchAgeMs < staleAge)
+}
+
+// TestPeers_ASlowDispatcherBeatsOnItsCadence pins that a dispatcher whose turns take longer than a read beats no more
+// often than any other: between two turns it reads as stopped, and that is no reason to beat.
+func TestPeers_ASlowDispatcherBeatsOnItsCadence(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx := t.Context()
+	for reads := 1; reads <= 4; reads++ { // from a turn on every read to one a second
+		r := newRig(t)
+		assert.NoError(r.s.register(ctx))
+		var turns atomic.Uint64
+		var busy, idle atomic.Bool
+		r.s.SetEvidence(evidence(&turns, &busy, &idle))
+		beats := 0
+		for i := range 40 { // 10 seconds
+			if i%reads == 0 {
+				turns.Add(1)
+			}
+			due := r.s.nextBeat
+			r.s.pass(ctx)
+			if r.s.nextBeat != due {
+				beats++
+				assert.True(r.s.beatDispatched, "every beat says that it dispatches")
+			}
+			r.clk.advance(r.s.scan)
+		}
+		assert.Equal(10, beats, "a turn every %v", time.Duration(reads)*r.s.scan)
+	}
 }
 
 // TestPeers_FailedBeatIsDueOnTheNextPass pins that a beat that failed is tried again on the very next pass, not

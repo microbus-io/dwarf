@@ -513,11 +513,12 @@ at a repair, **never by the beat**: it is a fact about the process, not a livene
 
 `scanInterval` (250ms) is how often the registry is **read**, and it is the fleet's entire detection
 latency. `beatInterval` (1s) is how often this replica's own row is **written**, and it only has to sit well
-inside the tightest window any reader applies — five beats fit in the dispatch window. A replica that starts or stops
-turning beats at once, and a dispatcher whose turns take longer than a scan interval reads as doing so between turns:
-it beats up to four times a second. Writing four times
-more often buys no detection at all and costs a round trip on the connection pool the owner's dispatcher is
-competing for, which is where that pool's contention is already the binding cost.
+inside the tightest window any reader applies — five beats fit in the dispatch window. A replica that
+starts turning beats at once. **One that stops does not**: its beat would leave `dispatched_at` as it is, which tells the
+peers nothing, and a dispatcher whose turns take longer than a scan interval reads as stopped between them, so it would
+beat on every read (`TestPeers_ASlowDispatcherBeatsOnItsCadence`). Writing four times more often buys no detection at
+all and costs a round trip on the connection pool the owner's dispatcher is competing for, which is where that pool's
+contention is already the binding cost.
 
 **Do not re-derive the two windows from one cadence.** They point in opposite directions (the table above),
 so a shared multiplier silently ties the conservative one to the aggressive one.
@@ -563,11 +564,11 @@ test that needs a reading to land waits for `CheckpointPeerPass` rather than for
 `InCut` stays live through it only because a gapped cut is held against the previous raw reading (see above); held
 against the published value it would freeze, and a frozen cut strands work.
 
-The beat rides the *read's* cadence when the evidence bit **flips**. A starting replica's first turn lands
+The beat rides the *read's* cadence when the evidence bit **turns on**. A starting replica's first turn lands
 milliseconds after it starts, long before its next beat is due, and until it is published the replica is
-absent from its own fleet's dispatcher count; the flip bounds that to a scan interval instead of a beat
-interval. The same early publish applies when a replica *stops* serving — the direction that strands work.
-Pinned by `TestPeers_BeatRidesTheReadCadenceWhenEvidenceFlips`.
+absent from its own fleet's dispatcher count; the early beat bounds that to a scan interval instead of a beat
+interval. Not when it turns off ("Two cadences", above). Pinned by
+`TestPeers_BeatRidesTheReadCadenceWhenServingStarts`.
 
 A beat that FAILED rides the read's cadence too: it stays due, so the pass that first reaches the database after
 an outage refreshes this replica's row before reading it. Do not schedule the next beat from a failed one: the
