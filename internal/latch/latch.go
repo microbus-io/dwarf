@@ -74,8 +74,7 @@ type Result struct {
 	Latched int
 	// Reported is how many keys the StatusResolver reported as done, including any that nobody waits on.
 	Reported int
-	// Released is how many callers were parked on the reported keys. One key can hold several, and a caller that an
-	// earlier release or Close has just woken, and that has not left the board yet, is counted again.
+	// Released is how many callers the sweep woke. One key can hold several.
 	Released int
 
 	// Duration is how long the whole sweep took, including the StatusResolver.
@@ -130,8 +129,8 @@ func New(resolve StatusResolver) (*Board, error) {
 }
 
 // Latch parks the caller on one key, and returns the status with which a sweep or a Release reports the key as done. It
-// returns the error of ctx if ctx ends first, and [ErrClosed] if the board is closed, before the call or during the
-// wait. An empty key is an error. Match both errors with errors.Is.
+// returns the error of ctx if ctx ends before a status is delivered, and [ErrClosed] if the board is closed, before the
+// call or during the wait. An empty key is an error. Match both errors with errors.Is.
 //
 // A key that is already done when Latch is called is reported by the next sweep. To avoid that wait, check the key
 // yourself first. A status can also come from a lookup that began before the caller parked, so if a key's status can
@@ -165,27 +164,31 @@ func (b *Board) Latch(ctx context.Context, key string) (string, error) {
 		}
 		return w.status, nil
 	case <-ctx.Done():
+		// Both can be ready, and select then picks either. A status that was delivered is the answer.
+		select {
+		case w := <-ch:
+			if !w.closed {
+				return w.status, nil
+			}
+		default:
+		}
 		return "", errors.Trace(ctx.Err())
 	}
 }
 
-// Release wakes every caller parked on one key, with the given status, and returns how many there were. Use it when you
+// Release wakes every caller parked on one key, with the given status, and returns how many it woke. Use it when you
 // learn that a key is done in some other way than a sweep. It never blocks, and does nothing for a key that nobody
 // waits on, not even for a caller that parks on the key later.
 //
-// A caller keeps the first status that it was given. One that was already woken and has not left the board yet is
-// counted again, without effect.
+// The callers leave the board as they are woken, so a later release or Close neither reaches nor counts them.
 func (b *Board) Release(key string, status string) int {
 	b.lock.Lock()
-	parked := slices.Clone(b.waiters[key])
-	b.lock.Unlock()
-	// Sent outside the lock and never blocking: the channels are buffered, and a caller that has already
-	// been released (or has gone home on its ctx) must not hold up the rest.
+	defer b.lock.Unlock()
+	parked := b.waiters[key]
+	delete(b.waiters, key)
 	for _, ch := range parked {
-		select {
-		case ch <- wake{status: status}:
-		default:
-		}
+		// Cannot block: whoever sends to a caller takes it off the board under this lock, so its one slot is free.
+		ch <- wake{status: status}
 	}
 	return len(parked)
 }
@@ -225,8 +228,7 @@ func (b *Board) Latched() int {
 	return len(b.waiters)
 }
 
-// Waiting returns how many callers are parked on one key, including any that were woken and have not left the board
-// yet.
+// Waiting returns how many callers are parked on one key.
 func (b *Board) Waiting(key string) int {
 	b.lock.Lock()
 	defer b.lock.Unlock()
@@ -245,12 +247,10 @@ func (b *Board) Close() {
 	b.closed = true
 	for _, parked := range b.waiters {
 		for _, ch := range parked {
-			select {
-			case ch <- wake{closed: true}:
-			default:
-			}
+			ch <- wake{closed: true} // cannot block, as in Release
 		}
 	}
+	clear(b.waiters)
 }
 
 // keys snapshots what is latched, sorted so that a caller batching them sees stable boundaries from one
@@ -266,8 +266,9 @@ func (b *Board) keys() []string {
 	return keys
 }
 
-// unlatch drops one parked caller's channel, and the key with it once it holds none. Leaving an empty
-// key behind would keep asking StatusResolver about something nobody waits for.
+// unlatch drops the channel of a caller whose context ended, and the key with it once it holds none. Leaving an empty
+// key behind would keep asking StatusResolver about something nobody waits for. A caller that was woken is off the
+// board already.
 func (b *Board) unlatch(key string, ch chan wake) {
 	b.lock.Lock()
 	defer b.lock.Unlock()

@@ -100,8 +100,12 @@ process.
 
 `Latch`, `Release`, `Latched`, `Waiting`, `SetOnPark` and `Close` are safe from anywhere. **`Sweep` is not** — one
 driver goroutine is the intended shape, and it is what lets `StatusResolver` be written as if it were the only caller
-of whatever it queries. `Release` sends outside the lock and never blocks: a caller that has already been released, or
-gone home on its context, must not hold up the rest of the key's waiters.
+of whatever it queries.
+
+**Whoever wakes a caller takes it off the board, under the lock it sends under.** So each caller is sent to once, its
+one slot is free and the send cannot block, and no second release reaches or counts it. Do not send to a caller that
+stays on the board until it leaves by itself: between reading its slot and leaving, it has room for a second status, and
+is counted again.
 
 ### The park hook is an observation point, not a notification
 

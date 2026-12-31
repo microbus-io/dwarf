@@ -403,3 +403,39 @@ func TestBoard_SweepsWhileCallersComeAndGo(t *testing.T) {
 
 	assert.Equal(0, b.Latched(), "every caller returned, so the board must be empty")
 }
+
+// TestLatch_ADeliveredStatusOutlivesTheContext pins that a caller whose status was delivered as its context ended gets the
+// status, and that a second release does not count it. The hook runs on the caller before it blocks, so both are ready
+// when it looks.
+func TestLatch_ADeliveredStatusOutlivesTheContext(t *testing.T) {
+	assert := testarossa.For(t)
+	for range 100 { // select picks at random between the two
+		b := newBoard(t, &resolver{})
+		ctx, cancel := context.WithCancel(context.Background())
+		b.SetOnPark(func(key string) {
+			assert.Equal(1, b.Release(key, "completed"))
+			assert.Equal(0, b.Release(key, "failed"), "already woken")
+			cancel()
+		})
+		status, err := b.Latch(ctx, "1-1-a")
+		if !assert.NoError(err) {
+			return
+		}
+		assert.Equal("completed", status)
+	}
+}
+
+// TestRelease_CountsACallerOnce pins that a woken caller is off the board at once: a second release does not count it,
+// even after the caller has read its status and before it returns. The channel is placed by hand, since a parked
+// goroutine gives no way to stop between the two.
+func TestRelease_CountsACallerOnce(t *testing.T) {
+	assert := testarossa.For(t)
+	b := newBoard(t, &resolver{})
+	ch := make(chan wake, 1)
+	b.waiters["1-1-a"] = append(b.waiters["1-1-a"], ch)
+	assert.Equal(1, b.Release("1-1-a", "completed"))
+	assert.Equal("completed", (<-ch).status)
+	assert.Equal(0, b.Waiting("1-1-a"))
+	assert.Equal(0, b.Release("1-1-a", "failed"))
+	assert.Equal(0, len(ch))
+}
