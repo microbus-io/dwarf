@@ -99,6 +99,10 @@ type Flow struct {
 	subgraphDone   bool
 	subgraphResult State
 	subgraphError  *errors.TracedError
+	// interruptCalled and subgraphCalled are set once the call has yielded or handed out the resolution, and refuse a
+	// second one. They last for one run: never on the wire, so a step that runs again gets its answer again.
+	interruptCalled bool
+	subgraphCalled  bool
 
 	// cancelledErr is the flow's cancellation, set by the orchestrator when it runs a step of a cancelled flow;
 	// Retry and Redeliver return it instead of arming.
@@ -423,10 +427,13 @@ The payload is any value that marshals to a JSON object, such as a struct or a m
 copied, so a later change to it has no effect. The out argument is a pointer, such as a *struct or a *map[string]any, or
 nil to ignore the answer. Fields match its JSON tags, and the match is case-sensitive.
 
-A step can ask only once, unless a Retry starts it over, and can either interrupt or call a subgraph, not both. Before
-the answer arrives, a second Interrupt in one run returns an error, as does an Interrupt after a Subgraph. After it
-arrives, the name and the payload are ignored, and every call to Interrupt returns the same answer. To ask a second
-question, use another step.
+A step can ask only once, unless a Retry starts it over, and can either interrupt or call a subgraph, not both. Once
+Interrupt has yielded or returned the answer, another Interrupt or a Subgraph in the same run returns an error, whatever
+its name, so keep the answer in a variable. To ask a second question, use another step.
+
+When the task runs again with the answer, it must come to the same call of Interrupt. The name and the payload are then
+ignored, so a task that takes another branch and asks something else gets the answer to the first question. Do not decide
+what to ask by something that can change between the runs, such as a field that the task itself sets.
 
 A name must be unique in its flow. If another step of the flow has already interrupted under the same name, whether it
 still waits or was answered, the step fails, and the failure does not go to the task's onError transition. That includes
@@ -446,6 +453,10 @@ marshal to a JSON object, or if the step has already interrupted or called a sub
 answer does not fit out.
 */
 func (f *Flow) Interrupt(name string, payload any, out any) (yield bool, err error) {
+	// Also after the answer: a second call is a second question, and would get the first one's answer.
+	if f.interruptCalled {
+		return false, errors.New("cannot interrupt: Interrupt was already called in this run")
+	}
 	if f.interruptDone {
 		if out != nil {
 			err := f.resumeData.Parse(out)
@@ -453,18 +464,17 @@ func (f *Flow) Interrupt(name string, payload any, out any) (yield bool, err err
 				return false, errors.Trace(err)
 			}
 		}
+		f.interruptCalled = true
 		return false, nil
 	}
-	// Single-park guard: a step parks at most once - interrupt XOR subgraph, and at most once per kind.
-	// Reject arming an interrupt when this step already parked for a subgraph (resolved subgraphDone, or
-	// armed earlier in this same dispatch via subgraphURL)...
+	// Single-park guard: a step parks at most once, interrupt XOR subgraph. Reject arming an interrupt when this step
+	// already parked for a subgraph (resolved subgraphDone, or armed earlier in this same dispatch via subgraphURL).
 	if f.subgraphDone || f.subgraphURL != "" {
 		return false, errors.New("cannot interrupt: step already parked for a subgraph")
 	}
-	// ...or when an interrupt was already armed earlier in this same dispatch: a second flow.Interrupt
-	// call before the task returns would otherwise silently overwrite the payload.
+	// A request that came with the carrier, whose decoding cleared interruptCalled, must not be overwritten either.
 	if f.interrupt {
-		return false, errors.New("cannot interrupt: step already armed an interrupt this dispatch")
+		return false, errors.New("cannot interrupt: the step has already requested an interrupt")
 	}
 	if name != "" && !IsValidName(name) {
 		return false, errors.New("cannot interrupt: invalid name %q: %s", name, nameRule, http.StatusBadRequest)
@@ -476,6 +486,7 @@ func (f *Flow) Interrupt(name string, payload any, out any) (yield bool, err err
 	if err != nil {
 		return false, errors.Trace(err)
 	}
+	f.interruptCalled = true
 	f.interrupt = true
 	f.interruptName = name
 	f.interruptPayload = payloadState
@@ -512,9 +523,11 @@ a *struct or a *map[string]any, or nil to ignore the result. Fields match its JS
 case-sensitive.
 
 A step can run only one child, unless a Retry starts it over, and can either call a subgraph or interrupt, not both.
-Before the child ends, a second Subgraph in one run returns an error, as does a Subgraph after an Interrupt. After it
-ends, workflowURL and in are ignored, and every call to Subgraph returns the result of that one child. To run a second
-child, use another step.
+Once Subgraph has yielded or returned the child's result or error, another Subgraph or an Interrupt in the same run
+returns an error, whatever its workflowURL, so keep the result in a variable. To run a second child, use another step.
+
+When the task runs again with the result, it must come to the same call of Subgraph. The workflowURL and in are then
+ignored, so a task that takes another branch and calls another workflow gets the result of the first.
 
 Subgraph returns an error on the first call, and requests no child, if in does not marshal to a JSON object, if the step
 has already interrupted or called a subgraph, or with status 400 if workflowURL is not valid (see [IsValidURL]).
@@ -531,6 +544,10 @@ If the task returns the error, it takes the task's onError transition, if the gr
 runs again, and its next call to Subgraph starts a new child.
 */
 func (f *Flow) Subgraph(workflowURL string, in any, out any) (yield bool, err error) {
+	// Also after the child ended: a second call asks for a second child, and would get the first one's result.
+	if f.subgraphCalled {
+		return false, errors.New("cannot start subgraph: Subgraph was already called in this run")
+	}
 	if f.subgraphDone {
 		if out != nil {
 			err := f.subgraphResult.Parse(out)
@@ -538,6 +555,7 @@ func (f *Flow) Subgraph(workflowURL string, in any, out any) (yield bool, err er
 				return false, errors.Trace(err)
 			}
 		}
+		f.subgraphCalled = true
 		if f.subgraphError != nil {
 			// A copy, so a task that traces or annotates the error leaves the carrier's as delivered.
 			delivered := *f.subgraphError
@@ -550,21 +568,20 @@ func (f *Flow) Subgraph(workflowURL string, in any, out any) (yield bool, err er
 	if !IsValidURL(workflowURL) {
 		return false, errors.New("cannot start subgraph: invalid workflow URL %q: %s", workflowURL, urlRule, http.StatusBadRequest)
 	}
-	// Single-park guard: a step parks at most once - interrupt XOR subgraph, and at most once per kind.
-	// Reject arming a subgraph when this step already parked for an interrupt (resolved interruptDone, or
-	// armed earlier in this same dispatch via interrupt)...
+	// Single-park guard: a step parks at most once, interrupt XOR subgraph. Reject arming a subgraph when this step
+	// already parked for an interrupt (resolved interruptDone, or armed earlier in this same dispatch via interrupt).
 	if f.interruptDone || f.interrupt {
 		return false, errors.New("cannot start subgraph: step already parked for an interrupt")
 	}
-	// ...or when a subgraph was already armed earlier in this same dispatch: a second flow.Subgraph call
-	// before the task returns would otherwise silently overwrite the child workflow/input.
+	// As for an interrupt: a request that came with the carrier must not be overwritten.
 	if f.subgraphURL != "" {
-		return false, errors.New("cannot start subgraph: step already armed a subgraph this dispatch")
+		return false, errors.New("cannot start subgraph: the step has already requested a subgraph")
 	}
 	inputState, err := NewState(in)
 	if err != nil {
 		return false, errors.Trace(err)
 	}
+	f.subgraphCalled = true
 	f.subgraphURL = workflowURL
 	f.subgraphInput = inputState
 	return true, nil

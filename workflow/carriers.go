@@ -254,6 +254,9 @@ func (f *Flow) takeRequest(w *flowJSON) {
 	f.state = w.State
 	f.changes = w.Changes
 	f.ready() // either may be absent from the wire
+	// A request begins a run, also when it is decoded onto a Flow that an earlier one used.
+	f.interruptCalled = false
+	f.subgraphCalled = false
 	f.interruptDone = w.InterruptDone
 	f.resumeData = w.ResumeData
 	f.subgraphDone = w.SubgraphDone

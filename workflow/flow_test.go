@@ -929,3 +929,108 @@ func TestFlow_InterruptName(t *testing.T) {
 	assert.NoError(err)
 	assert.False(yield)
 }
+
+// TestFlow_InterruptOncePerRun pins one Interrupt per run: a second call is an error after a yield and after an answer
+// alike, under the same name or another, and gives no answer. A call that failed does not count, a new run may call
+// again, and the refusal leaves the request that was made as it was.
+func TestFlow_InterruptOncePerRun(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	f := NewRawFlow()
+	_, err := f.Interrupt("a|b", nil, nil)
+	assert.Error(err)
+	yield, err := f.Interrupt("manager", map[string]any{"ask": 1}, nil)
+	assert.NoError(err)
+	assert.True(yield)
+	yield, err = f.Interrupt("director", map[string]any{"ask": 2}, nil)
+	assert.Error(err)
+	assert.False(yield)
+	name, payload, armed := f.InterruptRequested()
+	assert.True(armed)
+	assert.Equal("manager", name)
+	assert.Equal(1, payload.GetInt("ask"))
+
+	for _, second := range []string{"manager", "director", ""} {
+		f.SetInterruptResolution(mustState(t, map[string]any{"approved": true}))
+		var misfit struct {
+			Approved int `json:"approved"`
+		}
+		_, err = f.Interrupt("manager", nil, &misfit)
+		assert.Error(err)
+		var first, again struct {
+			Approved bool `json:"approved"`
+		}
+		yield, err = f.Interrupt("manager", nil, &first)
+		assert.NoError(err)
+		assert.False(yield)
+		assert.True(first.Approved)
+		yield, err = f.Interrupt(second, nil, &again)
+		assert.Error(err, "%q", second)
+		assert.False(yield)
+		assert.False(again.Approved, "a second question got the first one's answer")
+	}
+}
+
+// TestFlow_SubgraphOncePerRun is TestFlow_InterruptOncePerRun for Subgraph, whose result can also be an error.
+func TestFlow_SubgraphOncePerRun(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	f := NewRawFlow()
+	_, err := f.Subgraph("", nil, nil)
+	assert.Error(err)
+	yield, err := f.Subgraph("price", nil, nil)
+	assert.NoError(err)
+	assert.True(yield)
+	yield, err = f.Subgraph("stock", nil, nil)
+	assert.Error(err)
+	assert.False(yield)
+	url, _, armed := f.SubgraphRequested()
+	assert.True(armed)
+	assert.Equal("price", url)
+
+	for _, childErr := range []error{nil, errors.New("child failed", http.StatusConflict)} {
+		f.SetSubgraphResolution(mustState(t, map[string]any{"n": 5}), childErr)
+		var first, again struct{ N int }
+		_, err = f.Subgraph("price", nil, &first)
+		assert.Equal(errors.StatusCode(childErr), errors.StatusCode(err))
+		yield, err = f.Subgraph("stock", nil, &again)
+		assert.False(yield)
+		assert.Error(err)
+		assert.NotEqual(http.StatusConflict, errors.StatusCode(err), "a second child got the first one's error")
+		assert.Equal(0, again.N, "a second child got the first one's result")
+	}
+}
+
+// TestFlow_ADecodedFlowCallsOncePerRun pins the one call per run across the carriers. A request decoded onto a Flow that an
+// earlier run used begins a new run, whose first call is not refused; and a request that the task has made survives
+// encoding the Flow whole, so a second call after decoding it is refused and does not replace it.
+func TestFlow_ADecodedFlowCallsOncePerRun(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	request, err := json.Marshal(RequestCarrier(NewFlow()))
+	assert.MustNoError(err)
+	calls := map[string]func(f *Flow, what string) (bool, error){
+		"interrupt": func(f *Flow, what string) (bool, error) { return f.Interrupt(what, nil, nil) },
+		"subgraph":  func(f *Flow, what string) (bool, error) { return f.Subgraph(what, nil, nil) },
+	}
+	for name, call := range calls {
+		var served Flow
+		for range 2 {
+			assert.MustNoError(json.Unmarshal(request, RequestCarrier(&served)))
+			yield, err := call(&served, "first")
+			assert.NoError(err, name)
+			assert.True(yield, name)
+		}
+
+		whole, err := json.Marshal(&served)
+		assert.MustNoError(err)
+		decoded := NewRawFlow()
+		assert.MustNoError(json.Unmarshal(whole, &decoded.Flow))
+		yield, err := call(&decoded.Flow, "second")
+		assert.Error(err, name)
+		assert.False(yield, name)
+		interrupt, _, _ := decoded.InterruptRequested()
+		subgraph, _, _ := decoded.SubgraphRequested()
+		assert.Equal("first", interrupt+subgraph)
+	}
+}

@@ -603,6 +603,22 @@ the step row's materialized `interrupt_done`/`subgraph_done` shows the *other* k
 package's parkers already reject a conflicting second park at the call site; this guard is the trust boundary for an
 untrusted returned flow.
 
+**One `Interrupt` and one `Subgraph` per run, the run after the answer included** (user). The carrier holds one resolution
+of a kind, so a second call would get the first question's answer: a task that asked "manager" and then "director" took
+the manager's approval for both. `interruptCalled`/`subgraphCalled` are set when a call yields or hands the resolution
+out, not when it fails, and are never on the wire: a step that runs again gets its answer again, and decoding a request
+clears them, since a decode replaces all that the `Flow` held. A request already armed is refused by its own fields
+(`interrupt`, `subgraphURL`), which do cross the wire where the flags do not.
+- **Count the calls; do not compare names.** Two calls with an empty name are two questions, `Subgraph` has no name, and
+  the task is not told which name was answered.
+- **Do not let a different name clear the first answer and ask again.** The task runs from the top, so its first call would
+  then clear the second's answer, and the step would never finish.
+- **It does not see a run that asks another question first.** The run after the answer that takes another branch gets the
+  first question's answer. The godoc asks for the same call in every run; do not send the answered name to compare, which
+  says nothing for an empty name or for `Subgraph`.
+- The check is the task's side alone. The engine sees only what the task returns, so a task that ignores the error goes on
+  without an answer. Pinned by `TestFlow_InterruptOncePerRun` and `TestFlow_SubgraphOncePerRun`.
+
 ## Flow Rendering (`workflow.FlowRenderer`)
 
 `FlowRenderer` produces a Mermaid flowchart from a `History` result. Diagnostic intent: answer "where did the time go

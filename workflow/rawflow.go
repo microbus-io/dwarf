@@ -100,21 +100,24 @@ func (f *RawFlow) SetStepKey(stepKey string) {
 }
 
 // SetInterruptResolution makes the step one whose interrupt was answered: [Flow.Interrupt] returns resumeData with
-// yield=false instead of asking. The state is not copied, so do not modify it afterwards.
+// yield=false instead of asking. It begins another run of the step, so that Interrupt can be called once more. The state
+// is not copied, so do not modify it afterwards.
 func (f *RawFlow) SetInterruptResolution(resumeData State) {
 	f.interruptDone = true
+	f.interruptCalled = false
 	f.resumeData = resumeData
 }
 
 // SetSubgraphResolution makes the step one whose subgraph has ended: [Flow.Subgraph] returns the child's final state
-// and its error, nil for none, with yield=false instead of requesting a child. The state is not copied, so do not
-// modify it afterwards.
+// and its error, nil for none, with yield=false instead of requesting a child. It begins another run of the step, so
+// that Subgraph can be called once more. The state is not copied, so do not modify it afterwards.
 //
 // The task receives the error as an *errors.TracedError without a stack. If err is one itself, its message, status
 // code, fault code, trace ID and properties are kept. Any other error keeps only its message, and reads as a 500, even
 // if it wraps an error that has a status.
 func (f *RawFlow) SetSubgraphResolution(result State, err error) {
 	f.subgraphDone = true
+	f.subgraphCalled = false
 	f.subgraphResult = result
 	f.subgraphError = nil
 	if err != nil {
