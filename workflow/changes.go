@@ -205,7 +205,7 @@ func extend(name string, value, elems jsontext.Value) (jsontext.Value, error) {
 	if e := bytes.TrimSpace(elems); len(e) == 0 || e[0] != '[' {
 		return nil, errors.New("addition to field %q: the addition is not a list of elements", name)
 	}
-	extended, err := appendRaw(value, []jsontext.Value{elems}, false)
+	extended, err := appendRaw(value, []jsontext.Value{elems})
 	if err != nil {
 		return nil, errors.New("addition to field %q: %w", name, err)
 	}

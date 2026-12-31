@@ -186,31 +186,17 @@ func TestLinker_MintFoldList(t *testing.T) {
 		assert := testarossa.For(t)
 		var base Ref
 		assert.NoError(json.Unmarshal([]byte(`"7c[:2];8c"`), &base))
-		_, refs := mint(t, mustState(map[string]any{"log": msgs(4)}), contributed(), Refs{"log": base}, map[string]Fold{"log": {Base: 3, Parts: []Part{{Step: step, Single: true}}}})
-		assert.Equal(`"7c[:2];8c;42c"`, spelled(t, refs["log"]), "the input's entries, then the step's own")
-	})
-
-	t.Run("overwrite", func(t *testing.T) {
-		assert := testarossa.For(t)
-		_, refs := mint(t, mustState(map[string]any{"log": msgs(4)}), contributed(), Refs{"log": {Anchor: 7}}, map[string]Fold{"log": {Base: 2, Parts: []Part{{Step: step, Overwrite: true, Added: 4}}}})
-		assert.Equal(`"42c[:4];"`, spelled(t, refs["log"]), "a list of one entry is marked as a list")
+		_, refs := mint(t, mustState(map[string]any{"log": msgs(4)}), contributed(), Refs{"log": base}, map[string]Fold{"log": {Base: 3, Parts: []Part{{Step: step, Added: 1}}}})
+		assert.Equal(`"7c[:2];8c;42c[:1]"`, spelled(t, refs["log"]), "the input's entries, then the step's own")
 	})
 
 	t.Run("parts_from_several_steps", func(t *testing.T) {
 		assert := testarossa.For(t)
 		// A fan-in: the spawn's own contribution, then each branch's, in fold order.
 		_, refs := mint(t, mustState(map[string]any{"log": msgs(6)}), contributed(), Refs{"log": {Anchor: 7}}, map[string]Fold{"log": {Base: 2, Parts: []Part{
-			{Step: step, Added: 1}, {Step: 50, Single: true}, {Step: 51, Added: 2},
+			{Step: step, Added: 1}, {Step: 50, Added: 1}, {Step: 51, Added: 2},
 		}}})
-		assert.Equal(`"7[:2];42c[:1];50c;51c[:2]"`, spelled(t, refs["log"]))
-	})
-
-	t.Run("overwrite_drops_what_came_before", func(t *testing.T) {
-		assert := testarossa.For(t)
-		_, refs := mint(t, mustState(map[string]any{"log": msgs(4)}), contributed(), Refs{"log": {Anchor: 7}}, map[string]Fold{"log": {Base: 4, Parts: []Part{
-			{Step: 50, Added: 1}, {Step: step, Overwrite: true, Added: 3}, {Step: 51, Single: true},
-		}}})
-		assert.Equal(`"42c[:3];51c"`, spelled(t, refs["log"]))
+		assert.Equal(`"7[:2];42c[:1];50c[:1];51c[:2]"`, spelled(t, refs["log"]))
 	})
 
 	t.Run("small_stays_inline", func(t *testing.T) {

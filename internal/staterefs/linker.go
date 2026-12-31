@@ -126,16 +126,12 @@ type Fold struct {
 // Part is one part of a folded field: elements that a step's changes hold, or, if Entries is set, elements that are
 // where those entries say.
 type Part struct {
-	// Entries, if not nil, are the refs to the part's elements, and Step, Single and Added are then ignored. Use them
+	// Entries, if not nil, are the refs to the part's elements, and Step and Added are then ignored. Use them
 	// for a value that is itself stored as a list, or that a step holds in its state. Each entry must point at a step
 	// that holds the bytes themselves, not at one that holds a ref to them, and must not be a list.
 	Entries []Ref
 	// Step is the step whose changes hold the part.
 	Step int
-	// Overwrite reports that the part replaced the field, so the base and every part before it are dropped.
-	Overwrite bool
-	// Single reports that the value in the step's changes was added as one element. Added is then ignored.
-	Single bool
 	// Added is how many elements the array in the step's changes holds, each added as an element of its own.
 	Added int
 }
@@ -398,14 +394,8 @@ func (l *Linker) Mint(merged workflow.State, changes workflow.Changes, inherited
 // exactly the folded value's elements: a mismatch would silently drop or repeat them, so the count is checked
 // against the value itself rather than trusted.
 func foldList(f Fold, base Ref, hasBase bool, anchorID int, folded jsontext.Value) (Ref, bool) {
-	start := 0
-	for i, p := range f.Parts {
-		if p.Overwrite {
-			start = i
-		}
-	}
 	var entries []Ref
-	if (len(f.Parts) == 0 || !f.Parts[start].Overwrite) && f.Base > 0 {
+	if f.Base > 0 {
 		switch {
 		case hasBase && base.List != nil:
 			entries = append(entries, base.List...)
@@ -422,12 +412,10 @@ func foldList(f Fold, base Ref, hasBase bool, anchorID int, folded jsontext.Valu
 			entries = append(entries, Ref{Anchor: anchorID, Col: ColState, Span: &Span{From: 0, To: f.Base}})
 		}
 	}
-	for _, p := range f.Parts[start:] {
+	for _, p := range f.Parts {
 		switch {
 		case p.Entries != nil:
 			entries = append(entries, p.Entries...)
-		case p.Single:
-			entries = append(entries, Ref{Anchor: p.Step, Col: ColChanges})
 		case p.Added > 0:
 			entries = append(entries, Ref{Anchor: p.Step, Col: ColChanges, Span: &Span{From: 0, To: p.Added}})
 		}

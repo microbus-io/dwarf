@@ -168,7 +168,7 @@ func TestAppendRaw_EqualsTheDecodingFold(t *testing.T) {
 				for i, s := range incs {
 					raws[i] = jsontext.Value(s)
 				}
-				spliced, err := appendRaw(jsontext.Value(base), raws, false)
+				spliced, err := appendRaw(jsontext.Value(base), raws)
 				if !assert.NoError(err, "%q + %v", base, incs) {
 					continue
 				}
@@ -181,12 +181,9 @@ func TestAppendRaw_EqualsTheDecodingFold(t *testing.T) {
 		}
 	}
 
-	// A bare base is an error, unless it stands for a one-element list.
-	_, err := appendRaw(jsontext.Value(`"x"`), []jsontext.Value{jsontext.Value(`[1]`)}, false)
+	// A base that is not a list is an error.
+	_, err := appendRaw(jsontext.Value(`"x"`), []jsontext.Value{jsontext.Value(`[1]`)})
 	assert.Error(err)
-	spliced, err := appendRaw(jsontext.Value(`"x"`), []jsontext.Value{jsontext.Value(`[1]`)}, true)
-	assert.NoError(err)
-	assert.Equal(`["x",1]`, string(spliced))
 }
 
 // TestConcatRaw_EqualsTheDecodingFold pins that splicing a concat as bytes yields the same string as decoding the

@@ -32,7 +32,7 @@ import (
 func foldRaw(r Reducer, base jsontext.Value, incoming []jsontext.Value) (jsontext.Value, error) {
 	switch r {
 	case ReducerAppend:
-		return appendRaw(base, incoming, false)
+		return appendRaw(base, incoming)
 	case ReducerConcat:
 		return concatRaw(base, incoming)
 	case ReducerUnion:
@@ -273,10 +273,9 @@ func concatRaw(base jsontext.Value, incoming []jsontext.Value) (jsontext.Value, 
 // appendRaw is ReducerAppend on JSON bytes: the elements of base followed by those of each incoming value, where
 // an incoming list contributes its elements and anything else is one element. The bytes are spliced, never
 // decoded, so a long list costs a copy rather than a decode and re-encode. A base that is absent or null is the
-// empty list; a base that is not a list is an error, as it is for the reducer, unless bareBase says a single
-// value stored by an older writer stands for the one-element list it is. Every input is already valid JSON: it
+// empty list; a base that is not a list is an error, as it is for the reducer. Every input is already valid JSON: it
 // was marshalled by Set or read from a column or a decoded payload.
-func appendRaw(base jsontext.Value, incoming []jsontext.Value, bareBase bool) (jsontext.Value, error) {
+func appendRaw(base jsontext.Value, incoming []jsontext.Value) (jsontext.Value, error) {
 	parts := make([][]byte, 0, len(incoming)+1)
 	add := func(elems []byte) {
 		if len(elems) > 0 {
@@ -288,8 +287,6 @@ func appendRaw(base jsontext.Value, incoming []jsontext.Value, bareBase bool) (j
 	case len(b) == 0 || bytes.Equal(b, []byte("null")):
 	case b[0] == '[':
 		add(listElements(b))
-	case bareBase:
-		add(b)
 	default:
 		return nil, errors.New("base must be a list")
 	}
