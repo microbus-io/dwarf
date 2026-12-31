@@ -347,7 +347,10 @@ Two structural guards on top of the patience, so a wipe is not merely unlikely:
   re-evaluates a clock this process did not observe, there are no gap locks to contend over (the one
   MySQL-deadlock-shaped operation on this table), and no one statement can wipe the fleet. One reading can still delete
   up to 64 live rows: the patience is the registry's and not a row's, so a server clock that steps forward past the
-  straggler window right before this replica's beat makes every peer look abandoned. They write their rows again.
+  straggler window (80 s) right before this replica's beat makes every peer look abandoned. Accepted: they write their
+  rows again within a cadence, and until then this replica counts a fleet of one and `LiveRuns` reports their runs as
+  gone, so a lease recovery pass in that moment can have a live peer's steps run twice, as after a crash. A wider window
+  only moves the line, and the steps of a replica that did crash would wait longer.
 - **Never self** (`classify` excludes it). A replica that deleted its own row is refreshed by nobody.
 
 Pinned by `TestPeers_PruneWaitsForAHealthyRun` and `TestPeers_PruneStandsDownAfterAGap` — the second
