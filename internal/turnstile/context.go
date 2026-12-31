@@ -177,12 +177,11 @@ func ClaimFrom(ctx context.Context) (Claim, bool) {
 //	// ... the call that holds a connection, and the reading of its rows ...
 //
 // A query holds its connection until its rows are closed, and a transaction until it ends, so keep the pass until then.
-// Do not wait for a pass while you hold a connection, or another pass of the same shard, or the callers can block each
-// other forever.
+// Release any connection and any other pass for this shard before calling WaitTurn to avoid a deadlock.
 //
-// WaitTurn always lets the caller proceed in the end, but without a turn if ctx was never given a priority, if the
-// shard had no turnstile at that time, if ctx ends during the wait, or if the turnstile is closed. The Pass is then the
-// zero Pass, which is safe to return.
+// WaitTurn returns the zero Pass if ctx carries no turnstile, the turnstile closes, or cancellation ends the
+// wait before you receive a pass. An immediately available pass can be issued even after ctx ends. Both real
+// and zero passes are safe to return.
 func WaitTurn(ctx context.Context) Pass {
 	st, ok := ctx.Value(ctxKey{}).(*stamp)
 	if !ok || st.ts == nil {

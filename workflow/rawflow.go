@@ -23,10 +23,9 @@ import (
 	"github.com/microbus-io/errors"
 )
 
-// RawFlow gives access to the side of a [Flow] that the engine drives: it sets what a task reads, and reads what the
-// task wrote and requested. Neither a task nor a host needs it in production. Use it to run a task without an engine,
-// such as in a test: set up a RawFlow, pass its Flow to the task, and inspect the RawFlow afterwards. Like a Flow, it
-// is not safe for concurrent use.
+// RawFlow lets you prepare a [Flow] for a task and inspect its writes and control requests after the call. To drive
+// a task directly, set up a RawFlow, pass its Flow to the task and inspect the RawFlow when it returns. Use a single
+// goroutine to access it.
 type RawFlow struct {
 	Flow
 }

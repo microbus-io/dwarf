@@ -52,8 +52,11 @@ const CarrierVersion = 1
 // out of the result, which can halve what crosses the wire if the state is large, and keep a reply from setting
 // anything else on the host's Flow.
 //
-// Durations cross the wire as whole milliseconds. A Sleep is rounded down, and the delays of a Retry are rounded up, so
-// that a short delay does not become none.
+// Durations cross the wire in milliseconds. sleepMillis drops fractional milliseconds. backoffInitialDelayMillis
+// and backoffMaxDelayMillis round positive fractional milliseconds up.
+//
+// For a truncated body, encoding/json/v2 reports a carrier error with status 400. The older encoding/json package
+// can reject the same body before calling the carrier, so its syntax error has no Dwarf status.
 type Carrier interface {
 	json.MarshalerTo
 	json.UnmarshalerFrom
@@ -138,7 +141,7 @@ func (f *Flow) MarshalJSONTo(enc *jsontext.Encoder) error {
 
 // UnmarshalJSON decodes every field of the Flow, those of a request and those of a result, and replaces what the Flow
 // held. It fails with status 400 if the version in "v" is missing or is not a positive integer, and with status 501 if
-// it is newer than CarrierVersion. On an error, the Flow is unchanged.
+// it is newer than CarrierVersion. Use the decoded Flow only after the call succeeds.
 func (f *Flow) UnmarshalJSON(data []byte) error { return json.Unmarshal(data, f) }
 
 // UnmarshalJSONFrom reads the Flow as UnmarshalJSON describes.

@@ -19,8 +19,8 @@ package workflow
 import "time"
 
 // Query selects the flows that ListOpen, ListRecentlyClosed and ListClosed return, and that Purge removes. A flow has
-// to match every filter that is set, and a filter left at zero matches every flow. Text filters other than Search match
-// the whole value, case included.
+// to match every filter that is set. A filter left at zero allows all values. Text filters other than Search use
+// whole-value equality with the database's collation.
 //
 // Limit is always required. FromTime and ToTime are required for ListClosed and Purge, and optional for ListOpen and
 // ListRecentlyClosed. A query that is not valid is refused with a 400, such as one with a text filter that is not valid
@@ -41,8 +41,9 @@ type Query struct {
 	// FromTime is the start of the time window, inclusive, to the millisecond. ListOpen and ListRecentlyClosed compare the
 	// window with FlowSummary.UpdatedAt, and ListClosed and Purge with FlowSummary.ArchivedAt.
 	//
-	// For ListClosed and Purge, the window is first cut to what the archive can hold: the days within the retention, up to
-	// now. What is left may reach at most 31 days in UTC, today and the 30 before it for example, or the call is a 400.
+	// For ListClosed and Purge, the window is limited to retained archive days through today, by the process's
+	// clock. That portion may reach at most 31 days or the call returns 400. If the window reaches tomorrow, the
+	// engine also checks that day to allow for a database clock ahead of the process's.
 	FromTime time.Time `json:"fromTime,omitzero"`
 	// ToTime is the end of the time window, exclusive, to the millisecond. It must not be before FromTime.
 	ToTime time.Time `json:"toTime,omitzero"`

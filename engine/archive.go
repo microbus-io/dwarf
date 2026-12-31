@@ -46,9 +46,9 @@ const defaultRetentionDays = 30
 // counts under the day on which it was archived. If that has not succeeded by the end of the retention, counted from
 // the day on which it was due, the flow is deleted without being archived. Database failures can also delay a deletion.
 //
-// Use the same value on every replica that shares a database, since any of them may apply its own to all flows. It
-// returns a 400 if days is negative. Call it before Startup: once the engine has started, or Shutdown has been called,
-// it returns a 409.
+// Replicas that run a shard's tasks apply its retention, so use the same value on every replica that shares the
+// database. It returns a 400 if days is negative. Call it before Startup. Once the engine has started, or Shutdown
+// has been called, it returns a 409.
 func (e *Engine) SetRetention(days int) error {
 	if e.configFrozen() {
 		return errSetAfterStartup("retention")
@@ -63,9 +63,9 @@ func (e *Engine) SetRetention(days int) error {
 // PurgeBefore drops the archive's records of every UTC day before the one containing before, on every shard, whatever
 // the retention; a before within today keeps only today's. Closed flows still awaiting archival are unaffected.
 //
-// It returns a 400 when before falls after today on the database's clock, since today's records are still being
-// written. After any other error, some days may be dropped and others not, on one shard or several: call it again with
-// the same time to drop the rest.
+// A shard returns a 400 if before falls after today on that shard's database clock. After an error, some days may
+// already have been dropped on one or more shards. Call it again with the same time to drop the rest once that time
+// is valid on every shard.
 func (e *Engine) PurgeBefore(ctx context.Context, before time.Time) (err error) {
 	ctx, release, err := e.admitIngress(ctx, "purge_before")
 	if err != nil {

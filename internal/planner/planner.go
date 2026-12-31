@@ -183,11 +183,9 @@ func (p *Planner) Tally(shard int, tallies []Tally) {
 	p.mu.Unlock()
 }
 
-// TallyAge returns the time since the report of the shard that reported longest ago, or zero if the planner holds no
-// reports. It is for observability: no plan depends on it.
-//
-// Expect about one tally interval while all shards are healthy. If it stays at several times that, a shard's scan is
-// slow or stuck, and the plans of all shards are based on its old report.
+// TallyAge returns the age of the oldest report still used for planning, or zero if there are no reports.
+// Compare it with your shards' reporting intervals to detect plans based on stale input. Age alone does not
+// expire a report.
 func (p *Planner) TallyAge() time.Duration {
 	p.mu.Lock()
 	defer p.mu.Unlock()

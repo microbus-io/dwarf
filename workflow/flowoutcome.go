@@ -23,8 +23,8 @@ type FlowOutcome struct {
 	// cancelled.
 	Status string `json:"status,omitzero"`
 	// State is the final state of a completed, failed or cancelled flow. It is empty for a terminated flow, which has
-	// none, and for a flow that is still running or interrupted. Engine.Interrupts lists what an interrupted flow waits
-	// on.
+	// none, and for a flow that is still running or interrupted. It is also empty if the final state could not be
+	// stored. Engine.Interrupts lists what an interrupted flow waits on.
 	State State `json:"state,omitzero"`
 	// Error is the message of the error that failed the flow. It is set only when Status is "failed". A message over
 	// 16 KB is cut to that size and ends with " ... [truncated]".
@@ -43,9 +43,8 @@ type FlowOutcome struct {
 	// waiting at the time, to cut a sleep short or to withdraw a prompt. Status is still running or interrupted meanwhile.
 	// The prompt of an interrupted flow that is cancelling may be about to be withdrawn.
 	//
-	// False does not mean that the flow has finished cancelling. A task that was running receives no cancellation, but the
-	// step after it does, once the task finishes. A step that began to sleep or back off too late to be woken receives it
-	// when its wait ends. A flow whose onError transition took the cancellation may run on long after.
+	// After Cancelling clears, cancellation can still reach successors of tasks that were running and steps whose
+	// waits were missed. A flow can continue after a handler catches the cancellation.
 	Cancelling bool `json:"cancelling,omitzero"`
 }
 

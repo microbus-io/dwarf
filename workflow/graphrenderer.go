@@ -32,8 +32,8 @@ const (
 // GraphRenderer draws a [Graph] as a Mermaid flowchart. Create one with [NewGraphRenderer], adjust it with its With
 // methods, which return the same renderer so that you can chain them, and call [GraphRenderer.Render].
 //
-// Colors are CSS colors, such as "#32a7c1" or "var(--primary)". They are written into the diagram as they are, so do
-// not take them from an untrusted source.
+// Supply CSS colors, such as "#32a7c1" or "var(--primary)", for both fill and text. The renderer inserts colors
+// verbatim, so use trusted values.
 type GraphRenderer struct {
 	g             *Graph
 	primaryFill   string

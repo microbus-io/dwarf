@@ -49,15 +49,16 @@ type FlowSummary struct {
 	Cancelling bool `json:"cancelling,omitzero"`
 	// CreatedAt is when the flow was created, by the clock of its database.
 	CreatedAt time.Time `json:"createdAt,omitzero"`
-	// StartedAt is when the flow started. A flow starts as it is created, so this is the same time as CreatedAt.
+	// StartedAt is when the engine started the flow. The engine starts a flow as part of creating it, before any
+	// task has to run.
 	StartedAt time.Time `json:"startedAt,omitzero"`
 	// UpdatedAt is when the flow last changed status or raised another interrupt. It does not move as steps run. For a
 	// closed flow it is when the flow closed. ListOpen and ListRecentlyClosed order by it, and apply the time window of
 	// the Query to it.
 	UpdatedAt time.Time `json:"updatedAt,omitzero"`
-	// ArchivedAt is when the flow moved to the archive, by the clock of its database. That is normally about a minute
-	// after it closed. It is zero for a flow that is not archived. ListClosed orders by it, and applies the time window of
-	// the Query to it.
+	// ArchivedAt is when archiving started, by the database's clock. A tree is listed once archiving finishes,
+	// which can be later than this timestamp. It is zero for a flow that is not archived. ListClosed uses it to
+	// order results and apply the time window.
 	ArchivedAt time.Time `json:"archivedAt,omitzero"`
 	// Priority is the priority that the flow runs at: 1 or more, where a lower number runs first.
 	Priority int `json:"priority,omitzero"`

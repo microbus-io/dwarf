@@ -29,8 +29,8 @@ import (
 // deleted when it completes.
 //
 // In Create and Run, nil options, or a field left at zero, take the engine's defaults. In Continue and Fork, they take
-// the value of the flow that is continued or forked, and a field that is set replaces it. DeleteOnCompletion is the
-// exception: it is never inherited. A value that is out of range is refused with a 400.
+// the value of the flow that is continued or forked, and a field that is set replaces it. DeleteOnCompletion defaults
+// to false, and a new FairnessKey uses the default weight unless one is set. Out-of-range values return 400.
 type FlowOptions struct {
 	// Priority orders the flows that compete for workers: a lower number runs first. It ranges from 1 to the engine's
 	// maximum priority, which is 5 unless SetMaxPriority changes it. Zero means unset: Create and Run then take the
@@ -52,7 +52,8 @@ type FlowOptions struct {
 	// flow, and the subgraphs that it calls inherit it.
 	//
 	// The budget starts when a replica takes up the step, so the time that the engine needs to load the step counts
-	// against it. If that uses up the budget, the task fails with a timeout without being called.
+	// against it. If that uses up the budget, the step receives a timeout without calling the task. If a task
+	// ignores its deadline, it can continue running and the engine may accept a late result or run the task again.
 	//
 	// The budget is from 1 millisecond to 24 days, in whole milliseconds with any fraction dropped. For a task that waits
 	// for days, use Flow.Sleep or Flow.Interrupt instead of a long budget.
@@ -118,8 +119,8 @@ func (o FlowOptions) MarshalJSONTo(enc *jsontext.Encoder) error {
 }
 
 // UnmarshalJSON decodes the options from JSON, with TimeBudget from "timeBudgetMillis". A field that is absent keeps
-// the value that it had. A "baggage" replaces Baggage as a whole, and a null one sets it to nil. On an error the
-// options are unchanged.
+// the value that it had. A "baggage" replaces Baggage as a whole, and a null one sets it to nil. Use the decoded
+// options only after the call succeeds.
 func (o *FlowOptions) UnmarshalJSON(data []byte) error {
 	return json.Unmarshal(data, o)
 }

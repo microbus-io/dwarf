@@ -83,9 +83,10 @@ limitations under the License.
 // https://docs.dwarf.run for guides.
 //
 // The errors of the operations carry an HTTP status code, which StatusCode of the package github.com/microbus-io/errors
-// returns. Before Startup, and from Shutdown on, every operation returns a 503. If ctx ends before an operation is
-// done, most operations return a 500. Await, and Run in its wait, return a 408, Poll returns the flow as it last read
-// it, and ShardInfo reports the shards that have not answered as failed.
+// returns. Before Startup, and from Shutdown on, operations return a 503. If ctx ends during a database call, most
+// operations return the resulting error, typically a 500. Await and the wait in Run return a 408 if the caller's
+// context ends first. Poll returns the last outcome it read, and ShardInfo reports the shards that have not
+// answered as failed.
 //
 // Each operation's work on a database is bounded by a deadline the engine sets, apart from any on ctx: between 30
 // seconds and 10 minutes, depending on the operation. It does not cover the time that Create spends in LoadGraph, nor

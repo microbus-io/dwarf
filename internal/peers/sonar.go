@@ -439,8 +439,8 @@ func (s *Sonar) inCut(rank, candidates int) bool {
 	return rank == 0
 }
 
-// Draining is how many other replicas state that they hold a dispatcher-sized share of this shard's connection budget
-// without being among its dispatchers. An owner that divides the budget among the dispatchers adds it to their count.
+// Draining returns the number of other replicas that report holding a dispatcher connection share outside this
+// shard's dispatch set. Include them when dividing the shard's connection budget among dispatchers.
 //
 // A change is believed at once, except that a fall on the first reading after more than two cadences without one waits
 // for the next reading.
@@ -448,9 +448,8 @@ func (s *Sonar) Draining() int {
 	return s.standing.Load().draining
 }
 
-// SetDraining states whether this replica holds a dispatcher-sized share of the shard's connection budget without being
-// among its dispatchers, for its peers to count in Draining. While Run runs, the statement goes out with the next
-// reading, without waiting for the next beat.
+// SetDraining tells peers whether to budget a dispatcher connection share for this replica while it is outside
+// the shard's dispatch set. Run publishes the setting on its next reading.
 //
 // Raise it once the pool has the size of that share, and lower it only after the pool has shrunk, so that peers never
 // divide the budget by fewer shares than are held.

@@ -32,7 +32,8 @@ limitations under the License.
 // SetIdle(true) stops both loops from working, for a replica that holds connections to the shard but claims no steps
 // there. It also removes the shard from the planner and empties its part of the cache.
 //
-// Every Set method is safe to call while Run runs, as is every getter.
+// SetMaxPriority is a configuration call to make before Run. Cadence, idle and steal settings can change while
+// Run is active, and concurrent getters are safe.
 package piston
 
 import (
@@ -581,11 +582,7 @@ func (p *Piston) advanceTurn() {
 
 // recordTally translates a tally cycle's result into this piston's instruments.
 //
-// There is deliberately no end-to-end cycle histogram. One existed, and its job was to expose the MERGED
-// pass's straggler tax as the gap over the per-shard query max - a quantity the per-shard decoupling
-// deleted along with the barrier that produced it. What remained was a coarse duplicate of the four phases
-// this and recordSupply emit, which sum to the same work and say WHICH part was slow. Do not add it back
-// without a question it answers that the phase split does not.
+// The tally and supply loops run independently. Use their phase timings to identify slow queries or planning.
 func (p *Piston) recordTally(ctx context.Context, r pipeline.TallyResult) {
 	if r.Tallying > 0 {
 		p.inst.queryDuration.Record(ctx, r.Tallying.Seconds(),
@@ -651,11 +648,8 @@ func (p *Piston) partitionPredicate(replicas, ordinal int, grace time.Duration) 
 	if grace > 0 {
 		// TWO TIERS, by distance: the NEIGHBOUR's class after one grace, ANYONE's after two.
 		//
-		// A single tier - anyone's class after one grace - works, and phase-9 measured it curing both
-		// cripplings, but every idle replica becomes eligible for the same steps at the same instant, so
-		// they race each other for rows their owner has abandoned. Giving each class exactly one designated
-		// stealer for the first grace period makes that window contention-FREE: no two replicas are ever
-		// eligible for the same step while it is in tier one.
+		// Designate one neighbor to steal after the first grace period. If every replica could steal then,
+		// all idle replicas could contend for the same rows as soon as they became eligible.
 		//
 		// The second tier is not a fallback for tidiness - it is what keeps the scheme from stranding work
 		// outright. With neighbour-only, two consecutive degraded replicas leave the far one's class with no

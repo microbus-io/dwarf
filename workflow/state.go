@@ -331,8 +331,8 @@ func (s State) GetString(name string) string {
 	return v
 }
 
-// GetStrings returns the field as a string slice. It returns nil if the field is absent or null, and panics if the
-// field holds anything but a list of strings. In a task, the panic fails the step.
+// GetStrings returns the field as a string slice. It returns nil if the field is absent or null and reads null list
+// elements as empty strings. It panics on other type mismatches.
 func (s State) GetStrings(name string) []string {
 	var v []string
 	if _, err := s.Get(name, &v); err != nil {

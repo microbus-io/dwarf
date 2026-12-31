@@ -31,13 +31,9 @@ func Join(parts ...string) string {
 	return strings.Join(parts, ":")
 }
 
-// The faults that a test can arm, with Inject or InjectN of the engine's seams. Each fault makes one place in the
-// engine fail in the way that its comment describes, and is used up by the first time that the place is reached, so
-// InjectN(name, n) makes it fail n times. A comment that says "joined with" gives the entity that [Join] adds to the
-// name: arming the bare name does nothing there, unless the comment says otherwise. A task's name is its name in the
-// graph, and not its URL.
-//
-// Each fault whose name ends in CommitLost, except FaultSubgraphSpawnCommitLost, passes [CheckpointCommitLost].
+// Arm a fault with Inject for one matching call or InjectN for several. Where a comment specifies a scope,
+// combine the name and scope with [Join]. Use the task's graph name for task scopes. CommitLost faults also
+// pass [CheckpointCommitLost], except FaultSubgraphSpawnCommitLost.
 const (
 	// --- Startup and connection pools ---
 
@@ -573,10 +569,8 @@ const (
 
 	// --- Finding due steps ---
 
-	// CheckpointRefillCycleDone is passed when a shard's cached steps have been replaced by the ones just chosen. Use
-	// the bare name for any shard, or join it with a shard's index. Until it is passed, a shard's cache can hold a
-	// step that was added as it became due, so a test of the order in which steps run must first wait for it on every
-	// shard. No amount of waiting time takes its place.
+	// CheckpointRefillCycleDone follows replacement of a shard's cached steps. Use the bare name or join it
+	// with the shard index. When testing order across shards, wait for a replacement on each shard.
 	CheckpointRefillCycleDone = "refillCycleDone"
 
 	// CheckpointRefillTallyDone is passed when a scan for a shard's due steps succeeded. Use the bare name for any
@@ -638,8 +632,8 @@ const (
 	// batch's first statement. Use the bare name for any job, or join it with a job's name.
 	CheckpointJanitorBatchTurn = "janitorBatchTurn"
 
-	// CheckpointJanitorFailed is passed when a janitor job reports a failure, even if the failure is not logged
-	// because the log already holds enough of the same. A job that is cut short by a stop passes nothing.
+	// CheckpointJanitorFailed marks job failures reported through this seam, including repeated failures
+	// that exceed the log limit. A stop does not fire it.
 	CheckpointJanitorFailed = "janitorFailed"
 )
 

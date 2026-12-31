@@ -118,10 +118,9 @@ func (l *LargeArchiving) SetBatch(rows, bytes int) {
 	l.batchRows, l.batchBytes = rows, bytes
 }
 
-// SetShare makes this job number k, counting from 1, of a number of large-tree archiving jobs on the shard, given as
-// of. The jobs of a shard divide its started attempts between them, so add one for each k from 1 to of. By default a
-// job takes every attempt, as with 1 of 1. When two replicas dispatch the shard, both work on the same shares: they
-// take turns on a tree, and copy no row twice.
+// SetShare gives this large-tree archiving job share k out of the total given by of. Number the shares from 1
+// and add one job per share. The default is one share for all attempts. Dispatchers use the same shares and
+// take turns copying a given tree.
 func (l *LargeArchiving) SetShare(k, of int) {
 	l.share = share{k, of}
 }

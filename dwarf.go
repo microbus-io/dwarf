@@ -63,9 +63,9 @@ func NewEngine() *engine.Engine {
 	return engine.NewEngine()
 }
 
-// NewEngineUnderTest creates an engine for a test, with databases of its own that are dropped when it shuts down:
-// SQLite databases in memory, unless the SEQUEL_TESTING_DSN environment variable names another server. In one process,
-// engines with the same testName share them. Register a host, call Startup, and defer Shutdown.
+// NewEngineUnderTest creates an engine for a test. Engines in the same process with the same testName share
+// databases, which are dropped when the last such engine shuts down. The default is in-memory SQLite unless
+// SEQUEL_TESTING_DSN or a registered shard selects another database. Register a host, call Startup, and defer Shutdown.
 //
 // The engine does no background work, such as archiving or waking a step that sleeps for more than a minute. It is the
 // same as NewEngineUnderTest of the engine package, whose comment says what that means for a test.

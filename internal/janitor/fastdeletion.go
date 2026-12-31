@@ -82,9 +82,8 @@ func NewFastDeletion() *FastDeletion {
 	}
 }
 
-// SetShare makes this job number k, counting from 1, of a number of fast deletion jobs on the shard, given as of. The
-// jobs of a shard divide its roots between them, so add one for each k from 1 to of. By default a job takes every root,
-// as with 1 of 1. The sweep that follows this job takes the same share.
+// SetShare gives this fast deletion job share k out of the total given by of. Number the shares from 1 and
+// add one job per share. The default is one share for all roots. The sweep that follows this job uses its share.
 func (f *FastDeletion) SetShare(k, of int) {
 	f.share = share{k, of}
 }

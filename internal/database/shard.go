@@ -112,9 +112,8 @@ const (
 )
 
 // WaitTurn waits for a turn on this shard, and returns it with the context to run the database calls on. Return the
-// pass when they are done with their connection. The job that has been at the database longest goes first. The returned
-// context carries the job's age, so take the job's later turns on it, on other shards too, and it keeps its place
-// rather than counting as a new arrival.
+// pass when they are done with their connection. Priority turns go first. Common turns are ordered by the job's
+// database age. Keep the returned context to preserve that age when taking another turn, including on another shard.
 //
 // WaitTurn always lets the caller proceed, but without a turn if ctx ends during the wait or the turns have closed.
 // Check ctx before starting work that should not run once it has ended.
@@ -179,10 +178,8 @@ func (s *Shard) SetTurnLimit(limit int) {
 	}
 }
 
-// Residency returns the share of the shard's rows that this replica takes, among the replicas that dispatch the shard.
-// If ok, take the rows whose id modulo count is ordinal. Otherwise take every row. count and ordinal are then 0
-// whatever the reason, so that two such readings compare equal: no share was set, it was set without ok or has expired,
-// the count is under 2, or the ordinal is out of range.
+// Residency returns this replica's residue class among the shard's dispatchers. If ok is true, select rows whose
+// ID modulo count equals ordinal. An unset, expired or invalid partition returns (0, 0, false), so select every row.
 func (s *Shard) Residency() (count, ordinal int, ok bool) {
 	r := s.residency.Load()
 	if r == nil || !r.ok || r.count < 2 || r.ordinal < 0 || r.ordinal >= r.count || time.Now().After(r.until) {

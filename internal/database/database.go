@@ -26,12 +26,10 @@ limitations under the License.
 //	set.CloseTurns() // releases the callers waiting for a turn
 //	set.Close()      // once the work on the shards has finished
 //
-// Importing the package registers the virtual function SEEK_FROM(table, index(column)) with sequel, for the whole
-// process. An UPDATE or DELETE whose WHERE clause is not one primary-key equality carries it before the WHERE, so that
-// SQL Server reaches the rows by a seek on that index rather than by a scan, which waits on rows that other
-// transactions hold. An index of 1 is the primary key. The table must be the statement's own target, and the WHERE
-// clause must restrict the column by = or IN. On the other databases it expands to nothing, but a malformed call fails
-// on all of them.
+// Importing database registers sequel's SEEK_FROM(table, index(column)). For an UPDATE or DELETE by anything
+// other than one primary-key equality, put the hint before WHERE. Name the statement's target table and an index
+// whose named column the WHERE restricts with equality or IN. Use index 1 for the primary key. The hint directs
+// a seek on SQL Server and expands to nothing on other databases. Malformed hints fail on every driver.
 //
 //	UPDATE dwarf_steps SET status=? SEEK_FROM(dwarf_steps, 1(step_id)) WHERE step_id IN (...)
 //	DELETE FROM dwarf_flows SEEK_FROM(dwarf_flows, idx_dwarf_flows_root(root_flow_id)) WHERE root_flow_id IN (...)

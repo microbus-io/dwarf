@@ -17,29 +17,13 @@ limitations under the License.
 /*
 Package janitor runs one shard's background jobs on the live and archive tables, each on a goroutine of its own.
 
-The jobs that archive and delete closed trees, a tree being a root flow with all its subgraph flows:
-  - Fast archiving (NewFastArchiving) moves closed trees into the archive as they come due, or deletes them at a
-    retention of 0.
-  - Large-tree archiving (NewLargeArchiving) copies a tree that is too large for one transaction into the archive in
-    stages, and then publishes it.
-  - Fast deletion (NewFastDeletion) deletes the trees that are stamped for deletion as their stamps come due.
-  - Sweep archiving and sweep deletion (NewSweepArchiving, NewSweepDeletion) each follow one fast job and take the trees
-    that it left behind.
-  - Live retention (NewLiveRetention) stamps for deletion the closed trees that could not be archived before their
-    retention passed.
-  - The archive deletion sweep (NewDeleteMarked) deletes the archived trees that a Delete or a Purge marked.
-  - Archive retention (NewArchiveRetention) makes the archive's tables for the days ahead and drops the days past the
-    retention.
-
-The other jobs, of which all but early resumes run a pass that the engine gives them:
-  - Expiration (NewExpiration) ends the flows that are still open past the flow expiration.
-  - Stops (NewStops) walks the trees of the roots that were asked to stop.
-  - Wake (NewWake) returns long sleepers to dispatch shortly before they are due.
-  - Recovery (NewRecovery) runs one of the engine's repairs at an interval.
-  - Early resumes (NewEarlyResumes) deletes the answers that no interrupt took, once their flow has closed.
+A tree consists of a root flow and all its subflows. Fast jobs walk closed trees eligible for archiving or marked
+for deletion. Their sweeps revisit trees the fast jobs left behind. Large-tree archiving copies trees in stages.
+Other jobs maintain the archive's day tables, enforce retention and expiration, clear unused answers, wake sleepers,
+process stop requests and run repairs.
 
 A Janitor serves one shard on one replica, for as long as the replica runs. It works only while it is active, which is
-while the replica dispatches the shard. A paused one holds no goroutine and no connection:
+while the replica dispatches the shard. Pausing requests that its jobs stop and release their connections:
 
 	j := janitor.New(shard, diags)
 	for k := 1; k <= 2; k++ {
@@ -247,8 +231,8 @@ func (j *Janitor) Start(ctx context.Context) {
 // a goroutine of its own unless the janitor is manual (SetManual). Resume does nothing while the janitor is active,
 // before Start and after Stop.
 //
-// After a Pause, Resume first waits for the jobs that the Pause cancelled to end. That is normally brief, but can take
-// up to 15 seconds if archive retention was making a day's tables.
+// After Pause, Resume waits for the cancelled jobs to exit before starting them again. An in-flight archive
+// migration can delay the restart while its database work settles.
 func (j *Janitor) Resume() {
 	j.life.Lock()
 	defer j.life.Unlock()
@@ -282,8 +266,8 @@ func (j *Janitor) goLocked(rn *runningJob) {
 	})
 }
 
-// Pause makes the janitor inactive and cancels its jobs, without waiting for them. The statement of a batch in flight
-// is cancelled and its transaction rolled back. Pause does nothing while the janitor is paused.
+// Pause makes the janitor inactive and cancels the job contexts. It returns while jobs can still be unwinding
+// database work. Pause does nothing while the janitor is paused.
 func (j *Janitor) Pause() {
 	j.life.Lock()
 	defer j.life.Unlock()
@@ -298,7 +282,7 @@ func (j *Janitor) Pause() {
 // registered on the meter. A stopped janitor never resumes. Calling Stop again does nothing, and it may be called
 // without a Start.
 //
-// Stop can take up to 15 seconds if archive retention was making a day's tables.
+// An in-flight archive migration can delay Stop while its database work settles.
 func (j *Janitor) Stop() {
 	j.edit.Lock()
 	defer j.edit.Unlock()

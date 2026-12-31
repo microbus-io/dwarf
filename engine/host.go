@@ -45,56 +45,31 @@ type Host interface {
 	// 408.
 	LoadGraph(ctx context.Context, workflowURL string) (graph *workflow.Graph, err error)
 
-	// ExecuteTask runs one task. taskURL is the URL that the graph binds to the task's name. flow holds the state that
-	// the task reads, and takes what it writes. ctx carries the flow's baggage, which [workflow.BaggageFrom] reads, for
-	// example to make a token for the call, and its deadline is the end of the task's time budget.
+	// ExecuteTask runs the task at taskURL with the state in flow. Read the flow's baggage with
+	// [workflow.BaggageFrom]. Pass ctx's deadline to the task, have it stop by that deadline, and start no work
+	// on an ended context. Make side effects idempotent, since a task can run again after a crash or a missed
+	// deadline. The engine accepts a late result while it can still record that run's outcome.
 	//
-	// If ExecuteTask returns an error, the step fails, or takes the task's onError transition if it has one, and what
-	// the task wrote is dropped. The engine does not try again on its own, whatever the status code of the error: a
-	// task that wants to arms flow.Retry, and a host that could not reach the task calls flow.Redeliver.
+	// Return an error to fail the step or take its onError transition. This normally discards writes from this run.
+	// A subgraph caller that runs again to receive its child's result during cancellation keeps its writes and
+	// takes the cancellation. Error status codes do not request retries. A task requests one with flow.Retry.
 	//
-	// A task can run more than once, so make its side effects idempotent. It runs again after its replica crashed, and
-	// it may then overlap with the first run: end the task by the deadline of ctx, wherever it runs, to avoid that. The
-	// engine cannot stop a task that ignores its deadline. It accepts the result if the task finishes within about 10
-	// minutes after the deadline, and otherwise runs the task again. Two runs can also overlap if the clock of the
-	// database jumps forward. Whatever happens, only one of the runs changes the flow's state.
-	//
-	// Shutdown can cancel ctx before its deadline. If the call then returns an error, the task runs again, but no
-	// sooner than 30 seconds after the deadline, so that the two runs do not overlap. If the host redelivers instead,
-	// the task waits for the later of its backoff and that time. This holds only if the host does the following:
-	//
-	//   - It starts no work on a ctx that has already ended.
-	//   - It passes the deadline on to where the task runs, and the task ends there by it.
-	//   - It reports a task that was cancelled as an error. A task reported as a success is recorded, and the flow
-	//     moves on.
-	//
-	// A host that cannot reach the worker that runs the task can wait for it with flow.Redeliver, for as long as it
-	// chooses:
+	// When Shutdown cancels ctx early, return an error for work that was cancelled. A success can advance the flow.
+	// On an error the task can run again 30 seconds after the task deadline. Redelivery also waits out its backoff.
+	// If you cannot dispatch the task, use flow.Redeliver:
 	//
 	//	yield, err := flow.Redeliver(time.Second, 2, 30*time.Second, 0.2, 10*time.Minute)
 	//	if yield || err != nil {
-	//		return err // nil if the step is sent again later, or the flow's cancellation
+	//		return err
 	//	}
 	//	return errors.New("no worker for %s", taskURL, http.StatusServiceUnavailable) // github.com/microbus-io/errors
 	//
-	// When the step comes back, it is as it was, with the same resume data, result of a subgraph, and attempt. The wait
-	// counts in flow.Redeliveries. If the flow was cancelled, Redeliver returns the cancellation as an error, which the
-	// host returns as it is. A host that returns an error of its own instead leaves that error on the step, which is
-	// cancelled all the same.
+	// Redelivery preserves the step's attempt, resume data and subgraph result. flow.Redeliveries counts these
+	// waits. Return a cancellation from flow.Redeliver as received so it reaches the cancellation handler.
 	//
-	// Redeliver is only for the host, not for a task. After the task ran, check with [workflow.ValidateResult] that it
-	// did not call Redeliver, and return its error as the task's. The layer that ran the task or decoded its reply
-	// makes the check, so a host that delegates to hosts.Mux or hosts.Remote leaves it to them:
-	//
-	//	err := runTask(ctx, taskURL, flow)
-	//	if err != nil {
-	//		return err
-	//	}
-	//	return workflow.ValidateResult(flow)
-	//
-	// A host that reaches the task in another process sends the flow as JSON, with [workflow.RequestCarrier], and reads
-	// the reply with [workflow.ResultCarrier]. The engine reads only the changes and the control signals from the flow,
-	// so the reply need not contain the state.
+	// After running a task successfully, call [workflow.ValidateResult] to reject a task's redelivery request. Hosts
+	// that delegate to hosts.Mux or hosts.Remote can rely on them to check the result. To call a task in another
+	// process, send [workflow.RequestCarrier] as JSON and decode the reply into [workflow.ResultCarrier].
 	ExecuteTask(ctx context.Context, taskURL string, flow *workflow.Flow) error
 }
 
