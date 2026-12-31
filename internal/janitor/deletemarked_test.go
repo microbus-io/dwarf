@@ -20,12 +20,15 @@ import (
 	"context"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/microbus-io/dwarf/internal/archiver"
 	"github.com/microbus-io/dwarf/internal/diagnostics"
 	"github.com/microbus-io/dwarf/internal/keys"
 	"github.com/microbus-io/dwarf/internal/migrations"
+	"github.com/microbus-io/sequel"
 	"github.com/microbus-io/testarossa"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
@@ -414,4 +417,107 @@ func TestDeleteMarked_ADayWithoutTheDeletionIndexIsSwept(t *testing.T) {
 	r.archiveDeletionRounds(ctx)
 	f, s, named := archivedRows(t, r, today, flows)
 	assert.Zero(f+s+named, "the marked tree is deleted")
+}
+
+// blockedTable is a handle whose reads of one table wait until their context ends: before the statement, as behind a
+// lock on the whole table, or, if late, once its answer is in.
+type blockedTable struct {
+	handle
+	table string
+	late  bool
+}
+
+func (b blockedTable) QueryContext(ctx context.Context, query string, args ...any) (*sequel.Rows, error) {
+	if !strings.Contains(query, b.table+" ") {
+		return b.handle.QueryContext(ctx, query, args...)
+	}
+	if !b.late {
+		<-ctx.Done()
+	}
+	rows, err := b.handle.QueryContext(ctx, query, args...)
+	<-ctx.Done()
+	return rows, err
+}
+
+// TestDeleteMarked_ABlockedDayDoesNotHoldBackTheLaterDays pins a day whose probe runs into the batch's deadline: the
+// batch fails there, the sweep goes on after that day in the next batch, on a fresh deadline, and the later days' trees
+// are deleted. Were the later days probed on the dead context, the sweep would complete without having read them.
+func TestDeleteMarked_ABlockedDayDoesNotHoldBackTheLaterDays(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx := t.Context()
+	r := newRig(t, 30)
+	today, err := r.archive.Today(ctx)
+	assert.MustNoError(err)
+	assert.MustNoError(makeArchiveDay(t, r, today-1))
+	assert.MustNoError(r.archive.Refresh(ctx))
+	root := seedTrees(t, r.db, 1, callShape)[0]
+	flows := archiveTree(t, r, root, today)
+	if now, _ := r.archive.Today(ctx); now != today {
+		t.Skip("midnight passed while the tree was archived")
+	}
+	markArchived(t, r, today, root)
+	dm := r.deleteMarked()
+	h := blockedTable{handle: r.db, table: migrations.FlowsTable(today - 1)}
+	batch := func() outcome {
+		dbCtx, cancel := r.shard.DeadlineLong(ctx)
+		defer cancel()
+		return dm.batch(dbCtx, h)
+	}
+
+	r.shard.SetTimeoutLong(2 * time.Second)
+	assert.Equal(faltered, batch(), "the batch that met the blocked day")
+	assert.Must(assert.True(dm.w.sweeping, "the sweep completed without reading the days after the blocked one"))
+	assert.False(dm.observed, "the gauge reports a sweep that has not read every day")
+	assert.Equal(1, r.logs.count("Janitor: finding marked archive trees"), "only the blocked day is logged")
+
+	r.shard.SetTimeoutLong(0) // the blocked day is behind the position: nothing waits
+	assert.Equal(moved, batch())
+	f, s, named := archivedRows(t, r, today, flows)
+	assert.Zero(f+s+named, "the later day's marked tree is deleted")
+	assert.Equal(idle, batch(), "the sweep completes")
+	assert.False(dm.w.sweeping)
+}
+
+// TestDeleteMarked_ADayTheDeadlinePrecedesIsNotPassed pins a batch whose deadline passes between two probes: the day
+// before is done with - here dropped, its probe's answer coming in only as the deadline passes - and the next one is
+// not probed on the dead context, which would pass it unread, but left for the next batch to begin with.
+func TestDeleteMarked_ADayTheDeadlinePrecedesIsNotPassed(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx := t.Context()
+	r := newRig(t, 30)
+	today, err := r.archive.Today(ctx)
+	assert.MustNoError(err)
+	assert.MustNoError(makeArchiveDay(t, r, today-1))
+	assert.MustNoError(r.archive.Refresh(ctx))
+	root := seedTrees(t, r.db, 1, callShape)[0]
+	flows := archiveTree(t, r, root, today)
+	if now, _ := r.archive.Today(ctx); now != today {
+		t.Skip("midnight passed while the tree was archived")
+	}
+	markArchived(t, r, today, root)
+	for _, table := range []string{migrations.FlowsTable(today - 1), migrations.StepsTable(today - 1)} {
+		_, err := r.db.ExecContext(ctx, "DROP TABLE "+table) // the archive's record still holds the day
+		assert.MustNoError(err)
+	}
+	dm := r.deleteMarked()
+	h := blockedTable{handle: r.db, table: migrations.FlowsTable(today - 1), late: true}
+	batch := func() outcome {
+		dbCtx, cancel := r.shard.DeadlineLong(ctx)
+		defer cancel()
+		return dm.batch(dbCtx, h)
+	}
+
+	r.shard.SetTimeoutLong(2 * time.Second)
+	assert.Equal(faltered, batch(), "the batch whose deadline passed")
+	assert.Must(assert.True(dm.w.sweeping, "the sweep completed without reading today"))
+	assert.Equal(today, dm.days[dm.at], "the position is on the day not read")
+	assert.Zero(r.logs.count("Janitor: finding marked archive trees"), "no day failed")
+
+	r.shard.SetTimeoutLong(0) // the dropped day is behind the position: nothing waits
+	assert.Equal(moved, batch())
+	f, s, named := archivedRows(t, r, today, flows)
+	assert.Zero(f+s+named, "today's marked tree is deleted")
+	assert.Equal(idle, batch(), "the sweep completes")
 }

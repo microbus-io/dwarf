@@ -469,8 +469,10 @@ The job that deletes the archived trees marked for deletion (`JobArchiveDeletion
   partial on PostgreSQL, SQLite and SQL Server, named on MySQL and MariaDB, with a fallback read for a day made before
   the index), and stops at the first day holding marked roots. Not a `UNION` over the days: a probe a day touches one
   day's table at a time, and a sweep with work reads few days (user). A day whose tables are gone is passed, its
-  trees gone with it; a day whose probe fails is counted unknown. The sweep starts from the oldest day each time:
-  with no budget, nothing needs to resume past a slow day.
+  trees gone with it; a day whose probe fails is logged and passed. One whose probe runs into the batch's deadline ends
+  the batch too, and the next batch goes on after it with a fresh deadline. No probe begins on a deadline that has
+  passed: it would fail at once, and its day be passed unread
+  (`TestDeleteMarked_ABlockedDayDoesNotHoldBackTheLaterDays`, `TestDeleteMarked_ADayTheDeadlinePrecedesIsNotPassed`). The next sweep starts from the oldest day again.
 - **The trees a batch holds are deleted together** (`deleteMarkedTrees`: the roots locked, a held one skipped on
   PostgreSQL and MySQL, then the directory's rows for their flows, their steps and their flows, in one transaction); a
   larger one in chunks, one tree at a time (`deleteChunk` on the day's tables). A failed batch is taken again a root at
@@ -484,8 +486,7 @@ The job that deletes the archived trees marked for deletion (`JobArchiveDeletion
   (`TestDeleteMarked_FailuresShowBeforeTheSweepCompletes`, `TestDeleteMarked_AHeldTreeIsPending`,
   `TestDeleteMarked_ADroppedDayIsNoErrorAndAnUnreadableOneLogged`). A held tree's log names it by its correlation id,
   which needs the root's `created_hour`: the probe reads it. Nothing reads until a sweep has completed - zero would
-  claim every day swept - but a failure as soon as it is met. A sweep cut short by its batch's deadline, as when a
-  day's probe hangs, still completes and reads 0, though it did not examine the later days. A root another replica's
+  claim every day swept - but a failure as soon as it is met. A root another replica's
   sweep holds mid-deletion counts as pending until this replica's next sweep finds it gone. Since every archived
   deletion goes through the sweep, a pending count is normal for a moment after a Purge; one that stays is the signal.
 - **A day whose deletions all fail holds the days after it back**: each failing root costs a failed batch, and a round

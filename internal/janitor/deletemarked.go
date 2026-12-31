@@ -178,6 +178,12 @@ func (d *DeleteMarked) batch(ctx context.Context, h handle) outcome {
 	// The next day with marked roots after the position; a day probed empty, dropped or unreadable is passed.
 	var roots []dueRoot
 	for ; d.at < len(d.days); d.at, d.after = d.at+1, 0 {
+		if stopped(ctx) {
+			return idle // stopped: the position stays
+		}
+		if ctx.Err() != nil {
+			return faltered // the deadline passed before this day was read: the next batch begins with it
+		}
 		var err error
 		roots, err = markedIn(ctx, h, seams, d.days[d.at], d.after, d.w.limit(d.batchRoots))
 		if stopped(ctx) {
@@ -188,6 +194,11 @@ func (d *DeleteMarked) batch(ctx context.Context, h handle) outcome {
 		}
 		if err != nil {
 			d.logError(ctx, "Janitor: finding marked archive trees", "day", d.days[d.at], "error", err)
+			if ctx.Err() != nil {
+				// This day's probe ran into the batch's deadline: the next batch goes on after the day.
+				d.at, d.after = d.at+1, 0
+				return faltered
+			}
 			continue
 		}
 		if len(roots) > 0 {
