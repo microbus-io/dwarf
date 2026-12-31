@@ -38,7 +38,7 @@ const (
 //
 // Colors are CSS colors, such as "#32a7c1". On a page with a light and a dark theme, use custom properties such as
 // "var(--primary)", and the diagram follows the theme without being rendered again. If the text color is empty, the
-// diagram does not set one, and the text inherits its color from the page. Colors are written into the diagram as they
+// diagram does not set one, and the text takes the color of Mermaid's theme. Colors are written into the diagram as they
 // are, so do not take them from an untrusted source.
 type FlowRenderer struct {
 	steps         []FlowStep
@@ -154,7 +154,7 @@ func (r *FlowRenderer) Render() string {
 	flowClassDefLine(&b, StatusInterrupted, r.attentionFill, r.attentionText, r.attentionFill, "")
 	flowClassDefLine(&b, "term", r.secondaryFill, r.secondaryText, chromeStroke, "")
 
-	fmt.Fprintf(&b, "    linkStyle default stroke:%s\n", r.primaryFill)
+	linkStyleLine(&b, r.primaryFill)
 	b.WriteString("\n")
 
 	showEnd := !hasInflightStep(r.steps)
@@ -395,6 +395,7 @@ func (r *FlowRenderer) clusterStyle() string {
 	return strings.Join(parts, ",")
 }
 
+// flowClassDefLine writes the definition of a class with the properties that are not empty, or nothing if all are.
 func flowClassDefLine(b *strings.Builder, name, fill, text, stroke, extra string) {
 	parts := make([]string, 0, 4)
 	if fill != "" {
@@ -409,7 +410,17 @@ func flowClassDefLine(b *strings.Builder, name, fill, text, stroke, extra string
 	if extra != "" {
 		parts = append(parts, extra)
 	}
+	if len(parts) == 0 {
+		return
+	}
 	fmt.Fprintf(b, "    classDef %s %s\n", name, strings.Join(parts, ","))
+}
+
+// linkStyleLine writes the color of the lines, or nothing if there is none: Mermaid's theme then colors them.
+func linkStyleLine(b *strings.Builder, stroke string) {
+	if stroke != "" {
+		fmt.Fprintf(b, "    linkStyle default stroke:%s\n", stroke)
+	}
 }
 
 // mermaidEscaper rewrites Mermaid metacharacters to numeric character references; '#' must be escaped

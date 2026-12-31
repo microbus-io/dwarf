@@ -1634,3 +1634,28 @@ func TestGraph_ValidateHoldsNamesAndURLsToTheirColumns(t *testing.T) {
 	assert.Error(build("Test", over, "svc/join").Validate(), "task name")
 	assert.Error(build("Test", "Join", over).Validate(), "task URL")
 }
+
+// TestGraph_MermaidLeavesOutAnEmptyColor pins that both renderers leave out a property whose color is empty, and a
+// directive that has no property left, rather than write one without a value.
+func TestGraph_MermaidLeavesOutAnEmptyColor(t *testing.T) {
+	assert := testarossa.For(t)
+	g := NewGraph("Test")
+	g.AddTransition("a", End)
+	mmd := NewGraphRenderer(g).Render()
+	assert.Contains(mmd, "classDef task fill:#32a7c1,color:#f4f2ef,stroke:#32a7c1\n")
+	mmd = NewGraphRenderer(g).WithPrimaryColors("var(--fill)", "").WithSecondaryColors("#fff", "").Render()
+	assert.Contains(mmd, "classDef task fill:var(--fill),stroke:var(--fill)\n")
+	assert.Contains(mmd, "classDef term fill:#fff,stroke:var(--fill)\n")
+	assert.Contains(mmd, "linkStyle default stroke:var(--fill)\n")
+
+	for _, mmd := range []string{
+		NewGraphRenderer(g).WithPrimaryColors("", "").WithSecondaryColors("", "").Render(),
+		NewFlowRenderer([]FlowStep{{StepKey: "1", TaskName: "a", Status: StatusCompleted}}).WithPrimaryColors("", "").WithSecondaryColors("", "").Render(),
+	} {
+		assert.NotContains(mmd, "linkStyle")
+		assert.NotContains(mmd, "classDef task")
+		assert.NotContains(mmd, "classDef completed")
+		assert.NotContains(mmd, "classDef term ")
+		assert.NotContains(mmd, "stroke:\n")
+	}
+}

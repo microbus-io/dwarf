@@ -32,8 +32,9 @@ const (
 // GraphRenderer draws a [Graph] as a Mermaid flowchart. Create one with [NewGraphRenderer], adjust it with its With
 // methods, which return the same renderer so that you can chain them, and call [GraphRenderer.Render].
 //
-// Supply CSS colors, such as "#32a7c1" or "var(--primary)", for both fill and text. The renderer inserts colors
-// verbatim, so use trusted values.
+// Colors are CSS colors, such as "#32a7c1" or "var(--primary)". If a text color is empty, the diagram does not set one,
+// and the text takes the color of Mermaid's theme. Colors are written into the diagram as they are, so do not take them
+// from an untrusted source.
 type GraphRenderer struct {
 	g             *Graph
 	primaryFill   string
@@ -101,9 +102,9 @@ func (r *GraphRenderer) Render() string {
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "graph %s\n", r.direction)
-	fmt.Fprintf(&b, "    classDef task fill:%s,color:%s,stroke:%s\n", r.primaryFill, r.primaryText, r.primaryFill)
-	fmt.Fprintf(&b, "    classDef term fill:%s,color:%s,stroke:%s\n", r.secondaryFill, r.secondaryText, r.primaryFill)
-	fmt.Fprintf(&b, "    linkStyle default stroke:%s\n", r.primaryFill)
+	flowClassDefLine(&b, "task", r.primaryFill, r.primaryText, r.primaryFill, "")
+	flowClassDefLine(&b, "term", r.secondaryFill, r.secondaryText, r.primaryFill, "")
+	linkStyleLine(&b, r.primaryFill)
 	b.WriteString("\n")
 
 	heads, endEdges := r.renderBody(&b)

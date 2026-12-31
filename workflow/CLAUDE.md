@@ -614,8 +614,10 @@ directives. The engine has no rendering method of its own: a caller renders `His
 Color values flow through `classDef`/`style` directives; the renderer emits no themeVariables init block. Callers pass
 either hex literals (static rendering) or CSS custom-property references like `var(--primary-container)` (host pages
 that track a page-level theme). With `var()` values, browsers resolve through the SVG's CSS cascade and the diagram
-re-colors on light/dark toggle without reinvocation. The CSS-mode pattern: pass `"currentColor"` for fill and `""`
-for text - the generated classDef omits `color:`, host CSS sets it, and Mermaid inherits via `currentColor`.
+re-colors on light/dark toggle without reinvocation. **Pass a `var()` for the text too.** With `""` the generated classDef
+omits `color:`, and the label takes the text color of Mermaid's theme (`#333` by default), never the page's, whose color
+does not cascade into it. `"currentColor"` as the fill does resolve to the page's text color, so with `""` as the text it
+puts dark on dark unless the host's CSS sets the label's color.
 
 ### Color knobs and status groups
 
