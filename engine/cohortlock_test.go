@@ -148,6 +148,7 @@ func TestCohortStripe_Abandon(t *testing.T) {
 // pure arrivals: one leads their batch, waiting on the stripe, and the other waits in the batch; the replays join it,
 // and the batch lands each step at its newest generation.
 func TestCohortStripe_AQueueOutlastingItsLeasesIsReplayed(t *testing.T) {
+	t.Parallel()
 	assert := testarossa.For(t)
 	ctx := context.Background()
 

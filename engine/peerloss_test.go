@@ -187,6 +187,7 @@ func (r *peerLossRig) rerunNow(t *testing.T) {
 // again, and completes the flow. The worker that claimed it is alive after all, and its late completion write is
 // fenced: the second run's output stands and the flow completes once.
 func TestPeerLoss_AGoneOwnersRunningStepIsTakenBack(t *testing.T) {
+	t.Parallel()
 	assert := testarossa.For(t)
 	ctx := context.Background()
 	r := newPeerLossRig(t, true)
@@ -220,6 +221,7 @@ func TestPeerLoss_AGoneOwnersRunningStepIsTakenBack(t *testing.T) {
 // cancellation would be - runs again no sooner than the task's deadline, measured from the claim, plus the rerun
 // margin, and then completes the flow.
 func TestPeerLoss_ATakenBackStepRunsAgainOnlyAfterItsCallsDeadline(t *testing.T) {
+	t.Parallel()
 	assert := testarossa.For(t)
 	ctx := context.Background()
 	// The budget outlasts the window in which this replica skips a step it claimed itself (claimstracker, at most
@@ -250,6 +252,7 @@ func TestPeerLoss_ATakenBackStepRunsAgainOnlyAfterItsCallsDeadline(t *testing.T)
 // task already completed (advancing=1, a replay's claim) calls no host when it runs again, so its take-back makes it due
 // at once rather than holding the flow for its budget.
 func TestPeerLoss_ARunningReplayTakenBackIsDueAtOnce(t *testing.T) {
+	t.Parallel()
 	assert := testarossa.For(t)
 	ctx := context.Background()
 	r := newPeerLossRig(t, true)
@@ -277,6 +280,7 @@ func TestPeerLoss_ARunningReplayTakenBackIsDueAtOnce(t *testing.T) {
 // been healthy for the patience - after a start, or after a stall that this replica's own beat came out of first, while
 // every peer still reads stale - a live lease is left alone whatever its owner's row says.
 func TestPeerLoss_NothingIsTakenBackBeforeTheRegistryIsTrusted(t *testing.T) {
+	t.Parallel()
 	assert := testarossa.For(t)
 	ctx := context.Background()
 	r := newPeerLossRig(t, false)
@@ -292,6 +296,7 @@ func TestPeerLoss_NothingIsTakenBackBeforeTheRegistryIsTrusted(t *testing.T) {
 }
 
 func TestPeerLoss_ARegistryGapAfterSelectionLeavesTheLiveLeaseAlone(t *testing.T) {
+	t.Parallel()
 	assert := testarossa.For(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second*enginetest.TimeoutScale())
 	defer cancel()
@@ -352,6 +357,7 @@ func TestPeerLoss_ARegistryGapAfterSelectionLeavesTheLiveLeaseAlone(t *testing.T
 // step that changed hands between the pass's read and its reset - a re-claim, here by a live engine - is left to its
 // new owner.
 func TestPeerLoss_AStepReclaimedAfterTheReadIsLeftAlone(t *testing.T) {
+	t.Parallel()
 	assert := testarossa.For(t)
 	ctx := context.Background()
 	r := newPeerLossRig(t, true)
@@ -390,6 +396,7 @@ func TestPeerLoss_AStepReclaimedAfterTheReadIsLeftAlone(t *testing.T) {
 // advancing, its lease live and its owner gone from the registry, is rewound and bumped, replayed without its task,
 // and the flow completes. The frozen worker that owned it is fenced when it resumes.
 func TestPeerLoss_AGoneOwnersAdvancingStepIsReplayed(t *testing.T) {
+	t.Parallel()
 	assert := testarossa.For(t)
 	ctx := context.Background()
 
@@ -454,6 +461,9 @@ func TestPeerLoss_AGoneOwnersAdvancingStepIsReplayed(t *testing.T) {
 	enginetest.AssertInvariants(t, e)
 }
 
+// TestPeerLoss_ExpiredAdvancingStepIsRewoundWhenThePeerReadFails pins that a failed read of the registry costs the
+// orphan repair only the early take-back: a step whose own lease has run out is still rewound. Not parallel: it changes
+// testPeerCadence, which every engine under test reads.
 func TestPeerLoss_ExpiredAdvancingStepIsRewoundWhenThePeerReadFails(t *testing.T) {
 	assert := testarossa.For(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second*enginetest.TimeoutScale())
@@ -504,6 +514,7 @@ func TestPeerLoss_ExpiredAdvancingStepIsRewoundWhenThePeerReadFails(t *testing.T
 // takes it back on its first pass, its lease live. The step waits out its abandoned call, runs again and completes the
 // flow; the worker that held it is fenced.
 func TestPeerLoss_ARestartUnderAPinnedIDReleasesItsPreviousRunsSteps(t *testing.T) {
+	t.Parallel()
 	assert := testarossa.For(t)
 	ctx := context.Background()
 	r := newPeerLossRig(t, false) // the early take-back stays off: only the release can take the step back
@@ -540,6 +551,7 @@ func TestPeerLoss_ARestartUnderAPinnedIDReleasesItsPreviousRunsSteps(t *testing.
 // row, so its steps are that old by the time its row is; a younger claim under a stale row is a live replica whose
 // beats are failing, left to finish rather than run twice. Backdated past the age, the same step is taken back.
 func TestPeerLoss_ARecentClaimIsLeftToItsOwner(t *testing.T) {
+	t.Parallel()
 	assert := testarossa.For(t)
 	ctx := context.Background()
 	r := newPeerLossRig(t, true)
@@ -565,6 +577,7 @@ func TestPeerLoss_ARecentClaimIsLeftToItsOwner(t *testing.T) {
 // this run's own running claim alone. A cutoff taken as the time elapsed in this process, subtracted from the
 // database's clock when the statement runs, moves into the run by the delay and releases it.
 func TestPeerLoss_ASlowPassLeavesThisRunsClaimsAlone(t *testing.T) {
+	t.Parallel()
 	assert := testarossa.For(t)
 	ctx := context.Background()
 	r := newPeerLossRig(t, false)
@@ -609,6 +622,7 @@ func TestPeerLoss_ASlowPassLeavesThisRunsClaimsAlone(t *testing.T) {
 // the first pass after a restart even when its completion and the shard open share a database timestamp.
 // The replay skips the task, and the worker that recorded the completion is fenced when it resumes.
 func TestPeerLoss_ARestartUnderAPinnedIDReplaysItsPreviousRunsAdvancingStep(t *testing.T) {
+	t.Parallel()
 	assert := testarossa.For(t)
 	ctx := context.Background()
 
@@ -689,6 +703,7 @@ func TestPeerLoss_ARestartUnderAPinnedIDReplaysItsPreviousRunsAdvancingStep(t *t
 // recovery never runs there, and its fresh registry row keeps the id live. The row names its new run, so its old
 // run's step reads as a gone owner's to the shard's dispatcher, which takes it back, to wait out its abandoned call.
 func TestPeerLoss_APinnedRestartAsAReaderLeavesItsOldRunGone(t *testing.T) {
+	t.Parallel()
 	assert := testarossa.For(t)
 	ctx := context.Background()
 	r := newPeerLossRig(t, true)

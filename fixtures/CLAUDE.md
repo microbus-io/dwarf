@@ -126,6 +126,7 @@ cooperate.
   start a second engine beside a running one can together hold the whole budget while each waits for more. It has not been
   seen: nearly all tests running at once would have to be such tests. Do not answer it by dropping `t.Parallel`, which
   slows every run and comes back with the next such test: have a test reserve for all of its engines at once.
+
   **SQL Server's suite runtime is NOT concurrency-bound, so do not reach for this budget to fix it.**
   `fixtures` costs **~25x SQLite against SQL Server (160-280s vs 8s)** where Postgres and MySQL cost ~3-9x,
   and the suite lands in that same band whether the mssql budget is 120 or effectively unbounded (**231s at
@@ -164,6 +165,10 @@ reports, as `TestDispatcherDrop`'s 60 s waits once did on MySQL.
   drain-plus-release, and the drain alone reaches **3.09s** against a loaded SQL Server. `awaitshutdownflow`
   therefore times from where `Shutdown` RETURNS, which pins the same property - the waiter is not still blocked
   once the board is closed - with nothing else folded in.
+
+A test that waits on real time but asserts an outcome (a lapsed lease, a rerun time) runs parallel: serial, its whole
+wait is added to the package's time. A test that changes a package variable (`testPeerCadence`) or the environment
+cannot run parallel. Say in the test's comment why it does not.
 
 **Under `-race`, the engine's shared wait helpers stretch their "don't hang" ceilings.** `-race` slows execution
 ~10x, and with the whole suite parallel that compounds with CPU oversubscription, so a recovery that finishes in

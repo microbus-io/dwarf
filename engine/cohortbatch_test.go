@@ -145,6 +145,7 @@ func (c *batchedCohort) await(t *testing.T) {
 // through their batch - every member's outcome is the batch's, none ran its own transaction - and that the fan-in still
 // sees every one of them once.
 func TestCohortBatch_QueuedArrivalsLandTogether(t *testing.T) {
+	t.Parallel()
 	c := newBatchedCohort(t, 0)
 	b := c.batch()
 	c.stripe.unlock()
@@ -158,6 +159,7 @@ func TestCohortBatch_QueuedArrivalsLandTogether(t *testing.T) {
 // counted nothing, while the batch lands the others. The step is then replayed by the orphan repair and arrives on its
 // own, so the cohort resolves once with every arrival counted once and no task run twice.
 func TestCohortBatch_FencedMemberIsLeftOut(t *testing.T) {
+	t.Parallel()
 	assert := testarossa.For(t)
 	ctx := context.Background()
 	c := newBatchedCohort(t, 0)
@@ -185,6 +187,7 @@ func TestCohortBatch_FencedMemberIsLeftOut(t *testing.T) {
 // current generation, so it must land and the stale member be fenced; were both fenced, the cohort would stall until
 // another lease ran out and the repair replayed the step again.
 func TestCohortBatch_AReplayBesideItsStaleMemberLands(t *testing.T) {
+	t.Parallel()
 	assert := testarossa.For(t)
 	ctx := context.Background()
 	c := newBatchedCohort(t, 0)
@@ -216,6 +219,7 @@ func TestCohortBatch_AReplayBesideItsStaleMemberLands(t *testing.T) {
 // member leaves the batch and meets it in its own transaction - here a failed commit, which the dispatch's recovery
 // rewinds and the step's next dispatch replays - while the batch lands the others.
 func TestCohortBatch_FiredFaultLeavesTheBatch(t *testing.T) {
+	t.Parallel()
 	c := newBatchedCohort(t, 0)
 	b := c.batch()
 	fault := diagnostics.Join(diagnostics.FaultTransitionCommit, "Branch")
@@ -238,6 +242,7 @@ func TestCohortBatch_FiredFaultLeavesTheBatch(t *testing.T) {
 // member is told the batch did not land and arrives on its own, and each must find its arrival already landed: every
 // arrival counted once, the cohort converging once, and no task run twice.
 func TestCohortBatch_LostCommitAcknowledgement(t *testing.T) {
+	t.Parallel()
 	c := newBatchedCohort(t, 0)
 	b := c.batch()
 	members := make([]int, 0, batchedWidth)
@@ -261,6 +266,7 @@ func TestCohortBatch_LostCommitAcknowledgement(t *testing.T) {
 // batch nobody leads. The leader's step is then replayed by the orphan repair once its lease lapses, and the flow
 // completes with nothing counted twice.
 func TestCohortBatch_LeaderPanicReleasesTheBatch(t *testing.T) {
+	t.Parallel()
 	assert := testarossa.For(t)
 	ctx := context.Background()
 	c := newBatchedCohort(t, time.Second)
@@ -290,6 +296,7 @@ func TestCohortBatch_LeaderPanicReleasesTheBatch(t *testing.T) {
 // the leader still leads and lands the others, but its own arrival is left for the repair - its row matched the batch's
 // fence until the repair bumps its generation, so the fence alone would have counted it.
 func TestCohortBatch_ALapsedMemberIsLeftForTheRepair(t *testing.T) {
+	t.Parallel()
 	assert := testarossa.For(t)
 	ctx := context.Background()
 	c := newBatchedCohort(t, 0)
@@ -318,7 +325,7 @@ func TestCohortBatch_ALapsedMemberIsLeftForTheRepair(t *testing.T) {
 
 // TestCohortBatch_ALapsedBatchWaitsForNoTurn pins that a batch whose every lease has run out hands the stripe on without
 // waiting for a database turn: it has nothing left to land, and holding the stripe while it waits would block every
-// arrival behind it. The test holds the shard's only turn.
+// arrival behind it. The test holds the shard's only turn. Not parallel: it bounds how soon the stripe is handed on.
 func TestCohortBatch_ALapsedBatchWaitsForNoTurn(t *testing.T) {
 	assert := testarossa.For(t)
 	ctx := context.Background()

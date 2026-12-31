@@ -128,6 +128,7 @@ func TestRecoveryJobs_ADrainRecoversLeases(t *testing.T) {
 // the last one ended, is pinned against an injected clock by internal/janitor's TestRecovery_ThePace. So the wait is
 // the scaled bound of the other tests here, not a wall-clock bound on the pace, which a loaded machine misses.
 func TestRecoveryJobs_ExpiredLeaseRecoveredInTheBackground(t *testing.T) {
+	t.Parallel()
 	assert := testarossa.For(t)
 	ctx := context.Background()
 	mux, entered, release, runs := heldTask("recoverybg/g", "recoverybg/a")

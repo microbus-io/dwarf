@@ -50,6 +50,7 @@ import (
 // survivor, not a cold restart), and it keeps SQLite's in-memory test database alive, since that is dropped when its
 // last connection closes.
 func TestOrphanSweep_RecoversLostTransition(t *testing.T) {
+	t.Parallel()
 	assert := testarossa.For(t)
 	ctx := context.Background()
 
@@ -223,9 +224,10 @@ func slowWorkerReplay(t *testing.T, e *Engine, mux *hosts.Mux, flowURL string, i
 //
 // One graph covers each part of the recorded disposition: A takes a plain edge to B, a Goto edge to C that the
 // plain edge would not take, and an onError edge to D (whose recorded changes carry onErr). The sleep case pins that
-// a replay keeps the recorded wake time: the deadline is backdated 4s of its 6s, as if the step had sat stranded
-// that long, and B must wake about 2s after the sweep, where a restarted sleep would take the full 6s.
+// a replay keeps the recorded wake time: just before the sweep the deadline is moved to 2s away, as if the step had sat
+// stranded for the rest of its hour, and B must wake then, where a restarted sleep would outlast the wait for the flow.
 func TestOrphanSweep_ReplaysSlowWorkersStep(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name  string
 		taskA func(f *workflow.Flow) error
@@ -234,12 +236,13 @@ func TestOrphanSweep_ReplaysSlowWorkersStep(t *testing.T) {
 		{name: "plain", taskA: func(f *workflow.Flow) error { return nil }, next: "B"},
 		{name: "goto", taskA: func(f *workflow.Flow) error { f.Goto("C"); return nil }, next: "C"},
 		{name: "on_error", taskA: func(f *workflow.Flow) error { return errors.New("boom") }, next: "D"},
-		{name: "sleep", taskA: func(f *workflow.Flow) error { f.Sleep(6 * time.Second); return nil }, next: "B"},
+		{name: "sleep", taskA: func(f *workflow.Flow) error { f.Sleep(time.Hour); return nil }, next: "B"},
 		// The replay folds the recorded contribution once: B is handed one entry, not two.
 		{name: "reduced", taskA: func(f *workflow.Flow) error { return f.Set("log", []string{"a"}) }, next: "B"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			assert := testarossa.For(t)
 
 			mux := hosts.NewMux()
@@ -275,7 +278,7 @@ func TestOrphanSweep_ReplaysSlowWorkersStep(t *testing.T) {
 			if tc.name == "sleep" {
 				beforeSweep = func(db *sequel.DB, flowID int) {
 					_, err := db.ExecContext(context.Background(),
-						"UPDATE dwarf_steps SET advance_sleep_until=DATE_ADD_MILLIS(advance_sleep_until, -4000) WHERE flow_id=? AND task_name='A'", flowID)
+						"UPDATE dwarf_steps SET advance_sleep_until=DATE_ADD_MILLIS(NOW_UTC(), 2000) WHERE flow_id=? AND task_name='A'", flowID)
 					assert.NoError(err)
 				}
 			}
@@ -283,9 +286,9 @@ func TestOrphanSweep_ReplaysSlowWorkersStep(t *testing.T) {
 			defer e.Shutdown(context.Background())
 			shard, flowID, swept := slowWorkerReplay(t, e, mux, "slowstrand/g", nil, beforeSweep)
 			if tc.name == "sleep" {
-				// The 200ms settle inside slowWorkerReplay is part of the elapsed time.
+				// A lower bound only: slowWorkerReplay's own wait for the flow fails on a restarted sleep.
 				waited := time.Since(swept)
-				assert.True(waited > 500*time.Millisecond && waited < 5*time.Second, "B woke %v after the sweep; the recorded deadline left ~2s", waited)
+				assert.True(waited > 500*time.Millisecond, "B woke %v after the sweep; the recorded deadline left ~2s", waited)
 			}
 			assert.Equal(int32(1), runs["A"].Load(), "A ran again instead of being replayed")
 			for _, name := range []string{"B", "C", "D"} {
@@ -313,6 +316,7 @@ func TestOrphanSweep_ReplaysSlowWorkersStep(t *testing.T) {
 // unfenced - safe only because the re-dispatch replays the same decision). In both the task runs once and the flow
 // advances once.
 func TestOrphanSweep_ReplaysSlowWorkersStep_OtherTransitions(t *testing.T) {
+	t.Parallel()
 	t.Run("fan_in_direct", func(t *testing.T) {
 		assert := testarossa.For(t)
 		mux := hosts.NewMux()
@@ -369,6 +373,7 @@ func TestOrphanSweep_ReplaysSlowWorkersStep_OtherTransitions(t *testing.T) {
 // updated and clears the arriving step's flag, and a source arriving at its own fan-in (spawn == arriving step) is
 // served by the one row. The MySQL arm is the one with a separate read, which is what this pins there.
 func TestBumpCohortArrivals_Fence(t *testing.T) {
+	t.Parallel()
 	assert := testarossa.For(t)
 	ctx := context.Background()
 
@@ -472,6 +477,7 @@ func TestOrphanSweep_RecoversLostTransitionBesideLiveSibling(t *testing.T) {
 	t.Parallel()
 	for _, sibling := range []string{"retrying", "interrupted"} {
 		t.Run(sibling, func(t *testing.T) {
+			t.Parallel()
 			assert := testarossa.For(t)
 			ctx := context.Background()
 
