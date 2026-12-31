@@ -616,8 +616,9 @@ func (e *Engine) await(ctx context.Context, flowKey string) (*workflow.FlowOutco
 		// not an infrastructure failure - so it degrades to the same not-stopped answer the park below
 		// gives, and `Poll` keeps its contract of returning a re-pollable outcome rather than a timeout
 		// error. The window is small and entirely latency-dependent (the read has to straddle the
-		// deadline), which is why it shows up against a real server and not against local SQLite.
-		if ctx.Err() != nil {
+		// deadline), which is why it shows up against a real server and not against local SQLite. An error with a
+		// status of its own, the 400 of a malformed key, is no such failure: the caller would poll for it forever.
+		if ctx.Err() != nil && errors.StatusCode(err) == http.StatusInternalServerError {
 			return &workflow.FlowOutcome{Status: workflow.StatusRunning}, nil
 		}
 		return nil, errors.Trace(err)

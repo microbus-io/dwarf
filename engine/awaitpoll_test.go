@@ -126,6 +126,33 @@ func TestAwait_WakesWhenNoSignalIsDelivered(t *testing.T) {
 	rel()
 }
 
+// TestAwait_AMalformedKeyIsA400WhenTheContextHasEnded pins that an ended context does not hide a malformed key: Poll
+// would report it as a running flow, to be polled again, and Await as a wait that ran out. A key that parses still
+// gets those answers.
+func TestAwait_AMalformedKeyIsA400WhenTheContextHasEnded(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	e := NewEngineUnderTest(t.Name())
+	defer e.Shutdown(t.Context())
+	e.SetHost(hosts.NewMux())
+	assert.MustNoError(e.Startup(t.Context()))
+	ended, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	_, err := e.Poll(ended, "garbage")
+	assert.Equal(http.StatusBadRequest, errors.StatusCode(err), "Poll: %v", err)
+	_, err = e.Await(ended, "garbage")
+	assert.Equal(http.StatusBadRequest, errors.StatusCode(err), "Await: %v", err)
+
+	flowKey := "1-236001-1-0123456789abcdef"
+	outcome, err := e.Poll(ended, flowKey)
+	if assert.NoError(err) {
+		assert.Equal(workflow.StatusRunning, outcome.Status)
+	}
+	_, err = e.Await(ended, flowKey)
+	assert.Equal(http.StatusRequestTimeout, errors.StatusCode(err), "Await: %v", err)
+}
+
 // TestAwait_DefaultBudgetIsADeadlineError pins the timeout a caller gets when its ctx names no deadline
 // and the wait runs out on await's default budget instead. ctx.Err() is nil then, so Await must still
 // report a 408 that wraps context.DeadlineExceeded, and Run must not return a nil error beside its nil

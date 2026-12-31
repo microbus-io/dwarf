@@ -1950,8 +1950,8 @@ func (e *Engine) Await(ctx context.Context, flowKey string) (outcome *workflow.F
 // not take a ctx that ends for an error: it returns the outcome it last read, which has not stopped
 // ([workflow.FlowOutcome.Stopped] reports false), so a caller that bridges a long-running flow to a bounded request,
 // such as an HTTP poll, can answer within its budget and poll again. If ctx ends before Poll has read the flow at all,
-// it reports the flow as running. An interrupted flow being terminated, or one that is Cancelling, has not stopped
-// either.
+// it reports the flow as running, whether or not the flow exists. An interrupted flow being terminated, or one that is
+// Cancelling, has not stopped either.
 //
 // The ctx deadline is the budget, so pass one. Without it Poll blocks for up to 15 minutes before it answers, which is
 // rarely what a polling caller wants.
