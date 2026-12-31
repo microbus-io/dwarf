@@ -498,6 +498,61 @@ func TestIngress_ADatabaseDeadlineIs503(t *testing.T) {
 	assert.NotEqual(http.StatusServiceUnavailable, errors.StatusCode(err), "the caller's own deadline: %v", err)
 }
 
+// TestIngress_ACallersContextEndingMidStatement pins what a caller gets whose context ends while a statement waits on a
+// lock: the call returns at once with a 500, and on SQLite and PostgreSQL the error still tells a deadline from a
+// cancellation. Which error the other drivers return is theirs.
+func TestIngress_ACallersContextEndingMidStatement(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx := t.Context()
+	mux := hosts.NewMux()
+	g := workflow.NewGraph("MidStatement")
+	g.SetURL("A", "midstatement/a")
+	g.AddTransition("A", workflow.End)
+	mux.HandleGraph("midstatement/g", g)
+	mux.HandleTask("midstatement/a", func(ctx context.Context, f *workflow.Flow) error {
+		_, err := f.Interrupt("", nil, nil)
+		return err
+	})
+	e := NewEngineUnderTest(t.Name())
+	defer e.Shutdown(ctx)
+	e.SetHost(mux)
+	assert.MustNoError(e.Startup(ctx))
+	flowKey, _, err := e.Run(ctx, "midstatement/g", nil, nil)
+	assert.MustNoError(err)
+
+	sh, err := e.db.Shard(1)
+	assert.MustNoError(err)
+	hold, err := sh.DB().BeginTx(ctx, nil)
+	assert.MustNoError(err)
+	defer hold.Rollback()
+	_, err = hold.ExecContext(ctx, "UPDATE dwarf_flows SET touch=1-touch")
+	assert.MustNoError(err)
+
+	for name, op := range map[string]func(ctx context.Context) error{
+		"Cancel":    func(ctx context.Context) error { return e.Cancel(ctx, flowKey, "") },
+		"Terminate": func(ctx context.Context) error { return e.Terminate(ctx, flowKey, "") },
+	} {
+		for _, want := range []error{context.DeadlineExceeded, context.Canceled} {
+			opCtx, cancel := context.WithCancel(ctx)
+			if want == context.DeadlineExceeded {
+				opCtx, cancel = context.WithTimeout(ctx, 200*time.Millisecond)
+			} else {
+				time.AfterFunc(200*time.Millisecond, cancel)
+			}
+			start := time.Now()
+			err := op(opCtx)
+			cancel()
+			assert.Error(err, name)
+			assert.Equal(http.StatusInternalServerError, errors.StatusCode(err), "%s: %v", name, err)
+			assert.True(time.Since(start) < 10*time.Second*enginetest.TimeoutScale(), "%s returned after %v", name, time.Since(start))
+			if driver := sh.DB().DriverName(); driver == "sqlite" || driver == "pgx" {
+				assert.True(errors.Is(err, want), "%s: got %v, want %v", name, err, want)
+			}
+		}
+	}
+}
+
 // TestIngress_AnUncertainCommitIs504 pins noteUncertainCommit: a transaction creating a flow whose commit the shard's
 // deadline ended answers a 504, since the flow may exist and a retry makes another; a commit database/sql rolled back
 // before sending it (sql.ErrTxDone) is certain, and answers the 503 of any cut-short call.
