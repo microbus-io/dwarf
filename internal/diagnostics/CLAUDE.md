@@ -57,7 +57,9 @@ where a test asks - so a checkpoint fired bare and targeted at an entity by inte
 name built by the caller: Go evaluates arguments before the call, so a `Join` passed in is assembled on every pass in
 production (pinned at zero allocations by `TestCheckpointBy_FreeWhenDisabled`). Two seams that are easy to wrap stay
 inline: the lost-delivery fault consult in `deliverFlowFailureToParent` (`subgraph.go`), and the flow-row-write
-counter in `queueFlowGrab` (`dispatch.go`), a checkpoint fired targeted only, which `CheckpointBy` does not do. Both
+counter in `queueFlowGrab` (`dispatch.go`), a checkpoint fired targeted only, which `CheckpointBy` does not do. It is a
+counter because a reintroduced per-arrival grab changes no outcome - the fan-in still fires and every fixture still
+passes - and only costs throughput, about 20%. Both
 guard on `e.diags.Seams().Enabled()` first - the lost-delivery one because building its scope needs a **DB read** (a live
 binary must run neither the query nor the consult), the counter because formatting the flow id would otherwise
 allocate a throwaway scope string on the hot path.
@@ -119,3 +121,7 @@ Every component and every test shares `diagnostics.Join`, so no two can spell th
 Two limits: only stops routed through `signalStop` have a rendezvous (completed/failed/terminated/cancelled/interrupted),
 and because `Visits` is monotonic a **repeated** status (interrupt → resume → interrupt) is satisfied by the
 earlier occurrence, so wait on those with a `Waiter` armed around the specific trigger.
+
+**`VariablePoolIdle` is captured because nothing else reports it.** `database/sql` reports the configured maximum of
+open connections (`DBStats.MaxOpenConnections`) but not that of idle ones: `DBStats.Idle` is how many are idle now,
+which is traffic and not configuration.

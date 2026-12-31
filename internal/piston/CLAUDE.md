@@ -11,11 +11,11 @@ One piston works one shard: it fires the same supply cycle over and over against
 own clock, with no barrier against its peers. A fleet of shards is a fleet of pistons, and an engine with
 N shards runs N of them.
 
-**It is a CONSUMER of its database, never the owner.** It works through the `database.Shard` it is given,
-already open and closed by whoever opened it, so there is no `Open`, no `Close`, and no pool control here: its
-queries run on the shard's database, take the shard's priority turns (stamped once per cycle,
-`ContextWithPriority`), and keep to the residue class the shard reports. That is also why it is not called a *shard*: the shard is the database
-partition; this is the thing that works it.
+**It is a CONSUMER of its database, never the owner.** It works through the `database.Shard` it is given, already open
+and closed by whoever opened it, so there is no `Open`, no `Close`, and no pool control here: its queries run on the
+shard's database, take the shard's priority turns (stamped once per cycle, `ContextWithPriority`: stamped again, the
+fetch would look like a newer arrival than the plan that it resolves), and keep to the residue class the shard reports.
+That is also why it is not called a *shard*: the shard is the database partition; this is the thing that works it.
 
 It **owns** the pipeline, the two queries behind it, and its instruments. It **borrows** the planner and
 the candidate cache, both shared with every other piston on the replica. It publishes nothing about this
@@ -181,9 +181,11 @@ backlog. A deadline that fires is the cycle's error, and takes the pipeline's er
 **The band scan is TWO statements, whatever the number of bands.** Priorities run `1..MaxPriority` (5 by
 default, at most 100 - the engine's `SetMaxPriority`), so the bands are known in advance:
 
-1. **Counts** (`bandCountsQuery`): every band, each counted up to the cache capacity by an equality seek with a
-   `LIMIT` inside. From them the scan knows exactly which bands a fill can reach - every band up to the one where
-   the counts reach capacity (`internal/planner/CLAUDE.md`: no fill reaches past it).
+1. **Counts** (`bandCountsQuery`): every band, each counted up to the cache capacity by an equality seek with a `LIMIT`
+   inside. The `LIMIT` counts matching rows, so with a partition the seek also reads past the other dispatchers' steps:
+   about the capacity times the dispatchers, or the whole band. From them the scan knows exactly which bands a fill can
+   reach - every band up to the one where the counts reach capacity (`internal/planner/CLAUDE.md`: no fill reaches past
+   it).
 2. **Tally** (`bandTallyQuery`): one `GROUP BY` per reached band, each with its band inlined, and nothing beyond
    them. A deep band under one that fills the cache is never read.
 
@@ -733,8 +735,8 @@ every seam's, is in `internal/diagnostics`' catalogue. Pinned by
 `TestPiston_ScanErrSeamDrivesThePipelineErrorPolicy` and `TestPiston_SeamsDefaultInert`.
 
 `FaultRefillFetchErr` earns its place on a sharper version of the same rule: a piston whose every fetch fails is
-**invisible from every angle a test can otherwise reach** — it scans honestly, publishes a real tally,
-claims its band, logs nothing, and simply supplies no candidates. Without the seam there is no way to drive
+**invisible from almost every angle a test can otherwise reach** — it scans honestly, publishes a real tally,
+claims its band, and simply supplies no candidates. Only its log tells. Without the seam there is no way to drive
 `TestPiston_FailingFetchesReportNoLiveness`, and therefore no way to pin that the turn count demotes it.
 
 Five checkpoints are fired: three report a cycle's effect, and two hold a loop as its cycle begins (below).

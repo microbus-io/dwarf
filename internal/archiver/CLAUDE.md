@@ -44,7 +44,8 @@ its schema differs by dialect, and a sequel release may change it. Two consequen
   that left them out but kept `sequel_migrations`: the fix is to delete the day's rows from `sequel_migrations`, which
   the engine never does. So nothing drops a day still being written. `Maintain` drops only days before today minus the
   retention, which is never negative, and `DropBefore` refuses a day after today. Dropping only the oldest days leaves
-  no gap between the days kept. Gaps come only from days no pass made: the engine down, or every pass of the day
+  no gap between the days kept, unless a drop fails: `dropDays` goes on to the later days, so the day it could not drop
+  stays with the next one gone. Gaps also come from days no pass made: the engine down, or every pass of the day
   failing. So maintenance reads which days exist from the catalog, never assumes them from a range of numbers: a
   drop walking down from the cutoff until the first missing day would strand everything older than a gap.
 - **A drop can be half done when a day is migrated.** A peer's drop lands between the listing and the migration, or
@@ -198,7 +199,9 @@ it for every archived read.
   which table was missing, and need not. Days drop oldest first, so a missing creation day is the usual case; and **a
   row goes into a day only once the day after it is whole** (`ensureCurrent` makes the three days in order and records
   them only together, and the janitor archives only after it), so when the day after the creation day is missing, the
-  creation day holds nothing of the flow either. Keep that order: an archive into a day whose next day may be missing
+  creation day holds nothing of the flow either. The exception is a creation day whose own drop failed while the next
+  day's succeeded: a locate that still knows the next day answers 404 for the flows it holds, until this archive's next
+  catalog read. Keep that order: an archive into a day whose next day may be missing
   would make this leave out a day that holds the flow. A flow created on day 1 and archived on day 5 is still found
   once days 1 and 2 are gone.
   - **Do not let a locate change the record.** Only a catalog read sets it, and a drop by this archive narrows it. What

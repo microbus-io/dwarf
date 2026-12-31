@@ -5,6 +5,9 @@
 > on), `fixtures/CLAUDE.md` (the waits that bring a test to quiescence first) and `internal/diagnostics/CLAUDE.md`
 > (the seams a lost-reply test arms).
 
+**This package must not import `engine`**: the engine's own tests import it, and the pair would be an import cycle in
+the engine's test binary. It reaches the engine through its interfaces and `internal/accessors`.
+
 ## The checker asserts at rest, once
 
 `AssertInvariants` counts, per shard, the rows violating each check in `invariantChecks`; every count must be zero.
@@ -15,9 +18,9 @@ window: waiting for an invariant to come true can only hide a violation.
 
 A check excludes a legitimate shape by naming it, never by loosening the predicate:
 
-- **A doomed tree** (its root stamped for deletion: `unpark_after_ms > 0` with no stop bit in `parked`): Delete
-  cancels an interrupted flow and leaves its interrupted leaf and parked callers for the janitor to remove with the
-  tree, and a child a Retry retired is a root at the depth it ran at.
+- **A doomed tree** (its root stamped for deletion: `unpark_after_ms > 0` with no stop bit in `parked`): a
+  large one is deleted a chunk a transaction, so it can be read with part of its rows gone, and a child a Retry retired
+  is a root at the depth it ran at.
 - **An interrupted caller**: an interrupt flips the surgraph chain's parked callers to `interrupted` with `parked=0`
   and keeps `parked_child_flow_id`, which Resume re-parks. Measured: the park checks without that arm failed
   `TestConcurrentInterrupt_EachKeepsItsPrompt` and `TestFault_InterruptStaleWriteRollback`.

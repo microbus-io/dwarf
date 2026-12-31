@@ -123,7 +123,7 @@ they are not checked.
   Unicode normalization (`é` as one code point or two is two JSON keys) and cannot be referenced by `when`.
 - **No dots.** `boolexp` flattens nested state into dotted keys, so a top-level `a.b` collides with
   `{"a": {"b": ...}}`; dots are also the natural spelling of any future nested declaration.
-- **No other punctuation.** `!`/`+` are the `changes` suffixes, `[`, `]` and space are state-ref item-ref
+- **No other punctuation.** `+` is the `changes` suffix, `[`, `]` and space are state-ref item-ref
   syntax, and the rest is `boolexp` operator syntax.
 - **A hyphenated name cannot be referenced from `when`**: `boolexp`'s identifier is `^\w+(\.\w+)*$`. Do not
   extend `boolexp` to accept `-` without deciding how a future arithmetic `a-b` would parse (CSS `calc()` requires
@@ -350,7 +350,7 @@ every unrelated in-flight flow on it. The godoc on `Flow` (and the package doc) 
 collect-then-write-from-one-goroutine pattern spelled out. Parallelizing across *steps* (a `forEach`
 transition, one `Flow` per branch) is the first-class answer.
 
-**The zero `Flow` is writable.** Every write path (`write`, `Set`'s plain path) and `Flow.UnmarshalJSON` call
+**The zero `Flow` is writable.** Both write paths (`Set`, `Del`) and `Flow.UnmarshalJSON` call
 `ready`, which creates both maps, since the setters write to both and a nil map panics. A write path that skips
 it panics on the zero value while its siblings work (`TestFlow_ZeroValueTakesEveryWrite`).
 
@@ -585,7 +585,9 @@ Tasks signal the engine via control methods on the `Flow` carrier (distinct from
   the step is invisible to selection until `not_before` passes, and the next scheduling cycle after that picks it
   up. In fan-out, only the last sibling's sleep affects the fan-in point.
 - **`flow.Goto(target)`** - override transition routing: skip normal evaluation and follow the `goto` transition
-  to `target`, if registered. Goto transitions are never taken during normal evaluation.
+  to `target`, if registered. Goto transitions are never taken during normal evaluation. **An unmatched target fails
+  the step; it does not fall through to normal routing**, because a goto that silently did nothing would send the flow
+  down the very path the task was trying to override.
 - **`flow.Interrupt(name, payload, out) (yield bool, err error)`** - pause and park the flow, or return the resume data
   once it has arrived. The name is unique in its flow, one step's alone: the engine generates one when it is empty, and
   fails a step that reuses another's. A chosen one passes `IsValidName` and is not of the generated form, `interrupt-<n>-<n>`; the engine checks again, for a carrier

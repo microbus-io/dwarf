@@ -174,12 +174,12 @@ front, but never ahead of a caller that has waited longer than that.
 
 ## Fail OPEN, unlike a gate whose bound is the point
 
-An unstamped context, a shard with no turnstile, an expired ctx and a closed set all let the caller
-straight through with a zero pass. **Do not "harden" this into failing closed.** A gate that IS the bound
-must fail closed, because unbounded is the collapse it exists to prevent. This one only ORDERS access to
-something already bounded, so the cost of it being unreachable is that its callers go unordered — while
-failing closed would wedge a resource over a sizing mistake, and would make converting call sites one at a
-time impossible.
+An unstamped context, a shard with no turnstile, an expired ctx and a closed set all let the caller straight through
+with a zero pass, except that an expired ctx still gets a real pass if one is free at once. **Do not "harden" this into
+failing closed.** A gate that IS the bound must fail closed, because unbounded is the collapse it exists to prevent.
+This one only ORDERS access to something already bounded, so the cost of it being unreachable is that its callers go
+unordered — while failing closed would wedge a resource over a sizing mistake, and would make converting call sites one
+at a time impossible.
 
 The consequence to keep in view: a sizing mistake is **silent**, visible only as ordering that is not
 happening. Pinned by `TestWaitTurn_PassesThroughWhenUnordered`.

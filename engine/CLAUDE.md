@@ -104,19 +104,20 @@ retention job loops until it is done). For a **pass-through host** that adds no 
 application using that host - it is not silently absorbed anywhere.
 
 **What one column can store** is the one bound the engine does enforce (`maxPayloadBytes`, 256,000,000 bytes,
-`payload.go`). It is a storage fact, not a policy: a value over it would be refused by the database anyway, only after
-the task ran, the bytes were sent and the write retries ran out. Every payload write checks the marshalled bytes
-first - a task's changes (before any outcome write), each successor's and fan-in's minted state, the interrupt payload, the
-final state, and at the door the initial state, baggage, `Continue`'s state, resume data and Fork's leaf. The error is
-a `permanentError` with a 413, so persist does not retry it and `failFlowTx` takes an oversized final state as `{}`; a
-terminated flow computes none. **What it means for a flow:** refs keep carried fields out of `state`, so mid-flow the
-binding column is a step's `changes`; but every flow boundary flattens (`final_state`, `Continue`, subgraph in/out,
-Fork's leaf), so the whole state must fit when the flow ends. A fold under a reducer other than `append` is stored
-inline, so it can still grow a `state` past the limit mid-flow; `maxAnchors` inlines only anchors below the bar for
-opening one (`internal/staterefs`). Pinned by `engine/payload_test.go`. A new payload column write encodes with
-`marshalPayload`, or passes bytes already encoded to `checkPayload`. It must also set the column's byte count
-(`<column>_bytes`) in the same statement, or every sum of the counts reads that payload as empty
-(`TestPayloadBytes_EveryWriterCountsWhatItWrites`).
+`payload.go`). It is a storage fact, not a policy: MySQL and MariaDB refuse a statement or a row over
+`max_allowed_packet`, and would do so only after the task ran, the bytes were sent and the write retries ran out. The
+other databases store several times more, and get the same figure so that a flow behaves alike on all. Every payload
+write checks the marshalled bytes first - a task's changes (before any outcome write), each successor's and fan-in's
+minted state, the interrupt payload, the final state, and at the door the initial state, baggage, `Continue`'s state,
+resume data and Fork's leaf. The error is a `permanentError` with a 413, so persist does not retry it and `failFlowTx`
+takes an oversized final state as `{}`; a terminated flow computes none. **What it means for a flow:** refs keep
+carried fields out of `state`, so mid-flow the binding column is a step's `changes`; but every flow boundary flattens
+(`final_state`, `Continue`, subgraph in/out, Fork's leaf), so the whole state must fit when the flow ends. A fold under
+a reducer other than `append` is stored inline, so it can still grow a `state` past the limit mid-flow; `maxAnchors`
+inlines only anchors below the bar for opening one (`internal/staterefs`). Pinned by `engine/payload_test.go`. A new
+payload column write encodes with `marshalPayload`, or passes bytes already encoded to `checkPayload`. It must also set
+the column's byte count (`<column>_bytes`) in the same statement, or every sum of the counts reads that payload as
+empty (`TestPayloadBytes_EveryWriterCountsWhatItWrites`).
 
 **What a database or a later read refuses, the encoder refuses first, on every dialect** (`marshalPayload`, a 400 and
 a `permanentError`). Every payload column's bytes come out of `encoding/json/v2` with no option that relaxes it, so
@@ -203,27 +204,28 @@ Configuration is applied through `Set*` methods, each returning an `error` rathe
 every setter can surface an error). They split into two groups by whether the knob can change safely on a running
 engine:
 
-- **Live** (take effect immediately, callable any time): `SetTimeBudget` and the bench override
-  `setRefillInterval`, reached through `internal/accessors`. The pool lever is
-  construction-time, not live: `ShardSpec.MaxConnections` declares a shard's fleet-wide budget (see "Connection
-  pool sizing"). There is deliberately no seam that pins a per-replica pool: such a pool is never divided and
-  makes every replica dispatch every shard, so a test or bench using one exercises a fleet shape no deployment
-  can reach. Pin through `MaxConnections` instead (identical to a per-replica pin at R=1).
-  `SetTimeBudget` is read fresh at each `Create` (an existing flow keeps the budget frozen at its own
-  `Create`). Which replicas dispatch a shard, and so how its
-  derived budget divides, is NOT a setter - it is **read** live from the shared `dwarf_peers` registry (see "Peer
-  discovery" and "Dispatchers" below), and `recomputePools` pushes each shard's recomputed size through
-  `ShardSet.SetShardPool` (hot/atomic, and it applies the test-mode cap). **The derived *worker* ceiling follows the
-  pools, and EVERY path that changes a pool must re-derive it** (`recomputeWorkerCeiling`): the ceiling encodes how
-  fast a completion storm drains through `M` connections, so a shrunken pool must never leave a stale, too-high bound
-  on exactly the storm the ceiling exists to contain. Startup derives it, and `recomputePools` (a fleet change) is
-  the one live path. Pinned by `TestPoolSizing_CeilingFollowsLivePoolChange`.
-  The RTT the ceiling is derived from, and the server's connection limit the budget is clamped to, are measured by
-  the shard set as each shard opens (`database.Shard.RTT`, `MaxConnections`) and fixed for the run;
-  `shardFacts` derives every shard's sizing and ceiling RTT from them and the specs whenever a recompute needs them.
-- **Construction-time only** (return an error if called after `Startup`): `SetShard(ShardSpec)`, `SetMaxWorkers`,
-  `SetEngineID`, `SetStateCacheSize`, `SetHost`, `SetLogger`, `SetMeterProvider`, `SetTracerProvider` (plus the
-  `SetDebugLogger` convenience). Applying
+- **Live** (take effect immediately, callable any time): `SetTimeBudget` and the bench override `setRefillInterval`,
+  reached through `internal/accessors`. The pool lever is construction-time, not live: `ShardSpec.MaxConnections`
+  declares a shard's fleet-wide budget (see "Connection pool sizing"). There is deliberately no seam that pins a
+  per-replica pool: such a pool is never divided and makes every replica dispatch every shard, so a test or bench using
+  one exercises a fleet shape no deployment can reach. Pin through `MaxConnections` instead (identical to a per-replica
+  pin at R=1). `SetTimeBudget` is read fresh at each `Create` (an existing flow keeps the budget frozen at its own
+  `Create`). It refuses a default that is not positive: every new flow would get a deadline that has already passed, so
+  each task would fail at once, engine-wide and silently, and 0 cannot mean "unset" where the setter is the default.
+  Which replicas dispatch a shard, and so how its derived budget divides, is NOT a setter - it is **read** live from
+  the shared `dwarf_peers` registry (see "Peer discovery" and "Dispatchers" below), and `recomputePools` pushes each
+  shard's recomputed size through `ShardSet.SetShardPool` (hot/atomic, and it applies the test-mode cap). **The derived
+  *worker* ceiling follows the pools, and EVERY path that changes a pool must re-derive it**
+  (`recomputeWorkerCeiling`): the ceiling encodes how fast a completion storm drains through `M` connections, so a
+  shrunken pool must never leave a stale, too-high bound on exactly the storm the ceiling exists to contain. Startup
+  derives it, and `recomputePools` (a fleet change) is the one live path. Pinned by
+  `TestPoolSizing_CeilingFollowsLivePoolChange`. The RTT the ceiling is derived from, and the server's connection limit
+  the budget is clamped to, are measured by the shard set as each shard opens (`database.Shard.RTT`, `MaxConnections`)
+  and fixed for the run; `shardFacts` derives every shard's sizing and ceiling RTT from them and the specs whenever a
+  recompute needs them.
+- **Construction-time only** (return an error if called after `Startup` or `Shutdown`): `SetShard(ShardSpec)`,
+  `SetMaxWorkers`, `SetEngineID`, `SetStateCacheSize`, `SetMaxPriority`, `SetRetention`, `SetFlowExpiration`, `SetHost`,
+  `SetLogger`, `SetMeterProvider`, `SetTracerProvider` (plus the `SetDebugLogger` convenience). Applying
   these on a running engine would mean opening live connections and mutating a shard set that flow keys already
   encode (`SetShard` - see "Database Sharding"), resizing the worker Crew + candidate
   cache (`SetMaxWorkers`), or re-resolving a frozen provider - so the setter **rejects** it with an explicit error rather
@@ -1015,15 +1017,15 @@ flow+entry-step INSERTs it shares with `Create` and subgraph spawn.
 source already holds is the same JSON object to `union`, whatever the order of its fields (pinned by
 `fixtures/continuecanonicalflow_test.go`).
 
-**Run** - Create + Await in one call, returning `(flowKey string, *workflow.FlowOutcome, error)` -
-the new flow's key alongside its outcome (the key is the flow's identity, not part of the outcome; callers
-need it for later `History`/`Resume`/`Fork`). Error semantics are phase-split: a **create** failure
-returns `flowKey == ""` with a nil outcome (no flow exists); an **await** failure (usually the caller's
-ctx expiring first) **leaves the flow running** and returns its **`flowKey`** with a nil outcome and the
-error, so the caller retains a handle. `Run` never terminates the flow on the caller's behalf - tearing down
-a healthy durable flow just because the caller stopped waiting is an availability footgun; a caller that
-wants teardown-on-timeout calls `Terminate` itself. (Terminating from inside `Run` would also be issued on the
-already-expired await ctx, so the termination would silently never run.)
+**Run** - Create + Await in one call, returning `(flowKey string, *workflow.FlowOutcome, error)` - the new flow's key
+alongside its outcome (the key is the flow's identity, not part of the outcome; callers need it for later
+`History`/`Resume`/`Fork`). Error semantics are phase-split: a **create** failure returns `flowKey == ""` with a nil
+outcome, and no flow exists unless its commit was cut short (a 504, a 503 from Shutdown, or a 500 where ctx ended or
+the connection was lost as it committed); an **await** failure (usually the caller's ctx expiring first) **leaves the
+flow running** and returns its **`flowKey`** with a nil outcome and the error, so the caller retains a handle. `Run`
+never terminates the flow on the caller's behalf - tearing down a healthy durable flow just because the caller stopped
+waiting is an availability footgun; a caller that wants teardown-on-timeout calls `Terminate` itself. (Terminating from
+inside `Run` would also be issued on the already-expired await ctx, so the termination would silently never run.)
 
 **Await** - Blocks until the flow stops (see "Await" below).
 
@@ -4485,9 +4487,10 @@ the read. This gate is distinct from the `→running` chain-flow update, which l
 by `TestResumeLosesToTerminate_Deterministic` (Resume held between its read and its transaction while the mark lands)
 and `TestTerminating_TheOperationsOnAStoppingRoot`.
 
-**Reads/derivations of a flow stamped for deletion.** `Snapshot`/`Await` serve the outcome (the observability win);
-The lists and `History` exclude it; `Continue` and `Fork` **409** (each names a specific doomed flow); `Resume` 409s and `Terminate` is a nil no-op
-(terminal); `Delete` is idempotent-success.
+**Reads/derivations of a flow stamped for deletion.** `Snapshot`/`Await` serve the outcome (the observability win); The
+lists and `History` exclude it; `Continue` and `Fork` **409** while the flow is live (each names a specific doomed
+flow), and 404 once it is archived; `Resume` 409s and `Terminate` is a nil no-op (terminal); `Delete` is
+idempotent-success.
 
 Both share filter clauses with the lists. `Query.FromTime`/`ToTime` filter `f.updated_at` on the live side and `f.archived_at` on the archive's,
 bound as text (`timeConditions`). `Query.FairnessKey` filters on the

@@ -45,9 +45,9 @@ they get a new hash and a new shared entry under the same URL. The two versions 
 one is dispatched; its parse then stops being touched and the LRU evicts it. A host that returns a different
 graph on every call (per actor) gives every flow its own hash: correct, with no sharing.
 
-**Why the URL is in the shared key at all.** The hash alone identifies the bytes. The URL is there because an
-entry carries it - `flowGraph` returns it on a per-flow hit without reading the row, and it labels the
-`workflow` metric - and byte-identical graphs stored under two URLs must not hand one flow the other's URL.
+**The URL in the shared key separates nothing that must be separate.** The hash alone identifies the bytes, and an
+`Entry` holds only what is parsed from them, never the URL. Byte-identical graphs stored under two URLs therefore cost
+one parse each.
 
 **Eviction.** The shared layer is a plain LRU with no TTL; the per-flow layer expires an entry 15 minutes after it
 was stored. An evicted parse is released once no dispatch holds it, and every flow pointing at it then reads as a
@@ -85,7 +85,7 @@ graph in use from being evicted.
 ### Never key the shared layer by a fast or truncated hash
 
 `graph_hash` is SHA-256 of the bytes `Create` stored (`HashOf`). A collision would run a flow on another flow's
-graph. The workflow URL is in the key too, because an entry carries it.
+graph.
 
 ### Entries are frozen, and parsed from stored bytes only
 

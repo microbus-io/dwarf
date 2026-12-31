@@ -98,10 +98,10 @@ process.
 
 ## Concurrency
 
-`Latch`, `Release`, `Latched` and `Close` are safe from anywhere. **`Sweep` is not** — one driver
-goroutine is the intended shape, and it is what lets `StatusResolver` be written as if it were the only
-caller of whatever it queries. `Release` sends outside the lock and never blocks: a caller that has
-already been released, or gone home on its context, must not hold up the rest of the key's waiters.
+`Latch`, `Release`, `Latched`, `Waiting`, `SetOnPark` and `Close` are safe from anywhere. **`Sweep` is not** — one
+driver goroutine is the intended shape, and it is what lets `StatusResolver` be written as if it were the only caller
+of whatever it queries. `Release` sends outside the lock and never blocks: a caller that has already been released, or
+gone home on its context, must not hold up the rest of the key's waiters.
 
 ### The park hook is an observation point, not a notification
 

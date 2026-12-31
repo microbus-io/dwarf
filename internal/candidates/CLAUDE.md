@@ -61,12 +61,12 @@ several shards; a replica dispatching one has nowhere else to send a worker.
 - **A fully reserved partition is passed over even when its band is better.** Its every candidate has a
   worker on the way, so an extra one could only queue behind them; the worse band it goes to is on another
   shard, where it competes with nothing the better band needs.
-- **A waiter parks when nothing is UNRESERVED**, not only when the cache is empty, so a surplus worker parks
-  rather than queueing at a gate for a candidate that is already spoken for. `Refill` and `Offer` (new
-  candidates) are the only wake sites. A moved reservation (`Reroute`, `MoveReservation`) also makes a
-  candidate routable again, on the shard it leaves, and wakes nobody - which is harmless: the mover leaves only
-  a shard whose gate it just found full, so a woken waiter would queue at that same gate. The candidate goes to
-  the next worker that comes round, or to a waiter the next `Refill`/`Offer` wakes.
+- **A waiter parks when nothing is UNRESERVED**, not only when the cache is empty, so a surplus worker parks rather
+  than queueing at a gate for a candidate that is already spoken for. `Refill` and `Offer` (new candidates) and
+  `ReleaseLineage` (held ones) are the only wake sites. A moved reservation (`Reroute`, `MoveReservation`) also makes a
+  candidate routable again, on the shard it leaves, and wakes nobody - which is harmless: the mover leaves only a shard
+  whose gate it just found full, so a woken waiter would queue at that same gate. The candidate goes to the next worker
+  that comes round, or to a waiter the next `Refill`/`Offer` wakes.
 - `Pop` ignores reservations; it is the single-call form and nothing in the engine mixes it with the pair.
 - **`Reroute` moves a reservation** to the best other routable shard, for a worker that could not get started
   where it was routed (in the engine, a shard with no free turn). It routes nobody when nothing else is
@@ -196,7 +196,7 @@ Jobs carry `Priority` - set by the plan for a batch, stamped by `Offer` for an a
 order and the floor read; a popped candidate is self-describing (the worker logs it).
 
 **`limit` is the worst band `Offer` admits, and it is NOT the floor.** `Refill` sets it to the plan's reach -
-the band where the fill ran out of capacity, `math.MaxInt` when everything due fit - and a partition no `Refill`
+the band where the fill ran out of capacity, `math.MaxInt` when capacity was left over - and a partition no `Refill`
 has planned starts at `math.MaxInt`. It is frozen until the next `Refill`, so the admission bar does not move as
 the partition drains. **Do not let an arrival into an empty partition set it.** The partition draining says
 nothing about what the plan left uncached, and the arrival's band moves the bar in either direction: a worse one

@@ -357,7 +357,7 @@ held count), one gauge under the job's `kind` (`closed`, `deleted`, `retention`;
 
 - **A failed batch is taken again a root at a time**, from the same position; a root that fails alone is held -
   counted and passed - and the next sweep comes back to it. Only the first `heldLogLimit` (8) a sweep holds are logged,
-  by correlation id: through an outage a sweep holds every root it takes, up to 8 a second. A batch that fails nothing
+  by correlation id: through an outage a sweep holds every root it takes, up to 8 a round. A batch that fails nothing
   doubles the next, up to the batch. A round takes batches until one makes progress or `sweepFailureLimit` (8) have
   failed, then gives way to the idle wait.
 - **Passing a root is no progress** - one another transaction holds, one not the job's - though the round goes on past
@@ -479,15 +479,15 @@ The job that deletes the archived trees marked for deletion (`JobArchiveDeletion
 - **Its gauge:** `dwarf_archive_deletions_pending`, the marked roots a sweep found and could not delete - failing, or
   held by another transaction (`stillMarked` tells a held root from one another replica deleted). A day whose probe
   fails is logged, its trees not counted. It reads the larger of the sweep under way's count and the last complete
-  one's, published as a tree fails rather than when the sweep completes: with 8 failures a
-  round and a 30 s wait between rounds, a sweep through a failing backlog runs for hours
+  one's, published as a tree fails rather than when the sweep completes: with 8 failures a round and a 30 s wait
+  between rounds, a sweep through a failing backlog runs for hours
   (`TestDeleteMarked_FailuresShowBeforeTheSweepCompletes`, `TestDeleteMarked_AHeldTreeIsPending`,
   `TestDeleteMarked_ADroppedDayIsNoErrorAndAnUnreadableOneLogged`). A held tree's log names it by its correlation id,
   which needs the root's `created_hour`: the probe reads it. Nothing reads until a sweep has completed - zero would
-  claim every day swept - but a failure as soon as it is met. A root another replica's sweep holds mid-deletion
-  counts as pending until this replica's next sweep finds it gone. Since every
-  archived deletion goes through the sweep, a pending count is normal for a moment after a Purge; one that stays is
-  the signal.
+  claim every day swept - but a failure as soon as it is met. A sweep cut short by its batch's deadline, as when a
+  day's probe hangs, still completes and reads 0, though it did not examine the later days. A root another replica's
+  sweep holds mid-deletion counts as pending until this replica's next sweep finds it gone. Since every archived
+  deletion goes through the sweep, a pending count is normal for a moment after a Purge; one that stays is the signal.
 - **A day whose deletions all fail holds the days after it back**: each failing root costs a failed batch, and a round
   gives way after eight, so such a day passes about seven roots a round. Accepted, as every sweep through a failing
   backlog is slow: the gauges show it, and a day failing whole is an operator's problem first.
@@ -801,7 +801,7 @@ stamped for deletion with its attempt kept. The protocol:
   gives way at once and is taken again when the position comes round to it (`TestStage_AFailedChunkIsRetried`).
   **A round goes on to the next tree until a chunk makes progress or a lap makes none**, each tree once a round, and
   only then does the job wait: idling after any tree without progress would let one stuck tree hold every other to a
-  chunk a second (`TestStage_AStuckTreeDoesNotHoldTheOthers`). A failed chunk is logged.
+  chunk per idle wait of 30 seconds (`TestStage_AStuckTreeDoesNotHoldTheOthers`). A failed chunk is logged.
 - **At a retention of 0 it copies nothing**, since nothing is archived there: a tree whose attempt an earlier
   run started is fast archiving's to delete, which it does attempt or not (its move fences on the attempt only when
   archiving, and its stamp clears it). Copying it as well would race the deletion and could publish a tree into an
@@ -872,12 +872,13 @@ closed trees. The engine keeps the behaviour oracle - archived reads, Purge, Del
 the archive metrics - and its own copy of the seeder.
 
 **Every failure a job reports fires `CheckpointJanitorFailed`** - a statement it logs, a batch refused for carrying a
-claim, a failed pass, a root a sweep holds, an archive failure past its episode's first log - never at a stop, so a test
-asserting that no job failed counts its visits rather than log lines. One failure can fire it twice (a sweep's held
-root is an archive failure and a hold), so a count is a floor, not a tally. **A batch a sweep splits is no report**:
-taken again a root at a time, only a root that then fails alone is held and fires it, as only it is logged. The
-expiration job's pass is the engine's and fires it beside its own logs (`expiration.go`). Pinned a site at a time, one
-job's round so no other reports: `TestStage_AFailedChunkIsRetried` (a logged statement),
-`TestSweep_HeldRootsAreVisibleBeforeTheSweepCompletes` (fast archiving's episode, sweep archiving's, the hold),
-`TestArchiveRetention_AFailedPassIsCountedAndAStopIsNot`, `TestJanitor_EachBatchTakesAFreshClaim`,
-`TestRecovery_AFailedPassIsNoProgress` and the engine's `TestExpiration_AFailingRootIsPassedOver`.
+claim, a failed pass, a root a sweep holds, an archive failure past its episode's first log - never at a stop, so a
+test asserting that no job failed counts its visits rather than log lines. The exception is the early-resumes job,
+whose failed pass is only logged (`earlyresumes.go`). One failure can fire it twice (a sweep's held root is an archive
+failure and a hold), so a count is a floor, not a tally. **A batch a sweep splits is no report**: taken again a root at
+a time, only a root that then fails alone is held and fires it, as only it is logged. The expiration job's pass is the
+engine's and fires it beside its own logs (`expiration.go`). Pinned a site at a time, one job's round so no other
+reports: `TestStage_AFailedChunkIsRetried` (a logged statement), `TestSweep_HeldRootsAreVisibleBeforeTheSweepCompletes`
+(fast archiving's episode, sweep archiving's, the hold), `TestArchiveRetention_AFailedPassIsCountedAndAStopIsNot`,
+`TestJanitor_EachBatchTakesAFreshClaim`, `TestRecovery_AFailedPassIsNoProgress` and the engine's
+`TestExpiration_AFailingRootIsPassedOver`.

@@ -152,7 +152,12 @@ out. Reading the block instead of the count sidesteps the question rather than a
 
 **What the caller still owns is *when* the permit is released** — a genuine question only it can answer (the
 engine releases as soon as its first database call is done) — and the crew backstops it with an unconditional
-`Release` on the way out, once-only, so a leaked permit is **unreachable** rather than merely detected.
+`Release` on the way out, once-only, so a callback that forgets it, fails or panics leaks no permit. One that ends its
+goroutine with `runtime.Goexit`, as `t.FailNow` in an in-process task does, skips the backstop: the permit is lost, and
+the idle count stays one too low, which stops growth.
+
+**`Gate` returns a context** so that it can hand per-job state, such as an admission time or a band, to the callback
+without the crew knowing of it.
 
 ### The standing reserve is what makes ONE edge sufficient
 
@@ -165,12 +170,16 @@ A periodic check is needed only where `idle == 0` can be a **resting** state, an
 requires work to be waiting: the worker taking the *last* candidate spawns nothing, so the crew settles with
 zero parked workers and the next arrival has nobody to wake.
 
-Spawning whenever a take leaves nobody idle makes `idle == 0` **transient**. There is always a parked worker
+Spawning whenever a take leaves nobody idle makes `idle == 0` **transient** below `Max`. There is then a parked worker
 for `WaitForWork` to wake, the arrival is noticed, and the cascade takes over — the woken worker pops, finds
 nobody idle, and spawns the next. The cost is one worker that parks when the cache holds nothing it could
 take (every candidate already has a worker on its way), which *is* the reserve.
 `TestCrew_WorkArrivingWhileFullyCommittedStillGrows` pins it and hangs against the work-waiting rule
 (verified: it stalls at its 2 residents with 8 candidates unserved).
+
+**Two paths still rest at `idle == 0`.** The shrink rule does not ask whether the worker that retires is the last idle
+one, and a take at `Max` starts no reserve. If every other worker is then in a long call, nothing is taken until one
+returns, whatever arrives and whatever `Max` is raised to.
 
 **Do NOT restore a "work is waiting" condition.** It looks free — the trigger runs after a *successful* pop,
 so work demonstrably existed, and it only asks whether *more* remains — but that question is exactly what

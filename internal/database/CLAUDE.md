@@ -318,11 +318,12 @@ and a persistent outage degrades loudly. (The pistons do not use `OnEach`: each 
 
 **DSN format & test-mode resolution.** Each shard carries its own DSN (`Config.Shards`, index -> `ShardConfig`).
 
-**In production the DSN is used EXACTLY as given - never formatted, never rewritten.** Do not run it through
-`fmt.Sprintf` to substitute a `%d`: that interprets *every* `%` as a verb, so a percent-encoded credential (a password
-`p@ss` written `p%40ss` - entirely routine) is silently corrupted (`%40s` parses as "width 40, verb s", swallowing
-the shard index, leaving a real `%d` as `%!d(MISSING)`), and the driver then fails with an opaque parse error naming
-neither the shard nor the cause. Shards are declared one at a time with their own DSN, so no template is needed.
+**In production the DSN is never a template.** `Open` changes one thing in it, `loc` on MySQL and MariaDB (below). Do
+not run it through `fmt.Sprintf` to substitute a `%d`: that interprets *every* `%` as a verb, so a percent-encoded
+credential (a password `p@ss` written `p%40ss` - entirely routine) is silently corrupted (`%40s` parses as "width 40,
+verb s", swallowing the shard index, leaving a real `%d` as `%!d(MISSING)`), and the driver then fails with an opaque
+parse error naming neither the shard nor the cause. Shards are declared one at a time with their own DSN, so no
+template is needed.
 
 **In test mode the DSN IS a template**, and that is where `%d` lives: one base is shared across shards and the index
 substitution is what makes each shard's database distinct (`strings.ReplaceAll`, so no other `%` sequence is touched).
@@ -334,16 +335,17 @@ multi-replica shared-key case) lives in `fixtures/CLAUDE.md`. Pinned by `interna
 
 ### The test-database key is salted per PROCESS (`testid.go`)
 
-`Config.TestID` is what sequel keys an isolated test database on, and the name it derives carries the hour
-and that key and nothing else that varies. Two `go test` runs of the same package in the same hour
-therefore land on the same database names, and the second one's `CreateTestingDatabase` drops and recreates
+`Config.TestID` is what sequel keys an isolated test database on. If two `go test` runs of the same package land on the
+same database name, the second one's `CreateTestingDatabase` drops and recreates
 a database the first is still using. Reproduced against Postgres: `failed to create database
 testing_01_dwarftest_1_...: duplicate key value violates unique constraint "pg_database_datname_index"`,
 and a soak fixture failing on rows deleted underneath it. Neither failure names the real cause, which is
 what makes it worth preventing rather than diagnosing.
 
-`TestID` salts the hash with a per-process nonce, so concurrent runs cannot collide. Two properties of that
-scope are load-bearing:
+`TestID` salts the hash with a per-process nonce, so concurrent runs cannot collide. sequel puts a token of the process
+and a hash of the target into the name as well, so the nonce is the second guard. The id is 16 hex digits, so that the
+name derived from it stays inside the identifier limits of PostgreSQL (63) and MySQL (64). Two properties of the
+nonce's scope are load-bearing:
 
 - **Per process, not per call.** Several engines in ONE test must resolve to the SAME databases - that is
   how a multi-replica fixture gives its peer engines shared state - and a test wanting separate ones says so

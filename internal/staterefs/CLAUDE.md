@@ -98,7 +98,7 @@ decided on decoded values inside the fold, which would have to report them.
 
 | ref | meaning |
 |---|---|
-| `1234` | the field at 1234: `changes` (`F!`, then `F`), else `state` |
+| `1234` | the field at 1234: `F` in `changes`, else `state`; an error if `changes` hold only `F+`, which is not the whole value |
 | `1234s` / `1234c` | the same, from that column only |
 | `1234 pages[5]` | element 5 of `pages` at 1234 |
 | `1234c[0:2]` / `1234c[3:]` | elements 0-1 / 3 to the end of this field in 1234's `changes` (Go slices) |

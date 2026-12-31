@@ -1,14 +1,16 @@
 # Dwarf `internal/peers` — one shard's replica registry
 
-> Load when: changing the Sonar's lifecycle, its eight statements (register's UPDATE and INSERT, the beat, the
+> Load when: changing the Sonar's lifecycle, its nine statements (register's UPDATE, read and INSERT, the beat, the
 > read, `Withdraw`, `Leave`, the prune, `StoredOrderingSeq`'s read), the two windows, or the blindness rules.
 > Coupled with: `internal/migrations/CLAUDE.md` (the `dwarf_peers` columns these statements touch) and
 > `engine/CLAUDE.md` §"Peer discovery" and §"Connection pool sizing" (what the published values are used
 > for).
 
-One Sonar works one shard. It owns this replica's row in that shard's registry — creates it, refreshes it,
-deletes it — reads the whole registry on its own cadence, and publishes what the reading implies: how many
-replicas are there, this replica's rank among them, the work partition, and how stale the answer is.
+One Sonar works one shard. It owns this replica's row in that shard's registry — creates it, refreshes it, deletes it
+(`New` takes the engine id as an argument, not through a setter: it is the registry's primary key, and with a default
+every unconfigured replica would collide on id 0) — reads the whole registry on its own cadence, and publishes what the
+reading implies: how many replicas are there, this replica's rank among them, the work partition, and how stale the
+answer is.
 
 **Nothing here spans shards, and it must not start to.** Every timestamp in the registry is stamped by the
 shard that holds it (`NOW_UTC()`), so ages are comparable *within* a shard and timestamps are comparable
@@ -155,7 +157,8 @@ deliberately:
 - **`Partition` fails open on every doubt** — solo dispatcher, self absent, ordinal out of range, or blind.
   Not partitioning costs a lost claim round trip, which the claim CAS absorbs; partitioning on a stale pair
   costs work that nobody runs. Blindness is evaluated **at the getter**, not published by the loop, so a
-  shard that stops answering stops being partitioned within a round trip rather than within a cadence. The
+  shard that stops answering stops being partitioned two cadences after its last good read, while the read still
+  hangs, and not only when it returns. The
   pair is also published on the `database.Shard` after each good reading (`SetResidency`), for the shard's
   other actors, with an expiry at the blindness grace - the same rule (`divides` decides both whether the pair
   splits work), with the blindness enforced by the shard at its getter, so a Sonar that stops reading leaves the
@@ -308,11 +311,11 @@ design, and is scanned whole either way — so a freshness predicate saves nothi
 is what lets each derive a **distinct** ordinal with no coordination between them. Ages are `float64`
 because `DATE_DIFF_MILLIS` is fractional on SQLite, where scanning it into an `int64` fails outright.
 
-**A tempting refinement to reject:** because absence is distinguishable, one could act on a clean
-departure (a `Leave` DELETE — definitive evidence) instantly instead of withholding it, regrowing pools
-faster on a rolling deploy. Do not. A truncated or swept registry then reads as the entire fleet departing
-at once, and every replica grows to the full budget simultaneously — exactly the storm the debounce exists
-to prevent, re-entered through a new door. Regrowth at three readings is already sub-second.
+**A tempting refinement to reject:** because absence is distinguishable, one could act on a clean departure (a `Leave`
+DELETE — definitive evidence) instantly instead of withholding it, regrowing pools faster on a rolling deploy. Do not.
+A truncated or swept registry then reads as the entire fleet departing at once, and every replica grows to the full
+budget simultaneously — exactly the storm that withholding a fall across a gap prevents, re-entered through a new door.
+Without a gap, a fall is already believed at the first reading.
 
 ## Blindness, and why the prune anchors on it
 
@@ -342,7 +345,9 @@ Two structural guards on top of the patience, so a wipe is not merely unlikely:
 
 - **Delete by an explicit id list, never a range predicate on the timestamp.** The server never
   re-evaluates a clock this process did not observe, there are no gap locks to contend over (the one
-  MySQL-deadlock-shaped operation on this table), and a fleet-wide wipe is not expressible.
+  MySQL-deadlock-shaped operation on this table), and no one statement can wipe the fleet. One reading can still delete
+  up to 64 live rows: the patience is the registry's and not a row's, so a server clock that steps forward past the
+  straggler window right before this replica's beat makes every peer look abandoned. They write their rows again.
 - **Never self** (`classify` excludes it). A replica that deleted its own row is refreshed by nobody.
 
 Pinned by `TestPeers_PruneWaitsForAHealthyRun` and `TestPeers_PruneStandsDownAfterAGap` — the second
@@ -508,7 +513,9 @@ at a repair, **never by the beat**: it is a fact about the process, not a livene
 
 `scanInterval` (250ms) is how often the registry is **read**, and it is the fleet's entire detection
 latency. `beatInterval` (1s) is how often this replica's own row is **written**, and it only has to sit well
-inside the tightest window any reader applies — five beats fit in the dispatch window. Writing four times
+inside the tightest window any reader applies — five beats fit in the dispatch window. A replica that starts or stops
+turning beats at once, and a dispatcher whose turns take longer than a scan interval reads as doing so between turns:
+it beats up to four times a second. Writing four times
 more often buys no detection at all and costs a round trip on the connection pool the owner's dispatcher is
 competing for, which is where that pool's contention is already the binding cost.
 

@@ -36,13 +36,14 @@ and a band's lottery never sees another band's keys.
 **`Plan.Reach` is the band where the fill ran out of capacity, and it needs no lottery.** `pick` draws
 `min(capacity left, the band's total count)` whatever it rolls, so `reach` is a cumulative sum. It is the cache's
 bar for admitting a doorbell (work at the reach is still waiting uncached, so a worse band admitted outside the
-plan would run first) and the dispatch-lag gauge's bar for what strict priority is holding back. `math.MaxInt`
-when everything due fit - then nothing is held back at all.
+plan would run first) and the dispatch-lag gauge's bar for what strict priority is holding back. It is
+`math.MaxInt` when capacity was left over - then nothing is held back at all - and on an exact fit the worst band due.
 
-**A `Tally` is O(distinct keys), never O(backlog), and that is the whole point.** One row per fairness key per
-band, carrying a `Count` — not one row per step. The producer is expected to cap `Count` at the planning
-capacity; the cap is lossless because no key is ever assigned more than the whole batch, so a count above
-capacity is indistinguishable from capacity. A caller that reports per-step defeats the entire three-phase
+**A `Tally` is O(distinct keys), never O(backlog), and that is the whole point.** One row per fairness key per band,
+carrying a `Count` — not one row per step. The producer is expected to cap `Count` at the planning capacity; the cap
+does not change how many slots a key wins, because no key is ever assigned more than the whole batch. It does change
+how shards split a key's slots, which go by the counts they report: at a capacity of 10, counts of 1,000 and 10 split
+10 and 0, and capped to 10 and 10 they split 5 and 5. A caller that reports per-step defeats the entire three-phase
 shape and reintroduces the scan cost the design exists to avoid.
 
 **A producer may stop at the band where its own counts reach capacity, and that is lossless too.** The global
@@ -146,7 +147,9 @@ wedged forever, so it neither tallies nor clears — is not the planner's to det
 removed upstream either: the scan deliberately carries no deadline (`engine/CLAUDE.md`, "Why no deadline
 on background reads"), since any bound is a guess at backlog depth and a scan that can never finish inside
 it clears its shard every cycle. A hung scan therefore shows as a rotting tally, and
-`dwarf_refill_tally_age_seconds` (`TallyAge`) is the signal that names it. A planner-side timer would
+`dwarf_refill_tally_age_seconds` (`TallyAge`) is the signal that names it: a shard whose cycle stretched to 400ms while
+its peers spin at 67ms has them planning against a view six of their own cycles stale, and a throughput number alone
+cannot tell diverging inputs from a slow database. A planner-side timer would
 instead hide a liveness bug behind a plausible-looking recovery, while reintroducing the slow-versus-dead
 question in full. Note too that a wedged shard is not dispatching either, so the fleet is already
 degraded; papering over the symptom costs the diagnosis.
