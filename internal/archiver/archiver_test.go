@@ -487,6 +487,86 @@ func TestArchiver_TodayFollowsTheDayLength(t *testing.T) {
 	assert.Equal(-1, archiver.DayOf(time.Date(1999, 12, 31, 12, 0, 0, 0, time.UTC), archiver.DefaultDayLength))
 }
 
+// TestArchiver_AFailedDropKeepsTheDaysAfterIt pins that the first day that cannot be dropped ends the drops, a purge's and
+// a pass's: every day after it stays, with its rows in the directory, and the next call takes them all. A view in the
+// place of the day's flows table fails its drop.
+func TestArchiver_AFailedDropKeepsTheDaysAfterIt(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	assert := testarossa.For(t)
+	db := openShard(t)
+	if db.DriverName() == "mysql" || db.DriverName() == "mariadb" {
+		t.Skip("DROP TABLE IF EXISTS passes over a view there")
+	}
+	a := archiver.New(db, archiver.DefaultDayLength, migrations.Archive())
+	archiver.SetClock(a, atHour(9005, 12))
+	for day := 9000; day <= 9007; day++ {
+		assert.MustNoError(archiver.Ensure(ctx, a, day))
+	}
+	for day := 9000; day <= 9003; day++ {
+		name(t, db, day-8900, day)
+	}
+	_, err := db.ExecContext(ctx, "DROP TABLE "+migrations.FlowsTable(9001))
+	assert.MustNoError(err)
+	_, err = db.ExecContext(ctx, "CREATE VIEW "+migrations.FlowsTable(9001)+" AS SELECT 1 AS flow_id")
+	assert.MustNoError(err)
+
+	n, err := a.DropBefore(ctx, 9003)
+	assert.Equal(1, n)
+	if assert.Error(err) {
+		assert.Contains(err.Error(), "day 9001")
+	}
+	_, n, err = a.Maintain(ctx, 1) // drops the days before 9004
+	assert.Equal(0, n)
+	assert.Error(err)
+	days, err := archiver.Days(ctx, a)
+	assert.NoError(err)
+	assert.Equal([]int{9001, 9002, 9003, 9004, 9005, 9006, 9007}, days)
+	assert.Equal(map[int]int{101: 9001, 102: 9002, 103: 9003}, directoryDays(t, db))
+
+	_, err = db.ExecContext(ctx, "DROP VIEW "+migrations.FlowsTable(9001))
+	assert.MustNoError(err)
+	n, err = a.DropBefore(ctx, 9003)
+	assert.NoError(err)
+	assert.Equal(2, n)
+	assert.Equal(map[int]int{103: 9003}, directoryDays(t, db))
+}
+
+// TestArchiver_ALockedDayStaysReachableOnAPeer pins what a gap would break: a purge whose oldest day is being read for
+// longer than PostgreSQL's lock timeout drops nothing, and a peer, whose record of the days is from before, still
+// locates a flow of that day.
+func TestArchiver_ALockedDayStaysReachableOnAPeer(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	assert := testarossa.For(t)
+	db := openShard(t)
+	if db.DriverName() != "pgx" {
+		t.Skip("the lock timeout is PostgreSQL's")
+	}
+	a := archiver.New(db, archiver.DefaultDayLength, migrations.Archive())
+	archiver.SetClock(a, atHour(9003, 12))
+	for day := 9000; day <= 9003; day++ {
+		assert.MustNoError(archiver.Ensure(ctx, a, day))
+	}
+	archive(t, db, 77, 9000)
+	peer := archiver.New(db, archiver.DefaultDayLength, migrations.Archive())
+	assert.MustNoError(peer.Refresh(ctx))
+
+	tx, err := db.BeginTx(ctx, nil)
+	assert.MustNoError(err)
+	defer tx.Rollback()
+	var rows int
+	assert.MustNoError(tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+migrations.FlowsTable(9000)).Scan(&rows))
+	n, err := a.DropBefore(ctx, 9003)
+	assert.Error(err)
+	assert.Equal(0, n)
+	for _, reader := range []*archiver.Archive{a, peer} {
+		day, err := reader.LocateFlow(ctx, 77, hourOfDay(9000, 12))
+		assert.NoError(err)
+		assert.Equal(9000, day)
+	}
+}
+
 // TestArchiver_AFailedDayMigrationFails pins that a day whose archive migration fails fails MigrateDays, and so
 // Startup, naming the day - as a failed schema migration fails it - rather than leaving the day behind on an older
 // schema. A day whose tables a peer dropped between the listing and its migration is skipped instead.

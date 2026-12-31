@@ -4580,8 +4580,8 @@ as for any marked tree. **The pass reads no index of its own: it walks the prima
 - **`PurgeBefore(t)` drops every day before t's on every shard, whatever the retention**, through one operation turn
   per shard; a 503 for a shard with no archive in the run its set came from (a call straddling a restart that
   changed the shards), and a 400 for a t after today: a dropped day is never made again (`internal/archiver/CLAUDE.md`),
-  and only the oldest days go, so it leaves no gaps. **The 400 comes only from a first round that asks every shard for
-  its today before any drops**, since each has a clock of its own and a 400 says that nothing was dropped. The drop
+  and only the oldest days go, a shard stopping at the first it cannot drop, so it leaves no gaps. **The 400 comes only
+  from a first round that asks every shard for its today before any drops**, since each has a clock of its own and a 400 says that nothing was dropped. The drop
   checks again, and its refusal - a shard the first round could not read, or a clock set back since - is a 503: another
   shard may have dropped by then. Do not pass the archiver's 400 through. Pinned by
   `TestRetention_ARefusedPurgeBeforeDropsNothing`.

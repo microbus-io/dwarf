@@ -186,10 +186,8 @@ func (a *Archive) creationDay(hour int) int {
 }
 
 // forgetDaysBefore deletes the directory's rows for every day before day. It runs on every pass rather than per day
-// dropped, so a row a failed pass left behind goes with the next; a day that could not be dropped yet loses its rows a
-// little early, which costs only its flows archived far from their creation day, expired anyway. The rows go
-// forgetBatch at a time - a select of their ids by the day index, then a delete by those ids - so a day that named many
-// flows is not one long delete.
+// dropped, so a row a failed pass left behind goes with the next. The rows go forgetBatch at a time - a select of their
+// ids by the day index, then a delete by those ids - so a day that named many flows is not one long delete.
 func (a *Archive) forgetDaysBefore(ctx context.Context, day int) error {
 	if day <= 0 {
 		return nil // no day before it has tables; and a retention near the largest int would not bind as an INT

@@ -319,9 +319,10 @@ func (a *Archive) migrateExisting(ctx context.Context, day int) error {
 // so it is true about once a day. dropped is how many days the pass dropped. A peer that runs a pass at the same time
 // can count the same day.
 //
-// A failure to make a day or to drop one does not hold back the rest. The errors are returned joined, beside what was
-// done, and the next pass retries. A drop waits for the statements that are reading the day: for up to 2 seconds on
-// PostgreSQL, and until ctx ends on MySQL, MariaDB and SQL Server.
+// The days are dropped oldest first, and the first that cannot be dropped ends the drops: it stays with every day after
+// it, so the days kept have no gap. A failure to make a day does not hold back the drops. The errors are returned
+// joined, beside what was done, and the next pass retries. A drop waits for the statements that are reading the day: for
+// up to 2 seconds on PostgreSQL, and until ctx ends on MySQL, MariaDB and SQL Server.
 func (a *Archive) Maintain(ctx context.Context, retention int) (newDay bool, dropped int, err error) {
 	// Negative would reach today, which is being written.
 	retention = max(retention, 0)
@@ -334,17 +335,18 @@ func (a *Archive) Maintain(ctx context.Context, retention int) (newDay bool, dro
 	newDay, err = a.ensureCurrent(ctx, today)
 	// A day ends at the start of the next, so day d has been over for retention days once d+1+retention <= today.
 	// Written as a bound on d so that a retention near the largest int cannot overflow.
-	dropped, dropErr := a.dropDays(ctx, func(d int) bool { return d < today-retention })
-	return newDay, dropped, errors.Join(err, dropErr, a.forgetDaysBefore(ctx, today-retention))
+	dropped, dropErr := a.dropDaysBefore(ctx, today-retention)
+	return newDay, dropped, errors.Join(err, dropErr)
 }
 
 // DropBefore drops the tables of every day before day, whatever the retention, with those days' rows in the directory
 // (DirectoryTable), and returns how many days it dropped. It returns a 400 for a day after today, whose tables are
 // being written or will be. A dropped day is never made again.
 //
-// A day that cannot be dropped, such as one whose tables are being read for more than 2 seconds on PostgreSQL, does not
-// hold back the days after it. The errors are returned joined, beside the count of those that were dropped. Call
-// DropBefore again to retry: Maintain drops the day only once its retention has passed.
+// The days are dropped oldest first. The first that cannot be dropped, such as one whose tables are being read for more
+// than 2 seconds on PostgreSQL, ends the call: it stays with every day after it, so the days kept have no gap, and the
+// error is returned beside the count of those that were dropped. Call DropBefore again to retry: Maintain drops the
+// days only once their retention has passed.
 func (a *Archive) DropBefore(ctx context.Context, day int) (dropped int, err error) {
 	today, err := a.Today(ctx)
 	if err != nil {
@@ -353,35 +355,35 @@ func (a *Archive) DropBefore(ctx context.Context, day int) (dropped int, err err
 	if day > today {
 		return 0, errors.New("day %d is after today, %d", day, today, http.StatusBadRequest)
 	}
-	n, err := a.dropDays(ctx, func(d int) bool { return d < day })
-	return n, errors.Join(err, a.forgetDaysBefore(ctx, day))
+	return a.dropDaysBefore(ctx, day)
 }
 
-// dropDays drops every day that has tables and that drop selects, and returns how many it dropped.
-func (a *Archive) dropDays(ctx context.Context, drop func(day int) bool) (int, error) {
+// dropDaysBefore drops every day before the given one that has tables, oldest first, with the directory's rows of the days
+// gone, and returns how many days it dropped. It stops at the first day that it cannot drop. Do not go on to the days
+// after it: a locate, and a staged copy that waits to publish, take a day that is gone to mean that every day before it
+// is gone too.
+func (a *Archive) dropDaysBefore(ctx context.Context, before int) (dropped int, err error) {
 	days, _, err := a.catalog(ctx)
 	if err != nil {
 		return 0, errors.Trace(err)
 	}
-	dropped := 0
-	var errs error
 	for _, day := range days {
-		if !drop(day) {
-			continue
+		if day >= before {
+			break
 		}
-		if ctx.Err() != nil {
-			return dropped, errors.Join(errs, ctx.Err())
+		err = ctx.Err()
+		if err == nil {
+			err = a.dropDay(ctx, day)
 		}
-		// A day that cannot be dropped now, its lock held, does not hold back the days after it.
-		err = a.dropDay(ctx, day)
 		if err != nil {
-			errs = errors.Join(errs, errors.New("dropping the archive tables of day %d: %w", day, err))
-			continue
+			err = errors.New("dropping the archive tables of day %d: %w", day, err)
+			before = day // it keeps its rows in the directory, as do the days after it
+			break
 		}
 		a.forget(day)
 		dropped++
 	}
-	return dropped, errs
+	return dropped, errors.Join(err, a.forgetDaysBefore(ctx, before))
 }
 
 // dropDay drops a day's two tables, the flows table first. Its migration records stay: they are sequel's, and a day

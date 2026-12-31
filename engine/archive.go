@@ -65,7 +65,8 @@ func (e *Engine) SetRetention(days int) error {
 //
 // It first reads the database clock of every shard, and returns a 400, dropping nothing, if before falls after today on
 // one that it could read. After any other error, some days may be dropped and others not, on one shard or several: call
-// it again with the same time to drop the rest. If a shard finds only as it drops that before falls after its today,
+// it again with the same time to drop the rest. A shard drops its days oldest first and stops at the first that it cannot
+// drop, so the days it keeps have no gap. If a shard finds only as it drops that before falls after its today,
 // because its clock could not be read at first or was set back since, the error is a 503.
 func (e *Engine) PurgeBefore(ctx context.Context, before time.Time) (err error) {
 	ctx, release, err := e.admitIngress(ctx, "purge_before")

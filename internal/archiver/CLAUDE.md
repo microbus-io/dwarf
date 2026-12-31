@@ -44,10 +44,10 @@ its schema differs by dialect, and a sequel release may change it. Two consequen
   that left them out but kept `sequel_migrations`: the fix is to delete the day's rows from `sequel_migrations`, which
   the engine never does. So nothing drops a day still being written. `Maintain` drops only days before today minus the
   retention, which is never negative, and `DropBefore` refuses a day after today. Dropping only the oldest days leaves
-  no gap between the days kept, unless a drop fails: `dropDays` goes on to the later days, so the day it could not drop
-  stays with the next one gone. Gaps also come from days no pass made: the engine down, or every pass of the day
-  failing. So maintenance reads which days exist from the catalog, never assumes them from a range of numbers: a
-  drop walking down from the cutoff until the first missing day would strand everything older than a gap.
+  no gap between the days kept, a failed drop included, which ends the drops (below). Gaps come only from days no pass
+  made: the engine down, or every pass of the day failing. So maintenance reads which days exist from the catalog,
+  never assumes them from a range of numbers: a drop walking down from the cutoff until the first missing day would
+  strand everything older than a gap.
 - **A drop can be half done when a day is migrated.** A peer's drop lands between the listing and the migration, or
   a drop off PostgreSQL (two statements there, one transaction on PostgreSQL) stops between the day's two tables.
   It matters only when a migration is pending: its `ALTER` then fails on a missing table. `migrateExisting`
@@ -89,8 +89,19 @@ pass that advanced it (`newDay`), which the janitor counts as archive retention'
 current day's tables dropped by hand; the janitor's move then fails, and the closed trees stay in the live tables until
 the day changes.
 
-**A day that cannot be dropped does not hold back the next.** `dropDays` goes on past a failed day - its lock held
-past PostgreSQL's 2-second timeout - and returns the failures joined, so the next pass retries it.
+**A day that cannot be dropped holds back the days after it.** `dropDaysBefore` goes oldest first and stops at the first
+failure - on PostgreSQL, a read of the day longer than the 2-second lock timeout is one. The next pass retries from
+there; `PurgeBefore` returns the error, and its caller retries. **Do not go on to the later days**: two places read a
+missing day as proof that every day before it is gone.
+- A locate leaves out the oldest day it probed when a table is missing. On a peer whose record still lists the later
+  day, a flow of the day kept would be a 404 until the peer's next catalog read.
+- A staged copy waits for the day after its own to be whole. A dropped day is never made again, so the copy would never
+  publish.
+
+The cost is accepted: a day that can never be dropped keeps every later one, and shows as
+`dwarf_archive_maintain_failed` on every pass. **The directory keeps the rows of the days kept**, since they find the
+flows archived far from their creation day. Pinned by `TestArchiver_AFailedDropKeepsTheDaysAfterIt` and
+`TestArchiver_ALockedDayStaysReachableOnAPeer`.
 
 **Racing replicas converge**, because the archive statements are idempotent (`IF NOT EXISTS`, or the `OBJECT_ID` /
 `sys.indexes` guards on SQL Server) and sequel's runner locks each migration number per sequence. Idempotence is
@@ -199,9 +210,7 @@ it for every archived read.
   which table was missing, and need not. Days drop oldest first, so a missing creation day is the usual case; and **a
   row goes into a day only once the day after it is whole** (`ensureCurrent` makes the three days in order and records
   them only together, and the janitor archives only after it), so when the day after the creation day is missing, the
-  creation day holds nothing of the flow either. The exception is a creation day whose own drop failed while the next
-  day's succeeded: a locate that still knows the next day answers 404 for the flows it holds, until this archive's next
-  catalog read. Keep that order: an archive into a day whose next day may be missing
+  creation day holds nothing of the flow either. Keep that order: an archive into a day whose next day may be missing
   would make this leave out a day that holds the flow. A flow created on day 1 and archived on day 5 is still found
   once days 1 and 2 are gone.
   - **Do not let a locate change the record.** Only a catalog read sets it, and a drop by this archive narrows it. What
@@ -227,9 +236,9 @@ it for every archived read.
   writes only into a day `ensure` saw whole, and a drop is of an expired day). With its flows table gone it reads as
   dropped; with its steps table gone its flows table answers, empty.
 - **Retention deletes a day's directory rows** (`forgetDaysBefore`, every `Maintain` pass and `DropBefore`), by a bound
-  rather than per day dropped, so rows a failed pass left behind go with the next, `forgetBatch` (2,000, one bound list) rows at a time -
-  a select of their ids by the day index, then a delete by those ids - so a day of long-running flows is not one long
-  delete. **The delete repeats the day bound** (`AND day<?`): an archive attempt replaced after its day dropped moves a
+  rather than per day dropped - the first day a drop failed on, if one did - so rows a failed pass left behind go with
+  the next, `forgetBatch` (2,000, one bound list) rows at a time - a select of their ids by the day index, then a delete
+  by those ids - so a day of long-running flows is not one long delete. **The delete repeats the day bound** (`AND day<?`): an archive attempt replaced after its day dropped moves a
   flow's row to a later day, and a delete by `flow_id` alone between the select and it would take the new row, leaving
   a flow only the directory finds unreachable by key (`TestArchiver_RetentionKeepsARowThatMovedToALaterDay`).
 
