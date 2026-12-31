@@ -20,6 +20,7 @@ import (
 	"context"
 	"database/sql"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/microbus-io/errors"
@@ -103,14 +104,14 @@ func (s *Shard) DeadlineLong(ctx context.Context) (context.Context, context.Canc
 func (s *Shard) deadline(ctx context.Context, k kind) (context.Context, context.CancelFunc) {
 	cause := causes[k]
 	dbCtx, cancel := context.WithTimeoutCause(ctx, s.timeout(k), cause)
-	return dbCtx, func() {
+	return dbCtx, sync.OnceFunc(func() {
 		// An enclosing deadline that ended the call first hands its cause down: of another kind it is not this one's,
 		// and of this kind the parent already carries it.
 		if context.Cause(dbCtx) == cause && context.Cause(ctx) != cause {
 			s.deadlines[k].Add(1)
 		}
 		cancel()
-	}
+	})
 }
 
 // timeout is how long a call of the kind may run on this shard.

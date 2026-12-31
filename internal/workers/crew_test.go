@@ -1131,3 +1131,29 @@ func TestCrew_RaisingMaxGrowsABusyCrew(t *testing.T) {
 	crew.SetMax(16)
 	assert.Equal(0, crew.Resident(), "nor after Drain")
 }
+
+// TestCrew_SettersTakeAnyValue pins that a Max past the counter's width is a large Max, not a negative one, and that a
+// nil observer removes the one set.
+func TestCrew_SettersTakeAnyValue(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	c := newCache(t)
+	var processed atomic.Int32
+	crew, err := New(c, newGate(t, 2), func(_ context.Context, j *Job) error {
+		j.Release()
+		processed.Add(1)
+		return nil
+	})
+	assert.MustNoError(err)
+	var observed atomic.Int32
+	crew.SetGateWaitObserver(func(int, time.Duration) { observed.Add(1) })
+	crew.SetGateWaitObserver(nil)
+	crew.SetMax(math.MaxInt)
+	assert.Equal(math.MaxInt32, crew.Max())
+	fill(c, 3)
+	crew.Start(context.Background(), 1)
+	assert.True(eventually(func() bool { return processed.Load() == 3 }), "processed %d", processed.Load())
+	assert.Equal(int32(0), observed.Load())
+	c.Close()
+	crew.Drain()
+}

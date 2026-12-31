@@ -80,6 +80,7 @@ func TestDeadline_OnlyADeadlinePassingIsCounted(t *testing.T) {
 	<-ctx.Done()
 	assert.True(IsDeadline(ctx.Err()))
 	cancel()
+	cancel() // a second call does nothing
 	ctx, cancel = sh.DeadlineMedium(context.Background())
 	<-ctx.Done()
 	cancel()

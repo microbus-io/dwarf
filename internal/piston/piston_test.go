@@ -18,6 +18,7 @@ package piston
 
 import (
 	"context"
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -1520,4 +1521,22 @@ func seamsDiags(sm *seamster.Seamster) *diagnostics.Diags {
 	d := diagnostics.New()
 	d.SetSeams(sm)
 	return d
+}
+
+// TestPiston_AHugeStealAfterStaysAGrace pins that no count of cycles, at any cadence, overflows the grace: it would turn
+// negative, which turns stealing off. A scan runs with the longest one, on every database.
+func TestPiston_AHugeStealAfterStaysAGrace(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	r := newRig(t)
+	r.p.SetStealAfter(-1)
+	assert.Equal(0, r.p.StealAfter())
+	r.p.SetTallyCadence(3*time.Hour, 0)
+	r.p.SetStealAfter(4)
+	assert.Equal(12*time.Hour, r.p.stealGrace())
+	r.p.SetStealAfter(math.MaxInt)
+	assert.Equal(maxStealGrace, r.p.stealGrace())
+	part, args := r.p.partitionPredicate(2, 0, r.p.stealGrace())
+	_, err := r.p.countBands(t.Context(), part, args, 10)
+	assert.NoError(err)
 }

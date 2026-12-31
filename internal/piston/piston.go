@@ -249,7 +249,8 @@ func (p *Piston) Idle() bool { return p.idle.Load() }
 
 // SetStealAfter sets how long this replica leaves the steps of the shard's other dispatchers alone, for when one of
 // them is too slow to take its own share. periods counts cycles, by the slower of the two loops and at 20 milliseconds
-// each or more. The default is 4. Zero or less disables stealing, and the replica then selects only its own share.
+// each or more. The default is 4. Zero or less disables stealing, and the replica then selects only its own share. The
+// wait is at most a year.
 //
 // Once a step has been due for that long, one designated dispatcher other than its owner may select it, and after twice
 // that long every dispatcher may. Even then this replica prefers its own: for each fairness key it takes steps of
@@ -258,15 +259,15 @@ func (p *Piston) Idle() bool { return p.idle.Load() }
 //
 // Stealing is safe at any setting, since only a claim gives a replica the step.
 func (p *Piston) SetStealAfter(periods int) {
-	if periods < 0 {
-		periods = 0
-	}
-	p.stealAfter.Store(int32(periods))
+	p.stealAfter.Store(int32(min(max(0, periods), math.MaxInt32)))
 }
 
 // StealAfter is how many cycles a step of another dispatcher must have been due before this replica may select it, or 0
 // if stealing is off.
 func (p *Piston) StealAfter() int { return int(p.stealAfter.Load()) }
+
+// maxStealGrace bounds the grace that a count of cycles makes, far above any that is meant.
+const maxStealGrace = 365 * 24 * time.Hour
 
 // DefaultMaxPriority is the worst priority that a new piston ranks on its own, until SetMaxPriority changes it.
 const DefaultMaxPriority = 5
@@ -729,7 +730,11 @@ func (p *Piston) stealGrace() time.Duration {
 	// the moment the two are paced differently, and an under-stated grace admits a healthy peer's work.
 	// Period() carries the DefaultMinGap floor, without which a caller pinning the cadence to zero would get
 	// a zero grace and take every foreign step the instant it came due, with no fuse at all.
-	return time.Duration(n) * max(p.tallier.Period(), p.supplier.Period())
+	period := max(p.tallier.Period(), p.supplier.Period())
+	if time.Duration(n) > maxStealGrace/period {
+		return maxStealGrace // the product could overflow, and a negative grace turns stealing off
+	}
+	return time.Duration(n) * period
 }
 
 // residueTier ranks an admitted step by how far it is from this replica: 0 its own class, 1 its designated

@@ -46,6 +46,7 @@ package workers
 import (
 	"context"
 	"log/slog"
+	"math"
 	"math/rand/v2"
 	"sync"
 	"sync/atomic"
@@ -226,13 +227,13 @@ func New(cache *candidates.Cache, gate Gate, process ProcessFunc) (*Crew, error)
 }
 
 // SetMax sets how many goroutines the crew may grow to. Call it before Start, since the crew starts with a Max of 0, at
-// which nothing runs. A negative n counts as 0.
+// which nothing runs. A negative n counts as 0, and one over math.MaxInt32 as that.
 //
 // It can be changed at any time. A running crew whose workers are all busy starts one more at once if a raised Max
 // allows it, and grows from there. Lowering Max ends no goroutine: the crew stops growing, and comes down as its
 // workers find too little to do, but never below Min.
 func (c *Crew) SetMax(n int) {
-	c.max.Store(int32(max(0, n)))
+	c.max.Store(int32(min(max(0, n), math.MaxInt32)))
 	// A crew that stood at the old Max can have nobody idle, and so nobody to take a candidate and grow it. A crew that
 	// is not running has no residents: Start spawns those.
 	if c.resident.Load() > 0 {
@@ -260,8 +261,12 @@ func (c *Crew) Idle() int { return int(c.idle.Load()) }
 // is reported.
 //
 // f runs on the worker's goroutine before the worker takes a candidate, so it must not block. It must not panic either:
-// unlike a panic in the callback, one here is not caught. f must not be nil, and there is no way to remove an observer.
+// unlike a panic in the callback, one here is not caught. A nil f removes the observer.
 func (c *Crew) SetGateWaitObserver(f func(shard int, waited time.Duration)) {
+	if f == nil {
+		c.gateWait.Store(nil)
+		return
+	}
 	c.gateWait.Store(&f)
 }
 
