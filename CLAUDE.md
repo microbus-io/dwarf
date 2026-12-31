@@ -128,10 +128,40 @@ Match the prose to the page's job. A landing page leads with what the reader can
 what the reader should see. A runbook says when to act and how to verify the result. A mission statement keeps its
 author's point of view.
 
-Two conventions win over the style guide:
+These conventions win over the style guide where the two differ:
 
 - **No em-dashes.** Use a comma, a period or a colon.
 - **Title Case for the headings of the docs site,** where the style guide asks for sentence case.
+- **Link text is a description, not a path.** It says what the reader will find at the destination, such as the name of
+  a tool or a short noun phrase. A canonical name in code formatting is fine when it is the most natural description.
+- **No link-stuffing.** Work a link into a sentence that tells the reader something. "For X, see [Y](z)", "[Y](z) covers
+  X" and "[Y](z) has the details" only announce another page: make the link a noun in a sentence of substance, or
+  delete the sentence.
+- **Use "source code" or "code", not a bare "source",** which can also mean an origin, or the verb.
+- **No unmeasured performance claims.** Do not call something fast, cheap or sub-millisecond without a measurement, and
+  give the measurement when you make the claim.
+- **Wrap lines at 120 characters, not 80,** in `.go`, `.md` and other text files. A longer line is fine where it helps,
+  such as a table row or a URL.
+
+### Doc comments
+
+The godoc of exported identifiers follows [Go's guide to doc comments](https://go.dev/doc/comment) in its form, which
+wins over the rest of this section where the two differ:
+
+- **Start with the name of the identifier,** in a complete sentence that stands on its own, since package listings show
+  only that sentence: "Fork creates a new flow from a step of an existing one". Use "reports whether" for a
+  boolean result. Address the reader as "you" only after it, for what the caller has to do.
+- **Say what the signature does not:** the errors that a caller can check for, what a zero or nil argument does, whether
+  the caller has to close or cancel something, and whether it is safe for concurrent use, if that is not what the reader
+  would assume. Leave out what the signature already says.
+- **Comment on an exported field only if its name and type do not say enough.**
+- **Godoc is not markdown.** Backticks, bold and `[text](url)` show up literally. Indent a code block, and start the
+  items of a list with an indented dash.
+- **Link another identifier as `[Name]`, `[Type.Method]` or `[pkg.Name]`** where the reader would want to follow it, and
+  not at every mention. A link to another package works only if the file imports it: otherwise write the plain name, such
+  as Engine.Fork.
+- **Mark a deprecated identifier with a paragraph of its own that starts with `Deprecated:`** and names the replacement,
+  so that tools recognize it.
 
 ## Where the design docs live
 
