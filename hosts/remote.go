@@ -127,9 +127,15 @@ func newDefaultTransport() *http.Transport {
 //
 // Any status other than a 2xx is the task's error, even a 429, or the 502 or 503 of a proxy whose task server is
 // down: the step is not sent again. A task server that wants the step to run again replies with a result in which the
-// task called flow.Retry. A handler that panics in a Go net/http server closes the connection without a reply, which
-// Remote takes for a lost one, so the task runs again until HTTPRetryHorizon. To fail it at once, recover from the
-// panic in the server and reply with an error status.
+// task called flow.Retry.
+//
+// If the JSON object of an error reply does not arrive whole, because the reply is cut off or is over 1 MiB, the error
+// keeps the status and loses its properties. The one that marks a cancellation is among them, so a step that should
+// have ended as cancelled fails instead.
+//
+// A handler that panics in a Go net/http server closes the connection without a reply, which Remote takes for a lost
+// one, so the task runs again until HTTPRetryHorizon. To fail it at once, recover from the panic in the server and
+// reply with an error status.
 //
 // Make side effects idempotent using the step key. It stays the same across redelivery, Retry and re-entry after an
 // interrupt or subgraph. If you cache replies, allow the task to run again when a control signal requires it. The Go
@@ -598,14 +604,24 @@ func asciiJSON(b []byte) string {
 // its marker across the wire. Each field is read on its own, so one of an unexpected type costs only itself. The
 // errors package's own fields are not properties: the reply's status stands over statusCode, stack and trace are
 // dropped, and faultCode is the error's own.
+//
+// If no whole JSON object arrived because the body is cut off or longer than maxErrorBody, the properties are lost. The
+// message then says that the reply is incomplete, and holds what arrived.
 func replyError(resp *http.Response) error {
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody+1))
+	incomplete := err != nil
+	if len(body) > maxErrorBody {
+		body, incomplete = body[:maxErrorBody], true // the byte over tells only that there is more
+	}
 	if traced := jsonError(resp.StatusCode, body); traced != nil {
 		return traced
 	}
 	text := strings.TrimSpace(string(body))
 	if text == "" {
 		text = resp.Status
+	}
+	if incomplete {
+		text = "incomplete error reply: " + text
 	}
 	return errors.New("%s", truncated(text), resp.StatusCode)
 }

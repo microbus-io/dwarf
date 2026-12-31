@@ -631,6 +631,26 @@ func TestRemote_MapsReplies(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = w.Write([]byte(`{"error":"flow cancelled: stop","dwarf_type":"cancelled","stack":"` + strings.Repeat("frame ", 4000) + `"}`))
+		case "/cut-off", "/cut-off-after":
+			// An error whose connection drops in the middle of its JSON, or just after it.
+			reply := `{"error":"boom","seat":"4C"}`
+			if r.URL.Path == "/cut-off" {
+				reply = reply[:20]
+			}
+			w.Header().Set("Content-Length", "100")
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(reply))
+			_ = http.NewResponseController(w).Flush()
+			panic(http.ErrAbortHandler)
+		case "/at-the-limit", "/over-the-limit":
+			// A cancellation of exactly the 1 MiB that is read of an error, or a byte over it.
+			head, tail := `{"error":"stop","dwarf_type":"cancelled","stack":"`, `"}`
+			size := 1 << 20
+			if r.URL.Path == "/over-the-limit" {
+				size++
+			}
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(head + strings.Repeat("x", size-len(head)-len(tail)) + tail))
 		case "/slow":
 			_, _ = io.Copy(io.Discard, r.Body)
 			time.Sleep(300 * time.Millisecond) // simulated work, longer than the client's own timeout
@@ -953,6 +973,23 @@ func TestRemote_MapsReplies(t *testing.T) {
 		assert.True(workflow.IsCancelled(err), "with no horizon too, a cancelled flow gets its cancellation")
 		_, _, _, ok = flow.RedeliverRequested()
 		assert.False(ok)
+	})
+
+	t.Run("cut_off_error", func(t *testing.T) {
+		assert := testarossa.For(t)
+		err := remote.ExecuteTask(ctx, srv.URL+"/cut-off", workflow.NewFlow())
+		assert.Equal(http.StatusConflict, errors.StatusCode(err))
+		assert.Contains(err.Error(), `incomplete error reply: {"error":"boom"`)
+		err = remote.ExecuteTask(ctx, srv.URL+"/cut-off-after", workflow.NewFlow())
+		assert.Equal(http.StatusConflict, errors.StatusCode(err))
+		assert.Equal("boom", err.Error(), "the JSON arrived whole")
+		assert.Equal("4C", errors.Convert(err).Properties["seat"])
+		err = remote.ExecuteTask(ctx, srv.URL+"/at-the-limit", workflow.NewFlow())
+		assert.True(workflow.IsCancelled(err), "%.100v", err)
+		err = remote.ExecuteTask(ctx, srv.URL+"/over-the-limit", workflow.NewFlow())
+		assert.False(workflow.IsCancelled(err))
+		assert.Equal(http.StatusInternalServerError, errors.StatusCode(err))
+		assert.True(strings.HasPrefix(err.Error(), "incomplete error reply: "), "%.100v", err)
 	})
 
 	t.Run("refused_certificate", func(t *testing.T) {
