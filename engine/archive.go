@@ -35,17 +35,20 @@ import (
 // defaultRetentionDays is how many days the archive keeps a day when SetRetention is not called.
 const defaultRetentionDays = 30
 
-// SetRetention sets how many days the archive keeps each UTC day's records, counted from the end of that day: a day is
-// dropped as a whole once it ended at least days days ago. The default is 30. 0 keeps no archive: a closed flow is
-// deleted rather than archived. To keep the archive indefinitely, pass a large number of days.
+// SetRetention sets for how many days closed flows stay in the archive. The default is 30. To keep them indefinitely,
+// pass a large number.
 //
-// An archive failure leaves a closed flow live until it can be archived or its retention expires. For an unarchived
-// flow, retention counts from the day it became eligible for archival, normally a minute after completion. A late
-// successful archival instead receives retention from its actual archive day. Deletion can be delayed by database
-// failures, and a large tree is deleted over several passes.
+// A flow is archived about a minute after it closes, under the UTC day of that moment. The archive drops a day as a
+// whole, within about an hour after it ended the given number of days ago. With 0, closed flows are deleted instead of
+// archived, and what the archive holds from earlier days is dropped.
 //
-// Use the same value on every replica sharing a database: any of them may drop an expired day. Construction-time
-// only.
+// A flow that cannot be archived, because its database keeps failing, stays readable and is archived late. It then
+// counts under the day on which it was archived. If that has not succeeded by the end of the retention, counted from
+// the day on which it was due, the flow is deleted without being archived. Database failures can also delay a deletion.
+//
+// Use the same value on every replica that shares a database, since any of them may apply its own to all flows. It
+// returns a 400 if days is negative. Call it before Startup: once the engine has started, or Shutdown has been called,
+// it returns a 409.
 func (e *Engine) SetRetention(days int) error {
 	if e.configFrozen() {
 		return errSetAfterStartup("retention")
@@ -58,8 +61,11 @@ func (e *Engine) SetRetention(days int) error {
 }
 
 // PurgeBefore drops the archive's records of every UTC day before the one containing before, on every shard, whatever
-// the retention; a before within today keeps only today's. It returns a 400 when before falls after today on the
-// database's clock, since today's records are still being written. Closed flows still awaiting archival are unaffected.
+// the retention; a before within today keeps only today's. Closed flows still awaiting archival are unaffected.
+//
+// It returns a 400 when before falls after today on the database's clock, since today's records are still being
+// written. After any other error, some days may be dropped and others not, on one shard or several: call it again with
+// the same time to drop the rest.
 func (e *Engine) PurgeBefore(ctx context.Context, before time.Time) (err error) {
 	ctx, release, err := e.admitIngress(ctx, "purge_before")
 	if err != nil {

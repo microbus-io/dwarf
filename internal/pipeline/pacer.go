@@ -16,33 +16,28 @@ limitations under the License.
 
 // Package pipeline supplies one shard's step candidates, in two independently paced loops:
 //
-//	Tallier    tallying                        -> planner.Tally
-//	Supplier   planning -> fetching -> pushing  -> the candidate cache the workers drain
+//	Tallier    tallying                         -> planner.Tally
+//	Supplier   planning -> fetching -> pushing  -> the candidate cache that the workers drain
 //
-// They meet only at the planner, and share nothing else. The Tallier publishes what this shard has due;
-// the Supplier reads the fleet-wide plan that follows from every shard's report, resolves its own slice of
-// it to steps, and pushes them.
+// The two meet only at the planner. The [Tallier] reports what its shard has due. The [Supplier] draws the shard's plan
+// from the reports of all the shards that share the planner, loads the steps of that plan, and pushes them.
 //
-// Neither type runs a loop or holds a goroutine. Each Cycle paces itself - it sleeps at the FRONT, for
-// whatever remains of the interval since that loop's last cycle began - so a caller drives each in a tight
-// loop of its own and holds no cadence policy:
+// Neither type runs a loop or a goroutine of its own. You call Cycle in a tight loop, and Cycle does the pacing: it
+// first sleeps for what remains of the interval since its last cycle began. Time that you spend between calls counts
+// toward the interval and is not added to it:
 //
-//	for {
-//	    select {
-//	    case <-ctx.Done():
-//	        return
-//	    default:
-//	    }
-//	    observe(t.Cycle(ctx))
+//	for ctx.Err() == nil {
+//		observe(tallier.Cycle(ctx))
 //	}
 //
-// Any delay the caller adds between calls is therefore absorbed rather than added to the period.
+// Cancel the context to stop. Both the sleep and the queries end with it, and the queries only read, so nothing is left
+// half done. A Cycle on a canceled context returns at once, so check the context in the loop.
 //
-// Neither Cycle ever returns an error, only a result carrying one: every failure either can hit is already
-// dealt with here, and the next cycle retries. A caller reads the result for its log line and carries on.
+// Cycle returns no error, only a result that may carry one. The failure is already dealt with, so log it and carry on:
+// the next cycle retries. Do not leave the loop on it, or the shard is no longer supplied.
 //
-// SetInterval and SetMinGap are live on both and safe to call from anywhere; a Cycle itself is not safe
-// for concurrent use - one Tallier and one Supplier per shard, each driven by one goroutine.
+// Use one Tallier and one Supplier per shard. Each Cycle must be driven by a single goroutine, but the other methods
+// are safe to call from anywhere, also while a cycle runs.
 package pipeline
 
 import (
@@ -52,10 +47,10 @@ import (
 )
 
 const (
-	// DefaultInterval is the starting cycle period for either loop. A caller that derives its own replaces
-	// it through SetInterval; this only keeps a freshly-built loop from running flat out.
+	// DefaultInterval is the interval of a new [Tallier] or [Supplier], until SetInterval changes it.
 	DefaultInterval = 50 * time.Millisecond
-	// DefaultMinGap is the starting quiet time between cycles.
+	// DefaultMinGap is the minimum gap of a new [Tallier] or [Supplier], until SetMinGap changes it. It is also the
+	// least that Period returns.
 	DefaultMinGap = 20 * time.Millisecond
 )
 
@@ -98,56 +93,46 @@ func (p *pacer) init() {
 	p.minGap.Store(int64(DefaultMinGap))
 }
 
-// SetInterval updates the cycle period - start of work to start of work - live. The next cycle picks it
-// up: the value is read once per cycle rather than captured, so a caller that re-derives it takes effect
-// without a restart. Zero paces nothing, which is what driving cycles back to back wants.
+// SetInterval sets the time from the start of one cycle's work to the start of the next. It takes effect with the next
+// cycle: a cycle that is already sleeping keeps the wait that it began with. If d is zero or negative, only the minimum
+// gap paces the loop.
 func (p *pacer) SetInterval(d time.Duration) {
 	p.interval.Store(int64(max(0, d)))
 }
 
-// Interval is the current cycle period.
+// Interval returns the time that SetInterval set, or [DefaultInterval].
 func (p *pacer) Interval() time.Duration {
 	return time.Duration(p.interval.Load())
 }
 
-// SetMinGap updates the minimum quiet time between the END of one cycle and the START of the next. It is
-// the fuse for the case the interval alone cannot cover: a cycle that outruns its interval would otherwise
-// leave no gap at all and run back to back, which is the duty cycle the interval exists to prevent. Zero
-// disables it.
+// SetMinGap sets the least time between the end of one cycle and the start of the next, which keeps a cycle that
+// outruns its interval from running back to back. It takes effect with the next cycle: a cycle that is already sleeping
+// keeps the wait that it began with. If d is zero or negative, there is no gap.
+//
+// The longer of the two waits wins. A gap that is longer than what a cycle leaves of the interval therefore sets the
+// loop's rate.
 func (p *pacer) SetMinGap(d time.Duration) {
 	p.minGap.Store(int64(max(0, d)))
 }
 
-// MinGap is the current minimum quiet time between cycles.
+// MinGap returns the time that SetMinGap set, or [DefaultMinGap].
 func (p *pacer) MinGap() time.Duration {
 	return time.Duration(p.minGap.Load())
 }
 
-// Period is this loop's effective cycle period: its interval, its gap, or the DefaultMinGap floor -
-// whichever is largest. It is what anything reasoning about "has this loop been working longer than a cycle"
-// or "how long does a healthy owner take to come round again" must ask, and it must be asked of the LOOP
-// rather than of a shared setting, because the two loops are paced independently by design.
-//
-// Floored at the CONSTANT, not at the configured MinGap: a caller may legitimately pin both interval and gap
-// to zero (a bench sweep, a hand-driven cycle), and a zero period turns every predicate built on this into
-// the degenerate one it exists to replace.
+// Period returns the longest of the interval, the minimum gap and [DefaultMinGap]. Compare the result of WorkingFor to
+// it to tell whether this loop's cycle takes longer than it should. It is never zero, even if the interval and the gap
+// are. It does not include the time that the cycle's work takes.
 func (p *pacer) Period() time.Duration {
 	return max(p.Interval(), p.MinGap(), DefaultMinGap)
 }
 
-// WorkingFor is how long the current cycle has been inside its work, or zero when none is - excluding the
-// pace it sleeps first.
+// WorkingFor returns how long the current cycle has been at work, or zero if none is. The sleep at the start of a cycle
+// does not count.
 //
-// A DURATION rather than a bool, and that is the load-bearing part. It exists for a caller publishing this
-// shard's liveness on its own clock, where a completed cycle is the ordinary evidence but one scan can
-// outrun any sane publishing cadence on a deep backlog (the band scan is O(due rows at the band) on every
-// dialect). A bool cannot serve that: a cycle whose query fails INSTANTLY is also briefly inside its work -
-// building the error, recording the phase, logging it - and a caller sampling often enough will keep
-// catching that. Measured at ~1.2% of samples with a failing scan, which is easily enough to keep a broken
-// shard looking alive indefinitely. Only a cycle that has run longer than the caller's own expectations is
-// evidence, and a duration lets the caller decide what that means.
-//
-// Safe to call from any goroutine.
+// Use it to tell that a loop is alive during a scan that takes longer than you expect a whole cycle to take. Compare it
+// to Period and not to zero: a cycle that fails at once is also at work for a moment, so any value above zero would
+// make a broken shard look alive.
 func (p *pacer) WorkingFor() time.Duration {
 	started := p.workStart.Load()
 	if started == 0 {

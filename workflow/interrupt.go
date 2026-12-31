@@ -18,19 +18,20 @@ package workflow
 
 import "time"
 
-// Interrupt is a prompt that a flow waits on: a step whose task called Flow.Interrupt, and that has not been answered.
+// Interrupt is a request for external input that a flow waits on: a step whose task called Flow.Interrupt, and that has
+// not been answered. To answer it, pass its FlowKey and its Name to Engine.Resume.
 type Interrupt struct {
-	// FlowKey is the key of the flow whose task asks, which is a subgraph's when the task runs in one.
+	// FlowKey is the key of the flow whose task asks. If the task runs in a subgraph, it is the key of the subgraph's flow.
 	FlowKey string `json:"flowKey,omitzero"`
 	// Name is the interrupt's name, unique in the flow that asks: the one the task passed to Flow.Interrupt, or the one
 	// the engine generated.
 	Name string `json:"name,omitzero"`
 	// StepKey is the key of the step that asks. Engine.Step returns its state.
 	StepKey string `json:"stepKey,omitzero"`
-	// TaskName is the graph task that asks.
+	// TaskName is the name in the graph of the task that asks.
 	TaskName string `json:"taskName,omitzero"`
-	// Payload is what the task passed to Flow.Interrupt.
+	// Payload is what the task passed to Flow.Interrupt, empty if it passed none.
 	Payload State `json:"payload,omitzero"`
-	// InterruptedAt is when the step interrupted.
+	// InterruptedAt is when the step interrupted, by the database's clock.
 	InterruptedAt time.Time `json:"interruptedAt,omitzero"`
 }

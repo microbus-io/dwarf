@@ -90,7 +90,8 @@ func fill(bands []bandAgg, capacity int, randFloat func() float64) []Slot {
 	return order
 }
 
-// reach is the band at which a fill at capacity runs out of capacity, or math.MaxInt when every due step fits.
+// reach is the band at which a fill at capacity runs out of capacity, or math.MaxInt when capacity is left over. An
+// exact fit reads as the worst band due, not as math.MaxInt.
 // It needs no lottery: pick draws min(capacity left, the band's total count) slots whatever it rolls.
 func reach(bands []bandAgg, capacity int) int {
 	n := 0

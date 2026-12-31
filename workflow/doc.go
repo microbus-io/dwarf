@@ -14,15 +14,15 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package workflow holds the pure data types of the dwarf workflow engine: the building blocks a host
-// uses to define workflows and the carriers it reads and writes when running tasks.
+// Package workflow defines workflow graphs, and holds the types that a host and its tasks exchange with the engine.
 //
-// It has no heavy dependencies and no knowledge of the database or the engine's runtime, so code that
-// defines tasks and graphs imports only this package, never the engine.
+// It depends on neither the engine nor a database, so code that only defines graphs and tasks can import this package
+// alone.
 //
 // # Defining a workflow
 //
-// A Graph is a directed graph of tasks and transitions. Build one with NewGraph and the Add* methods:
+// A [Graph] is a directed graph of tasks and the transitions between them. Build one with [NewGraph], [Graph.SetURL]
+// and the AddTransition methods:
 //
 //	g := workflow.NewGraph("Checkout")
 //	g.SetURL("Reserve", "inventory.reserve")
@@ -30,20 +30,25 @@ limitations under the License.
 //	g.AddTransition("Reserve", "Charge")
 //	g.AddTransition("Charge", workflow.End)
 //
-// Transitions can be unconditional, conditional (AddTransitionWhen / AddTransitionSwitch), static
-// fan-out across named tasks (AddTransitionFanOut), dynamic fan-out over an array (AddTransitionForEach),
-// an error handler (AddTransitionOnError), or an explicit jump target (AddTransitionGoto). The linear
-// AddTransitionChain wires a run of tasks. Parallel branches converge at a task marked with SetFanIn. A
-// per-field reducer (SetReducer, see the Reducer constants) says how the values the branches give a field
-// combine at the fan-in.
+// The other kinds of transition are:
+//
+//   - [Graph.AddTransitionSwitch] takes the first transition whose condition holds, like an if/else.
+//   - [Graph.AddTransitionWhen] takes every transition whose condition holds, in parallel.
+//   - [Graph.AddTransitionFanOut] runs several named tasks in parallel.
+//   - [Graph.AddTransitionForEach] runs one task in parallel for each element of a list in the state.
+//   - [Graph.AddTransitionOnError] names the task that handles an error of another.
+//   - [Graph.AddTransitionGoto] names a task that another may jump to with [Flow.Goto].
+//   - [Graph.AddTransitionChain] wires a sequence of tasks.
+//
+// Parallel branches must converge at a task marked with [Graph.SetFanIn]. The [Reducer] that [Graph.SetReducer] sets
+// for a state field says how the values that the branches wrote to it combine there. Without one, the last branch in
+// the order of the fan-out wins.
 //
 // # Running a task
 //
-// A task receives a *Flow: the engine pre-populates it with the step's input state, the task reads
-// inputs and writes outputs with the typed accessors (Get/Set and friends), and may emit control signals
-// - Retry, Sleep, Goto, Interrupt (human-in-the-loop), or Subgraph (call another workflow). A write replaces
-// the field; inside a fan-out branch, it is the branch's value, which the fan-in combines through the field's
-// reducer.
+// A task receives a [Flow] that holds the state of the workflow. It reads its input and writes its output with the
+// typed accessors, Get and Set and their variants. A write replaces the field. Inside a fan-out, it is the value of
+// that branch, which the fan-in combines with those of the others.
 //
 //	func charge(ctx context.Context, f *workflow.Flow) error {
 //		amount := f.GetFloat("amount")
@@ -54,18 +59,22 @@ limitations under the License.
 //		return nil
 //	}
 //
-// The engine never inspects an error's status code or text: a task that wants to back off (rate limit,
-// transient unavailability) reads its own signal and arms Retry. An error returned to the engine is
-// terminal for that attempt - routed via the graph's onError transition if one exists, else it fails the
-// step.
+// A task can also tell the engine what to do next: run it again later ([Flow.Retry]), wait before the next task
+// ([Flow.Sleep]), jump to a given task ([Flow.Goto]), wait for input from outside ([Flow.Interrupt]), or call another
+// workflow ([Flow.Subgraph]).
 //
-// A Flow is NOT safe for concurrent use. A task that fans out internally (an errgroup over a slice of
-// IDs, say) must collect results in its own goroutines and write them to the Flow from a single
-// goroutine - see the Flow godoc. Two goroutines writing a Flow trip the Go runtime's
-// concurrent-map-write detector, which is a throw rather than a panic, so it cannot be recovered and it
-// takes the whole replica down with it. To parallelize across steps instead, fan out with a forEach
-// transition: each branch gets its own Flow.
+// The engine doesn't retry a task because of the error that it returns, whatever its status code or text. The error
+// goes to the task's onError transition if the graph has one, and otherwise it fails the flow. To back off from a rate
+// limit or an outage, have the task recognize it and call [Flow.Retry].
 //
-// FlowOutcome, FlowStep and FlowSummary are the read-side result types returned by the engine's inspection
-// operations; Query is the filter ListOpen, ListRecentlyClosed, ListClosed and Purge take.
+// A Flow is not safe for concurrent use. A task that starts goroutines of its own must collect their results, and write
+// them to the Flow from a single goroutine. Concurrent writes can crash the whole process with an error that Go cannot
+// recover from, which takes down every other task running in it. To run work in parallel as steps of the workflow
+// instead, use [Graph.AddTransitionForEach], which gives each branch a Flow of its own.
+//
+// # Inspecting flows
+//
+// The engine describes a flow with [FlowOutcome], [FlowStep], [FlowSummary] and [Interrupt]. [Query] selects the flows
+// that it lists or purges. [FlowRenderer] draws the history of a flow as a Mermaid diagram, and [GraphRenderer] draws a
+// graph.
 package workflow

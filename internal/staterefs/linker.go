@@ -14,29 +14,33 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package staterefs stores a large carried state field once instead of copying it into every step that
-// merely passes it along.
+// Package staterefs stores a large state field once, instead of copying it into every step that merely passes it along.
 //
-// A step's state is a full input snapshot, so a field that is carried but not changed is re-serialized
-// into every row it survives into. A field above a size bar is therefore not written into the successor's
-// state at all: it is omitted, and a refs map records which step physically holds the bytes - the ANCHOR.
+// A step's state is a full snapshot of its input, so a field that no task changes would be written again with every
+// step. When such a field is large enough, it is left out of the next step's state column, and that step's refs column
+// records which step holds the bytes. That step is the field's anchor.
 //
-// A Linker holds the size policy for ONE shard and reads through a Cache of resolved field bytes that every
-// shard's Linker shares, under one budget. It has two operations:
+// A [Linker] does this for one shard. The Linkers of all shards share one [Cache] of the field values that they read:
 //
 //	cache := staterefs.NewCache(1 << 30)
 //	linker := staterefs.New(shardIndex, cache)
-//	stateJSON, refsJSON, err := linker.Mint(merged, changes, inherited, anchorID, successors, inlineOnly, item, folds)
-//	materialized, err := linker.Resolve(ctx, state, refs, nil, load)
 //
-// Mint is the write side and performs no I/O: the caller's state is already materialized, so omitting a
-// field is all there is to do. Resolve is the read side and reaches the database only through the caller's
-// Loader, which is handed every anchor it needs at once. Both are safe for concurrent use. A caller holding no
-// transaction resolves with ResolveShared instead, which takes a field another such call is already reading
-// from that read.
+//	// Dispatch a step: put the fields that it carries by ref back into its state.
+//	refs, err := staterefs.Parse(refsColumn)
+//	_, err = linker.ResolveShared(ctx, flowToken, state, refs, load)
 //
-// The encoding never escapes: Mint takes materialized state and Resolve returns materialized state, so a
-// caller between the two - transition evaluation, a task carrier, an API response - only ever sees literals.
+//	// Once its task ran: merged is the state with the task's changes applied. No list was added to, so no folds.
+//	stateJSON, refsJSON, err := linker.Mint(merged, changes, refs, stepID, staterefs.Linear, nil, nil, nil)
+//
+//	// Once the step and its successor are committed: save the successor a read.
+//	linker.Seed(flowToken, stepID, merged, changes, refsJSON)
+//
+// Mint decides what the successor stores, and reads nothing. ResolveShared, Resolve and Flatten put the fields back,
+// and read the anchors through the caller's [Loader]. Inside a transaction, use Resolve or Flatten, which never wait
+// for another goroutine.
+//
+// Mint takes literal values and the resolving methods return them, so the code in between, such as the evaluation of
+// transitions or a task, never sees a ref.
 package staterefs
 
 import (
@@ -54,76 +58,85 @@ import (
 	"github.com/microbus-io/errors"
 )
 
-// Item names a forEach branch's injected element for Mint: it is stored under Key, and it is element Index
-// of the array held in field Source.
+// Item describes the element that a forEach gives to one branch, for [Linker.Mint]: the branch holds it in the field
+// Key, and it is the element at Index, from 0, of the array in the field Source.
 type Item struct {
 	Key    string
 	Source string
 	Index  int
 }
 
-// Linear is the successor count of a step with one successor, for callers that would otherwise pass a
-// bare 1 to Mint.
+// Linear is the count of successors to give [Linker.Mint] for a step that has one.
 const Linear = 1
 
-// Anchor is one anchor step's payload, as a Loader returns it. Changes shadows State for a whole-field ref;
-// Refs is what lets Resolve assert that a ref is one hop rather than silently walking a chain. Each map is its
-// column's JSON object as stored, so Changes names a field the step extended with workflow.AdditionSuffix.
+// Anchor is the payload of one anchor step, as a [Loader] returns it. State and Changes are the fields of those two
+// columns as stored: in Changes, the elements that the step added to a list are under the field's name with
+// workflow.AdditionSuffix. Refs is the step's own refs column, decoded with [Parse]. It serves only to tell a ref that
+// points at another ref, which is an error, from a field that is missing.
 type Anchor struct {
 	State   map[string]jsontext.Value
 	Changes map[string]jsontext.Value
 	Refs    Refs
 }
 
-// Read asks a Loader for one anchor step's payload, naming the columns a resolve needs from it. State asks for
-// the state column and the refs column with it; Changes asks for the changes column. A list's entries mostly
-// read a contribution from the changes column alone, and that step's state holds its own list, so reading it
-// too would make a cold read of a long list cost the square of its length.
+// Read asks a [Loader] for the payload of the step with the given ID. State asks for its state and refs columns, and
+// Changes for its changes column. Leave out a column that is not asked for: the state of a step in a long list can be
+// as large as the list, so reading it for each of them costs the square of the list's length.
 type Read struct {
 	ID      int
 	State   bool
 	Changes bool
 }
 
-// Loader fetches anchors. It is called at most once per Resolve, with every anchor still needed after the
-// cache is consulted, and must return one entry per anchor it could read, holding at least the columns asked
-// for. A long list names an anchor per contributing step, so a Loader over SQL splits the ids into chunks its
-// dialect's parameter limit allows.
+// Loader reads anchor steps, for the methods of [Linker] that resolve refs. It gets every step that the call has to
+// read, each once and in ascending order of ID, so that one query can serve them all. The number of steps has no limit,
+// so a Loader over SQL has to split them into as many queries as its database's parameter limit requires.
 //
-// Taking the whole set at once is not an optimization: the size policy prices a whole anchor ROW (any
-// number of fields living in one already-fetched row are free), which is only true if fetching k anchors
-// costs one round trip rather than k.
+// A Loader must hold to the following:
 //
-// A caller metering payload bytes counts them HERE, where the untouched columns are in hand. Summing the
-// decoded per-field values instead would undercount by every key, brace and separator, and would count zero
-// for a column that failed to decode - wrong for a metric whose job is to track a byte-throughput ceiling.
+//   - Return an entry for each step that exists, with at least the columns asked for. A step that is missing from the
+//     result is taken not to exist, and fails the call with an error for which [IsUnresolvable] is true.
+//   - Return an error if a read failed. The call then fails with it, and keeps nothing of the result.
+//   - Return only payloads that will not change any more. The values are cached, and serve later calls for the same
+//     flow.
+//   - Do not modify a value after returning it. The cache and the resolved states share its bytes.
+//
+// It runs on the caller's goroutine with the caller's ctx, and no lock is held. Resolve and Flatten call it at most
+// once. ResolveShared calls it a second time if it waited for another call's read and that read failed.
+//
+// To meter the bytes read from the database, count the columns in the Loader. The values that a Linker returns leave
+// out the rest of each row, and include what came from the cache.
 type Loader func(ctx context.Context, reads []Read) (map[int]Anchor, error)
 
-// Fold describes how a list field came to its value, so Mint can store that value as a list pointing at the rows
-// that already hold its elements instead of inline: the base the value started from, then each part added to it,
-// in order - a step's addition, or a fan-in's fold under the append reducer. The caller derives it; Mint reads no
-// row.
+// Fold describes how a list field came to its value: the elements that it started from, then each part added to them.
+// [Linker.Mint] can then store a long value as a list of refs to the steps that already hold its elements, instead of
+// writing it out. The parts are a step's own addition, or the contributions that a fan-in combines under the append
+// reducer.
+//
+// If the Fold does not account for as many elements as the value has, Mint stores the value itself. It does not compare
+// the elements, so a Fold that names the wrong ones is stored as given.
 type Fold struct {
-	// Base is how many elements the field held before the first part. They are where the inherited ref points,
-	// or, for a field held as a literal, in the minting step's own state.
+	// Base is how many elements the field held before the first part. They are where the inherited ref of the field
+	// points, or, if the field has none, in the state of the step given to Mint as anchorID.
 	Base int
-	// Parts are the contributions, in the order they were folded.
+	// Parts are the contributions, in the order in which they were added.
 	Parts []Part
 }
 
-// Part is one part of a folded field: elements held in a step's changes, or, when Entries is set, wherever those
-// entries say.
+// Part is one part of a folded field: elements that a step's changes hold, or, if Entries is set, elements that are
+// where those entries say.
 type Part struct {
-	// Entries, when set, are where the part's elements already are, used as given: a value that is itself a list,
-	// or one a step holds in its state. Every entry names the row holding literal bytes, so the list stays one hop.
+	// Entries, if not nil, are the refs to the part's elements, and Step, Single and Added are then ignored. Use them
+	// for a value that is itself stored as a list, or that a step holds in its state. Each entry must point at a step
+	// that holds the bytes themselves, not at one that holds a ref to them, and must not be a list.
 	Entries []Ref
 	// Step is the step whose changes hold the part.
 	Step int
-	// Overwrite reports that the part replaced the field: the base and every part before it are gone.
+	// Overwrite reports that the part replaced the field, so the base and every part before it are dropped.
 	Overwrite bool
-	// Single reports that the contribution was added as one element rather than spread.
+	// Single reports that the value in the step's changes was added as one element. Added is then ignored.
 	Single bool
-	// Added is how many elements a spread contribution holds.
+	// Added is how many elements the array in the step's changes holds, each added as an element of its own.
 	Added int
 }
 
@@ -156,7 +169,8 @@ const (
 	maxAnchors = 4
 )
 
-// Linker mints and resolves state refs for one shard. It is safe for concurrent use.
+// Linker decides which state fields the steps of one shard store by ref, and puts them back. Create one per shard with
+// [New], and use it for all flows of the shard. It is safe for concurrent use.
 type Linker struct {
 	shard int
 	cache *lru.Cache[cacheKey, *cachedField]
@@ -179,7 +193,8 @@ type flight struct {
 	entry *cachedField
 }
 
-// New creates a Linker for the shard with the given index, caching in cache.
+// New creates a Linker for the shard with the given index, which reads through cache. Give the Linkers of all shards
+// the same cache, which must not be nil.
 func New(shard int, cache *Cache) *Linker {
 	return &Linker{
 		shard:   shard,
@@ -245,37 +260,37 @@ func mentions(s workflow.State, field string) bool {
 	return s.Has(field) || s.IsDeleted(field)
 }
 
-// Mint decides which of a successor step's state fields are stored by reference rather than by value. It
-// returns the JSON to write into the successor's state column (the ref'd fields omitted) and into its refs
-// column.
+// Mint returns the JSON of the state column and of the refs column of a step's successor. The refs column names the
+// fields that are stored by ref, and the state column holds the others. Mint reads nothing from the database, and
+// modifies none of its arguments.
 //
-// merged is the successor's fully MATERIALIZED state (refs resolved at dispatch, then the task's changes
-// overlaid), changes is the accumulated delta that produced it, inherited is the DISPATCHED step's own
-// refs, and anchorID is that step - the only step whose row can newly anchor anything here, because every
-// candidate field's bytes are either in its changes (the task just wrote them) or in its state (carried,
-// and not itself a ref). That single-candidate-anchor fact is what makes the free tier free: once any one
-// field opens the anchor, every other field in that row rides along at zero extra read cost.
+// A field that the step received by ref and did not change keeps its ref, whatever its size. Any other field gets a ref
+// to the step anchorID if it is large enough: 1024 bytes of JSON with one successor, and less with a wide fan-out,
+// where more copies are saved. The exception is a state that points at more than four steps, not counting lists. The
+// fields at the steps that hold the least of it are then written out, as long as those at one step total less than that
+// limit.
 //
-// successors is how many steps are about to carry this state, and it is the primary policy axis - a ~100x
-// swing in the bar between a linear hop and a wide fan-out. Pass Linear for one.
+// The arguments are:
 //
-// inlineOnly names fields that must be stored as literals whatever their size, because their bytes are in
-// NO step row: a fan-out's synthesized ordinal context, or a value only this merge produced. Ref'ing one
-// would dangle. It is a distinct signal from a field appearing in changes (which only means the ref must
-// not be CARRIED, and leaves the field free to anchor here).
+//   - merged is the successor's state, with changes applied. A field of inherited that the caller did not resolve can
+//     be absent from it, and is carried by its ref. Every other field has to be there.
+//   - changes are the changes of the step anchorID. A field that they mention loses its inherited ref. If merged holds
+//     another value than the ref for a field, mention it here, in inlineOnly or in folds, or the successor gets the old
+//     value.
+//   - inherited are the refs of the step anchorID.
+//   - anchorID is the step that the successor continues from. Its state and changes columns must hold the value of
+//     every field of merged that is not in inherited, inlineOnly or folds, and is not the item's.
+//   - successors is how many steps will store this state, such as the number of branches of a fan-out. Use [Linear] for
+//     one. Less than one counts as one.
+//   - inlineOnly names the fields to write out whatever their size, because no step's row holds their value: the index
+//     and count of a forEach branch, or a value that a fan-in computed. A ref to such a field could not be resolved.
+//   - item, if not nil, is the element that a forEach gives to this branch. If its source array is stored by ref, and
+//     the element has at least 96 bytes, it becomes a ref to that element of the array. Otherwise it is written out.
+//   - folds describe the list fields whose value no single row holds, because a step or a fan-in added elements to
+//     them. Such a field becomes a list of refs if it is large enough, and is otherwise written out. A list that
+//     changes extend by an addition must be in either folds or inlineOnly. If it is in both, inlineOnly wins.
 //
-// item, when non-nil, is a forEach branch's injected element. Its bytes are in no row as a field of their
-// own, but they are one element of the source array, so when that array is stored by a ref the element
-// is stored as an item ref into the same anchor - one copy of the array serves every branch's
-// element, and resolving it costs no anchor the branch was not already reading. Otherwise it is inline.
-//
-// folds names the fields under the append reducer whose folded value merged holds, with how it came to be
-// (Fold). Such a value exists in no row - not in the folding step's state, which predates the fold, nor any
-// changes, which hold contributions - so it is never anchored here. Past the bar it becomes a list pointing at the rows
-// that hold its elements; below it, or when the list cannot account for every element, it is inline.
-//
-// Minting needs no database read: merged was resolved at dispatch, so every literal is already in hand and
-// "inlining" is simply declining to omit a field.
+// Mint returns an error only if a value is not valid JSON.
 func (l *Linker) Mint(merged workflow.State, changes workflow.Changes, inherited Refs, anchorID int, successors int, inlineOnly map[string]bool, item *Item, folds map[string]Fold) ([]byte, []byte, error) {
 	refs := Refs{}
 	literal := func(k string) bool {
@@ -539,44 +554,49 @@ func inlineExcessAnchors(raw map[string]jsontext.Value, refs Refs, merged workfl
 	}
 }
 
-// Resolve materializes ref'd fields into state, in place, and reports how many bytes of field value it
-// spliced in. It is the read side of the whole design, and the reason the anchor - not the field - is
-// what policy prices: the Loader fetches whole payload columns, so the cost is one row per DISTINCT anchor
-// (and, on a cache miss, one round trip for all of them together), while any number of fields living in an
-// already-fetched row are free.
+// Resolve puts the fields that refs name into state, and returns how many bytes of JSON it put there. It takes them
+// from the cache, and reads the others with one call to load. It never waits for another goroutine's read, so it is
+// safe to use inside a transaction.
 //
-// The returned count is NOT the Loader's count and the two are not interchangeable - they answer different
-// questions and disagree in both directions. The Loader counts the RAW COLUMNS it scanned, which is the
-// database's byte throughput: it includes the anchor's untouched other fields, and it is ZERO on a cache
-// hit because nothing was read. This count is the bytes that ended up IN state, which is the caller's
-// residency: it excludes the rest of the anchor row, and it is unchanged by a cache hit because the field
-// is materialized either way. Meter throughput with the former and what a carrier holds with the latter.
+// If want is not nil, only the refs of the fields that it names are resolved. The others stay absent from state, for
+// the caller to carry on as refs. A name in want that has no ref is ignored.
 //
-// want, when non-nil, selects which refs to resolve; the rest are left for the caller to carry forward.
-// That is what lets a fan-in resolve the fields it folds while a large CARRIED field crosses the cohort as a
-// ref.
+// The flowToken is the token of the flow that the refs belong to. It keeps a flow that was given the step IDs of a lost
+// one, after a restore, from being served the lost flow's values, so pass the same token to every method.
 //
-// flowToken is the token of the flow the refs belong to, here and in every other Linker method that takes it.
+// If Resolve returns an error, state is unchanged. [IsUnresolvable] tells whether the stored data is at fault, so that
+// a retry cannot help. The zero State is such an error, unless refs is empty. The values in state share their bytes
+// with the cache and with other states, so never modify the bytes in place.
+//
+// The count returned is what state now holds, whether it came from the cache or not. For the bytes read from the
+// database, count in the [Loader].
 func (l *Linker) Resolve(ctx context.Context, flowToken string, state workflow.State, refs Refs, want map[string]bool, load Loader) (int, error) {
 	return l.resolve(ctx, flowToken, state, refs, want, load, false)
 }
 
-// ResolveShared is Resolve of every ref, for a caller that holds no transaction: a field a concurrent
-// ResolveShared is already reading is taken from that read rather than read again. That is the dispatch of
-// a fan-out's branches, which miss on the same anchor at the same moment. A caller inside a transaction
-// must use Resolve, which never waits on another goroutine while holding its connection and locks.
+// ResolveShared resolves every ref as Resolve does, but takes a field that another ResolveShared of this Linker is
+// already reading from that read, instead of reading it again. Use it to dispatch the branches of a fan-out, which need
+// the same fields at the same moment.
+//
+// Do not call it while holding a transaction or a database connection, because it can wait for another goroutine. The
+// wait ends with ctx. If the other read fails, ResolveShared reads the field itself, so one caller's failure does not
+// reach the others. It calls load up to twice.
+//
+// The flowToken is the token of the flow that the refs belong to. ResolveShared returns how many bytes of JSON it put
+// into state, and leaves state unchanged if it returns an error.
 func (l *Linker) ResolveShared(ctx context.Context, flowToken string, state workflow.State, refs Refs, load Loader) (int, error) {
 	return l.resolve(ctx, flowToken, state, refs, nil, load, true)
 }
 
-// Seed caches the bytes of every field a Mint anchored at anchorID, so a successor resolving them is served
-// without a read. merged and changes are the state and the step's changes Mint was given, and refsJSON the
-// refs it returned. It takes the plain refs pointing at anchorID, whose bytes are in merged, and a list's
-// entries reading anchorID's changes, whose bytes are the write or the addition in changes. An inherited ref points at
-// an earlier anchor and an item ref is served from its array's entry.
+// Seed caches the values that the successors of the step anchorID will need from it, so that resolving them on this
+// replica takes no read. Pass the merged state and the changes that were given to [Linker.Mint], and the refs column
+// that it returned. The flowToken is the token of the flow.
 //
-// Call it only once the anchor step's own payload has committed, and before its successors are offered for
-// dispatch.
+// Call Seed only after the step's own row has committed, since a value cached from a write that was rolled back would
+// be served as if it were stored. Call it before the successors are offered for dispatch, or they may read the row
+// first. Seed is optional: without it, or if refsJSON cannot be decoded, the successors read the step.
+//
+// Seed caches only what the successors read from this step, and not the fields whose refs point at an earlier one.
 func (l *Linker) Seed(flowToken string, anchorID int, merged workflow.State, changes workflow.Changes, refsJSON []byte) {
 	if len(refsJSON) <= 2 { // "{}"
 		return
@@ -1006,7 +1026,8 @@ func (l *Linker) split(k cacheKey, f *cachedField, path string, array jsontext.V
 // splitArray returns a JSON array's elements as sub-slices of data, without copying them, so an array split
 // for its item refs is not held in memory twice. Each sub-slice is capped at its own length, so an append to
 // one can never write over the next element of the shared bytes. data is expected to be valid JSON, which a
-// payload column read back from the database is; anything else is an error, never a panic.
+// payload column read back from the database is. Malformed data never panics, but not all of it is an error: a
+// trailing comma gives an empty element, and anything after the closing bracket is ignored.
 func splitArray(data []byte) ([]jsontext.Value, error) {
 	i := skipSpace(data, 0)
 	if i == len(data) || data[i] != '[' {
@@ -1081,11 +1102,13 @@ func skipSpace(data []byte, i int) int {
 	return i
 }
 
-// Flatten returns a step's state column with every ref'd field spliced back in - the form used where a
-// state snapshot must stand on its own, detached from the anchors that backed it.
+// Flatten returns a step's state column with every field of refs put back, for a snapshot that must stand without the
+// steps that its refs point at. It takes the fields from the cache, and reads the others with one call to load. Like
+// Resolve, it never waits for another goroutine's read, so it is safe to use inside a transaction. The flowToken is the
+// token of the flow that the refs belong to.
 //
-// It splices jsontext.Value values rather than decoding the state map, so a large payload is never
-// decoded and re-encoded on the way through.
+// If refs is empty, Flatten returns stateJSON itself, without checking it. Otherwise an empty column or a JSON null
+// counts as an empty state, and a column that cannot be decoded is an error for which [IsUnresolvable] is true.
 func (l *Linker) Flatten(ctx context.Context, flowToken string, stateJSON []byte, refs Refs, load Loader) ([]byte, error) {
 	if len(refs) == 0 {
 		return stateJSON, nil

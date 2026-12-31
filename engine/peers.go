@@ -259,8 +259,8 @@ func (e *Engine) sleepPeerGrace(ctx context.Context, d time.Duration) {
 // withdrawFromFleet flags this replica's row on every shard as running no steps, so its peers take over
 // its dispatcher slots at their next reading - and as draining on every shard it dispatches, so they divide
 // the budget with it until it leaves (a shard whose pool is already held states draining already). Called at
-// the start of a drain; best effort - a shard whose write fails keeps this replica ranked until the row ages
-// out or leaveFleet deletes it.
+// the start of a drain; best effort - a shard whose write fails keeps this replica ranked until the next
+// successful reading writes the withdrawal again, or leaveFleet deletes the row.
 func (e *Engine) withdrawFromFleet(ctx context.Context) {
 	for idx, a := range e.allActors() {
 		if a.sonar == nil {

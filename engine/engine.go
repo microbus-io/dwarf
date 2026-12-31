@@ -52,14 +52,15 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-// ShardSummary is the health of a single database shard: whether it answers, and how fast.
+// ShardSummary is the health of a single database shard, as ShardInfo found it: whether it answers, and how fast.
 type ShardSummary struct {
 	// Index is the shard's index, as declared in its ShardSpec.
 	Index int `json:"index,omitzero"`
 	// Error is the failure of a trivial query to the shard, empty when the shard answered.
 	Error string `json:"error,omitzero"`
-	// Latency is the round trip of a trivial query to the shard. In JSON it is "latencyMillis", an integer number of
-	// milliseconds rounded to the nearest one.
+	// Latency is how long a trivial query to the shard took, the wait for a free connection included. For a shard that
+	// failed, it is how long the failure took. In JSON it is "latencyMillis", an integer number of milliseconds rounded
+	// to the nearest one, and left out if that is 0.
 	Latency time.Duration `json:"-"`
 }
 
@@ -124,7 +125,11 @@ const (
 	graphCacheGraphs = 4096
 )
 
-// Engine is the standalone workflow orchestration engine.
+// Engine runs workflows against a set of SQL databases, the shards. Make one with [NewEngine], or in a test with
+// [NewEngineUnderTest], configure it with its Set methods, and then call Startup.
+//
+// Finish the configuration before you call Startup. Once Startup has returned nil, every operation is safe for
+// concurrent use.
 type Engine struct {
 	// Dependencies (set before Startup)
 	host Host
@@ -143,7 +148,7 @@ type Engine struct {
 	shardsLock sync.Mutex
 	shardSpecs map[int]ShardSpec
 
-	// Configuration (atomically updated, safe to change after Startup)
+	// Configuration. Only timeBudgetMs is set by a caller after Startup; the engine itself moves workers.
 	workers                atomic.Int32
 	workersSet             atomic.Bool // SetMaxWorkers was called: skip the derived default
 	timeBudgetMs           atomic.Int64
@@ -209,7 +214,7 @@ type Engine struct {
 	// remains the only thing that grants a step, so a missed entry costs one wasted round trip and a stale
 	// one costs a skipped candidate the next pass re-selects; neither is a correctness question, which is
 	// what keeps this consistent with the cache's hints-not-ownership rule. The two-generation window holds
-	// a reservation 1-2s (over the max scan floor between refill passes, so a step is never re-selected
+	// a reservation 2-4s (over the max scan floor between refill passes, so a step is never re-selected
 	// while its own claim is still in flight) and expires it with no per-entry sweep - see the package doc.
 	claims *claimstracker.Tracker
 
@@ -417,7 +422,11 @@ type Engine struct {
 // its own engine before Startup. Inert outside test mode (only consulted when testHashedID != "").
 const defaultTestConnCap = 4
 
-// NewEngine creates a new workflow engine.
+// NewEngine creates an engine that is not started. Register a host with SetHost and at least one shard with SetShard,
+// and then call Startup.
+//
+// Unless a Set method changes it, a task has a time budget of 2 minutes, there are 5 priorities, closed flows are
+// archived for 30 days, open flows never expire, and nothing is logged.
 func NewEngine() *Engine {
 	e := &Engine{
 		claims:      claimstracker.New(),
@@ -497,49 +506,52 @@ func errSetAfterStartup(what string) error {
 	return errors.New("%s cannot be changed after Startup", what, http.StatusConflict)
 }
 
-// ShardSpec declares one database shard: the facts about it the operator can readily provide, from
-// which the engine derives its tuning (connection budget, placement weight).
+// ShardSpec declares one database shard: what the engine cannot find out about it by itself. [Engine.SetShard]
+// registers it. Declare the same shards, with the same values, on every replica.
 type ShardSpec struct {
-	// Index identifies the shard. Indices must be >= 1 and unique, but need not be contiguous (shards
-	// 1 and 99 are fine). The index is encoded into every flow key created on the shard and drives
-	// routing, so the index-to-DSN mapping must be identical across all replicas and stable across
-	// restarts.
+	// Index identifies the shard. It must be at least 1 and unique, but the indices need not be contiguous: shards 1
+	// and 99 are fine. The key of every flow holds the index of its shard, and leads to the flow's database by it. An
+	// index must therefore stand for the same database on every replica and after every restart.
 	Index int `json:"index,omitzero" dv8:"val>=1"`
-	// DSN is the connection string of the shard's database (dialect auto-detected), used EXACTLY as
-	// given - the engine never formats or rewrites it, so a percent-encoded credential (a password
-	// "p@ss" written "p%40ss") survives intact. Each shard is declared with its own complete DSN. An empty
-	// DSN is only valid in test mode, where the DSN is a template (a "%d" is replaced with the shard index,
-	// which is what gives each shard its own isolated test database).
+	// DSN is the connection string of the shard's database. Its form tells the engine the type of the database. It is
+	// not a template, so a percent-encoded credential, such as "p%40ss" for the password "p@ss", works as it is. The
+	// engine reads and writes all times in UTC, so on MySQL and MariaDB it replaces the loc parameter with UTC. An
+	// empty DSN fails Startup.
+	//
+	// Under NewEngineUnderTest the DSN is a template instead: a "%d" in it is replaced with the shard's index, which
+	// gives each shard a test database of its own. An empty DSN then stands for the one in the SEQUEL_TESTING_DSN
+	// environment variable, or for a SQLite database in memory if that is not set.
 	DSN string `json:"dsn,omitzero"`
-	// MaxConnections is the shard's connection budget: the connections the replicas that dispatch the
-	// shard (up to two of them) share. Every other replica holds a reader pool of its own there - one
-	// connection, two at most - outside the budget, and each dispatcher keeps at least two, so the shard's
-	// total can run a little past it. Left at 0, the engine
-	// derives it: 250, rising to 500 as the measured round-trip time to the database grows from 0.25 ms to
-	// 1 ms, and never more than half the server's own max_connections (on SQLite, a fixed 8). Set it to give
-	// a large database more (a 64-vCPU server gains throughput up to ~500 even when close), or a shared one
-	// less. Shards that are databases on ONE server each take their own budget from that server's limit, so
-	// set it explicitly when shards share a server. Declare the SAME value for a shard on every replica, as
-	// with the shard set itself.
+	// MaxConnections is the shard's connection budget. The replicas that run the shard's tasks, at most two at a time,
+	// split it between them. Every other replica holds one or two connections of its own outside the budget, and each
+	// of the two takes at least two, so the total can be a little higher.
+	//
+	// At 0, the engine derives the budget at Startup: 250 connections, rising to 500 as the round trip to the database
+	// grows from 0.25 ms to 1 ms, but at most half of the server's own connection limit. If the limit cannot be read,
+	// that cap does not apply, and the engine logs a warning. On SQLite the derived budget is always 8.
+	//
+	// A value above 0 is used as it is, even if it is over the server's limit. Set it to give a large database more, or
+	// a shared one less: a 64-vCPU server gains throughput up to about 500 connections even when it is close. If
+	// several shards are databases on one server, each derives its budget as if it had the server to itself, so set the
+	// budgets explicitly. A negative value is refused. Declare the same value on every replica.
 	MaxConnections int `json:"maxConnections,omitzero" dv8:"val>=0"`
-	// Weight is the shard's share of new-flow placement, relative to the other shards. Left at 0, it is 1.
-	// SetShard rejects a weight above 1,048,576 (2^20); a fraction expresses a smaller share.
+	// Weight is the shard's share of the new flows, relative to the other shards. 0 means 1, so to give a shard no new
+	// flows, set Cordoned instead. A negative weight and one above 1,048,576 (2^20) are refused. For a smaller share,
+	// use a fraction. Give a larger database a larger weight.
 	//
-	// While every non-cordoned shard's weight is 1, a replica places a new flow on one of the shards it
-	// dispatches (over all non-cordoned shards only when it dispatches none), so flows spread by where the
-	// Create calls arrive: a single replica creating every flow fills only its own shards. Any weight other
-	// than 1 on any non-cordoned shard switches every replica to weighted placement over all non-cordoned
-	// shards, in proportion to their weights; a flow placed on a shard its creating replica does not
-	// dispatch waits for that shard's dispatcher to pick it up. Give a larger database a larger weight in a
-	// mixed fleet.
+	// While every shard that is not cordoned has a weight of 1, a replica creates a flow on one of the shards whose
+	// tasks it runs itself, if there are any. The flows then spread by where the Create calls arrive, and a single
+	// replica that creates every flow fills only its own shards. If any of these weights is not 1, every replica
+	// creates flows on all shards that are not cordoned, in proportion to their weights. The first task of a flow can
+	// then start a little later, once a replica that runs the shard's tasks finds it.
 	//
-	// A shard the replica cannot currently read - no answer from it for about half a second - is left out of
-	// placement, whatever its weight, until it answers again; when no shard can be read, placement goes ahead
-	// over all of them. dwarf_placement_skipped counts the flows placed elsewhere.
+	// A replica leaves out a shard that has not answered it for about half a second, whatever the shard's weight, until
+	// it answers again. If none answers, it chooses among all of them. The metric dwarf_placement_skipped counts the
+	// flows that were created elsewhere for this reason, by the shard that was left out.
 	Weight float64 `json:"weight,omitzero" dv8:"val>=0,val<=1048576"`
-	// Cordoned excludes the shard from new-flow placement. Everything already resident proceeds
-	// normally: existing flows keep executing, and subflows, continuations (Continue),
-	// and forks - all shard-pinned - are still created on it. Use for retiring or overloaded shards.
+	// Cordoned keeps new flows off the shard, for one that is overloaded or about to be retired. The flows already on
+	// it run on, and their subgraphs, and what Continue and Fork make from them, are still created there. While every
+	// shard is cordoned, Create and Run return a 503.
 	Cordoned bool `json:"cordoned,omitzero"`
 }
 
@@ -549,16 +561,21 @@ type ShardSpec struct {
 // The tag on ShardSpec.Weight enforces it, and refuses a NaN; the tests pin the tag to this value.
 const maxWeight = 1 << 20
 
-// SetShard registers a database shard. Call once per shard; see ShardSpec for field semantics. When no
-// shard is registered, Startup opens a single default shard 1 (in test mode, an isolated in-memory
-// database).
+// SetShard registers a database shard. Call it once for each shard, before Startup, which opens and migrates them all.
+// At least one is required, except under [NewEngineUnderTest], where the default is a single shard 1 in a test
+// database.
 //
-// Construction-time only: shards are opened and migrated at Startup and the set is immutable for the
-// engine's life, so a call on a running engine is rejected. A change to the shard set takes effect as each replica
-// restarts, and needs no maintenance window if it is made in two rolling restarts of every replica, since a flow created
-// on a shard that a peer replica does not know is unroutable (404) there. To add a shard, restart every replica with the
-// shard Cordoned, and then again with it not Cordoned. To retire one, restart every replica with it Cordoned, and remove
-// it with another restart once none of its flows is needed.
+// It returns a 400 for a spec with a value out of range, and a 409 for an index that is already registered, which
+// cannot be replaced. Once the engine has started, or Shutdown has been called, it returns a 409. The connection string
+// is checked only at Startup, which fails if it is empty, or with a 400 if two shards have the same one. Never point
+// two shards at one database.
+//
+// To change the shards of a running deployment without a maintenance window, restart every replica twice, since a
+// replica that does not know a shard answers a 404 for the flows on it:
+//
+//   - To add a shard, restart every replica with the shard Cordoned, and then again with it not Cordoned.
+//   - To retire a shard, restart every replica with it Cordoned. Once none of its flows is needed any more, archived
+//     ones included, restart them without it.
 func (e *Engine) SetShard(spec ShardSpec) error {
 	if e.configFrozen() {
 		return errSetAfterStartup("shards")
@@ -578,22 +595,22 @@ func (e *Engine) SetShard(spec ShardSpec) error {
 	return nil
 }
 
-// SetMaxWorkers is an expert override that sets the maximum number of worker goroutines, replacing the
-// derived default. It is only a maximum: the engine starts with a small set of workers sized by its connection
-// budget, never more than n, and adds workers on demand up to n. The default is the completion-storm ceiling:
-// the largest pool that keeps a synchronized completion storm (every in-flight task released at once by a
-// recovering downstream) draining within 30 seconds, derived at Startup from each shard's connection budget and
-// its measured round-trip time. It contains no assumption about task duration, so it is correct for any workload,
-// and a short-task deployment never pays for the headroom.
+// SetMaxWorkers sets the most tasks that this engine runs at once, in place of the maximum that it derives. Most
+// deployments do not need it. Reasons to set it are memory, since each running task holds its flow's state, a
+// deliberately lower concurrency, and tests: with SetMaxWorkers(1) an engine runs one task at a time.
 //
-// Operators normally never call this. Reasons to: memory (the ceiling can be tens of thousands of
-// workers, and each in-flight step also holds its state map - a bound the engine cannot see); a
-// deliberately smaller global concurrency cap; deterministic tests (SetMaxWorkers(1) serializes dispatch);
-// and benchmark sweeps. Setting it ABOVE the ceiling is allowed - an operator may consciously trade the
-// risk of duplicate task execution in a storm for long-task throughput - and is logged as a warning at
-// Startup. SetMaxWorkers(0) is a valid shape: a replica that creates, awaits, and serves reads but never
-// executes tasks. It holds two connections to each shard and is never chosen as any shard's dispatcher.
-// Construction-time only: the pool bound is fixed at Startup, so a call on a running engine is rejected.
+// n is only a maximum. The engine starts with a small number of workers, never more than n, and adds more when tasks
+// wait. The derived maximum can be hundreds of thousands. It is the number of tasks that could all finish at the same
+// moment, as when a service that they all wait for recovers, and still be recorded within 30 seconds. It follows from
+// the connections that the engine has to each shard and the round trip that Startup measures, not from how long tasks
+// take. You may set a higher n, for more long tasks at once. The engine then logs a warning, since in such a moment
+// some tasks may run twice.
+//
+// With SetMaxWorkers(0) the engine runs no tasks: it only creates, awaits and reads flows, which other replicas have to
+// run. It holds up to two connections to each shard.
+//
+// It returns a 400 if n is negative or over 2,147,483,647. Call it before Startup: once the engine has started, or
+// Shutdown has been called, it returns a 409.
 func (e *Engine) SetMaxWorkers(n int) error {
 	if e.configFrozen() {
 		return errSetAfterStartup("workers")
@@ -609,25 +626,24 @@ func (e *Engine) SetMaxWorkers(n int) error {
 	return nil
 }
 
-// SetEngineID pins this replica's identity, overriding the random identifier minted per instance. The
-// identity is what a replica registers in the shared peer registry, from which the replicas agree on which
-// of them dispatch each shard. The default is random and fresh on every restart, which is correct for the
-// common case (including several engines in one process, which must count as distinct replicas) but leaves a
-// stale registry entry behind when a replica crashes: the entry lingers until it ages out, transiently
-// over-counting replicas and, if the crashed replica dispatched a shard, holding its place there. Pinning a value that is STABLE
-// across a replica's restarts (for example, derived from the deployment's own per-instance identity) lets a
-// restarted replica reuse its entry instead, so a crash-restart never inflates the count. The steps the crashed run
-// still held on a database this replica dispatches are taken back soon after the restart, rather than when their
-// time limits run out.
+// SetEngineID gives this replica an identity that stays the same across its restarts, in place of the random one that
+// each new engine gets. The replicas that share a database agree by these identities on which of them run each shard's
+// tasks.
 //
-// Start a replica under a pinned id only once the one it replaces has stopped: its process gone, or its Shutdown
-// returned nil. Until then the two share one registry entry and overwrite each other's.
+// The random identity is right for most deployments, also for several engines in one process. Its cost is that a
+// replica that crashed still counts for a while beside the one that replaces it, and keeps its place if it ran a
+// shard's tasks. With a stable identity, the restarted replica takes over that place at once. It also takes back the
+// tasks that the crash interrupted, on the shards whose tasks it runs, soon after the restart rather than when their
+// time limits run out. Such a task still waits until 30 seconds after its own deadline before it runs again, as the
+// first run may still be going on where the host sent it.
 //
-// The id must be positive (0 is reserved) and UNIQUE among replicas concurrently sharing the same databases:
-// two live replicas with the same id register as one, under-counting replicas and over-sizing pools, and each takes
-// the other's running steps for those of its own previous run and takes them back, so their tasks run again. Leave it
-// unset (random) unless a stable, unique value is genuinely available - a wrong stable id is worse than the
-// random default. Construction-time only.
+// The id must be positive, or SetEngineID returns a 400, and unique among the replicas that share a database at the
+// same time. Two live replicas with the same id count as one, so they open too many connections, and each takes the
+// other's running tasks for those of its own crashed run and has them run again. Start a replica under an id only once
+// the previous one with that id has stopped: its process is gone, or its Shutdown returned nil. If you do not have a
+// value that is certain to be stable and unique, such as the ordinal of a stateful set, keep the random default.
+//
+// Call it before Startup: once the engine has started, or Shutdown has been called, it returns a 409.
 func (e *Engine) SetEngineID(id int64) error {
 	if e.configFrozen() {
 		return errSetAfterStartup("engine id")
@@ -639,20 +655,24 @@ func (e *Engine) SetEngineID(id int64) error {
 	return nil
 }
 
-// SetStateCacheSize sets how much memory, in bytes, the engine may use to keep large state fields it has
-// written or read, so the steps that read them next take them from memory rather than from the database. One
-// cache serves all of the engine's shards; a field larger than the whole size is not kept. Each field counts
-// as its size plus a few hundred bytes, at most 1,048,576 are kept, and a field unread for 5 minutes expires, its
-// memory released by a later store or lookup.
+// SetStateCacheSize sets how much memory, in bytes, the engine may use to keep large state fields that it has written
+// or read, so that the steps that need them next do not read them from the database. A smaller size costs more reads
+// and changes nothing else.
 //
-// The default is a tenth of the memory this process may use: GOMEMLIMIT when it is set; otherwise, on
-// Linux, the tightest of the process's cgroup memory limits and physical memory. When none of these can be
-// read, the default is 1 GiB. Several engines in one process each take their own share, so set the size
-// explicitly there. Go's garbage collector lets the heap grow to about twice its live size before collecting,
-// so a full cache can occupy up to twice its size unless GOMEMLIMIT is set - setting GOMEMLIMIT is the
-// recommended way to bound the whole process.
+// One cache serves all shards of the engine. Each field counts as its size plus a few hundred bytes, and a field that
+// is larger than the whole cache is not kept. The cache holds at most 1,048,576 fields. A field that is not read for 5
+// minutes expires, but its memory is released only by a later use of the cache.
 //
-// A smaller size costs database reads, not correctness. Construction-time only.
+// The default is a tenth of the memory that the process may use. That is GOMEMLIMIT if it is set, and otherwise, on
+// Linux, the lowest of the cgroup limits and the physical memory. If neither is known, as on other systems without
+// GOMEMLIMIT, the default is 1 GiB. Several engines in one process each take that much, so set the size explicitly
+// there.
+//
+// Go lets the heap grow to about twice what is in use before it collects garbage, so a full cache can take up to twice
+// its size. Set GOMEMLIMIT to bound the whole process.
+//
+// It returns a 400 if bytes is not positive. Call it before Startup: once the engine has started, or Shutdown has been
+// called, it returns a 409.
 func (e *Engine) SetStateCacheSize(bytes int64) error {
 	if e.configFrozen() {
 		return errSetAfterStartup("state cache size")
@@ -664,22 +684,19 @@ func (e *Engine) SetStateCacheSize(bytes int64) error {
 	return nil
 }
 
-// SetTimeBudget sets the default duration for a single task execution, used by any flow that does not
-// override it via FlowOptions.TimeBudget. Live: read fresh on each Create (existing flows keep the budget
-// frozen at their own Create). It must be positive.
+// SetTimeBudget sets how long each execution of a task may take, for the flows whose FlowOptions.TimeBudget does not
+// say. The default is 2 minutes. You can also call it on a running engine: it applies to the flows that this engine
+// creates from then on, while existing flows keep the budget they were created with.
 //
-// The lower bound is not cosmetic. The budget is the ExecuteTask call's context deadline and part of the
-// size of the step's crash-recovery lease - so a non-positive default hands every new flow a deadline
-// that has already passed, failing every task instantly, engine-wide and silently. Unlike Priority and
-// FairnessWeight, 0 cannot mean "unset" here: this setter IS the default. It must be at least a millisecond:
-// a shorter positive duration counts as zero, a deadline already passed.
+// The budget is the deadline of the context that the host's ExecuteTask receives. It starts when the engine takes up
+// the step, so the time it needs to load the step counts too. If that uses up the budget, the task fails with a timeout
+// without being called.
 //
-// The budget runs from when a replica takes the step up, so the engine's own reads before the call count against it;
-// a budget spent before the call fails the task as a timeout without calling it.
-//
-// The budget is at most 24 days. A step whose replica's crash goes unnoticed is not run again until its budget has
-// passed, nor is one whose replica was found gone while its call may still be running, so a task that waits for days
-// should Sleep or Interrupt rather than hold one long call.
+// The budget must be from 1 millisecond to 24 days, or SetTimeBudget returns a 400. Any fraction of a millisecond is
+// dropped. A long budget delays the recovery from a crash. If the crash of a replica is noticed, the tasks it was
+// running wait until 30 seconds after their deadline before they run again, as they may still be running where the host
+// sent them. If it is not noticed, they wait about 10 minutes past their deadline. For a task that waits for days, use
+// Flow.Sleep or Flow.Interrupt rather than one long call.
 func (e *Engine) SetTimeBudget(d time.Duration) error {
 	if d < time.Millisecond {
 		return errors.New("time budget must be at least 1ms (it is stored in milliseconds)", http.StatusBadRequest)
@@ -719,12 +736,15 @@ const defaultRerunMargin = 30 * time.Second
 // selection scan an index probe on every cycle, whether or not anything uses it.
 const maxPriorityCeiling = 100
 
-// SetMaxPriority sets how many priority levels flows may use: priorities run from 1 (served first) to max, at
-// most 100. The default is 5. A flow that sets no priority gets the midpoint of the range - 3 at the default.
+// SetMaxPriority sets the range of priorities that flows may use: from 1, which is served first, to max. The default is
+// 5. A flow created without a priority gets the midpoint of the range, rounded down, which is 3 by default. Create
+// returns a 400 for a priority above max.
 //
-// Use the same value on every replica sharing a database. Work that carries a priority beyond the range - created
-// before it existed, or by a replica with a larger one - is served after every level in it. Construction-time
-// only.
+// Use the same value on every replica that shares a database. If you lower it, or a replica with a higher one creates
+// flows, the flows with a priority above max still run, after all others.
+//
+// It returns a 400 if max is not from 1 to 100. Call it before Startup: once the engine has started, or Shutdown has
+// been called, it returns a 409.
 func (e *Engine) SetMaxPriority(max int) error {
 	if e.configFrozen() {
 		return errSetAfterStartup("max priority")
@@ -772,8 +792,10 @@ func (e *Engine) setClaimsTrackerEnabled(enabled bool) {
 	e.claims.SetEnabled(enabled)
 }
 
-// SetHost registers the host the engine reaches the outside world through: it loads graphs and executes
-// tasks. Host has exactly two methods, LoadGraph and ExecuteTask, both required. Construction-time only.
+// SetHost registers the host, through which the engine loads graphs and runs tasks. It is required: without one, or
+// with nil, Startup returns a 400.
+//
+// Call SetHost before Startup: once the engine has started, or Shutdown has been called, it returns a 409.
 func (e *Engine) SetHost(h Host) error {
 	if e.configFrozen() {
 		return errSetAfterStartup("host")
@@ -782,11 +804,12 @@ func (e *Engine) SetHost(h Host) error {
 	return nil
 }
 
-// SetMeterProvider sets the OpenTelemetry MeterProvider the engine builds its dwarf_* instruments from.
-// Defaults to the global otel.GetMeterProvider() (the no-op provider unless the host configures the OTEL
-// SDK). The engine creates instruments under the "github.com/microbus-io/dwarf" scope; the provider's
-// Resource carries the host service's identity. Construction-time only - the engine resolves the meter
-// once at Startup.
+// SetMeterProvider sets the OpenTelemetry MeterProvider that receives the engine's metrics, named dwarf_*, under the
+// scope "github.com/microbus-io/dwarf", and those of its database layer. The provider's Resource identifies your
+// service. The default, also for nil, is the global provider that otel.GetMeterProvider returns, which records nothing
+// until your application installs one.
+//
+// Call it before Startup: once the engine has started, or Shutdown has been called, it returns a 409.
 func (e *Engine) SetMeterProvider(mp metric.MeterProvider) error {
 	if e.configFrozen() {
 		return errSetAfterStartup("meter provider")
@@ -795,15 +818,15 @@ func (e *Engine) SetMeterProvider(mp metric.MeterProvider) error {
 	return nil
 }
 
-// SetTracerProvider sets the OpenTelemetry TracerProvider the engine builds its spans from. Defaults to
-// the global otel.GetTracerProvider(). The engine emits one span per flow and one span per task, nested to
-// mirror the call structure, under the "github.com/microbus-io/dwarf" scope, and its database layer one per
-// query; the provider's Resource carries the host's identity. The host injects only the provider - it writes
-// no span or context code. Construction-time only - the engine resolves the tracer once at Startup.
+// SetTracerProvider sets the OpenTelemetry TracerProvider that receives the engine's spans: one for each flow and one
+// for each execution of a task, nested as they call each other, under the scope "github.com/microbus-io/dwarf". The
+// engine's database layer adds one for each query. The context that ExecuteTask receives carries the task's span, so
+// the spans of the host nest under it. The provider's Resource identifies your service.
 //
-// Install the OpenTelemetry SDK before Startup. If no SDK is installed by then, the engine traces through a
-// no-op provider rather than OpenTelemetry's global placeholder, which allocates a span per call even when
-// nothing records; a provider installed after Startup is never reached.
+// The default, also for nil, is the global provider that otel.GetTracerProvider returns. Install your OpenTelemetry SDK
+// before Startup: if there is none by then, the engine does not trace, even if you install one later.
+//
+// Call it before Startup: once the engine has started, or Shutdown has been called, it returns a 409.
 func (e *Engine) SetTracerProvider(tp trace.TracerProvider) error {
 	if e.configFrozen() {
 		return errSetAfterStartup("tracer provider")
@@ -812,13 +835,13 @@ func (e *Engine) SetTracerProvider(tp trace.TracerProvider) error {
 	return nil
 }
 
-// SetLogger sets the structured logger. The engine logs through the *Context variants
-// (DebugContext/InfoContext/WarnContext/ErrorContext) so a handler that reads the context - e.g. the
-// otelslog bridge - can correlate each record with the active step span. A host routes logs to OTEL by
-// passing a logger whose handler bridges there. Defaults to a discard logger: until a logger is injected
-// the engine (and its sequel DB layer) stay silent rather than writing to the application-owned
-// slog.Default(). A nil logger resets to that silent default. Construction-time only - the engine resolves
-// the logger once at Startup.
+// SetLogger sets the logger of the engine and its database layer. By default, and for nil, nothing is logged, not even
+// through slog.Default.
+//
+// What the engine logs while it runs a task carries a context with the task's span. A handler that reads the context,
+// such as OpenTelemetry's otelslog bridge, can therefore link the record to the trace.
+//
+// Call it before Startup: once the engine has started, or Shutdown has been called, it returns a 409.
 func (e *Engine) SetLogger(l *slog.Logger) error {
 	if e.configFrozen() {
 		return errSetAfterStartup("logger")
@@ -827,33 +850,34 @@ func (e *Engine) SetLogger(l *slog.Logger) error {
 	return nil
 }
 
-// SetDebugLogger is a convenience that wires a human-readable text logger to stderr at debug level -
-// shorthand for SetLogger(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level:
-// slog.LevelDebug}))). It is meant for development and test runs where you want to see the engine's internal
-// logging without standing up an OTEL pipeline. Output goes to stderr, not stdout, so it never mixes with a
-// program's data stream - the standard convention for diagnostic logs. Because it routes through SetLogger, the
-// database layer's migration logs appear too.
-// Construction-time only.
+// SetDebugLogger makes the engine log as text to stderr, from the debug level up. It is for development and tests, and
+// is the same as this call of SetLogger:
+//
+//	eng.SetLogger(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug})))
+//
+// Call it before Startup: once the engine has started, or Shutdown has been called, it returns a 409.
 func (e *Engine) SetDebugLogger() error {
 	return e.SetLogger(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug})))
 }
 
 // --- Lifecycle ---
 
-// Startup opens the connections to every shard, applies the schema migrations each shard is missing, and starts the
-// engine's workers and background loops; every other operation returns 503 until it has returned nil. On PostgreSQL it
-// fails unless it connects as the role that owns the dwarf tables. Calling it on a started engine is a 409.
+// Startup connects to every shard, applies the schema migrations that each one is missing, and starts running tasks.
+// Until it has returned nil, every operation returns a 503.
 //
-// ctx bounds the schema migrations Startup applies, the archive tables' among them: a migration that ctx ends fails
-// Startup, as any failed migration does, and runs again at the next. Give Startup a context with no deadline, or one
-// that outlasts the longest migration a release brings to your data.
+// Startup fails if any shard does. It returns a 400 without a host, or if two shards have the same connection string.
+// On PostgreSQL, it fails unless it connects as the role that owns the dwarf tables. After a failure you can call
+// Startup again. The migrations that completed stay, and the shards that you registered cannot be replaced: to correct
+// one, create a new engine.
 //
-// An engine starts once. Startup on a started engine, or on one whose Shutdown has been called, is a 409: create a new
-// engine. A Startup that failed can be called again.
+// ctx bounds Startup only, not the engine that it starts. If ctx ends during a migration, Startup fails, and the
+// migration runs again at the next one. A release can bring a migration that takes long on your data, so give Startup a
+// context with no deadline, or with one that outlasts it. Without a deadline, a database server that hangs holds
+// Startup for as long as it hangs.
 //
-// Startup and Shutdown do not overlap. A Startup called while another is under way waits for it to finish first. A
-// Shutdown called while Startup is under way stops the engine once Startup returns; if Startup had not yet started any
-// work, it starts none and returns 503.
+// An engine starts once. On a started engine, or once Shutdown has been called, Startup returns a 409: create a new
+// engine. A Startup called while another runs waits for it first. If Shutdown is called while Startup runs, Startup
+// returns a 503 if it has not started any work, and otherwise finishes, and the engine then stops.
 func (e *Engine) Startup(ctx context.Context) error {
 	// Before the lock, so a Startup on a stopping engine is refused at once rather than behind the stop.
 	if e.stopRequested.Load() {
@@ -1015,29 +1039,32 @@ func (e *Engine) Startup(ctx context.Context) error {
 	return nil
 }
 
-// Shutdown stops the engine: from the call on it takes no new work, it ends the calls to its operations in progress,
-// waits for the tasks running, and closes its database connections. It returns nil once the engine has stopped, or
-// ctx's error if ctx ends first - the stop then goes on, and a later Shutdown waits for it again. Safe to defer and to
-// call more than once, on an engine never started too. An engine that has been shut down does not start again: create
-// a new one.
+// Shutdown stops the engine. From the call on, the engine takes no new work and refuses new calls to its operations. It
+// ends the calls in progress, waits for the running tasks, and closes its database connections. Shutdown returns nil
+// once the engine has stopped, or ctx's error if ctx ends first. The engine then goes on stopping, and you can call
+// Shutdown again to wait for it. You can defer Shutdown, and call it more than once, at the same time too, and on an
+// engine that never started. An engine that was shut down does not start again: create a new one.
 //
-// ctx's deadline bounds the wait for the tasks running. At 80% of the time from the call to the deadline - or when
-// ctx ends, if sooner - the calls still running are cancelled. A task that returns an error for its cancellation, or
-// that its host redelivers, runs again, but no sooner than its own time budget has passed since a replica took it up
-// plus 30 seconds, since it may still be running where its host sent it; a task that completes on its cancellation is recorded
-// as usual. Pass a deadline inside the time the platform allows the process to stop, and see Host.ExecuteTask for
-// what the host must do. With no deadline, Shutdown waits for every task to finish, each bounded by its time budget.
+// Give ctx a deadline inside the time that the platform allows the process to stop. At 80% of the time from the call to
+// the deadline, or when ctx ends, if that is sooner, the engine cancels the tasks that still run. A context that has
+// already ended, such as that of a signal handler, therefore cancels them all at once. Without a deadline, Shutdown
+// waits for every task to finish. A task's own time budget limits that, unless the task ignores its context.
 //
-// Calls to the engine's operations still in progress - an Await, a Run, a Create waiting on the host's LoadGraph - are
-// cancelled and return a 503; a host's LoadGraph that ignores its ctx holds the stop until that call returns. A call
-// cancelled while writing may still have taken effect, as one whose caller gives up may: a Create can have made its
-// flow. An Await whose flow stops as Shutdown lands can return the 503 rather than the outcome. A Shutdown called from
-// inside a call the engine made to the host returns only when its ctx ends, since the stop waits for that call.
+// If a task returns an error once it is cancelled, or its host redelivers it, the task runs again, on another replica
+// or after the next start. It may still be running where the host sent it, so it waits until 30 seconds after the
+// deadline that its time budget gave it. If the task completes, its result is recorded as usual. Host.ExecuteTask says
+// what the host must do for this.
 //
-// Background maintenance in progress - crash recovery, removing deleted flows, dropping expired archive days - is
-// abandoned rather than waited for, and is completed by another replica or the next start. Making an archive day's
-// tables is stopped too, but can hold the stop for about 15 seconds more as it unwinds. A replacement under the same
-// pinned SetEngineID starts only once the stop has finished.
+// Calls to the operations that are still in progress, such as an Await, a Run or a Create that waits for LoadGraph,
+// return a 503. They may have taken effect all the same: a Create can have made its flow, and an Await can return the
+// 503 although its flow has just stopped. If LoadGraph ignores its context, the engine cannot stop until it returns. If
+// you call Shutdown from inside LoadGraph or ExecuteTask, it returns only when its ctx ends, since the engine waits for
+// that call.
+//
+// Background work, such as crash recovery, deleting flows and dropping expired days of the archive, is abandoned.
+// Another replica, or the next start, completes it. Creating the tables of an archive day can hold the stop for about
+// 15 seconds more. If you use SetEngineID, start the replacement only once Shutdown has returned nil or the process is
+// gone.
 func (e *Engine) Shutdown(ctx context.Context) error {
 	if e.stopRequested.CompareAndSwap(false, true) {
 		go e.stop()
@@ -1434,16 +1461,25 @@ func (e *Engine) resolveFlowOptions(opts *workflow.FlowOptions) *workflow.FlowOp
 
 // --- Public API ---
 
-// Create creates a new flow for a workflow and starts it, returning the running flow's key. opts carries
-// the flow's policy (scheduling, DeleteOnCompletion, Baggage); nil uses defaults.
-// For a flow that must wait for an external trigger, have the entry task call flow.Interrupt and resume it
-// with Resume (which, unlike a separate start, also delivers a payload).
+// Create creates a new flow for a workflow and starts it, returning the running flow's key. It does not wait for the
+// flow, which runs on whatever becomes of ctx: [Engine.Await] or [Engine.Poll] returns its outcome.
 //
-// An error from the host's LoadGraph is returned with its own status code, so a 503 (the graph's source
-// unreachable) tells the caller to try again; nothing is created. A workflowURL that is not valid
-// (workflow.IsValidURL), an option out of range, or Baggage that is not a JSON object is a 400, and the host is not
-// called. A 504 means the database did not confirm the commit in time: the flow may exist, and a retry may create a
-// second.
+// initialState is a struct or a map, whose JSON is the state the flow starts with. nil starts it with an empty state.
+// opts carries the flow's policy (scheduling, DeleteOnCompletion, Baggage), and nil uses the defaults. For a flow that
+// must wait for an external trigger, have the entry task call flow.Interrupt and answer it with Resume, which can also
+// deliver data.
+//
+// An error from the host's LoadGraph is returned with its own status code, so a 503 (the service that holds the graph
+// is unreachable) tells the caller to try again. No flow is created then. Create returns a 404 if LoadGraph returns no
+// graph. It returns a 400 for a workflowURL that is not valid ([workflow.IsValidURL]), an option out of range, or
+// Baggage that is not a JSON object, and does not call the host for these. It also returns a 400 for a graph that is
+// not valid ([workflow.Graph.Validate]), and for an initial state that is not a JSON object, has an invalid field name
+// ([workflow.IsValidFieldName]) or holds text the database cannot store. An initial state or Baggage over 256 MB is a
+// 413.
+//
+// Create is not idempotent. A 504 means that the database did not confirm the commit in time: the flow may exist, and a
+// retry may create a second. The outcome is as uncertain if, while Create commits, ctx ends or the connection to the
+// database is lost, which is a 500, or Shutdown cancels the call, which is a 503.
 func (e *Engine) Create(ctx context.Context, workflowURL string, initialState any, opts *workflow.FlowOptions) (flowKey string, err error) {
 	ctx, release, err := e.admitIngress(ctx, "create")
 	if err != nil {
@@ -1453,12 +1489,17 @@ func (e *Engine) Create(ctx context.Context, workflowURL string, initialState an
 	return e.create(ctx, workflowURL, initialState, opts)
 }
 
-// Snapshot returns a flow's outcome as it stands: its status, and for a closed flow its final state and its error or
-// reason - a terminated flow has no final state, and its State is empty. An open flow, running or interrupted, has an empty
-// State too: the state of work in progress is not assembled. Interrupts lists what an interrupted flow waits on. An open
-// flow whose tree is being terminated reports Terminating, and one whose tree a Cancel is still reaching reports
-// Cancelling. Any flow key works, a subflow's included, and so does an archived flow's, or one marked for deletion
-// until it is removed. Returns 404 for an unknown key, including a deleted flow, and 400 for a malformed one.
+// Snapshot returns a flow's outcome as it stands, without waiting for the flow to stop.
+//
+// For a closed flow that is its status, its final state, and its error or reason. A terminated flow has no final state,
+// so its State is empty, and so is that of a failed flow whose final state could not be stored, for example because it
+// was over 256 MB. The State of an open flow, running or interrupted, is empty too: Interrupts lists what an
+// interrupted flow waits on, and Step returns the state of a single step. An open flow whose tree is being terminated
+// reports Terminating, and one whose tree a Cancel is still reaching reports Cancelling.
+//
+// Any flow key works, a subflow's included, and so does an archived flow's. If you delete a flow before it is archived,
+// Snapshot still returns its outcome until the flow is removed, shortly after. Returns 404 for an unknown key,
+// including a removed flow's, and 400 for a malformed one.
 func (e *Engine) Snapshot(ctx context.Context, flowKey string) (outcome *workflow.FlowOutcome, err error) {
 	ctx, release, err := e.admitIngress(ctx, "snapshot")
 	if err != nil {
@@ -1468,10 +1509,17 @@ func (e *Engine) Snapshot(ctx context.Context, flowKey string) (outcome *workflo
 	return e.snapshot(ctx, flowKey)
 }
 
-// Fingerprint returns a short digest of a flow's progress and its status, for a caller polling for change: the
-// fingerprint differs whenever the flow's status does, its tree is asked to terminate, its Cancelling changes, or a
-// step of the flow or of any subgraph beneath it is created or changes, and is the same while nothing does, so a
-// caller can poll it and read Snapshot or History only when it moves. Errors as Snapshot.
+// Fingerprint returns a digest of a flow's progress, and the flow's status, for a caller that polls for change: compare
+// the fingerprint with the last one, and read Snapshot or History only when it differs.
+//
+// The fingerprint differs when the flow's status does, when its tree is asked to terminate, when its Cancelling
+// changes, and when a step of the flow or of any subflow beneath it is created or changes. It stays the same while
+// nothing does, also when the flow is archived. Changes to steps are told apart by their time, to the millisecond, so
+// one in the same millisecond as the latest change already counted can go unnoticed until the next change.
+//
+// Any flow key works, a subflow's included, and so does an archived flow's. If you delete a flow before it is archived,
+// Fingerprint still answers for it until the flow is removed, shortly after. Returns 404 for an unknown key, including
+// a removed flow's, and 400 for a malformed one.
 func (e *Engine) Fingerprint(ctx context.Context, flowKey string) (fingerprint string, status string, err error) {
 	ctx, release, err := e.admitIngress(ctx, "fingerprint")
 	if err != nil {
@@ -1483,33 +1531,37 @@ func (e *Engine) Fingerprint(ctx context.Context, flowKey string) (fingerprint s
 
 // Resume answers an interrupt: the one that the flow waits on under name, which is the name its task passed to
 // flow.Interrupt, or the generated one that Interrupts lists. flowKey is the key of the flow whose task asks, so for a
-// task inside a subgraph it is the subflow's, as Interrupts gives it and as flow.FlowKey returns in the task. The flow
-// runs again, and so does each flow above it that waits on nothing else.
+// task inside a subgraph it is the subflow's, as Interrupts gives it and as flow.FlowKey returns in the task. The task
+// runs again. The flow goes back to running once nothing in it waits any more, and so does each flow above it.
 //
-// Resume acts on that flow alone, and never looks in its subflows. If the task that asks is in a subflow and you pass the
-// root's key, your answer goes to the root: to its own interrupt of that name if it waits on one, and otherwise it is
-// stored as an answer that came first (below). Either way Resume returns nil, and the subflow goes on waiting.
+// Resume acts on that flow alone, and never looks in its subflows. If the task that asks is in a subflow and you pass
+// the root's key, your answer goes to the root: to its own interrupt of that name if it waits on one, and otherwise it
+// is stored as an answer that came first (below). Either way Resume returns nil, and the subflow goes on waiting.
 //
 // resumeData goes to the interrupted task, as what its flow.Interrupt call returns when the task runs again; it is not
-// written to the flow's state, so a task that needs it there sets it.
+// written to the flow's state, so a task that needs it there sets it. nil is an empty answer.
 //
-// The answer can come before the interrupt. Resume then stores it, and the task's flow.Interrupt under that name takes it
-// without waiting, so whatever calls back need not know whether the flow has got that far. The engine cannot tell a
+// The answer can come before the interrupt. Resume then stores it, and the task's flow.Interrupt under that name takes
+// it without waiting, so whatever calls back need not know whether the flow has got that far. The engine cannot tell a
 // misspelled name from one not asked under yet, so it stores that answer too: the flow stays interrupted, and
 // Interrupts lists the name it waits on. The engine deletes an answer that nobody took some minutes after its flow has
 // closed.
 //
-// An interrupt is answered once. Returns 409 if the interrupt has been answered, if an answer is already stored under its
-// name, and if the flow has closed or is being terminated. Returns 404 for an unknown key, 400 for a malformed key, a
-// name that is not valid (workflow.IsValidName), or resume data that is not JSON-marshalable or holds text the database
-// cannot store, and 413 for resume data over the size limit.
+// If the flow is cancelled before the task gets your answer, Resume can still return nil, but the task does not run:
+// the step receives the cancellation, and the answer is not used. An interrupt that a handler of the cancellation
+// raises takes its answer as usual.
 //
-// You can retry a 503: if the first call did land, the second is a 409, unless the task has called flow.Retry since. What
-// a repeated call does then depends on the name the task asks under the second time. Under the same name, the repeated
-// call can answer the second asking, since the name does not tell the two apart. Under another, a generated one included,
-// nobody asks under the old name any more: the call returns nil, its answer is stored and never taken, and the second
-// asking still waits. A task that must not take the first answer for the second passes an empty name, or one that changes
-// with each attempt.
+// An interrupt is answered once. Returns 409 if the interrupt has been answered or its step has ended, if an answer is
+// already stored under its name, and if the flow has closed or is being terminated. Returns 404 for an unknown key, 400
+// for a malformed key, a name that is not valid ([workflow.IsValidName]), or resume data that is not a JSON object or
+// holds text the database cannot store, and 413 for resume data over 256 MB.
+//
+// You can retry a 503, or a call whose response was lost: if the first call did land, the second is a 409, unless the
+// task has called flow.Retry since. What a repeated call does then depends on the name the task asks under the second
+// time. Under the same name, the repeated call can answer the second asking, since the name does not tell the two
+// apart. Under another, a generated one included, nobody asks under the old name any more: the call returns nil, its
+// answer is stored and never taken, and the second asking still waits. A task that must not take the first answer for
+// the second passes an empty name, or one that changes with each attempt.
 func (e *Engine) Resume(ctx context.Context, flowKey string, name string, resumeData any) (err error) {
 	ctx, release, err := e.admitIngress(ctx, "resume")
 	if err != nil {
@@ -1519,23 +1571,27 @@ func (e *Engine) Resume(ctx context.Context, flowKey string, name string, resume
 	return e.resume(ctx, flowKey, name, resumeData)
 }
 
-// Terminate forcefully, unconditionally stops a flow and every subgraph beneath it, addressed by its root flow key. It
-// returns once the request is recorded, not when the flow stops; use Await for that. From then on each step of the
-// tree that a dispatch claims is failed "terminated" without running, and no onError transition is taken; a claim
-// made just before the request, reading the tree as it was, can still start its task as Terminate returns. A step
-// sleeping, backing off or interrupted is woken by a replica that dispatches the flow's shard - within about a second
-// when it is idle, later behind a backlog of stopping trees - and stopped the same way. A task already running when
-// Terminate is called either finishes first, its result recorded and every step after it stopped, or is taken from
-// its worker, which runs on until the task returns or its time budget ends, with nothing it writes recorded: what the
-// task did outside the engine stands, as with any task the engine runs again. The flows close from the bottom of the tree
-// up, the root last, each "terminated" with the reason given and no final state - a child already closing as Terminate
-// is called keeps the outcome it reached, and the root still closes terminated. Until the root closes, the flow
-// reports Terminating, and an interrupted one waits for no Resume.
+// Terminate forcefully, unconditionally stops a flow and every subflow beneath it, addressed by the root's key. It
+// returns once the request is recorded, not when the flow stops; use [Engine.Await] for that.
+//
+// From then on the steps of the tree do not run their tasks. Each is closed "terminated" instead, and no onError
+// transition is taken. Only a task that is just starting as Terminate is called can still run. A step that is sleeping,
+// backing off or interrupted is stopped the same way, within about a second, or later when many flows are being stopped
+// at once.
+//
+// A task already running when Terminate is called either finishes first, its result recorded and every step after it
+// stopped, or loses its step. It is not interrupted then, and runs on until it returns or its time budget ends, but
+// nothing it writes is recorded. Either way, what the task did outside the engine stands.
+//
+// The flows close from the bottom of the tree up, the root last, each "terminated" with the reason given and no final
+// state. A subflow already closing as Terminate is called keeps the outcome it reached, and the root still closes
+// terminated. Until the root closes, the flow reports Terminating, and an interrupted one waits for no Resume.
 //
 // Terminating a flow already being terminated, or one that has already closed, is a no-op that returns nil: the first
-// reason stands, and a closed flow's outcome is left as it was, archived or not. So a Terminate whose response was
-// lost is safe to retry. An unknown or deleted flow is a 404, and a subflow's key a 400. The reason is a
-// human-readable note of at most 4,096 bytes of UTF-8 text with no NUL; any other reason is refused with a 400.
+// reason stands, and a closed flow's outcome is left as it was, archived or not. So a Terminate whose response was lost
+// is safe to retry. An unknown or deleted flow is a 404, though a flow deleted before it was archived is still a no-op
+// until it is removed, shortly after. A malformed key and a subflow's key are a 400. The reason is a human-readable
+// note of at most 4,096 bytes of UTF-8 text with no NUL, and can be empty; any other reason is refused with a 400.
 func (e *Engine) Terminate(ctx context.Context, flowKey string, reason string) (err error) {
 	ctx, release, err := e.admitIngress(ctx, "terminate")
 	if err != nil {
@@ -1545,40 +1601,47 @@ func (e *Engine) Terminate(ctx context.Context, flowKey string, reason string) (
 	return e.terminate(ctx, flowKey, reason)
 }
 
-// Cancel requests graceful cancellation of a flow, addressed by its root flow key. It returns once the request is
-// recorded, not when the flow stops; use Await for that. Cancel stops the flow from progressing: every step of the tree
-// that starts after the call is covered - one pending, sleeping, backing off or interrupted when Cancel is called, and
-// the step after one still running. A covered step does not run its task: it receives the cancellation as an error on
-// its onError transition, where workflow.IsCancelled reports true; a handler that catches it runs and carries the flow
-// on, neither it nor the steps after it covered. With no onError transition the step is lost, and the flow ends
-// cancelled when every unrecovered loss in it was a cancellation, failed if a real error is mixed in.
+// Cancel requests graceful cancellation of a flow and every subflow beneath it, addressed by the root's key. It returns
+// once the request is recorded, not when the flow stops; use [Engine.Await] for that.
 //
-// A step already running finishes, its changes and its result kept, and the step after it is covered; a flow whose
-// last step is running completes. A running task's own error routes to its onError handler, which is covered like any
-// next step: the handler's own onError receives the cancellation, and the error stays on the failing step, as Step
-// shows it. A step sleeping, backing off or interrupted when Cancel is called is woken by a replica that dispatches the
-// flow's shard - within about a second when it is idle, later behind a backlog of stopping trees - and covered the
-// same way: an interrupted step's prompt is withdrawn. A prompt raised by a task that was running when Cancel was
-// called can wait for its human; its Resume is then covered, and the resume data is not acted on. A fan-in whose
-// branches were under way is covered, whichever branch arrives last, unless every branch reached it through a handler
-// of the cancellation.
+// Cancel stops the flow from progressing. It covers every step of the tree that starts after the call: one that is
+// pending, sleeping, backing off or interrupted when Cancel is called, and the step after one still running. A covered
+// step does not run its task: it receives the cancellation as an error on its onError transition, where
+// [workflow.IsCancelled] reports true. A handler that catches it runs and carries the flow on, and neither the handler
+// nor the steps after it are covered. With no onError transition the step is lost. The flow ends cancelled when every
+// loss that no handler caught was a cancellation, and failed if a real error is mixed in.
 //
-// A subgraph asked for after Cancel is not started: the task that asked runs once more, flow.Subgraph returns the
-// cancellation, and its onError receives it. A task waiting on a subgraph runs once more when its child returns, so it
-// sees what the child did, and its onError then receives the cancellation whatever it returns, an error of its own kept
-// on its step. In a subgraph, a step started in the moments Cancel is called can run on until its flow returns to its
-// caller, which receives the cancellation then. While the engine is still waking the waiting steps the cancellation
-// covers, the flow reports Cancelling, and Await does not return it interrupted. Cancelling false does not mean nothing
-// more will receive the cancellation: the step after a task still running receives it when that task finishes, and a
-// sleep or backoff begun after the engine woke the waiting steps when it ends.
+// A step already running finishes, its changes and its result kept, and the step after it is covered; a flow whose last
+// step is running completes. If a running task returns an error of its own, that error routes to its onError handler,
+// which is covered like any next step: the handler's own onError receives the cancellation, and the error stays on the
+// failing step, as Step shows it.
+//
+// A step that is sleeping, backing off or interrupted when Cancel is called is woken and covered the same way, within
+// about a second, or later when many flows are being stopped at once. An interrupted step's prompt is withdrawn. A
+// prompt raised by a task that was running when Cancel was called can still wait for its human: when it is answered,
+// the step receives the cancellation, and the answer is not used. A fan-in whose branches were under way is covered,
+// whichever branch arrives last, unless every branch reached it through a handler of the cancellation.
+//
+// If a task that was running when Cancel was called then asks for a subgraph, the subgraph is not started: the task
+// runs once more, flow.Subgraph returns the cancellation, and the step's onError receives it. A task waiting on a
+// subgraph runs once more when its subflow returns, so it sees what the subflow did. Its onError then receives the
+// cancellation whatever the task returns, and an error of its own is kept on its step. In a subgraph, a step started in
+// the moments Cancel is called can run on until its flow returns to its caller, which receives the cancellation then.
+//
+// While the engine is still waking the waiting steps the cancellation covers, the flow reports Cancelling, and Await
+// does not return it interrupted. Cancelling false does not mean nothing more will receive the cancellation. The step
+// after a task still running receives it when that task finishes, and a sleep or backoff begun after the engine woke
+// the waiting steps receives it when it ends.
 //
 // A flow is cancelled once. Calling Cancel again on a flow already cancelled, or on one that has closed, is a no-op
 // that returns nil: the first reason stands, and a flow whose handler caught the first cancellation and carried on is
 // left alone. So a Cancel whose response was lost is safe to retry. To stop a flow that recovered from its
-// cancellation, Terminate it. Terminate is the unconditional alternative and wins over a Cancel: a Cancel of a flow
-// being terminated is a no-op that returns nil, and the flow ends terminated, with Terminate's reason. An unknown flow
-// is a 404, and a subflow's key a 400. The reason is a human-readable note of at most 4,096 bytes of UTF-8 text
-// with no NUL; any other reason is refused with a 400.
+// cancellation, Terminate it. Terminate wins over a Cancel: a Cancel of a flow being terminated is a no-op that returns
+// nil, and a flow terminated after a Cancel ends terminated, with Terminate's reason.
+//
+// An unknown or deleted flow is a 404, though a flow deleted before it was archived is still a no-op until it is
+// removed, shortly after. A malformed key and a subflow's key are a 400. The reason is a human-readable note of at most
+// 4,096 bytes of UTF-8 text with no NUL, and can be empty; any other reason is refused with a 400.
 func (e *Engine) Cancel(ctx context.Context, flowKey string, reason string) (err error) {
 	ctx, release, err := e.admitIngress(ctx, "cancel")
 	if err != nil {
@@ -1588,34 +1651,43 @@ func (e *Engine) Cancel(ctx context.Context, flowKey string, reason string) (err
 	return e.cancel(ctx, flowKey, reason)
 }
 
-// Fork starts a new, self-contained running flow that re-executes the given step of a closed flow, with optional
-// stateOverrides applied to its input; an override replaces the field it names, and a nil one deletes it. The step may
-// be any recorded step, in the flow or inside one of its subgraphs. The original flow is never modified. Returns the
-// new flow's key.
+// Fork starts a new, self-contained running flow that re-executes the given step of a closed flow, and returns the new
+// flow's key. The step may be any recorded step, in the flow or inside one of its subgraphs, archived or not. The
+// original flow is never modified. stateOverrides is a struct or a map applied to the step's input: an override
+// replaces the field it names, whatever the field's reducer, and a nil one deletes it. Pass nil to change nothing.
 //
 // The fork inherits the original's policy: nil opts, or an option left unset, keeps the original's value, and one that
-// is set replaces it in the whole fork, the subgraphs the step runs inside included (see workflow.FlowOptions). The fork
-// runs the graphs stored with the original, so LoadGraph is not called for them with new Baggage: a host that
-// authorizes in LoadGraph checks the caller before it calls Fork.
+// is set replaces it in the whole fork, the subgraphs the step runs inside included. There are two exceptions.
+// DeleteOnCompletion is never inherited, and setting another FairnessKey without a FairnessWeight takes the default
+// weight. A nil Baggage keeps the original's, so the fork runs with the identity of the original's caller: pass an
+// empty object to clear it. The fork runs the graphs stored with the original, so LoadGraph is not called for them with
+// new Baggage: a host that authorizes in LoadGraph checks the caller before it calls Fork.
 //
-// The fork holds only what re-executing the step needs: the step, the subgraph calls it runs inside, and the
-// fan-outs it runs inside, each with every other branch as the original ended it. Its History starts there; the
-// steps before, and subgraphs called off that path, stay in the original. Inside a fan-out, a branch that failed,
-// was cancelled or was terminated in the original is still lost in the fork, so the fork fails, or is cancelled, at
-// the fan-in: fork the fork at that branch to re-run it as well, or fork at the fan-out step to re-run every branch.
-// An override at a step inside a branch counts as that branch's own write at the fan-in.
+// The fork holds only what re-executing the step needs: the step, the subgraph calls it runs inside, and the fan-outs
+// it runs inside, each with every other branch as the original ended it. Its History starts there; the steps before,
+// and subgraphs called off that path, stay in the original. Inside a fan-out, a branch that failed, was cancelled or
+// was terminated in the original is still lost in the fork, so the fork fails, or is cancelled, at the fan-in: fork the
+// fork at that branch to re-run it as well, or fork at the fan-out step to re-run every branch. An override at a step
+// inside a branch counts as that branch's own write at the fan-in.
 //
-// The fork can run a task while the original's call to it is still going. A flow can close, after Terminate for example,
-// before a task it was running returns, and that task runs on until it returns or its time budget ends. Fork does not
-// wait for it. The fork's steps have keys of their own, so an idempotency key taken from Flow.StepKey does not match the
-// original's. If an effect must not happen twice, have the task take its idempotency key from the flow's state, which the
-// fork keeps, and have the system that receives it enforce the key. If the two runs must not overlap at all, check that
-// the original's work has stopped before you fork it. Waiting out the step's time budget is enough only if the host and
-// the task honor the deadline.
+// The fork can run a task while the original's call to it is still going. A flow can close, after Terminate for
+// example, before a task it was running returns, and that task runs on until it returns or its time budget ends. Fork
+// does not wait for it. The fork's steps have keys of their own, so an idempotency key taken from Flow.StepKey does not
+// match the original's. If an effect must not happen twice, have the task take its idempotency key from the flow's
+// state, which the fork keeps, and have the system that receives it enforce the key. If the two runs must not overlap
+// at all, check that the original's work has stopped before you fork it. Waiting out the step's time budget is enough
+// only if the host and the task honor the deadline.
 //
-// An option out of range, or Baggage that is not a JSON object, is a 400, and Baggage over the size limit a 413. A flow
-// that is not closed, or is scheduled for deletion, is a 409. A 504 means the database did not confirm the commit in
-// time: the fork may exist, and a retry may make a second.
+// Returns 404 for an unknown key, and 409 while the root of the step's tree is open, even if the step's own subflow has
+// closed. A step of a deleted flow is a 404 too, or a 409 if the flow was deleted before it was archived and is not
+// removed yet. A step of a flow with DeleteOnCompletion is a 409 from the moment the flow completes. A malformed key,
+// an option out of range, Baggage that is not a JSON object, and stateOverrides that are not a JSON object, have an
+// invalid field name ([workflow.IsValidFieldName]) or hold text the database cannot store are a 400. Baggage, or a
+// state with the overrides applied, over 256 MB is a 413.
+//
+// Fork is not idempotent: each call makes another fork. A 504 means the database did not confirm the commit in time:
+// the fork may exist, and a retry may make a second. The outcome is as uncertain if, while Fork commits, ctx ends or
+// the connection to the database is lost, which is a 500, or Shutdown cancels the call, which is a 503.
 func (e *Engine) Fork(ctx context.Context, stepKey string, stateOverrides any, opts *workflow.FlowOptions) (flowKey string, err error) {
 	ctx, release, err := e.admitIngress(ctx, "fork")
 	if err != nil {
@@ -1625,11 +1697,15 @@ func (e *Engine) Fork(ctx context.Context, stepKey string, stateOverrides any, o
 	return e.forkFlow(ctx, stepKey, stateOverrides, opts)
 }
 
-// History returns a flow's steps, ordered by depth, each with its key, task, status, error, timing and links to
-// the steps before and after it. A step that ran a subgraph carries the child's key and steps in SubgraphKey and
-// SubHistory. The steps carry no State or Changes: Step returns one step's. Any flow key works, a subflow's
-// included, and so does an archived flow's. Returns 404 for an unknown key, including a flow deleted or marked for
-// deletion, and 400 for a malformed one.
+// History returns a flow's steps, ordered by depth, each with its key, task, status, error, timing and links to the
+// steps before and after it. A step that ran a subgraph carries the subflow's key and steps in SubgraphKey and
+// SubHistory; if it ran the subgraph again after a Retry, they are those of the latest run. The steps carry no State or
+// Changes: Step returns one step's.
+//
+// Any flow key works, a subflow's included, and so does an archived flow's. The result is not paged: a flow with a very
+// wide fan-out, or a large tree of subflows, returns every step at once. Returns 404 for an unknown key, including a
+// flow deleted or marked for deletion, as a DeleteOnCompletion flow is from the moment it completes, and 400 for a
+// malformed one.
 func (e *Engine) History(ctx context.Context, flowKey string) (steps []workflow.FlowStep, err error) {
 	ctx, release, err := e.admitIngress(ctx, "history")
 	if err != nil {
@@ -1640,9 +1716,11 @@ func (e *Engine) History(ctx context.Context, flowKey string) (steps []workflow.
 }
 
 // Summary returns one flow's summary by its key, as the lists return it: open or closed, archived or not.
-// FlowSummary.Subgraph tells a subflow from a root, RootFlowKey names the root, which the operations that change
-// a flow take, and ParentStepKey the step that called the child. Returns 404 for an unknown key, including a flow
-// deleted or marked for deletion, and 400 for a malformed one.
+// FlowSummary.Subgraph tells a subflow from a root. RootFlowKey names the root, whose key Terminate, Cancel, Delete and
+// Continue take, and ParentStepKey the step that called the subflow. Any flow key works, a subflow's included.
+//
+// Returns 404 for an unknown key, including a flow deleted or marked for deletion, as a DeleteOnCompletion flow is from
+// the moment it completes, and 400 for a malformed one.
 func (e *Engine) Summary(ctx context.Context, flowKey string) (summary *workflow.FlowSummary, err error) {
 	ctx, release, err := e.admitIngress(ctx, "summary")
 	if err != nil {
@@ -1652,16 +1730,17 @@ func (e *Engine) Summary(ctx context.Context, flowKey string) (summary *workflow
 	return e.summary(ctx, flowKey)
 }
 
-// Interrupts returns the prompts that a flow waits on: the interrupts, in the flow and in every subflow beneath it, that
-// have not been answered, in the order in which their steps were created. A flow is interrupted from its first prompt on,
-// while its other branches still run, so more may follow. A step that called a subgraph is not listed; the subflow's own
-// prompts are.
+// Interrupts returns the prompts that a flow waits on: the interrupts, in the flow and in every subflow beneath it,
+// that have not been answered, in the order in which their steps were created. A flow is interrupted from its first
+// prompt on, while its other branches still run, so more may follow. A step that called a subgraph is not listed; the
+// subflow's own prompts are.
 //
-// Any flow key works, a subflow's included. The list is empty for a flow that waits on nothing, and for one that is being
-// terminated, which takes no Resume. It is not paged: a flow with a very wide fan-out that waits in every branch returns
+// Any flow key works, a subflow's included. The list is empty for a flow that waits on nothing, a closed one included,
+// and for one that is being terminated, which takes no Resume. While a flow is Cancelling, the list can hold prompts
+// that are about to be withdrawn. It is not paged: a flow with a very wide fan-out that waits in every branch returns
 // all of them, each with its payload, at once.
 //
-// Returns 404 for an unknown key, including a deleted flow, and 400 for a malformed one.
+// Returns 404 for an unknown key, including a removed flow's, and 400 for a malformed one.
 func (e *Engine) Interrupts(ctx context.Context, flowKey string) (interrupts []workflow.Interrupt, err error) {
 	ctx, release, err := e.admitIngress(ctx, "interrupts")
 	if err != nil {
@@ -1671,10 +1750,14 @@ func (e *Engine) Interrupts(ctx context.Context, flowKey string) (interrupts []w
 	return e.interrupts(ctx, flowKey)
 }
 
-// Step returns one step by its key, as History lists it but with its State, the input it ran on, and its Changes,
-// what it wrote. Step keys come from History, from FlowSummary.ParentStepKey, and from a task's own flow.StepKey.
-// Returns 404 for an unknown key, for a step of a flow marked for deletion once its deletion is due (at once after
-// Delete, after the grace for DeleteOnCompletion), and 400 for a malformed one.
+// Step returns one step by its key, with its State, the input it ran on, and its Changes, what it wrote. It also
+// returns the payload of the step's interrupt, and PrevKey and NextKey, to walk the flow a step at a time. StartedAt,
+// EngineID, Parked and the subgraph fields are empty: History returns those.
+//
+// Step keys come from History, from Interrupts, from FlowSummary.ParentStepKey, and from a task's own flow.StepKey. A
+// step of an archived flow works too. Returns 404 for an unknown key, and for a step of a flow marked for deletion once
+// its deletion is due: at once after Delete, and about a minute after a DeleteOnCompletion flow completes. Returns 400
+// for a malformed key.
 func (e *Engine) Step(ctx context.Context, stepKey string) (step *workflow.FlowStep, err error) {
 	ctx, release, err := e.admitIngress(ctx, "step")
 	if err != nil {
@@ -1684,17 +1767,22 @@ func (e *Engine) Step(ctx context.Context, stepKey string) (step *workflow.FlowS
 	return e.step(ctx, stepKey)
 }
 
-// ListOpen returns the open flows - running or interrupted - matching query's filters, and its window on when each
-// last changed status (FlowSummary.UpdatedAt) if it sets one: at most Query.Limit of them, the most recently updated
-// first, ties broken by shard and then newest flow. Query.Limit is required; the window's bounds are not. A
-// Query.Status that is not open is a 400.
+// ListOpen returns the open flows, running or interrupted, that match query's filters, and its window on when each last
+// changed status (FlowSummary.UpdatedAt) if it sets one: at most Query.Limit of them, the most recently updated first,
+// ties broken by shard and then newest flow. Only root flows are listed, unless Query.IncludeSubgraphs is set.
+// Query.Limit is required, at most 65,536; the window's bounds are not. A Query.Status that is not open is a 400.
 //
 // It shows the latest flows as of now, and is not for paging: a flow that changes moves to the front, so a second call
-// for older flows could miss it. To see more of them, raise the Limit or narrow the filters.
-// The order across shards compares the times recorded by each shard's own database, so flows updated
-// within the clock skew between two shard servers may be listed out of order. A flow that closes leaves this list at
-// once for ListRecentlyClosed, and moves on to ListClosed when it is archived, about a minute later, longer while
-// archiving lags or fails. A flow deleted without archiving - DeleteOnCompletion, a retention of 0 - is never in ListClosed.
+// for older flows could miss it. To see more of them, raise the Limit or narrow the filters. The order across shards
+// compares the times recorded by each shard's own database, so flows updated within the clock skew between two shard
+// servers may be listed out of order.
+//
+// A flow that closes leaves this list at once for ListRecentlyClosed, and moves on to ListClosed when it is archived,
+// about a minute later, or longer while archiving lags or fails. A flow deleted without archiving is never in
+// ListClosed: at a retention of 0 no flow is, and a flow with DeleteOnCompletion that completes is in neither list.
+//
+// The list is whole or an error: if one shard does not answer, the call fails. Set Query.Shard to list the others one
+// at a time.
 func (e *Engine) ListOpen(ctx context.Context, query workflow.Query) (summaries []workflow.FlowSummary, err error) {
 	ctx, release, err := e.admitIngress(ctx, "list_open")
 	if err != nil {
@@ -1704,33 +1792,36 @@ func (e *Engine) ListOpen(ctx context.Context, query workflow.Query) (summaries 
 	return e.listOpen(ctx, query)
 }
 
-// ListClosed returns the closed flows - completed, failed, terminated or cancelled - matching query's filters within
+// ListClosed returns the closed flows (completed, failed, terminated or cancelled) that match query's filters within
 // its window on when each was archived (FlowSummary.ArchivedAt): the most recently archived first, ties broken by shard
-// and then newest flow. It returns the first Query.Limit of them and every other one archived in the same millisecond as
-// the last, so it can return more than Query.Limit. Flows are archived in batches that share a time, so on a busy
-// system that is often a few hundred more; with IncludeSubgraphs, a flow with a very large tree can add the whole tree.
+// and then newest flow. Only root flows are listed, unless Query.IncludeSubgraphs is set. It returns the first
+// Query.Limit of them and every other one archived in the same millisecond as the last, so it can return more than
+// Query.Limit. Flows are archived in batches that share a time, so on a busy system that is often a few hundred more;
+// with IncludeSubgraphs, a flow with a very large tree can add the whole tree.
 //
-// A flow is archived, and so listed here, about a minute after it closes, longer while archiving lags or fails; until then
-// it is in ListRecentlyClosed. Query.Limit and both of the window's bounds are required, and a Query.Status that is not
-// closed is a 400.
+// A flow is archived, and so listed here, about a minute after it closes, or longer while archiving lags or fails;
+// until then it is in ListRecentlyClosed. Query.Limit, at most 65,536, and both of the window's bounds are required,
+// and a Query.Status that is not closed is a 400.
 //
-// A window is cut to what the archive can hold: nothing before the retention's first day (SetRetention), nothing
-// archived after now; a window outside both returns no flows. What is left may reach at most 31 days of the archive -
-// today and the 30 before it, as much as the default retention keeps - or the call is a 400; split a longer range into
-// windows. Each day the window reaches is read on every shard, so a search over many days wants a low Limit. Times
-// compare to the millisecond. At a retention of 0 nothing
-// is archived, so nothing new is listed.
+// A window is cut to what the archive can hold: nothing before the retention's first day ([Engine.SetRetention]),
+// nothing archived after now; a window outside both returns no flows. What is left may reach at most 31 days of the
+// archive (today and the 30 before it, as much as the default retention keeps), or the call is a 400; split a longer
+// range into windows. Each day the window reaches is read on every shard, so a search over many days wants a low Limit.
+// Times compare to the millisecond. At a retention of 0 nothing is archived, so nothing new is listed.
 //
-// An archived flow never changes, so a caller can walk a time range: while a call returns Query.Limit flows or more, call
+// An archived flow never changes, so you can walk a time range: while a call returns Query.Limit flows or more, call
 // again with ToTime set to the ArchivedAt of the last one. ToTime is exclusive and no call splits a millisecond, so the
 // walk returns each flow once.
 //
-// A caller polling forward from its last check up to now sees each flow once, provided its newest
-// bound stays behind now by more than archiving a tree takes: flows archived together are stamped with their batch's
-// start, so they can appear after a later stamp has. That is seconds, but a tree too large for one batch is copied
-// over many and listed once the copy is done, stamped with the time it began - minutes, or hours for the very largest.
-// Archive times come from each shard's database and the window is cut by this process's clock, so flows within the
-// skew between them may be listed out of order, or, at a window's edge, missed.
+// If you poll forward instead, from the last check up to now, keep the newest bound behind now by more than archiving a
+// tree takes, and you see each flow once. Flows archived together are stamped with the time their batch began, so they
+// can appear after a later stamp has. That is seconds, but a tree too large for one batch is copied over many and
+// listed once the copy is done, stamped with the time it began: minutes, or hours for the very largest. Archive times
+// come from each shard's database and the window is cut by this process's clock, so flows within the skew between them
+// may be listed out of order, or, at a window's edge, missed.
+//
+// The list is whole or an error: if one shard does not answer, the call fails. Set Query.Shard to list the others one
+// at a time.
 func (e *Engine) ListClosed(ctx context.Context, query workflow.Query) (summaries []workflow.FlowSummary, err error) {
 	ctx, release, err := e.admitIngress(ctx, "list_closed")
 	if err != nil {
@@ -1748,20 +1839,25 @@ func (e *Engine) ListClosed(ctx context.Context, query workflow.Query) (summarie
 	return summariesOf(rows), nil
 }
 
-// ListRecentlyClosed returns the closed flows - completed, failed, terminated or cancelled - not archived yet, matching
-// query's filters and its window on when each closed (FlowSummary.UpdatedAt) if it sets one: at most Query.Limit of
-// them, the most recently closed first, ties broken by shard and then newest flow. Query.Limit is required; the
-// window's bounds are not. A Query.Status that is not closed is a 400.
+// ListRecentlyClosed returns the closed flows (completed, failed, terminated or cancelled) that are not archived yet
+// and match query's filters, and its window on when each closed (FlowSummary.UpdatedAt) if it sets one: at most
+// Query.Limit of them, the most recently closed first, ties broken by shard and then newest flow. Only root flows are
+// listed, unless Query.IncludeSubgraphs is set. Query.Limit is required, at most 65,536; the window's bounds are not. A
+// Query.Status that is not closed is a 400.
 //
-// A flow is listed here from when it closes until it is archived, about a minute later, longer while archiving lags or
-// fails, and then in ListClosed. To combine the two lists, call ListRecentlyClosed and then ListClosed, and drop
+// A flow is listed here from when it closes until it is archived, about a minute later, or longer while archiving lags
+// or fails, and then in ListClosed. To combine the two lists, call ListRecentlyClosed and then ListClosed, and drop
 // duplicates by FlowKey: a flow archived between the two calls is in both, while in the other order it could be in
-// neither. Together they are not every flow that ever closed: each call returns at most Limit flows, ListClosed covers
-// only its window, and a flow deleted without archiving is never in it.
+// neither. Together they are not every flow that ever closed: each call is held to its Limit, ListClosed covers only
+// its window, and a flow deleted without archiving is never in it.
 //
-// A flow marked for deletion is not listed. At a retention of 0 nothing is archived: a closed flow is listed here until
-// it is deleted, about a minute after it closes. Like ListOpen it shows the latest flows as of now and is not for
-// paging, and flows closed within the clock skew between two shard servers may be listed out of order.
+// A flow marked for deletion is not listed, which includes a flow with DeleteOnCompletion from the moment it completes.
+// At a retention of 0 nothing is archived: a closed flow is listed here until it is deleted, about a minute after it
+// closes. Like ListOpen it shows the latest flows as of now and is not for paging, and flows closed within the clock
+// skew between two shard servers may be listed out of order.
+//
+// The list is whole or an error: if one shard does not answer, the call fails. Set Query.Shard to list the others one
+// at a time.
 func (e *Engine) ListRecentlyClosed(ctx context.Context, query workflow.Query) (summaries []workflow.FlowSummary, err error) {
 	ctx, release, err := e.admitIngress(ctx, "list_recently_closed")
 	if err != nil {
@@ -1771,16 +1867,23 @@ func (e *Engine) ListRecentlyClosed(ctx context.Context, query workflow.Query) (
 	return e.listRecentlyClosed(ctx, query)
 }
 
-// Delete removes a closed flow and its subgraph subtree. An archived flow is gone from every read when Delete returns:
-// it is marked for deletion, and its rows are deleted in the background, as Purge's are. One not archived yet - the
-// minute after it closes - is marked for deletion too, and removed in the background shortly after,
-// without archiving it: History, Summary and Step return 404 for it immediately, though Snapshot, Fingerprint and Await
-// still report its outcome until it is removed, and calling Delete on it again is success. The same holds for
-// a flow archived so recently that its copy in the live tables is still being removed. Returns 404 for an unknown key,
-// including a flow already deleted from the archive; 400 for a subflow's key (address the root instead); and 409
-// for an open flow: Terminate it first. A flow being terminated is deleted once it closes, not archived: Delete records
-// that and returns, and calling it again before the close is success. Deleting many flows this way costs the database
-// what Purge does: see Purge.
+// Delete removes a closed flow and every subflow beneath it, addressed by the root's key. It marks the flow for
+// deletion and returns, and the database rows are deleted in the background.
+//
+// An archived flow is gone from every read when Delete returns. A flow not archived yet, normally one that closed
+// within the last minute, is removed shortly after, without archiving it. Until then the lists, History, Summary and
+// Step already leave it out, while Snapshot, Fingerprint, Await and Poll still report its outcome. The same holds for a
+// flow archived so recently that the engine is still cleaning up after the move.
+//
+// An open flow is a 409: Terminate it first. A flow being terminated is deleted once it closes, not archived: Delete
+// records that and returns.
+//
+// Returns 404 for an unknown key, including that of a flow already removed or deleted from the archive, and 400 for a
+// malformed key or a subflow's. Calling Delete again while the flow is still to be removed is success, so if you retry
+// a Delete whose response was lost, take both nil and a 404 as done.
+//
+// Each flow deleted costs the database writes in proportion to its rows, and dead rows to vacuum. To remove many flows,
+// a shorter retention ([Engine.SetRetention]) or PurgeBefore drops whole days at once.
 func (e *Engine) Delete(ctx context.Context, flowKey string) (err error) {
 	ctx, release, err := e.admitIngress(ctx, "delete")
 	if err != nil {
@@ -1790,27 +1893,30 @@ func (e *Engine) Delete(ctx context.Context, flowKey string) (err error) {
 	return e.deleteFlow(ctx, flowKey)
 }
 
-// Purge removes the closed flows ListClosed would list for a query, and their subgraph subtrees, oldest archived
-// first: at most Query.Limit roots in a call. A removed root is gone from the archive's reads and from every list when
-// the call returns; Snapshot, Fingerprint and Await of one archived so recently that its copy in the live tables is
-// still being removed keep reporting its outcome until that copy is gone. Each root is marked for deletion, and its
-// tree's rows are deleted in the background, so its storage is released later, or when its day drops.
-// dwarf_archive_deletions_pending counts marked trees the background deletion found and could not delete yet - held by
-// another transaction, or failing. A flow awaiting archival is not in ListClosed and Purge leaves it - ListRecentlyClosed lists it, and Delete schedules its removal by key. Open
-// flows are never touched, and a Query.Status that is not closed is a 400, as is IncludeSubgraphs (a subflow is
-// removed with its root).
+// Purge removes the closed flows ListClosed would list for a query, and every subflow beneath them, oldest archived
+// first: at most Query.Limit root flows in a call. Query.Limit (at most 65,536) and both bounds of the window are
+// required. The window is on when a flow was archived, and may reach at most 31 days of the archive, or the call is a
+// 400: purge a longer range a month at a time. A Query.Status that is not closed is a 400, as is IncludeSubgraphs,
+// since a subflow is removed with its root.
 //
-// Query.Limit (at most 65,536) and both bounds of the window are required; the window is ListClosed's, on when a flow
-// was archived, and may reach at most 31 days of the archive, or the call is a 400: purge a longer range a month at a
-// time. Returns how many roots it removed, and whether it is done: call it again until done is true. done is true when
-// the call found fewer matching roots than its limit and removed every one; it describes what the call found, and
-// covers only what is archived: a flow closed shortly before the call, still on its way to the archive, is not purged until a call
-// after it is archived. For an erasure that must also take those, confirm they have reached the archive and call
-// again, or Delete them by key. Archival failures can keep closed flows live beyond the usual minute.
+// Purge returns how many root flows it removed, and whether it is done: call it again until done is true. done is true
+// when the call found fewer matching flows than its limit and removed every one. If a shard does not answer, Purge
+// returns an error, and removed still counts the flows that the call did remove: call it again for the rest.
 //
-// Deleting rows writes in proportion to them and leaves dead rows for the database to vacuum; Purge is for removing
-// specific records, and bulk removal is the retention's (SetRetention) and PurgeBefore's, which drop whole days. That
-// vacuum competes with the work in flight, so run a large purge in off-peak hours.
+// Purge covers only what is archived, and never touches an open flow. A flow that closed about a minute ago or less is
+// still on its way to the archive, and stays there longer if archiving fails. For an erasure that must take those too,
+// confirm that they have reached the archive and call Purge again, or Delete them by key: ListRecentlyClosed lists
+// them.
+//
+// A removed flow is gone from every list, and from every read of the archive, when the call returns. For one archived
+// so recently that the engine is still cleaning up after the move, Snapshot, Fingerprint, Await and Poll keep reporting
+// the outcome until that is done. The rows of a removed flow are deleted in the background, so its storage is released
+// later, or when its day drops. The metric dwarf_archive_deletions_pending counts the flows that the background
+// deletion found and could not delete yet, because another transaction holds them or the deletion fails.
+//
+// Deleting rows writes in proportion to them and leaves dead rows for the database to vacuum. That vacuum competes with
+// the work in flight, so run a large purge in off-peak hours. Purge is for removing specific records: for bulk removal,
+// the retention ([Engine.SetRetention]) and PurgeBefore drop whole days.
 func (e *Engine) Purge(ctx context.Context, query workflow.Query) (removed int, done bool, err error) {
 	ctx, release, err := e.admitIngress(ctx, "purge")
 	if err != nil {
@@ -1820,9 +1926,13 @@ func (e *Engine) Purge(ctx context.Context, query workflow.Query) (removed int, 
 	return e.purge(ctx, query)
 }
 
-// ShardInfo reports, for every shard, whether it answers a trivial query and how fast. It returns a row per
-// shard even when some are down, with the failure recorded on that shard's row, so it is the call to make when a
-// shard is suspect. It reads no table, so it costs the same however large the shards grow.
+// ShardInfo reports, for every shard, whether it answers a trivial query and how fast. It returns a row per shard, in
+// the order of their indexes, even when some are down, with the failure recorded on that shard's row, so it is the call
+// to make when a shard is suspect. It reads no table, so it costs the same however large the shards grow.
+//
+// Pass a ctx with a deadline, since a shard that hangs holds the call until ctx ends, or for about 30 seconds. When ctx
+// ends, the shards that have not answered carry its error on their rows, and ShardInfo itself returns no error. So a
+// ctx that is cancelled early makes healthy shards look down.
 func (e *Engine) ShardInfo(ctx context.Context) (shards []ShardSummary, err error) {
 	ctx, release, err := e.admitIngress(ctx, "shard_info")
 	if err != nil {
@@ -1838,18 +1948,19 @@ func (e *Engine) ShardInfo(ctx context.Context) (shards []ShardSummary, err erro
 }
 
 // Await blocks until a flow stops, then returns its outcome: it closes, or it is interrupted and waits for a Resume
-// (FlowOutcome.Stopped). An interrupted flow being terminated waits for no Resume, so Await waits for it to close; one
-// that is Cancelling may have its prompt withdrawn, so Await waits until it is not.
-// Running out of time is an error; the flow is unaffected and keeps running, and the caller still holds the key to
-// Await/Snapshot/Terminate it later.
+// ([workflow.FlowOutcome.Stopped]). A flow that failed, or was terminated or cancelled, is an outcome and not an error,
+// so check FlowOutcome.Status. An interrupted flow being terminated waits for no Resume, so Await waits for it to
+// close; one that is Cancelling may have its prompt withdrawn, so Await waits until it is not. Any flow key works, a
+// subflow's included, and so does an archived flow's.
 //
-// Pass a ctx with a deadline. It is the only bound on the wait - a flow can run for as long as its work
-// takes, and there is no notification the engine could time out on instead. A ctx without one is honored
-// for a long fixed budget and then times out, which is a guard against blocking forever, not a wait to
-// design around. A caller whose own deadline is shorter than the flow wants Poll, not Await.
+// Pass a ctx with a deadline. It is the only bound on the wait, since a flow can run for as long as its work takes. A
+// ctx without one times out after 15 minutes, which is a guard against blocking forever, not a wait to design around.
+// If your deadline is shorter than the flow, use Poll instead.
 //
-// A wait that runs out - the ctx's deadline or that fallback budget - returns a 408 error that satisfies
-// errors.Is(err, context.DeadlineExceeded).
+// A wait that runs out, at ctx's deadline or after those 15 minutes, returns a 408 error that satisfies errors.Is(err,
+// context.DeadlineExceeded). If ctx is cancelled, the 408 satisfies errors.Is(err, context.Canceled) instead. The flow
+// is unaffected and keeps running, and you still hold the key to Await, Snapshot or Terminate it later. Returns 404 for
+// an unknown key, including a removed flow's, and 400 for a malformed one.
 func (e *Engine) Await(ctx context.Context, flowKey string) (outcome *workflow.FlowOutcome, err error) {
 	ctx, release, err := e.admitIngress(ctx, "await")
 	if err != nil {
@@ -1859,13 +1970,18 @@ func (e *Engine) Await(ctx context.Context, flowKey string) (outcome *workflow.F
 	return e.awaitStopped(ctx, flowKey)
 }
 
-// Poll returns a flow's current outcome, blocking up to the ctx deadline for it to stop. Unlike Await, a ctx
-// timeout is not an error: it returns the current outcome, which has not stopped (Stopped() reports false), so a
-// caller bridging a long-running flow to a bounded request (e.g. an HTTP poll) can answer within its budget and
-// re-poll. An interrupted flow being terminated comes back that way. A real failure still returns an error.
+// Poll returns a flow's current outcome, blocking up to the ctx deadline for the flow to stop. Unlike Await, it does
+// not take a ctx that ends for an error: it returns the outcome it last read, which has not stopped
+// ([workflow.FlowOutcome.Stopped] reports false), so a caller that bridges a long-running flow to a bounded request,
+// such as an HTTP poll, can answer within its budget and poll again. If ctx ends before Poll has read the flow at all,
+// it reports the flow as running. An interrupted flow being terminated, or one that is Cancelling, has not stopped
+// either.
 //
-// The ctx deadline IS the budget, so pass one; without it Poll blocks on the same long fallback budget as
-// Await before answering, which is rarely what a polling caller wants.
+// The ctx deadline is the budget, so pass one. Without it Poll blocks for up to 15 minutes before it answers, which is
+// rarely what a polling caller wants.
+//
+// A real failure still returns an error: a 404 for an unknown key, including a removed flow's, and a 400 for a
+// malformed one. A flow that failed, or was terminated or cancelled, is an outcome and not an error.
 func (e *Engine) Poll(ctx context.Context, flowKey string) (outcome *workflow.FlowOutcome, err error) {
 	ctx, release, err := e.admitIngress(ctx, "poll")
 	if err != nil {
@@ -1882,22 +1998,26 @@ func (e *Engine) Poll(ctx context.Context, flowKey string) (outcome *workflow.Fl
 	return outcome, err
 }
 
-// Run creates, starts, and awaits a flow in one call, returning the new flow's key alongside its outcome
-// (the key is the flow's identity, not part of the outcome). opts carries scheduling and the opaque host
-// Baggage; nil opts uses defaults.
+// Run creates, starts, and awaits a flow in one call, returning the new flow's key alongside its outcome. The flow has
+// stopped then: it has closed, or it is interrupted and waits for a Resume. A flow that failed, or was terminated or
+// cancelled, is an outcome and not an error, so check FlowOutcome.Status. initialState and opts are Create's: a struct
+// or a map, or nil for an empty state, and the flow's policy, with nil for the defaults.
 //
-// Error semantics differ by phase. A create failure returns flowKey "" and a nil outcome: the create was not
-// confirmed, and usually no flow exists. Two can leave a flow with no key to name it, so running again after either may
-// create a second: a 504, where the database did not confirm the commit in time, and a 503 from a Shutdown that
-// cancelled the call as its commit landed (see Shutdown). An error from the host's LoadGraph is a create failure,
-// returned with its own status code. An
-// await failure - most commonly the caller's ctx expiring before the flow stops - leaves the flow running
-// (it is durable and not bound to this call) and returns its flowKey with a nil outcome and the error, so
-// the caller keeps a handle to Await/Snapshot/Terminate it later. Run never terminates the flow
-// on the caller's behalf; a caller that wants the flow torn down on timeout calls Terminate explicitly. As
-// with Await, a wait that runs out returns a 408 error that satisfies errors.Is(err,
-// context.DeadlineExceeded). A database that did not answer the wait in time is a 504 with the flowKey: await it,
-// rather than run again.
+// Pass a ctx with a deadline. It bounds the wait, and without one the wait times out after 15 minutes.
+//
+// If Run returns an error, look at flowKey. With a key, the flow exists and only the wait failed, most commonly because
+// ctx ended first. The flow keeps running, as it is durable and not bound to this call, and you can Await, Snapshot or
+// Terminate it by the key. Do not run it again, which would create a second flow, whatever the status code. Run never
+// terminates the flow on your behalf, so call Terminate if you want it torn down on a timeout. A wait that runs out is
+// a 408 that satisfies errors.Is(err, context.DeadlineExceeded), or errors.Is(err, context.Canceled) if ctx was
+// cancelled. A database that did not answer the wait in time is a 504, and a Shutdown during the wait is a 503.
+//
+// An empty flowKey means that the create was not confirmed, and usually no flow exists. An error from the host's
+// LoadGraph is such a failure, and is returned with its own status code. An invalid argument is a 400, and an initial
+// state or Baggage over 256 MB a 413. But a flow can exist, with no key to name it, if the call was cut short as the
+// create committed. That is a 504 if the database did not confirm the commit in time, a 500 if ctx ended or the
+// connection to the database was lost, and a 503 if Shutdown cancelled the call. Running again after one of these may
+// create a second flow.
 func (e *Engine) Run(ctx context.Context, workflowURL string, initialState any, opts *workflow.FlowOptions) (flowKey string, outcome *workflow.FlowOutcome, err error) {
 	ctx, release, err := e.admitIngress(ctx, "run")
 	if err != nil {
@@ -1907,23 +2027,31 @@ func (e *Engine) Run(ctx context.Context, workflowURL string, initialState any, 
 	return e.run(ctx, workflowURL, initialState, opts)
 }
 
-// Continue creates and runs a new flow from the completed root flow flowKey names: the new flow starts from that
-// flow's final state with additionalState folded in as a fan-in folds one branch's value - a field it gives a value
-// through the field's reducer, the final state's value first, while a field it leaves out, or sets to nil under a
-// reducer, keeps its value - and runs the same graph.
+// Continue creates and runs a new flow from the completed root flow that flowKey names, archived or not, and returns
+// the new flow's key. The new flow runs the same graph and starts from the final state of the flow it continues, with
+// additionalState, a struct or a map, combined into it. A field that has a reducer in the graph combines the two
+// values, the final state's first; if additionalState leaves the field out or sets it to nil, the field keeps its
+// value. A field without a reducer takes the value from additionalState, and nil deletes it.
 //
 // The new flow inherits the policy of the one it continues: nil opts, or an option left unset, keeps that flow's value,
-// and one that is set replaces it (see workflow.FlowOptions). The graph is the one stored with that flow, so LoadGraph
-// is not called for it with new Baggage: a host that authorizes in LoadGraph checks the caller before it calls Continue.
+// and one that is set replaces it. There are two exceptions. DeleteOnCompletion is never inherited, and setting another
+// FairnessKey without a FairnessWeight takes the default weight. A nil Baggage keeps that flow's, so the new flow runs
+// with the identity of its caller: pass an empty object to clear it. The graph is the one stored with that flow, so
+// LoadGraph is not called for it with new Baggage: a host that authorizes in LoadGraph checks the caller before it
+// calls Continue.
 //
-// Continue builds on the flow it is given, so continuing one flow twice makes two successors; a caller that
-// chains flows continues the key each Continue returns. Like Create, it is not idempotent: a Continue retried
-// after a lost response makes a second flow, and a 504 means the database did not confirm its commit in time.
+// Continue builds on the flow it is given, so continuing one flow twice makes two successors; a caller that chains
+// flows continues the key each Continue returns. Like Create, it is not idempotent: a Continue retried after a lost
+// response makes a second flow. A 504 means the database did not confirm its commit in time, so the flow may exist. The
+// outcome is as uncertain if, while Continue commits, ctx ends or the connection to the database is lost, which is a
+// 500, or Shutdown cancels the call, which is a 503.
 //
-// It returns 404 for an unknown key, 400 for a subflow's key, an option out of range, Baggage that is not a JSON
-// object, or additionalState holding an invalid field name (workflow.IsValidFieldName) or text the database cannot
-// store, 413 for a state or Baggage over the size limit, and 409 for a flow that is not completed or is scheduled for
-// deletion.
+// It returns 404 for an unknown key, and 409 for a flow that is not completed. A deleted flow is a 404 too, or a 409 if
+// it was deleted before it was archived and is not removed yet. A flow with DeleteOnCompletion is a 409 from the moment
+// it completes. A malformed key, a subflow's key, an option out of range, and Baggage that is not a JSON object are a
+// 400. So is an additionalState that is not a JSON object, has an invalid field name ([workflow.IsValidFieldName]),
+// holds text the database cannot store, or gives a field a value that its reducer cannot combine. A combined state or
+// Baggage over 256 MB is a 413.
 func (e *Engine) Continue(ctx context.Context, flowKey string, additionalState any, opts *workflow.FlowOptions) (nextKey string, err error) {
 	ctx, release, err := e.admitIngress(ctx, "continue")
 	if err != nil {

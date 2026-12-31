@@ -18,11 +18,10 @@ package workflow
 
 import "time"
 
-// FlowStep is a single step in a flow's execution history.
+// FlowStep is one step of a flow: one task, and what came of running it. A task that retries stays the same step.
 //
-// Engine.History returns every step of a flow without its data: State, Changes and InterruptPayload are
-// empty there, as are PrevKey and NextKey. Engine.Step returns one step with its data and navigation keys,
-// and leaves StartedAt, EngineID, Parked and the subgraph fields empty.
+// Engine.History returns every step of a flow, but leaves State, Changes, InterruptPayload, PrevKey and NextKey empty.
+// Engine.Step returns one step with those fields, but leaves StartedAt, EngineID, Parked and the subgraph fields empty.
 type FlowStep struct {
 	// StepKey identifies the step; pass it to Engine.Step or Engine.Fork.
 	StepKey string `json:"stepKey,omitzero"`
@@ -30,79 +29,87 @@ type FlowStep struct {
 	// parallel branches of a fan-out share a depth, and a subgraph's steps continue from their caller's depth.
 	// It is informational; PredecessorKey and SuccessorKey record the execution graph.
 	StepDepth int `json:"stepDepth,omitzero"`
-	// TaskName is the graph task the step ran.
+	// TaskName is the name of the step's task in the graph.
 	TaskName string `json:"taskName,omitzero"`
-	// Attempt is the step's zero-based retry counter, as the task reads it with Flow.Attempt.
+	// Attempt is how many times the task has retried with Flow.Retry: 0 until the first retry.
 	Attempt int `json:"attempt,omitzero"`
-	// Redeliveries counts the host's redeliveries of the step since it last started over or got its answer, as
-	// Flow.Redeliveries reads it.
+	// Redeliveries is how many times the host has asked for the task to be delivered again with Flow.Redeliver. It goes
+	// back to 0 when the task retries, when its interrupt is answered and when its subgraph returns.
 	Redeliveries int `json:"redeliveries,omitzero"`
-	// EngineID identifies the engine replica that handled this step: the replica that executed
-	// its most recent attempt once dispatched, or created it before it ran. It is a random
-	// per-process value that changes when a replica restarts, so it is a correlation and
-	// work-distribution signal (which replica ran this step), not a stable address. Zero when unset.
+	// EngineID identifies the engine replica that last ran the step or, for a step that has not run yet, the one that
+	// created it. It is the ID given to SetEngineID, or else a random one that changes whenever the replica restarts, so
+	// it can tell you which steps ran on the same replica, but it is not an address.
 	EngineID int64 `json:"engineID,omitzero"`
-	// PredecessorKey and SuccessorKey are the keys of this step's neighbors in its flow's execution
-	// graph, empty where none is recorded. Not every edge is recorded on both ends: a fan-out step's
-	// SuccessorKey names only its first branch, while every branch names the fan-out step as
-	// PredecessorKey; and each step joining a fan-in names the fan-in step as SuccessorKey. A flow's full
-	// edge set is the union of the pairs of all its steps.
+	// PredecessorKey and SuccessorKey are the keys of the steps before and after this one in the same flow, or empty where
+	// none is recorded. Where branches fork or join, not every edge is recorded at both of its ends. The first step of
+	// every branch has the fan-out step as its PredecessorKey, but the SuccessorKey of the fan-out step names only the
+	// first branch. The last step of every branch has the fan-in step as its SuccessorKey. To draw the whole graph,
+	// combine the edges that all steps of the flow give you.
 	PredecessorKey string `json:"predecessorKey,omitzero"`
 	SuccessorKey   string `json:"successorKey,omitzero"`
-	// PrevKey and NextKey are the step keys of the previous and next steps on a linear walk of the
-	// execution timeline. Unlike PredecessorKey and SuccessorKey, the walk passes through subgraphs:
-	// it skips the subgraph caller step, entering the subflow at its first step and leaving it to
-	// the caller's neighbor in the parent flow. Set only by Engine.Step; empty in History.
+	// PrevKey and NextKey are the keys of the previous and the next step when you walk through the flow one step at a
+	// time. Unlike PredecessorKey and SuccessorKey, they lead through subgraphs: instead of the step that called a
+	// subgraph, you get the steps of the subgraph, and after its last step the one that follows the caller. Only
+	// Engine.Step sets them.
 	PrevKey string `json:"prevKey,omitzero"`
 	NextKey string `json:"nextKey,omitzero"`
-	// Subgraph reports that the step called a subgraph. SubgraphKey is the subflow's key, SubgraphURL and
-	// SubgraphName are the child workflow's URL and display name, SubgraphDepth is how many subgraph levels
-	// below its root the child is (as FlowSummary.Depth), and SubHistory is the subflow's own history, nested
-	// the same way. When the step called its subgraph more than once (a Retry), they describe the latest call. Set
-	// only by Engine.History; empty from Engine.Step.
+	// Subgraph reports whether the step called a subgraph, which the other fields here describe. SubgraphKey is the key
+	// of the flow that ran the subgraph. SubgraphURL and SubgraphName are the URL and the name of its workflow.
+	// SubgraphDepth is how many levels it is below the root flow. SubHistory holds its steps, with their own subgraphs
+	// nested in the same way. If a retry made the step call its subgraph again, they describe the latest call. Only
+	// Engine.History sets them.
 	//
-	// SubgraphKey is a read handle: pass it to Engine.Snapshot for the child's result, or to Await, Poll,
-	// Fingerprint or History. Resume takes it too, to answer an interrupt of the child.
-	// The other operations that change a flow (Terminate, Cancel, Delete, Continue) reject it; they take the root's key.
+	// You can pass SubgraphKey to the operations that read a flow, such as Engine.Snapshot for the result of the subgraph,
+	// and to Resume, to answer an interrupt in it. Terminate, Cancel, Delete and Continue refuse it, because they take the
+	// key of the root flow.
 	Subgraph      bool       `json:"subgraph,omitzero"`
 	SubgraphKey   string     `json:"subgraphKey,omitzero"`
 	SubgraphURL   string     `json:"subgraphURL,omitzero"`
 	SubgraphName  string     `json:"subgraphName,omitzero"`
 	SubgraphDepth int        `json:"subgraphDepth,omitzero"`
 	SubHistory    []FlowStep `json:"subHistory,omitzero"`
-	// State is the step's input: the state the task received.
+	// State is the input of the step: the state that the task received.
 	State State `json:"state,omitzero"`
-	// Changes is what the task wrote: each field it wrote holds its new value, and a field it deleted holds
-	// null. The field's value after the step is in what follows it: the next step's State in a linear chain (a
-	// forEach branch's also holds its element), the fan-in's State after a branch's last step, which combines the
-	// branches' values through the field's reducer, and the flow's final state after a terminal step.
+	// Changes is what the task wrote. A field that it wrote has its new value, and one that it deleted is null. If the
+	// error of the task went to its onError transition, Changes has the error in the field "onErr".
+	//
+	// To see a field's value after the step, look at the State of the next step, or at the final state of the flow after
+	// the last one. After the last step of a branch, that is the State of the fan-in, where the field's reducer has
+	// combined the values of all branches.
 	Changes State `json:"changes,omitzero"`
-	// InterruptName is the name the step last interrupted under: the one the task passed to Flow.Interrupt, or the one
-	// the engine generated if that was empty. It stays once the interrupt is answered, and is empty if the step never
-	// interrupted.
+	// InterruptName is the name of the step's latest interrupt: the one that the task passed to Flow.Interrupt, or the
+	// one that the engine generated if that was empty. It stays after the interrupt is answered, and is empty if the step
+	// never interrupted.
 	InterruptName string `json:"interruptName,omitzero"`
-	// InterruptPayload is the payload the task passed to Flow.Interrupt, if it interrupted.
+	// InterruptPayload is the payload that the task passed to Flow.Interrupt with the latest interrupt.
 	InterruptPayload State `json:"interruptPayload,omitzero"`
-	// Status is the step's status: one of the Status constants.
+	// Status is the status of the step: one of the Status constants. A step whose error went to its onError transition is
+	// "completed", not "failed".
 	Status string `json:"status,omitzero"`
-	// Parked reports whether the step's dispatch is held: a subgraph caller waiting on its child, or a pending step
-	// waiting out a sleep or a backoff of more than a minute, held until shortly before it is due. A terminal step is
-	// never parked.
+	// Parked reports whether the engine has set the step aside: because it waits for the subgraph that it called, or for a
+	// sleep or a backoff of more than a minute. A step that sleeps stops being parked during the last minute before it is
+	// due. A step that has ended is never parked.
 	Parked bool `json:"parked,omitzero"`
-	// Error is the step's error message, empty when it has none. A message over 16 KB is cut to that size and
-	// ends with " ... [truncated]".
+	// Error is the message of the error that ended the step, a cancellation or a termination included. If the error went
+	// to the step's onError transition, Error is empty, and Changes has the error in "onErr". One case has both: after
+	// Cancel, a step that called a subgraph and then returned an error of its own keeps that error here, while its onError
+	// transition receives the cancellation. A message over 16 KB is cut to that size and ends with " ... [truncated]".
 	Error string `json:"error,omitzero"`
 	// CreatedAt is when the step was created.
 	CreatedAt time.Time `json:"createdAt,omitzero"`
-	// StartedAt is when the worker first dispatched the current attempt of this step.
-	// Use HasStarted to gate reads.
+	// StartedAt is when the step first began to run. A retry does not change it, nor does the wait for a redelivery, an
+	// interrupt or a subgraph, so the time from StartedAt to UpdatedAt of a step that has ended includes them all. If the
+	// replica that runs the first attempt is lost, the step starts over with a new StartedAt. The time is meaningful only
+	// if HasStarted reports true, and Engine.Step leaves it zero.
 	StartedAt time.Time `json:"startedAt,omitzero"`
 	// UpdatedAt is when the step was last updated.
 	UpdatedAt time.Time `json:"updatedAt,omitzero"`
 }
 
-// HasStarted reports whether StartedAt is a real dispatch timestamp rather than a placeholder recorded
-// when the step was created. True for running, interrupted and any terminal status; false for pending.
+// HasStarted reports whether the step has begun to run, going by its Status: true for a step that is running,
+// interrupted or has ended, and false for a pending one. Until then, the StartedAt that Engine.History returns is only
+// when the step was created. A step that waits to retry is pending as well, so HasStarted reports false for it although
+// it has run before.
 func (s FlowStep) HasStarted() bool {
 	switch s.Status {
 	case StatusRunning, StatusCompleted, StatusFailed, StatusTerminated, StatusCancelled, StatusInterrupted:

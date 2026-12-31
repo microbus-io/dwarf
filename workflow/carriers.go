@@ -28,29 +28,32 @@ import (
 	"github.com/microbus-io/errors"
 )
 
-// CarrierVersion is the newest version of the Flow's JSON format that this build reads and writes. Every
-// encoding of a Flow carries its version in the "v" field. A Flow encodes in the version it was decoded with,
-// or in CarrierVersion if it was never decoded, so a task server replies in the version its request came in
-// and an older host can read the reply.
+// CarrierVersion is the newest version of a Flow's JSON format that this build reads and writes. The JSON of a Flow
+// holds its version in the "v" field. A Flow is encoded in the version that it was decoded with, or in CarrierVersion
+// if it was never decoded. So a task server replies in the version of its request, and an older host can read the
+// reply.
 //
-// Decoding fails with status 400 when "v" is missing (the sender predates the versioned format) or is not a
-// positive integer, and with status 501, naming both versions, when it is newer than CarrierVersion. An older
-// version this build still reads is accepted.
+// Decoding fails with status 400 if "v" is missing or is not a positive integer, and with status 501 if it is newer
+// than CarrierVersion, in which case the error names both versions. An older version that this build still reads is
+// accepted.
 const CarrierVersion = 1
 
-// Carrier is one direction of a Flow's JSON format, for carrying a task across a process boundary. It
-// encodes only that direction's fields and, when decoding, applies only those fields to its Flow and ignores
-// the rest of the body. Pass it to encoding/json/v2, or to encoding/json, wherever a value goes:
+// Carrier is one direction of a Flow's JSON format, for a task that runs in another process than its host. It encodes
+// only the fields of its direction. When decoding, it sets only those fields on its Flow and ignores the rest of the
+// body. Pass it to encoding/json/v2, or to encoding/json, wherever a value goes:
 //
 //	body, err := json.Marshal(workflow.RequestCarrier(flow))         // host: send the request
 //	err = json.UnmarshalRead(r.Body, workflow.RequestCarrier(&flow)) // task server: read it
 //	err = json.MarshalWrite(w, workflow.ResultCarrier(&flow))        // task server: send the result
-//	err = json.Unmarshal(respBody, workflow.ResultCarrier(flow))      // host: read it onto the flow
+//	err = json.Unmarshal(respBody, workflow.ResultCarrier(flow))     // host: read it onto the flow
 //
-// Both are optional: a Flow's own MarshalJSON and UnmarshalJSON carry every field in both directions, and the
-// engine reads back only the task's changes and control signals either way. The carriers leave the request's
-// state out of the result, which can halve what crosses the wire for a large state, and keep a
-// reply from writing anything onto the host's Flow but the task's changes and control signals.
+// The carriers are optional. A Flow's own MarshalJSON and UnmarshalJSON carry every field in both directions, and
+// either way the engine reads only the task's changes and control signals from the reply. The carriers leave the state
+// out of the result, which can halve what crosses the wire if the state is large, and keep a reply from setting
+// anything else on the host's Flow.
+//
+// Durations cross the wire as whole milliseconds. A Sleep is rounded down, and the delays of a Retry are rounded up, so
+// that a short delay does not become none.
 type Carrier interface {
 	json.MarshalerTo
 	json.UnmarshalerFrom
@@ -58,19 +61,28 @@ type Carrier interface {
 	json.Unmarshaler
 }
 
-// RequestCarrier returns the request direction of f's JSON format, from host to task server: the state, the changes
-// of the step's earlier runs, the flow and step keys, the timestamps, the attempt and the redeliveries, how an
-// earlier Interrupt or Subgraph was resolved, and the flow's cancellation when the step runs after its flow was
-// cancelled. It carries no control signals. Decoding sets
-// those fields on f and clears its control signals, so a request cannot arm one.
+// RequestCarrier returns the request direction of f's JSON format, from host to task server. It holds:
+//   - the state, and the changes of the step's earlier runs, which the state already includes
+//   - the flow key and the step key, the timestamps, the attempt and the redeliveries
+//   - the answer to an earlier Interrupt, or the result of an earlier Subgraph
+//   - the flow's cancellation, if the step runs after its flow was cancelled
+//
+// Decoding sets those fields on f. It also clears f's control signals, such as a Goto or a Retry, so a request cannot
+// hold one.
 func RequestCarrier(f *Flow) Carrier {
 	return &requestCarrier{f: f}
 }
 
-// ResultCarrier returns the result direction of f's JSON format, from task server to host: the step's changes
-// and its control signals (Goto, Retry and its backoff, Sleep, Interrupt with its name and payload, Subgraph and its input).
-// Decoding sets those fields on f and leaves everything else it holds as it was. A reply that arms Redeliver decodes
-// too, so that the host's ValidateResult refuses it: Redeliver is the host's, never a task's.
+// ResultCarrier returns the result direction of f's JSON format, from task server to host: the step's changes, and the
+// control signals Goto, Retry with its backoff, Sleep, Interrupt with its name and payload, and Subgraph with its
+// input. Decoding sets those fields on f and leaves everything else as it was, the state included, so f's getters do
+// not return what the task wrote.
+//
+// The changes of the reply replace those that f holds. A task server that does not build its reply from the decoded
+// Flow must therefore start from the changes in the request, or what the step's earlier runs wrote is lost.
+//
+// A reply from a task that called Redeliver decodes without an error, so that the host's [ValidateResult] can refuse
+// it.
 func ResultCarrier(f *Flow) Carrier {
 	return &resultCarrier{f: f}
 }
@@ -111,9 +123,9 @@ type flowJSON struct {
 	StepCreatedAt             time.Time           `json:"stepCreatedAt,omitzero"`
 }
 
-// MarshalJSON encodes every field of the Flow, both directions, in the version it was decoded with (or
-// CarrierVersion). A host or task server may use it as the wire format; RequestCarrier and ResultCarrier
-// encode one direction each.
+// MarshalJSON encodes every field of the Flow, those of a request and those of a result, in the version that the Flow
+// was decoded with, or in CarrierVersion if it was never decoded. A host or a task server may use it as its wire
+// format, while RequestCarrier and ResultCarrier encode one direction each.
 func (f *Flow) MarshalJSON() ([]byte, error) { return jsonv1.Marshal(f) }
 
 // MarshalJSONTo writes the Flow as MarshalJSON describes.
@@ -124,8 +136,9 @@ func (f *Flow) MarshalJSONTo(enc *jsontext.Encoder) error {
 	return json.MarshalEncode(enc, w, wireOptions)
 }
 
-// UnmarshalJSON decodes every field of the Flow, both directions, replacing what it held. It fails on a body
-// whose "v" is missing, malformed or newer than CarrierVersion; see CarrierVersion.
+// UnmarshalJSON decodes every field of the Flow, those of a request and those of a result, and replaces what the Flow
+// held. It fails with status 400 if the version in "v" is missing or is not a positive integer, and with status 501 if
+// it is newer than CarrierVersion. On an error, the Flow is unchanged.
 func (f *Flow) UnmarshalJSON(data []byte) error { return json.Unmarshal(data, f) }
 
 // UnmarshalJSONFrom reads the Flow as UnmarshalJSON describes.

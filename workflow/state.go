@@ -28,51 +28,49 @@ import (
 	"github.com/microbus-io/errors"
 )
 
-// State is a JSON-serializable key/value carrier for workflow data. Values are read and written through its
-// methods - Get for a typed read into a caller pointer, Set to store, Has/IsDeleted/Len/Del/Clear to inspect
-// and remove, Names to iterate. It wraps a map and is a reference type: methods take a value receiver yet
-// mutate through to every copy of the State sharing that map.
+// State holds the fields of a flow's state, each a name with a JSON value. Set stores a Go value, Get and the typed
+// getters read one, Del and Clear remove fields, and Names iterates them.
 //
-// The surface is a 2x2 over one question, what the CALLER holds:
+// These are the ways in and out, by what you hold:
 //
 //	                 in                      out
 //	Go value    Set, NewState(v)        Get, GetInt/GetString/..., Parse
 //	JSON        SetJSON, NewState(b)    GetJSON, MarshalJSON
 //
+// State refers to shared data, as a map does: a copy made by assignment sees the same writes, so use Clone for an
+// independent one. The zero State is empty and can be read, but storing a field in it panics. To write, start with
+// [NewState], UnmarshalJSON or Clone. Several goroutines can read a State at once, but not while one writes to it.
+//
 // # Values are stored as JSON
 //
-// A field is held as its JSON encoding and decoded only when read. That is what lets a large field be
-// carried through a step without being expanded into a Go value for the duration - a step's state is a full
-// input snapshot, so most fields on most steps are carried rather than read.
+// A field is held as JSON, and decoded only when you read it. So a large field that a step only carries along costs the
+// size of its JSON, not that of the Go value.
 //
-// The price is that the Go TYPE is not preserved across a store: JSON has one number type, so a value stored
-// as an int and read into an any comes back a float64. Read through a typed getter (GetInt, GetString, ...)
-// or through Get with a typed target and you get the type you asked for; only an untyped read is
-// float64-domain. Integers beyond ±2^53 are not supported and may be rounded: hold a large
-// number, such as a 64-bit ID, as a string.
-//
-// A zero State is empty and safe to read (Get, Has, Len, Names, MarshalJSON all work on it), but the
-// mutating methods do not allocate, so one must be initialized via NewState or UnmarshalJSON before
-// Set/Apply.
+// The Go type of a value is not kept. JSON has one number type, so a value stored as an int and read into an any comes
+// back as a float64. If you read with a typed getter, or with Get into a typed target, you get the type that you ask
+// for. Integers beyond ±2^53 are not supported and may be rounded: hold a larger number, such as a 64-bit ID, as a
+// string.
 type State struct {
 	d map[string]jsontext.Value
 }
 
-// NewState builds a State from its arguments, in one of two mutually exclusive modes.
+// NewState builds a State from its arguments, in one of two ways. With no arguments, the State is empty and ready to
+// use.
 //
-// A single argument is normalized into a state map. A []byte or jsontext.Value is treated as raw JSON and
-// must be an object (an empty/nil slice or a JSON "null" yields an empty State; any other non-object is an
-// error - see UnmarshalJSON) - this is the one-liner for turning a stored JSON object back into a State:
-// state, _ := NewState(stateJSON). A nil argument, including a nil map or pointer, yields an empty State. A
-// State is already normalized, so it is shallow-copied. Any other value - a map, a struct, or any
-// JSON-marshalable value - is marshalled once and split into its top-level fields, each held as JSON just as
-// Set would hold it; it must marshal to a JSON object. This is the normalizer for a caller-supplied value at
-// an API boundary: wrap it in NewState. It does NOT validate value ranges: an integer beyond ±2^53 may be
-// rounded (hold it as a string instead), and the engine refuses a NUL character in a string, which the database
-// cannot store (base64-encode binary data instead).
+// A single argument is a whole state:
+//   - A []byte or a jsontext.Value is JSON, and must hold an object. An empty one and a JSON null give an empty State.
+//   - A nil, including a nil map or pointer, gives an empty State.
+//   - A State is copied, so that writes to one do not affect the other.
+//   - Any other value, such as a map or a struct, is marshalled to JSON, and must give an object. Its fields are then
+//     held as Set would hold them.
 //
-// Two or more arguments are variadic name/value pairs, e.g. NewState("count", 3, "name", "abc"); each value
-// is stored through Set. An odd count, or a non-string in a name position, is an error.
+// Two or more arguments are pairs of a name and a value, as in NewState("count", 3, "name", "abc"). Each value is
+// stored as Set does. An odd number of arguments, or a name that is not a string, is an error.
+//
+// NewState returns an error if a value cannot be stored: a NaN, an infinity, a channel, a string that is not valid
+// UTF-8, or JSON that is malformed or names a member of an object twice. For binary data, use a []byte as a field's
+// value, which is stored as a base64 string. NewState does not check that field names are valid (see
+// [IsValidFieldName]), and accepts an integer beyond ±2^53, which may be rounded later: hold such a number as a string.
 func NewState(data ...any) (state State, err error) {
 	s := State{d: map[string]jsontext.Value{}}
 	// Single-argument normalize mode: a lone value is unmarshaled ([]byte), shallow-copied (an already-
@@ -126,16 +124,18 @@ func NewState(data ...any) (state State, err error) {
 	return s, nil
 }
 
-// Set stores value under name as its JSON encoding, exactly as it would be held after a read from the
-// database. So a task that stores an int reads it back as an int via GetInt, but a plain Get into an any
-// sees a float64 - JSON has one number type, and the typed getters coerce. The stored bytes are the State's
-// own, so a later mutation of the caller's value cannot change what was stored.
+// Set stores value under name as JSON, replacing what the field held. The State keeps its own copy, so a later change
+// to value does not affect it. The Go type is not kept: an int reads back as an int with GetInt, but as a float64 with
+// a Get into an any.
 //
-// The encoding is that of encoding/json/v2, with a time.Duration as an integer number of nanoseconds. A nil slice is
-// an empty list and a nil map an empty object, not a null; only a nil itself, or a nil pointer, is a null.
+// A time.Duration is stored as an integer number of nanoseconds, a []byte as a base64 string, and a jsontext.Value,
+// which is also a json.RawMessage, as the JSON that it holds. A nil slice is stored as an empty list, and a nil map as
+// an empty object. A nil itself, or a nil pointer, is stored as a null, and the field then reads as absent.
 //
-// It returns an error naming the field if value cannot be marshalled - a NaN, an +Inf, a channel, a string that is not
-// valid UTF-8 - or is a jsontext.Value that is not valid JSON, one with a duplicate name in an object included.
+// Set returns an error that names the field, and stores nothing, if value cannot be marshalled, such as a NaN, an
+// infinity, a channel or a string that is not valid UTF-8, or if it is a jsontext.Value that is not valid JSON or that
+// names a member of an object twice. It does not check that name is a valid state field name (see [IsValidFieldName]):
+// the engine does, when it is given the State as a flow's state. Set panics on the zero State.
 func (s State) Set(name string, value any) error {
 	raw, err := marshalField(name, value)
 	if err != nil {
@@ -163,25 +163,26 @@ func marshalField(name string, value any) (jsontext.Value, error) {
 	return b, nil
 }
 
-// SetString stores a string field (normalized through JSON, like Set). It panics if the string is not valid UTF-8.
+// SetString stores a string in a field, replacing what it held. It panics if the string is not valid UTF-8.
 func (s State) SetString(name string, value string) { s.mustSet(name, value) }
 
-// SetStrings stores a string-slice field (normalized through JSON, like Set). It panics if a string is not valid
-// UTF-8.
+// SetStrings stores a list of strings in a field, replacing what it held. A nil slice is stored as an empty list. It
+// panics if a string is not valid UTF-8.
 func (s State) SetStrings(name string, value []string) { s.mustSet(name, value) }
 
-// SetInt stores an int field (normalized through JSON, like Set).
+// SetInt stores an int in a field, replacing what it held. Integers beyond ±2^53 may be rounded when they are read or
+// combined, so hold a larger number, such as a 64-bit ID, as a string.
 func (s State) SetInt(name string, value int) { s.mustSet(name, value) }
 
-// SetFloat stores a float64 field (normalized through JSON, like Set). It panics on NaN or an infinity, which
-// JSON cannot represent.
+// SetFloat stores a float64 in a field, replacing what it held. It panics on NaN or an infinity, which JSON cannot
+// represent.
 func (s State) SetFloat(name string, value float64) { s.mustSet(name, value) }
 
-// SetBool stores a bool field (normalized through JSON, like Set).
+// SetBool stores a bool in a field, replacing what it held.
 func (s State) SetBool(name string, value bool) { s.mustSet(name, value) }
 
-// SetDuration stores a time.Duration field as an integer number of nanoseconds, as Set does. A reducer (add, min, max)
-// or a transition's when expression treats it as a number.
+// SetDuration stores a time.Duration in a field as an integer number of nanoseconds, replacing what it held. A reducer,
+// such as add, min or max, and a transition's when expression treat it as a number.
 func (s State) SetDuration(name string, value time.Duration) { s.mustSet(name, value) }
 
 // mustSet is Set for the typed setters, which have no error to return. The panic is live only for a primitive value
@@ -192,7 +193,7 @@ func (s State) mustSet(name string, value any) {
 	}
 }
 
-// Len returns the number of fields in the state.
+// Len returns the number of fields in the state, including any that hold a null.
 func (s State) Len() int {
 	return len(s.d)
 }
@@ -204,7 +205,7 @@ func (s State) Del(names ...string) {
 	}
 }
 
-// Clear removes every field, leaving a State with no fields.
+// Clear removes every field.
 func (s State) Clear() {
 	clear(s.d)
 }
@@ -251,22 +252,16 @@ func isNumberLiteral(b []byte) bool {
 	return i == len(b)
 }
 
-// Names iterates the field names in unspecified order, for use with range-over-func:
-//
-//	for name := range state.Names() { ... }
-//
-// Pair it with Get (or a typed getter) to read only the fields you want:
+// Names iterates the names of the fields, in unspecified order, including any that hold a null:
 //
 //	for name := range state.Names() {
 //	    var v MyType
 //	    if ok, _ := state.Get(name, &v); ok { ... }
 //	}
 //
-// A field's value is decoded only when it is read, so a loop pays for the fields it reads and no others.
-// To decode every field at once, Parse into a map[string]any.
-//
-// Collect a slice with slices.Collect(state.Names()) if one is needed. Do not mutate the State during
-// iteration.
+// A value is decoded only when you read it, so a loop pays only for the fields that it reads. To decode every field at
+// once, use Parse with a map[string]any. To get the names as a slice, use slices.Collect(state.Names()). Do not modify
+// the State during the iteration.
 func (s State) Names() iter.Seq[string] {
 	return func(yield func(string) bool) {
 		for k := range s.d {
@@ -277,45 +272,39 @@ func (s State) Names() iter.Seq[string] {
 	}
 }
 
-// IsZero reports whether this is the zero State (never initialized). An initialized but empty State is not
-// zero. It is what lets a State field be omitted from an encoded struct via the omitzero tag.
+// IsZero reports whether the State was never initialized. A State made by NewState is not zero, even if it is empty.
+// IsZero is what lets the omitzero option of a JSON tag leave out a State that was never set.
 func (s State) IsZero() bool {
 	return s.d == nil
 }
 
-// GetJSON returns the field's value as JSON, or nil if the field is absent. Use it when JSON is what is
-// wanted - sizing a field, splicing it into a document, forwarding it somewhere that takes JSON - rather
-// than decoding to a Go value only to encode it again. Since values are stored as JSON, this is the read
-// that costs nothing.
+// GetJSON returns the field's value as JSON, or nil if the field is absent. A field that was set to nil returns a JSON
+// null. Use GetJSON to measure a field, to embed it in a document, or to forward it as JSON. Values are stored as JSON,
+// so nothing is decoded or encoded.
 //
-// The returned slice is the state's own. Do not modify it.
+// The result is the state's own copy. Do not modify it.
 func (s State) GetJSON(name string) jsontext.Value {
 	return s.d[name]
 }
 
-// SetJSON stores a field's value as pre-encoded JSON. It is the unchecked twin of Set: the bytes must be a
-// single well-formed JSON value and are NOT validated. Use it for bytes you produced or read back from
-// storage; pass anything else through Set, which validates them and returns an error for invalid JSON. The
-// State keeps data itself rather than a copy, so the caller must not modify it afterwards.
-//
-// jsontext.Value rather than []byte is deliberate and is the same distinction Set draws: a []byte is binary
-// data and belongs in a base64 string, a jsontext.Value is JSON. The type says which, so the compiler
-// keeps a call site honest.
+// SetJSON stores data as the field's value, without checking it. The data must be a single well-formed JSON value. Use
+// SetJSON for JSON that you produced yourself or read back from storage. For any other JSON, use Set, which checks a
+// jsontext.Value and returns an error if it is not valid. The State keeps data itself rather than a copy, so do not
+// modify it afterwards. SetJSON panics on the zero State.
 func (s State) SetJSON(name string, data jsontext.Value) {
 	s.d[name] = data
 }
 
-// Get unmarshals the field named name into target, a non-nil pointer, and reports whether the field was
-// present. It coerces through JSON, so a stored number reads into an int or a float64 and a stored object
-// into a struct or a map.
+// Get unmarshals the field named name into target, a non-nil pointer, and reports whether the field was present. The
+// field is stored as JSON, so a number reads into an int or a float64, and an object into a struct or a map. The names
+// in an object match a struct's JSON tags, or its field names where there is no tag, and the match is case-sensitive.
 //
-// It decodes into target as encoding/json/v2 does, so an object is merged into what a struct, a map or an any already
-// holds: members it does not name keep their values, which lets a struct be filled with defaults first. In a loop,
-// declare a fresh target for each field.
+// An object is merged into what a struct, a map or an any already holds. Members that the object does not name keep
+// their values, so you can fill a struct with defaults first. In a loop, declare a fresh target for each field.
 //
-// An absent or cleared field (removed with Del, or set to nil) returns (false, nil) and leaves target
-// untouched. A present value that cannot be unmarshalled into target's type returns (false, err); the typed
-// getters (GetInt, ...) panic on the same mismatch instead.
+// For a field that is absent, or was set to nil, Get returns (false, nil) and leaves target untouched. If the value
+// does not fit target's type, Get returns (false, err), and target may be partly filled. The typed getters, such as
+// GetInt, panic in that case.
 func (s State) Get(name string, target any) (ok bool, err error) {
 	raw, exists := s.d[name]
 	if !exists || isCleared(raw) {
@@ -332,8 +321,8 @@ func (s State) Get(name string, target any) (ok bool, err error) {
 // so it surfaces as a normal step failure (routed to onError if the graph has one). Absent and cleared
 // fields are not a mismatch - they yield the zero value.
 
-// GetString returns the field as a string. It returns "" if the field is absent or cleared, and panics if
-// the field holds a non-string.
+// GetString returns the field as a string. It returns "" if the field is absent or null, and panics if the field holds
+// anything but a string. In a task, the panic fails the step.
 func (s State) GetString(name string) string {
 	var v string
 	if _, err := s.Get(name, &v); err != nil {
@@ -342,8 +331,8 @@ func (s State) GetString(name string) string {
 	return v
 }
 
-// GetStrings returns the field as a string slice. It returns nil if the field is absent or cleared, and
-// panics if the field holds anything but an array of strings.
+// GetStrings returns the field as a string slice. It returns nil if the field is absent or null, and panics if the
+// field holds anything but a list of strings. In a task, the panic fails the step.
 func (s State) GetStrings(name string) []string {
 	var v []string
 	if _, err := s.Get(name, &v); err != nil {
@@ -352,8 +341,8 @@ func (s State) GetStrings(name string) []string {
 	return v
 }
 
-// GetInt returns the field as an int. It returns 0 if the field is absent or cleared, and panics if the
-// field holds a non-integer (a fractional number included).
+// GetInt returns the field as an int. It returns 0 if the field is absent or null, and panics if the field holds
+// anything but a number written as an integer: both 1.5 and 1.0 panic. In a task, the panic fails the step.
 func (s State) GetInt(name string) int {
 	var v int
 	if _, err := s.Get(name, &v); err != nil {
@@ -362,8 +351,8 @@ func (s State) GetInt(name string) int {
 	return v
 }
 
-// GetFloat returns the field as a float64. It returns 0 if the field is absent or cleared, and panics if the
-// field holds a non-number.
+// GetFloat returns the field as a float64. It returns 0 if the field is absent or null, and panics if the field holds
+// anything but a number, or a number beyond the range of a float64. In a task, the panic fails the step.
 func (s State) GetFloat(name string) float64 {
 	var v float64
 	if _, err := s.Get(name, &v); err != nil {
@@ -372,8 +361,8 @@ func (s State) GetFloat(name string) float64 {
 	return v
 }
 
-// GetBool returns the field as a bool. It returns false if the field is absent or cleared, and panics if the
-// field holds a non-boolean.
+// GetBool returns the field as a bool. It returns false if the field is absent or null, and panics if the field holds
+// anything but a boolean. In a task, the panic fails the step.
 func (s State) GetBool(name string) bool {
 	var v bool
 	if _, err := s.Get(name, &v); err != nil {
@@ -382,8 +371,9 @@ func (s State) GetBool(name string) bool {
 	return v
 }
 
-// GetDuration returns the field, an integer number of nanoseconds as Set and SetDuration store it, as a
-// time.Duration. It returns 0 if the field is absent or cleared, and panics if the field holds anything but an integer.
+// GetDuration returns the field as a time.Duration. The field must hold an integer number of nanoseconds, which is how
+// Set and SetDuration store a duration. GetDuration returns 0 if the field is absent or null, and panics if the field
+// holds anything but an integer. In a task, the panic fails the step.
 func (s State) GetDuration(name string) time.Duration {
 	var v time.Duration
 	if _, err := s.Get(name, &v); err != nil {
@@ -392,25 +382,27 @@ func (s State) GetDuration(name string) time.Duration {
 	return v
 }
 
-// Has reports whether a field is present and holds a value. A DELETED field reads as absent, which is what
-// a caller asking "is there something here to read" wants - see IsDeleted for the other question.
+// Has reports whether a field is present and holds a value. A field that holds a null, as Set(name, nil) stores, reads
+// as absent: IsDeleted recognizes it.
 func (s State) Has(name string) bool {
 	v, ok := s.d[name]
 	return ok && !isCleared(v)
 }
 
-// IsDeleted reports whether the field is present and holds a JSON null - what Set(name, nil) stores. Applied (see
-// Changes), a null deletes the field; folded, it deletes a field with no reducer and is a reducer's identity
-// otherwise.
+// IsDeleted reports whether the field is present and holds a null, as Set(name, nil) stores. A field removed with Del
+// is absent, and is not deleted in this sense. In [Changes], a null deletes the field, or contributes nothing where a
+// reducer combines the field's values.
 func (s State) IsDeleted(name string) bool {
 	v, ok := s.d[name]
 	return ok && isCleared(v)
 }
 
-// Parse unmarshals the state's fields into target, typically a pointer to a struct whose fields are matched
-// by their JSON tags; any JSON-unmarshalable target works, a map included. State fields with no matching
-// struct field are ignored, cleared fields are skipped, and struct fields with no matching state field keep
-// their values. Parsing a zero State does nothing and returns nil.
+// Parse unmarshals the state's fields into target, typically a pointer to a struct, though a map works too. Fields
+// match the struct's JSON tags, or its field names where there is no tag, and the match is case-sensitive.
+//
+// State fields with no matching struct field are ignored, as are fields that hold a null, and struct fields with no
+// matching state field keep their values. If a value does not fit its field's type, Parse returns an error, and target
+// may be partly filled. Parsing the zero State does nothing and returns nil.
 func (s State) Parse(target any) error {
 	if s.d == nil {
 		return nil
@@ -433,14 +425,12 @@ func (s State) Parse(target any) error {
 	return json.Unmarshal(data, target, valueOptions)
 }
 
-// Clone returns a copy of the State backed by a freshly allocated map, so mutations to either side
-// (Set/Del/Apply) do not affect the other. Field values are shared, which is safe because a stored value is
-// an immutable byte slice - nothing can rewrite one in place - and it is what makes cloning a state with a
-// large carried field cost a map entry rather than the field.
+// Clone returns an independent copy of the State: storing or removing a field in one does not affect the other. The
+// copy shares the stored values, so a large field costs almost nothing to clone.
 //
 //	safe := state.Clone()
-//	if err := state.Apply(changes, reducers); err != nil {
-//	    state = safe // roll back to the state before the failed fold
+//	if err := state.Apply(changes); err != nil {
+//	    state = safe // back to the state before the failed Apply
 //	}
 func (s State) Clone() State {
 	clone := State{d: make(map[string]jsontext.Value, len(s.d))}
@@ -448,27 +438,27 @@ func (s State) Clone() State {
 	return clone
 }
 
-// Apply applies a step's changes onto this State, mutating the receiver: each write replaces its field, or
-// removes it if the value is null, and each addition appends its elements to the field's value, which must be a
-// list or absent. It is how a step's changes reach the state its successor runs on. It does not validate the values
-// it applies (see ApplyAll).
+// Apply applies a step's changes to this State. A write replaces its field, or removes it if the value is null,
+// whatever the field's reducer. An addition appends its elements to the field's list, and starts one if the field is
+// absent. This is how what a step wrote reaches the state of the next step.
+//
+// Apply returns an error if an addition is to a field that holds something other than a list. The State is then partly
+// changed, so discard it. Apply does not check that the values are well-formed JSON.
 func (s State) Apply(c Changes) error {
 	return s.ApplyAll([]Changes{c}, nil)
 }
 
-// ApplyAll folds several Changes onto this State in order, mutating the receiver: the fold of a fan-in and of
-// Continue's additional state. For each field:
+// ApplyAll applies several Changes to this State in order, and combines the fields that have a reducer. The engine uses
+// it where the branches of a fan-out meet, and to add the additional state of a Continue. For each field:
+//   - A write to a field with no reducer, or with ReducerReplace, takes the new value, or removes the field if the
+//     value is null.
+//   - A write to any other field is combined through its reducer, starting from the State's current value, if it holds
+//     one. A null contributes nothing.
+//   - An addition appends its elements to the field's current value, which must be a list or absent.
 //
-//   - a write to a field with no reducer, or ReducerReplace, takes the new value, or removes the field if the
-//     value is null;
-//   - a write to any other field is combined through its reducer, whose base is this State's current value or
-//     nil if it holds none. A null contributes nothing: it is the reducer's identity;
-//   - an addition appends its elements to the field's current value, which must be a list or absent.
-//
-// Pass nil reducers to replace every field, as Apply does. Each combined field is folded once whatever the number of
-// changes. It does not validate the values it folds: each must be well-formed JSON, as SetJSON requires, and a
-// malformed one can fold into a malformed field without an error. On a reducer error the receiver is left partly
-// folded; discard it.
+// With nil reducers, every write replaces its field, as with Apply. ApplyAll does not check the values: each must be
+// well-formed JSON, or the result can be malformed without an error. If a reducer cannot combine the values, ApplyAll
+// returns an error that names the field. The State is then partly changed, so discard it.
 func (s State) ApplyAll(cs []Changes, reducers map[string]Reducer) error {
 	// The contributions to each combined field, in order, folded together at the end: folding one at a time would
 	// rebuild a list or an object once per contribution, quadratic in a wide fan-in.
@@ -509,12 +499,12 @@ func (s State) ApplyAll(cs []Changes, reducers map[string]Reducer) error {
 	return nil
 }
 
-// MarshalJSON serializes the State's fields as a JSON object, as encoding/json does.
+// MarshalJSON encodes the State as a JSON object. The zero State gives an empty object.
 func (s State) MarshalJSON() ([]byte, error) {
 	return jsonv1.Marshal(s)
 }
 
-// MarshalJSONTo writes the State's fields as a JSON object.
+// MarshalJSONTo writes the State as a JSON object. The zero State gives an empty object.
 func (s State) MarshalJSONTo(enc *jsontext.Encoder) error {
 	if s.d == nil {
 		return enc.WriteValue(jsontext.Value("{}"))
@@ -531,18 +521,11 @@ func (s *State) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	return s.UnmarshalJSON(data)
 }
 
-// UnmarshalJSON populates the State from a JSON object. Reading is unaffected by how it got here: Get and
-// the typed getters decode into whatever target you name, exactly as for a State built field by field.
-//
-// The whole document is validated here, so malformed input is an error now rather than a surprise later;
-// individual field values are decoded when they are read, which is what lets a field be carried through a
-// step without being expanded.
-//
-// The input must be a JSON object: it must begin with '{' and end with '}' (surrounding whitespace is
-// ignored). Two inputs are tolerated as an empty State instead: an empty/nil payload, and a JSON "null" -
-// matching an absent or NULL stored value (and a nil value marshaled to "null"). Anything else - a JSON
-// array, number, string, or malformed bytes - is an error. The result is always initialized, so the
-// mutating methods (Set/Apply), which do not allocate, are safe to call afterward.
+// UnmarshalJSON replaces the State's fields with those of a JSON object. An empty input and a JSON null give an empty
+// State. Anything else, such as an array, a number or malformed JSON, is an error, and leaves the State as it was. The
+// whole input is checked, down to a string that is not valid UTF-8 and an object that names a member twice, but field
+// names are not checked to be valid state field names. After a successful call, the State is ready to use, even if it
+// was the zero State.
 func (s *State) UnmarshalJSON(data []byte) error {
 	data = bytes.TrimSpace(data)
 	if len(data) == 0 || bytes.Equal(data, []byte("null")) {

@@ -14,31 +14,28 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package faninmap derives the fan-out -> fan-in convergence map of a workflow graph: which task a given
-// fan-out source's branches converge on.
+// Package faninmap tells, for each fan-out of a workflow graph, which fan-in task its branches converge on.
 //
 //	fanIn := faninmap.New(graph)
-//	target := fanIn.For(sourceTask) // "" when the source converges nowhere
+//	target := fanIn.For(sourceTask) // "" if sourceTask is not a fan-out source
 //
-// A fan-out with no branches uses the map to route directly to its fan-in.
+// The engine needs the map where a fan-out source reaches its fan-in with no branches in between: a forEach over an
+// empty list, or a source that routes straight to its own fan-in.
 //
-// The map is a pure function of the graph's structure, so it is derived rather than stored: build it once
-// per parsed graph and keep it beside that parse. It expects a graph that has already passed
-// workflow.Graph.Validate and guards none of the shapes Validate rejects. A Map is read-only once built
-// and safe for concurrent use.
+// The map depends only on the structure of the graph, so build it once per parsed graph and keep it beside the graph.
 package faninmap
 
 import "github.com/microbus-io/dwarf/workflow"
 
-// Map is the fan-out -> fan-in convergence lookup for one graph.
+// Map holds the fan-in task of each fan-out source of one graph. It is read-only once built, and safe for concurrent
+// use.
 type Map struct {
 	m map[string]string
 }
 
-// New computes the fan-in map of a validated graph by walking its lineage: each branch of a fan-out pushes a
-// frame identifying its source, and reaching a fan-in task pops the nearest frame and records that source ->
-// fan-in mapping. Mirrors the lineage bookkeeping workflow.Graph.Validate performs to check convergence, but
-// keeps only the resulting map.
+// New builds the fan-in map of a graph, which it does not keep or modify. The graph must have passed
+// workflow.Graph.Validate: New does not check it, and for a graph that Validate rejects the map may be incomplete or
+// name any one of several fan-ins.
 func New(g *workflow.Graph) *Map {
 	fanOutToFanIn := make(map[string]string)
 	outgoing := make(map[string][]workflow.Transition)
@@ -115,8 +112,8 @@ func New(g *workflow.Graph) *Map {
 	return &Map{m: fanOutToFanIn}
 }
 
-// For returns the fan-in task that pops the frame pushed by the fan-out at source, or "" if source is not a
-// fan-out with a downstream fan-in.
+// For returns the fan-in task that the branches of the fan-out at source converge on. It returns "" if source is not a
+// fan-out source, or not a task of the graph.
 func (fim *Map) For(source string) string {
 	return fim.m[source]
 }

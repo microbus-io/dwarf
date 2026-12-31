@@ -14,31 +14,27 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package dwarf is a standalone, embeddable workflow-orchestration engine.
+// Package dwarf is a workflow engine that you embed in a Go application. Its only infrastructure is a SQL database.
 //
-// Dwarf executes workflow graphs: it dispatches tasks, manages state between steps, and handles
-// fan-out/fan-in, retries, sleeps, conditional routing, subgraphs, and human-in-the-loop interrupts. It
-// is library code with no built-in transport: a host application wires it to its own task execution,
-// graph storage, and observability through a single injected Host interface plus optional logging,
-// metrics and tracing providers (see the engine package). Its one infrastructure dependency is a SQL
-// database (via sequel).
+// Dwarf executes workflow graphs. It runs their tasks, keeps the state between steps, and handles fan-out and fan-in,
+// retries, sleeps, conditional transitions, subgraphs, and interrupts that wait for a person. It has no transport of
+// its own: your application tells it how to load graphs and run tasks by implementing the Host interface of the engine
+// package.
 //
-// This root package is a thin convenience: NewEngine returns an *engine.Engine. The real API lives in
-// three sub-packages:
+// This package only has the constructors of an engine. The API is in three other packages:
 //
-//   - github.com/microbus-io/dwarf/engine - the engine: Startup/Shutdown, the Create/Run/Await
-//     operations, configuration, and the Host interface. Import this only in the process that
-//     hosts the engine.
-//   - github.com/microbus-io/dwarf/workflow - the pure types: Graph, Flow, FlowOptions, FlowOutcome,
-//     and reducers. Import this in code that defines tasks and graphs; it has no heavy dependencies.
-//   - github.com/microbus-io/dwarf/hosts - ready-made Host implementations, such as Mux, which routes
-//     graphs and tasks by URL to Go values registered in-process. It depends only on workflow.
+//   - github.com/microbus-io/dwarf/engine is the engine: its configuration, Startup and Shutdown, the operations such
+//     as Create, Run and Await, and the Host interface. Import it only in the process that runs the engine.
+//   - github.com/microbus-io/dwarf/workflow has the types that tasks and graphs are written with, such as Graph, Flow,
+//     FlowOptions and FlowOutcome. It does not depend on the engine or on a database.
+//   - github.com/microbus-io/dwarf/hosts has ready-made hosts, such as Mux, which serves graphs and tasks by their URL
+//     from Go values in the same process. It depends on workflow, but not on the engine.
 //
-// A 30-second taste, using the in-process test harness:
+// This test runs a workflow of a single task. It ignores the errors for brevity:
 //
 //	mux := hosts.NewMux()
 //	g := workflow.NewGraph("Greet")
-//	g.SetURL("Hello", "http://example/hello") // task "Hello" dispatches to this URL
+//	g.SetURL("Hello", "http://example/hello") // the task "Hello" runs at this URL
 //	g.AddTransition("Hello", workflow.End)
 //	mux.HandleGraph("http://example/greet", g)
 //	mux.HandleTask("http://example/hello", func(ctx context.Context, f *workflow.Flow) error {
@@ -46,7 +42,7 @@ limitations under the License.
 //		return nil
 //	})
 //
-//	eng := dwarf.NewEngineUnderTest(t.Name()) // SQLite in-memory, auto-dropped at test end
+//	eng := dwarf.NewEngineUnderTest(t.Name()) // on a SQLite database in memory
 //	defer eng.Shutdown(ctx)
 //	eng.SetHost(mux)
 //	eng.Startup(ctx)
@@ -54,21 +50,25 @@ limitations under the License.
 //	_, out, _ := eng.Run(ctx, "http://example/greet", map[string]any{"name": "ada"}, nil)
 //	fmt.Println(out.State.GetString("greeting")) // hello ada
 //
-// See https://docs.dwarf.run for guides on graphs, tasks, scheduling, observability, and deployment.
+// See https://docs.dwarf.run for guides on graphs, tasks, scheduling, observability and deployment.
 package dwarf
 
 import (
 	"github.com/microbus-io/dwarf/engine"
 )
 
-// NewEngine creates a new workflow engine with default settings.
+// NewEngine creates an engine with default settings that is not started. Register a host with SetHost and at least one
+// shard with SetShard, and then call Startup. It is the same as NewEngine of the engine package.
 func NewEngine() *engine.Engine {
 	return engine.NewEngine()
 }
 
-// NewEngineUnderTest creates a workflow engine wired for testing: isolated, auto-dropped databases keyed
-// by the given test name. The caller owns teardown (defer eng.Shutdown(ctx)).
-// See engine.NewEngineUnderTest.
+// NewEngineUnderTest creates an engine for a test, with databases of its own that are dropped when it shuts down:
+// SQLite databases in memory, unless the SEQUEL_TESTING_DSN environment variable names another server. In one process,
+// engines with the same testName share them. Register a host, call Startup, and defer Shutdown.
+//
+// The engine does no background work, such as archiving or waking a step that sleeps for more than a minute. It is the
+// same as NewEngineUnderTest of the engine package, whose comment says what that means for a test.
 func NewEngineUnderTest(testName string) *engine.Engine {
 	return engine.NewEngineUnderTest(testName)
 }

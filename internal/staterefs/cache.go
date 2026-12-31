@@ -57,18 +57,24 @@ type cacheKey struct {
 	col    byte
 }
 
-// Cache holds resolved field bytes for every shard's Linker, under one budget. It is safe for concurrent use.
+// Cache holds field values read from anchor steps, for the Linkers of all shards under one budget. Create it with
+// [NewCache]. It is safe for concurrent use.
 type Cache struct {
 	lru *lru.Cache[cacheKey, *cachedField]
 }
 
-// NewCache creates a cache holding at most bytes of resolved field bytes, overheads included. A field larger
-// than bytes is never cached, so each resolve of it reads it again.
+// NewCache creates a cache that holds up to bytes of field values. The budget includes 256 bytes of overhead for each
+// field, and the index of each list whose elements were read one by one. A field that does not fit the whole budget is
+// not cached, so each resolve of it reads it again. If bytes is not positive, nothing is cached.
+//
+// When the cache is full, it evicts the fields that were used least recently. A field that is not used for 5 minutes
+// expires.
 func NewCache(bytes int64) *Cache {
 	return &Cache{lru: lru.NewWeighted[cacheKey, *cachedField](max(bytes, 1), cacheEntries, cacheIdle)}
 }
 
-// Bytes reports the bytes the cache is charged for right now, overheads included.
+// Bytes returns how much of the budget is in use, overheads included. Fields that have expired count until a later
+// store removes them.
 func (c *Cache) Bytes() int64 {
 	return c.lru.Weight()
 }

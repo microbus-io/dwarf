@@ -30,7 +30,7 @@ import (
 // benchHost is the host the bench engine runs against: an in-memory graph registry and a local task
 // dispatch table, with no transport or framework dependency. Deliberately minimal so the measurements
 // isolate the engine+database cost. In a multi-replica run every replica's host shares the same graph/task
-// registry and byte counter, and its own view of the fleet (peers) for signal relay.
+// registry and byte counter.
 type benchHost struct {
 	graphs map[string]*workflow.Graph
 	tasks  map[string]func(ctx context.Context, f *workflow.Flow) error

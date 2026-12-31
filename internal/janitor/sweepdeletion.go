@@ -29,17 +29,22 @@ import (
 	"go.opentelemetry.io/otel/metric"
 )
 
-// JobSweepDeletion is the kind of the engine's sweep deletion jobs, the one behind ShareName(JobFastDeletion, k) added
-// under ShareName(JobSweepDeletion, k).
+// JobSweepDeletion is the kind of the engine's sweep deletion jobs. The one that follows the fast deletion job
+// ShareName(JobFastDeletion, k) is added under ShareName(JobSweepDeletion, k).
 const JobSweepDeletion = "sweep_deletion"
 
-// SweepDeletion is the job that deletes the stamped trees its fast deletion job left behind: one too large for a batch,
-// one it failed on or found held, one whose stamp came due behind its position, one of a slow peer's class. Each sweep
-// captures the fast job's position as it begins and walks the stamped roots of its share at or behind it in flow_id
-// order, taking those overdue by its window past their stamp's due time. A tree a batch holds is deleted with the others of its
-// batch; a larger one in chunks, one tree at a time, a chunk a batch, until it is gone or a chunk fails. A failed batch
-// is taken again a root at a time; a root that fails alone is held - counted and passed - and the next sweep comes back
-// to it.
+// SweepDeletion is the job that deletes the stamped trees that a FastDeletion job left behind: one too large for a
+// batch, one that it failed on or found held by another transaction, one whose stamp came due after the job had passed
+// it, or one that a slow peer should have taken.
+//
+// Each sweep takes the trees of the fast job's share up to where the fast job stood as the sweep began, in the order of
+// their root's flow_id, if their stamps are overdue (SetOverdue). Trees are deleted together up to the size of a batch.
+// A larger one is deleted in chunks, one tree at a time, each chunk in a transaction of its own. When a batch fails,
+// its trees are tried again one at a time. A tree that fails alone, or of which a chunk fails, is passed, and the next
+// sweep tries it again. Only the first 8 such trees of a sweep are logged. What is left of a tree stays hidden from
+// reads.
+//
+// While its janitor is active, the job reports the number of trees that failed as dwarf_archive_held_roots.
 type SweepDeletion struct {
 	fast       *FastDeletion
 	overdue    time.Duration
@@ -63,8 +68,12 @@ type SweepDeletion struct {
 	pos     chunkPos
 }
 
-// NewSweepDeletion returns a sweep deletion job behind fast, the shard's fast deletion job, whose position bounds each
-// sweep. Its settings are the engine's defaults until set; set them before adding it to a janitor.
+// NewSweepDeletion returns a sweep deletion job that follows fast, a job on the same janitor. The sweep takes its share
+// from fast. By default it has the default batch and a window of DefaultSweepOverdue. Change that before adding the job
+// to a janitor, and give it the same batch as fast.
+//
+// A sweep takes nothing until fast has run a round, nor once fast is removed: if you replace fast, add a new sweep that
+// follows the new job.
 func NewSweepDeletion(fast *FastDeletion) *SweepDeletion {
 	return &SweepDeletion{
 		fast:       fast,
@@ -76,13 +85,15 @@ func NewSweepDeletion(fast *FastDeletion) *SweepDeletion {
 	}
 }
 
-// SetOverdue sets the sweep's window: how long past its stamp's due time a root waits before the sweep takes it (30 s).
+// SetOverdue sets how long past the due time of its stamp a tree waits before the sweep takes it. The default is
+// DefaultSweepOverdue.
 func (s *SweepDeletion) SetOverdue(d time.Duration) {
 	s.overdue = d
 }
 
-// SetBatch sets one batch at most: how many roots (500, at most database.MaxListIDs), and about how many rows (4,000) and payload bytes (16 MiB; 0
-// sets no byte limit) one transaction deletes - at least one tree, and one chunk of a larger one.
+// SetBatch sets the most that one transaction deletes: how many trees (500 by default, at most database.MaxListIDs),
+// about how many rows, flows and steps alike (4,000), and about how many bytes of payload (16 MiB, where 0 sets no
+// limit). A tree over the rows or the bytes is deleted in chunks of that size.
 func (s *SweepDeletion) SetBatch(roots, rows, bytes int) {
 	s.batchRoots, s.batchRows, s.batchBytes = min(roots, database.MaxListIDs), rows, bytes
 }

@@ -29,55 +29,55 @@ import (
 	"github.com/microbus-io/errors"
 )
 
-// End is the target a transition names to end the flow; it is not a task. Its value, "END", is the name it carries
-// in a graph's JSON and in rendered diagrams.
+// End is the target of a transition that ends the flow. It is not a task. Its value, "END", stands for it in the JSON
+// of a graph and in diagrams.
 const End = "END"
 
-// Task describes one task in a workflow graph.
-// Name is the task's identifier within the graph, recorded on every step
-// that executes it (see FlowStep.TaskName). URL is the dispatch target the
-// engine calls when the task is reached.
+// Task is one task in a workflow graph. Name identifies it in the graph and on the steps that run it
+// (FlowStep.TaskName). URL is what the host's ExecuteTask receives to find the code to run.
 type Task struct {
 	Name string `json:"name"`
 	URL  string `json:"url,omitzero"`
 }
 
-// The kinds of transition, held in Transition.Kind. The empty kind is an ordinary transition: taken when
-// the source task succeeds and its When (if any) holds, with every matching ordinary transition taken, so
-// several matches fan out.
+// The kinds of transition, held in Transition.Kind. An ordinary transition has an empty kind. It is taken when the
+// source task succeeds and its When holds, if it has one. If several ordinary transitions of a task qualify, all are
+// taken, and their targets run in parallel.
 const (
-	// TransitionSwitch is taken when the source task succeeds, by the first switch transition from the
-	// task whose When holds. It never fans out.
+	// TransitionSwitch is taken when the source task succeeds, if it is the first switch transition of the task whose
+	// When holds. At most one switch transition of a task is taken.
 	TransitionSwitch = "switch"
-	// TransitionGoto is taken only when the source task calls flow.Goto with its destination.
+	// TransitionGoto is taken only when the source task calls Flow.Goto with the name of its target.
 	TransitionGoto = "goto"
-	// TransitionError is taken when the source task returns an error.
+	// TransitionError is taken when the source task returns an error, instead of failing the flow.
 	TransitionError = "error"
 )
 
-// Transition defines a possible transition between two tasks in a workflow graph.
-// From and To are task names, not URLs.
+// Transition is a possible move from one task of a graph to another. From and To are names of tasks, not URLs, and To
+// can also be [End].
 type Transition struct {
 	From string `json:"from"`
 	To   string `json:"to"`
 	// Kind is empty for an ordinary transition, or TransitionSwitch, TransitionGoto or TransitionError.
 	Kind string `json:"kind,omitzero"`
-	// When is a boolean expression over the flow's state. It conditions an ordinary or switch transition,
-	// and is required on a switch.
+	// When is a boolean expression over the flow's state, such as "score > 0.8", that has to hold for the transition to be
+	// taken. It is required on a switch transition, optional on an ordinary one, and not allowed on the other kinds.
 	When string `json:"when,omitzero"`
-	// ForEach names a state array to fan out over, one branch per element, on an ordinary transition.
+	// ForEach names a state field that holds a list. The target then runs once for each element, in parallel. Only an
+	// ordinary transition can have it.
 	ForEach string `json:"forEach,omitzero"`
-	// As names the element in each forEach branch's state. Empty on a forEach transition means "item".
+	// As names the state field in which each branch of a ForEach finds its element: "item" if
+	// Graph.AddTransitionForEach or the JSON of the graph gives no name.
 	As string `json:"as,omitzero"`
 }
 
-// UnmarshalJSON decodes a transition, also accepting the boolean withGoto, onError and switch fields in place
-// of Kind.
+// UnmarshalJSON decodes a transition from JSON. In place of "kind" it also accepts "onError", "withGoto" or "switch"
+// set to true. If "forEach" is set without "as", As becomes "item".
 func (t *Transition) UnmarshalJSON(data []byte) error {
 	return json.Unmarshal(data, t)
 }
 
-// UnmarshalJSONFrom decodes a transition as UnmarshalJSON does.
+// UnmarshalJSONFrom decodes a transition from JSON as [Transition.UnmarshalJSON] does.
 func (t *Transition) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	type plain Transition
 	var v struct {
@@ -108,8 +108,11 @@ func (t *Transition) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	return nil
 }
 
-// Graph is the definition of a workflow. It describes the tasks, transitions between them,
-// and reducers for how writes to a field combine.
+// Graph is the definition of a workflow: its tasks, the transitions between them, and the reducers that say how the
+// values of parallel branches combine. Create one with [NewGraph]. The methods that build the graph do not return
+// errors: [Graph.Validate] finds the mistakes.
+//
+// Finish building a graph before you share it: it is safe for concurrent use only as long as nobody changes it.
 type Graph struct {
 	name        string
 	entryPoint  string
@@ -119,23 +122,21 @@ type Graph struct {
 	fanInTasks  map[string]bool
 }
 
-// NewGraph creates a new workflow graph with the given display name. The name is a human-friendly
-// label (surfaced in rendering and Validate error messages); it is NOT the resolve key. The value
-// passed to Create/Run and to the host's LoadGraph is a separate opaque workflow URL that the engine
-// keeps with the flow - it is never kept on the graph itself. Validate rejects a name that is not valid
-// (IsValidName).
+// NewGraph creates an empty graph with the given name, which FlowSummary.WorkflowName and error messages show. The name
+// has to satisfy [IsValidName], or [Graph.Validate] rejects the graph. It is not what identifies the workflow to the
+// engine: that is the URL that you pass to Create or Run, from which the host's LoadGraph finds the graph.
 func NewGraph(name string) *Graph {
 	return &Graph{
 		name: name,
 	}
 }
 
-// Name returns the graph's display name.
+// Name returns the name that the graph was created with.
 func (g *Graph) Name() string {
 	return g.name
 }
 
-// EntryPoint returns the task name of the entry point of the graph.
+// EntryPoint returns the name of the task that a flow starts with, or "" for a graph with no tasks.
 func (g *Graph) EntryPoint() string {
 	return g.entryPoint
 }
@@ -152,16 +153,15 @@ func (g *Graph) Transitions() []Transition {
 	return g.transitions
 }
 
-// SetURL binds a task (identified by its graph name) to the given dispatch URL, creating the task
-// if it does not exist and updating its URL if it does. It is optional: a task first named inside an
-// AddTransition* call is auto-registered with its URL equal to its name (see AddTransition). The name is the task's identity in the graph
-// (used by transitions, fan-in, goto); the URL is the opaque downstream endpoint the engine
-// hands to the host's ExecuteTask. The first task bound
-// becomes the default entry point unless SetEntryPoint is called explicitly. End is not
-// registered. The name must be valid (IsValidName) and the URL too (IsValidURL), or Validate rejects the task.
+// SetURL sets the URL of the task with the given name, and adds the task to the graph if it is not in it. The name
+// identifies the task in the graph. The URL is what the host's ExecuteTask receives to find the code to run. To run the
+// same code at several places in a graph, give several names the same URL. Each name then has transitions of its own.
 //
-// The same URL may be bound under multiple names. This is how a workflow author reuses the same task
-// code at distinct positions in the graph with different downstream transitions per position.
+// SetURL is optional: a task that an AddTransition method adds has its own name as its URL.
+//
+// The first task added to the graph, here or by an AddTransition method, is the entry point unless
+// [Graph.SetEntryPoint] names another. SetURL ignores [End]. The name has to satisfy [IsValidName] and the URL
+// [IsValidURL], or [Graph.Validate] rejects the graph.
 func (g *Graph) SetURL(name, url string) {
 	if name == End {
 		return
@@ -178,8 +178,7 @@ func (g *Graph) SetURL(name, url string) {
 	}
 }
 
-// URLOf returns the dispatch URL for a task identified by name. Returns the empty string
-// if the name is not registered. End maps to itself.
+// URLOf returns the URL of the task with the given name, or "" if the graph has no such task. For [End] it returns End.
 func (g *Graph) URLOf(name string) string {
 	if name == End {
 		return End
@@ -192,121 +191,124 @@ func (g *Graph) URLOf(name string) string {
 	return ""
 }
 
-// SetEntryPoint sets the entry point of the graph explicitly, overriding the default
-// (first task added). The argument is a task name.
+// SetEntryPoint sets the task that a flow starts with, in place of the default, which is the first task added to the
+// graph. It does not add the task: [Graph.Validate] rejects a name that is not in the graph.
 func (g *Graph) SetEntryPoint(name string) {
 	g.entryPoint = name
 }
 
-// AddTransition adds an unconditional transition between two tasks.
+// AddTransition adds a transition that is taken whenever the source task succeeds. Use [End] as the target to end the
+// flow. Two or more such transitions from one task run their targets in parallel, and the branches must then converge
+// at a task marked with [Graph.SetFanIn].
 //
-// # Naming a task that was never bound with SetURL
+// Like every AddTransition method, it adds the tasks that are not in the graph yet, with their own name as their URL.
+// If your names are the URLs, you need nothing else:
 //
-// Every AddTransition* method auto-registers a task it has not seen before, binding it to a dispatch URL equal to
-// ITS OWN NAME. That is deliberate, and it is what makes the concise form work:
+//	g.AddTransition("billing.charge", "billing.receipt")
 //
-//	g.AddTransition("billing.charge", "billing.receipt")   // two tasks whose names ARE their dispatch URLs
-//
-// Use SetURL when the task's graph identity should differ from where it dispatches - to give a task a
-// readable position in the graph, or to reuse one task's code at several positions:
+// Call [Graph.SetURL] for a task whose name should differ from its URL, to make the graph easier to read or to use the
+// same code at two places:
 //
 //	g.SetURL("Charge", "billing.charge")
-//	g.SetURL("Retry", "billing.charge")   // same task, a second position with its own transitions
+//	g.SetURL("ChargeAgain", "billing.charge") // the same code, with transitions of its own
 //
-// The consequence worth knowing: because an unbound task is a VALID task (dispatching as its own name), a
-// forgotten SetURL is not a build-time error and Validate cannot catch it. The graph is well-formed; it just
-// names a task the host does not serve, and the host rejects it on that task's first dispatch. If you use
-// SetURL for a graph's tasks, use it for all of them.
+// If you use SetURL for some tasks of a graph, use it for all of them. [Graph.Validate] cannot tell that you forgot
+// one: the task is valid, with its name as its URL, and the mistake shows only when the host is asked to run that URL.
 func (g *Graph) AddTransition(from, to string) {
 	g.autoRegister(from)
 	g.autoRegister(to)
 	g.transitions = append(g.transitions, Transition{From: from, To: to})
 }
 
-// AddTransitionWhen adds a conditional transition between two tasks: the edge is taken when the 'when'
-// expression evaluates true against the flow's state. A field on its own is true unless it is absent, null,
-// false, zero, or an empty string, list or object.
+// AddTransitionWhen adds a transition that is taken when the source task succeeds and the expression in when is true
+// for the flow's state, with the task's changes applied. A field on its own is true unless it is absent, null, false,
+// zero, or an empty string, list or object.
 //
-// Every When transition from a task is evaluated INDEPENDENTLY, so two of them are a conditional
-// PARALLEL FAN-OUT, not an if/else - if both conditions hold, both branches run. Even when they are
-// mutually exclusive by construction, the source is still a fan-out source, so it requires a downstream
-// convergence task marked with SetFanIn - Validate rejects the graph otherwise, complaining that a branch
-// reached END with an unpopped fan-out frame.
+// Each When transition of a task is evaluated on its own. If two of them hold, both targets run in parallel. So two or
+// more When transitions from a task are always a fan-out, even if their conditions exclude each other, and
+// [Graph.Validate] requires the branches to converge at a task marked with [Graph.SetFanIn]. For an if/else, use
+// [Graph.AddTransitionSwitch], which takes only one transition and needs no fan-in:
 //
-// For an if/else - exactly one branch runs, no fan-in needed - use AddTransitionSwitch, which is
-// first-match-wins:
-//
-//	// WRONG: a fan-out that happens to have exclusive conditions, and fails Validate without a fan-in.
+//	// Wrong: a fan-out, which Validate rejects without a fan-in.
 //	g.AddTransitionWhen("Check", "Approve", "score > 0.8")
 //	g.AddTransitionWhen("Check", "Reject", "score <= 0.8")
 //
-//	// RIGHT: exactly one of these fires.
+//	// Right: exactly one of the two is taken.
 //	g.AddTransitionSwitch("Check", "Approve", "score > 0.8")
-//	g.AddTransitionSwitch("Check", "Reject", "true")   // catch-all
+//	g.AddTransitionSwitch("Check", "Reject", "true") // everything else
 //
-// Use When when a genuinely parallel fan-out should be conditional (each branch opts in on its own
-// condition, all surviving branches converging on one SetFanIn task).
+// If none of a task's transitions is taken, what happens next depends on the graph. If the task has several of them, or
+// a forEach one, the flow goes on at the fan-in with no values from branches. If it has only this one, the flow
+// completes, but a task inside a branch of a fan-out fails the flow instead, since every branch must reach the fan-in.
+//
+// An expression that cannot be evaluated, for example because a regular expression that it takes from the state is
+// malformed, fails the flow, and the task's onError transition is not taken. A field with a hyphen in its name cannot
+// be used in an expression.
 func (g *Graph) AddTransitionWhen(from, to string, when string) {
 	g.autoRegister(from)
 	g.autoRegister(to)
 	g.transitions = append(g.transitions, Transition{From: from, To: to, When: when})
 }
 
-// AddTransitionSwitch adds a first-match-wins transition between two tasks. Multiple
-// Switch transitions from the same source are evaluated in registration order and only
-// the first whose 'when' expression evaluates true fires; the rest are skipped. If no
-// Switch matches the flow ends at the source task, so the last Switch from a task is
-// typically a catch-all with when="true". Only one branch ever runs, so a downstream
-// SetFanIn is not required.
+// AddTransitionSwitch adds one case of a choice between transitions. When the source task succeeds, its switch
+// transitions are tried in the order in which they were added, and only the first whose expression in when is true for
+// the flow's state is taken. Since only one target runs, no [Graph.SetFanIn] is needed.
 //
-// A task that uses Switch transitions must declare every successful-path outgoing
-// transition as Switch (the validator rejects mixing Switch with When/plain/ForEach
-// from the same source). OnError and Goto transitions are orthogonal and remain allowed.
+// If none is true, the flow completes. Inside a branch of a fan-out it fails instead, since every branch must reach the
+// fan-in. To avoid either, make the last case a catch-all, with "true" as its expression.
+//
+// A task that has a switch transition cannot also have ordinary ones, those of [Graph.AddTransition],
+// [Graph.AddTransitionWhen] and [Graph.AddTransitionForEach]: [Graph.Validate] rejects the mix. Goto and onError
+// transitions are allowed beside it.
+//
+// The expression follows the rules of [Graph.AddTransitionWhen]: a field on its own is true unless it is absent, null,
+// false, zero or empty, and an expression that cannot be evaluated fails the flow.
 func (g *Graph) AddTransitionSwitch(from, to string, when string) {
 	g.autoRegister(from)
 	g.autoRegister(to)
 	g.transitions = append(g.transitions, Transition{From: from, To: to, Kind: TransitionSwitch, When: when})
 }
 
-// AddTransitionGoto adds a transition that is only taken when the source task calls
-// flow.Goto with a target that resolves to this transition's destination.
+// AddTransitionGoto adds a transition that is taken only when the source task calls [Flow.Goto] with the name of the
+// target. It is then taken instead of the task's other transitions. A Goto to a target that has no such transition from
+// the task fails the flow.
 func (g *Graph) AddTransitionGoto(from, to string) {
 	g.autoRegister(from)
 	g.autoRegister(to)
 	g.transitions = append(g.transitions, Transition{From: from, To: to, Kind: TransitionGoto})
 }
 
-// AddTransitionForEach adds a dynamic fan-out transition: 'forEach' names a state field holding an ARRAY,
-// and the engine spawns one parallel instance of the 'to' task per element.
+// AddTransitionForEach adds a transition that runs the target once for each element of a list, in parallel. The
+// argument forEach names the state field that holds the list.
 //
-// Each branch's state is the flow's state at the fan-out, plus three injected fields:
+// Each branch gets the flow's state, with the source task's changes applied, and three more fields:
 //
-//	<as>        the element itself ('as' defaults to "item" when empty)
-//	<as>Index   the element's 0-based position in the array
-//	<as>Count   the number of elements, i.e. the cohort size
+//	<as>        the element ("item" if as is empty)
+//	<as>Index   its position in the list, from 0
+//	<as>Count   the number of elements in the list
 //
-// The branches must converge on a single task marked with SetFanIn (Validate rejects a fan-out that does
-// not), where the values the branches wrote are combined by the fields' reducers - see SetReducer, and note
-// that a branch writes its own value to a reducer-managed field, never the value it was handed with its own
-// added. The three injected fields do not survive the fan-out: they are branch-private, so at the fan-in each
-// holds what it held before the fan-out, or nothing, whatever a branch wrote to it. Forward an element value
-// under a different key if a downstream task needs it.
+// The branches must converge at one task marked with [Graph.SetFanIn], or [Graph.Validate] rejects the graph. There,
+// the reducer of each field combines the values that the branches wrote to it (see [Graph.SetReducer]). In a field with
+// a reducer, a branch must write only its own value. If it adds its value to the one that it received and writes back
+// the result, the fan-in counts the received value once per branch.
 //
-// An EMPTY array spawns no branches, but the flow does NOT stop there: it routes straight to the fan-in
-// task, which runs with the source task's own state and output and no branch values. So a fan-in
-// task must tolerate a cohort of zero (a reducer-managed field simply keeps its incoming value, and any
-// per-element output it expected is absent), and the branch task must tolerate never running at all.
+// The three extra fields belong to the branch. After the fan-in, each holds what it held before the fan-out, or
+// nothing, whatever a branch wrote to it. To pass an element on, write it to another field.
 //
-// Both 'forEach' and 'as' must be valid state field names (IsValidFieldName), or Validate rejects the graph.
+// If the list is empty, or the field is absent or null, no branch runs, and the flow goes on at the fan-in with the
+// state that the source task left. So write the fan-in task to work without any output from branches. A field that
+// holds anything but a list fails the flow, and the source task's onError transition is not taken.
 //
-// Every branch sees the source array (it is ordinary flow state). A large array, and a large element of
-// it, is stored once and shared by the branches rather than copied into each. A branch that wants the
-// array gone from the flow's state past the fan-in drops it with f.Set(<forEach>, nil).
+// Every branch also sees the whole list, since it is part of the flow's state. The engine stores a large list, or a
+// large element, once for all branches rather than once for each. If you don't need the list after the fan-in, have a
+// branch or the fan-in task delete it with [Flow.Del]. If the source task deletes it, no branch runs.
 //
-// A fan-out spawns at most 1,000,000 branches, counting every branch the source task spawns. A wider array fails the
-// source step with a 413, after the task completed: its onError handler, if any, receives the error, and the task's
-// output with it. A job wider than that nests: fan out over chunks of the array, each fanning out over its chunk or
-// calling a subgraph that does.
+// A task can fan out to at most 1,000,000 branches, over all of its transitions. More than that is an error with status
+// 413 after the task has completed. It goes to the task's onError transition if there is one, together with the task's
+// changes, and fails the flow otherwise. For a longer list, fan out over chunks of it, and then over the elements of
+// each chunk.
+//
+// Both forEach and as have to satisfy [IsValidFieldName], or Validate rejects the graph.
 func (g *Graph) AddTransitionForEach(from, to string, forEach string, as string) {
 	g.autoRegister(from)
 	g.autoRegister(to)
@@ -316,47 +318,42 @@ func (g *Graph) AddTransitionForEach(from, to string, forEach string, as string)
 	g.transitions = append(g.transitions, Transition{From: from, To: to, ForEach: forEach, As: as})
 }
 
-// AddTransitionOnError adds a transition that is taken when the source task returns an error, instead of
-// failing the flow. It fires on ANY error - the engine never inspects the status code or the text. When it
-// fires, none of the task's other outgoing transitions are evaluated; when the task succeeds, they are and
-// this one is not. A task may declare at most one onError transition, alongside any others.
+// AddTransitionOnError adds a transition that is taken when the source task returns an error, instead of failing the
+// flow. It is taken for any error, whatever its status code or text, for a panic, for a task that runs out of its time
+// budget, and for a cancellation by Cancel. It is not taken when the flow is terminated, nor when the task succeeds but
+// the engine cannot use what it returned or requested, or cannot evaluate its transitions. One such case is an
+// exception: a fan-out over too many branches (see [Graph.AddTransitionForEach]).
 //
-// The error is delivered to the handler in the state field "onErr" (a structured error: message, status
-// code, trace id, properties; the stack frames are stripped).
+// The target finds the error in the state field "onErr", with its message, status code, trace ID and properties, but no
+// stack trace. None of the source task's other transitions is taken. [Graph.Validate] allows one onError transition per
+// task, and not to the task itself: to run a task again, call [Flow.Retry] in it.
 //
-// AN ERROR VOIDS THE TASK'S CHANGES. Whatever the failing task wrote with Set in the run that returned the
-// error is discarded - the handler does not see it, and it never reaches the flow's final state. (The same is
-// true when no handler is declared and the flow fails.) What the step's earlier runs wrote - before a Retry,
-// or before an Interrupt or Subgraph call the task was dispatched again from - is kept, and the handler sees
-// it. This mirrors Go's own convention that an error voids the
-// other results, and it is forced by at-least-once execution: a task whose worker loses its lease mid-body
-// re-runs and RECOMPUTES its changes, so what a failing attempt wrote before it died is not a fact anything
-// can be built on. To hand the handler something deliberately, put it in the error (it rides through in
-// onErr), or give an external side effect its own task so its success is recorded durably before anything
-// downstream can fail.
+// The error discards what the task wrote during the run that returned it, whether or not there is an onError
+// transition. What earlier runs of the same step wrote is kept, that is before a Retry, an Interrupt or a Subgraph
+// call. To hand something to the target, put it in the error. If the task has an effect outside the workflow that the
+// target must know about, give that effect a task of its own, so that its result is stored before anything after it can
+// fail.
 func (g *Graph) AddTransitionOnError(from, to string) {
 	g.autoRegister(from)
 	g.autoRegister(to)
 	g.transitions = append(g.transitions, Transition{From: from, To: to, Kind: TransitionError})
 }
 
-// AddTransitionChain wires an unconditional transition between each consecutive pair of names:
-// AddTransitionChain("A", "B", "C") is AddTransition("A", "B") followed by AddTransition("B", "C").
-// It is a convenience for linear segments; fewer than two names is a no-op. End belongs last (a task
-// after End would produce an invalid transition out of End). Mix with the other AddTransition* methods
-// for branching, conditions, and loops.
+// AddTransitionChain adds a transition from each task to the next: AddTransitionChain("A", "B", "C") is the same as
+// AddTransition("A", "B") and AddTransition("B", "C"). [End] can only come last, or [Graph.Validate] rejects the graph.
+// Fewer than two names add nothing.
 func (g *Graph) AddTransitionChain(names ...string) {
 	for i := 0; i+1 < len(names); i++ {
 		g.AddTransition(names[i], names[i+1])
 	}
 }
 
-// AddTransitionFanOut wires an unconditional transition from one source to each of several destinations:
-// AddTransitionFanOut("A", "B", "C") is AddTransition("A", "B") followed by AddTransition("A", "C"), so B
-// and C both fire and run in parallel. It is a convenience for static fan-out; no destinations is a no-op.
-// It creates only the outgoing edges - if the branches later rejoin at a task, that task still needs
-// SetFanIn (and usually a reducer) wired separately. Distinct from AddTransitionForEach, which fans out
-// dynamically over a runtime collection rather than across statically-named tasks.
+// AddTransitionFanOut adds a transition from one task to each of several others, which then run in parallel:
+// AddTransitionFanOut("A", "B", "C") is the same as AddTransition("A", "B") and AddTransition("A", "C"). The branches
+// must converge at a task marked with [Graph.SetFanIn], which you connect yourself. If they write to the same field,
+// set its reducer with [Graph.SetReducer], or only the value of the last one is kept.
+//
+// To run one task for each element of a list instead, use [Graph.AddTransitionForEach].
 func (g *Graph) AddTransitionFanOut(from string, to ...string) {
 	for _, dest := range to {
 		g.AddTransition(from, dest)
@@ -376,7 +373,7 @@ func (g *Graph) autoRegister(name string) {
 	g.SetURL(name, name)
 }
 
-// ErrorTransition returns the error transition from the given task name, if one exists.
+// ErrorTransition returns the onError transition of the task with the given name. ok is false if it has none.
 func (g *Graph) ErrorTransition(name string) (transition Transition, ok bool) {
 	for _, tr := range g.transitions {
 		if tr.From == name && tr.Kind == TransitionError {
@@ -386,8 +383,11 @@ func (g *Graph) ErrorTransition(name string) (transition Transition, ok bool) {
 	return Transition{}, false
 }
 
-// SetFanIn marks a task as a fan-in: the task where the branches of a fan-out converge, and where their
-// changes are merged by the fields' reducers. Validate checks that every fan-out converges on one.
+// SetFanIn marks the task where the branches of a fan-out converge. It runs once, after every branch has arrived, and
+// the fields' reducers combine what the branches wrote (see [Graph.SetReducer]). All branches of a fan-out must
+// converge at the same task, and only they or the task that fans out may lead to it: [Graph.Validate] rejects
+// the graph otherwise. If a branch fails, the fan-in does not run, and the flow fails once the other branches have
+// ended.
 func (g *Graph) SetFanIn(name string) {
 	if g.fanInTasks == nil {
 		g.fanInTasks = make(map[string]bool)
@@ -395,14 +395,14 @@ func (g *Graph) SetFanIn(name string) {
 	g.fanInTasks[name] = true
 }
 
-// IsFanIn reports whether the named task is a fan-in nexus.
+// IsFanIn reports whether the task with the given name is marked with [Graph.SetFanIn].
 func (g *Graph) IsFanIn(name string) bool {
 	return g.fanInTasks[name]
 }
 
-// IsFanOutSource reports whether the named task has 2+ non-goto/non-error outgoing
-// transitions, or any forEach outgoing transition. Switch transitions are exclusive
-// (only one branch ever fires) and therefore do not count toward fan-out.
+// IsFanOutSource reports whether the task with the given name can start parallel branches: it has a forEach transition,
+// or at least two ordinary ones, with a condition or without. Switch, goto and onError transitions do not count, since
+// only one of them is ever taken.
 func (g *Graph) IsFanOutSource(name string) bool {
 	return isFanOutSource(name, g.transitions)
 }
@@ -425,14 +425,20 @@ func isFanOutSource(name string, transitions []Transition) bool {
 	return false
 }
 
-// SetReducer sets how the values parallel branches give a state field combine at their fan-in, and how Continue's
-// additional state combines with the field. Everywhere else a write replaces the field.
+// SetReducer sets how the values that parallel branches write to a state field combine at their fan-in, and how the
+// additional state given to Continue combines with the field. Everywhere else a write replaces the field. Without a
+// reducer the field takes the value of the last branch that wrote it, in the order of the fan-out, and is deleted if
+// that branch deleted it.
 //
-// At a fan-in, each branch gives a field the last value it wrote to it, and a field is folded only when some branch
-// gives it a value: the value the branches were handed first, then each branch's value, in fan-out order. A fan-in
-// inside another fan-out's branch takes the value its branches were handed only if that enclosing branch wrote it. A
-// field no branch gives a value keeps what it held. The field must be a valid state field name (IsValidFieldName)
-// and the reducer one of the Reducer constants, or Validate rejects the graph.
+// A reducer combines the value that the field held before the fan-out with the last value that each branch wrote to it,
+// in the order of the fan-out. A branch that did not write the field, or deleted it, adds nothing. If no branch adds a
+// value, the field keeps what it held.
+//
+// Fan-outs can be nested. The value from before an inner fan-out then counts only if the enclosing branch wrote it.
+// Otherwise it would count again at the outer fan-in.
+//
+// The field has to satisfy [IsValidFieldName], and the reducer must be one of the [Reducer] constants, or
+// [Graph.Validate] rejects the graph.
 func (g *Graph) SetReducer(field string, reducer Reducer) {
 	if g.reducers == nil {
 		g.reducers = make(map[string]Reducer)
@@ -440,15 +446,24 @@ func (g *Graph) SetReducer(field string, reducer Reducer) {
 	g.reducers[field] = reducer
 }
 
-// Reducers returns the graph's reducers, keyed by state field. The map is the graph's own storage, not a
-// copy: read it, but do not modify it. Change a field's reducer through SetReducer instead.
+// Reducers returns the graph's reducers by state field. The map is the graph's own storage, not a copy: read it, but do
+// not modify it. Set a field's reducer with [Graph.SetReducer] instead.
 func (g *Graph) Reducers() map[string]Reducer {
 	return g.reducers
 }
 
-// Validate checks the graph for structural errors. It also checks the graph's text: the graph name and every task
-// name must be valid (IsValidName), every task URL valid (IsValidURL), and every 'when' expression valid UTF-8
-// without a NUL.
+// Validate returns an error that names the first mistake it finds in the graph, or nil. Create, Run and a task's
+// Subgraph call validate the graph that the host loads, so call Validate yourself where you build the graph, for
+// example in a test.
+//
+// A valid graph has at least one task and a transition to [End], and every task can be reached from the entry point.
+// Every transition connects tasks of the graph, and its kind, condition and forEach fit together as [Transition]
+// describes. All branches of a fan-out converge at one task marked with [Graph.SetFanIn] before they reach End, and no
+// task can be reached both inside and outside a fan-out, or from two different ones.
+//
+// Validate also checks names, URLs, field names, reducers and the syntax of every condition. It does not find
+// everything that can go wrong in a flow: a branch that ends at a task with no transitions, or whose conditions do not
+// hold, passes Validate but fails the flow. Nor can it tell whether the host serves the tasks' URLs.
 func (g *Graph) Validate() error {
 	if !IsValidName(g.name) {
 		return errors.New("invalid graph name %q: %s", g.name, nameRule)
@@ -763,12 +778,12 @@ type taskJSON struct {
 	FanIn bool   `json:"fanIn,omitzero"`
 }
 
-// MarshalJSON serializes the graph to JSON.
+// MarshalJSON encodes the graph as JSON. It does not validate the graph.
 func (g *Graph) MarshalJSON() ([]byte, error) {
 	return jsonv1.Marshal(g)
 }
 
-// MarshalJSONTo writes the graph as JSON.
+// MarshalJSONTo writes the graph as JSON, in the form of [Graph.MarshalJSON].
 func (g *Graph) MarshalJSONTo(enc *jsontext.Encoder) error {
 	tasks := make([]taskJSON, len(g.tasks))
 	for i, t := range g.tasks {
@@ -790,12 +805,14 @@ func (g *Graph) MarshalJSONTo(enc *jsontext.Encoder) error {
 	return json.MarshalEncode(enc, jg, wireOptions)
 }
 
-// UnmarshalJSON deserializes the graph from JSON.
+// UnmarshalJSON decodes the graph from JSON and replaces everything that the graph held. A task without a URL gets its
+// name as its URL. The entry point must be given: the first task is not the default here. UnmarshalJSON does not
+// validate the graph, so call [Graph.Validate] on one from outside. On an error the graph is unchanged.
 func (g *Graph) UnmarshalJSON(data []byte) error {
 	return json.Unmarshal(data, g)
 }
 
-// UnmarshalJSONFrom reads the graph from JSON.
+// UnmarshalJSONFrom reads the graph from JSON as [Graph.UnmarshalJSON] does.
 func (g *Graph) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	var jg graphJSON
 	err := decodeStrict(dec, &jg)

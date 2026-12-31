@@ -14,22 +14,19 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package claimstracker records which steps a replica has a claim CAS in flight on, so a sibling worker
-// that pops the same candidate can skip it instead of paying a round trip to lose the CAS.
+// Package claimstracker records which steps the workers of this replica are already claiming, so that another worker
+// that takes the same candidate can skip it, rather than pay a round trip to the database to lose the claim:
 //
 //	if !tracker.TryClaim(shard, stepID) {
-//		continue // a sibling worker in this replica is already claiming it
+//		return // a worker of this replica is already claiming it
 //	}
 //
-// It is strictly ADVISORY: the claim CAS remains the only thing that grants a step, so a missed or stale
-// entry costs a wasted round trip or a deferred dispatch, never correctness. It is safe for concurrent
-// use.
+// The tracker is only advisory. The claim in the database remains the only thing that grants a step, so a missing entry
+// costs a wasted round trip, and a leftover entry delays the step on this replica.
 //
-// A reservation EXPIRES ON ITS OWN, between two and four seconds after it was taken - long enough to
-// outlast the interval between candidate scans, far short of the lease margin. Nothing has to release
-// one, and RelinquishClaim exists only for a caller that knows a step is settled sooner than that and
-// wants the entry gone now. Any path that re-offers a step to THIS replica must call it, or the replica
-// skips its own re-dispatch until the entry ages out.
+// A reservation expires by itself, two to four seconds after it was taken, so nothing has to release it, whether the
+// claim succeeds or fails. But if you offer a step to this replica again within that time, call
+// [Tracker.RelinquishClaim] first. Otherwise the replica skips the step until the reservation expires.
 package claimstracker
 
 import (
@@ -50,7 +47,7 @@ type key struct {
 // generations, depending on where in its generation it landed.
 const generation = 2 * time.Second
 
-// Tracker is the two-generation in-flight set. Safe for concurrent use.
+// Tracker is the set of steps that this replica is claiming. Create one with [New]. It is safe for concurrent use.
 type Tracker struct {
 	mu       sync.Mutex
 	curr     map[key]bool // this generation's claims
@@ -60,7 +57,7 @@ type Tracker struct {
 	disabled bool // TryClaim grants every reservation (SetEnabled)
 }
 
-// New returns an empty Tracker anchored at the current generation.
+// New returns a Tracker that holds no reservations.
 func New() *Tracker {
 	t := &Tracker{
 		curr: map[key]bool{},
@@ -71,9 +68,9 @@ func New() *Tracker {
 	return t
 }
 
-// TryClaim reserves the right to run the claim CAS for one step, reporting false when a sibling worker in
-// this replica already holds a reservation for it (in either generation). On true the caller owns the
-// reservation until it expires with the maps or is explicitly released via RelinquishClaim.
+// TryClaim reserves a step for the caller to claim in the database. It returns false if the step was already reserved
+// within the last two to four seconds. A reservation can expire sooner if the clock of this process is set back or
+// jumps ahead. While the tracker is off, TryClaim returns true and reserves nothing.
 func (t *Tracker) TryClaim(shard, stepID int) bool {
 	k := key{shard: shard, stepID: stepID}
 	t.mu.Lock()
@@ -89,10 +86,8 @@ func (t *Tracker) TryClaim(shard, stepID int) bool {
 	return true
 }
 
-// RelinquishClaim drops a reservation from both generations. Nothing on the dispatch path needs to call
-// it - reservations expire on their own roll - it exists for a caller that knows a step is settled sooner
-// than the window and wants the entry gone now. It does not roll the maps: deleting from a stale
-// generation is harmless.
+// RelinquishClaim drops the reservation of a step, whoever took it. Call it before you offer a step to this replica
+// again, such as for a retry. If the step is not reserved, it does nothing.
 func (t *Tracker) RelinquishClaim(shard, stepID int) {
 	k := key{shard: shard, stepID: stepID}
 	t.mu.Lock()
@@ -101,9 +96,9 @@ func (t *Tracker) RelinquishClaim(shard, stepID int) {
 	t.mu.Unlock()
 }
 
-// SetEnabled turns the tracker on or off. Off, TryClaim grants every reservation, and the claim CAS alone decides,
-// as it always does. For tests that put a step back to pending sooner than the window outlasts its last claim, and
-// would otherwise wait for it to expire.
+// SetEnabled turns the tracker on or off. A new tracker is on. While it is off, every TryClaim succeeds, and only the
+// claim in the database decides. Turn it off in a test that makes a step pending again so soon after its last claim
+// that the reservation has not expired yet.
 func (t *Tracker) SetEnabled(enabled bool) {
 	t.mu.Lock()
 	t.disabled = !enabled

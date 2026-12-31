@@ -23,13 +23,15 @@ import (
 	"github.com/microbus-io/errors"
 )
 
-// RawFlow is the side of a Flow the engine drives: it sets what a task reads and reads back what a task
-// requested. Task code uses Flow.
+// RawFlow gives access to the side of a [Flow] that the engine drives: it sets what a task reads, and reads what the
+// task wrote and requested. Neither a task nor a host needs it in production. Use it to run a task without an engine,
+// such as in a test: set up a RawFlow, pass its Flow to the task, and inspect the RawFlow afterwards. Like a Flow, it
+// is not safe for concurrent use.
 type RawFlow struct {
 	Flow
 }
 
-// NewRawFlow creates a new RawFlow with initialized maps.
+// NewRawFlow creates a RawFlow with an empty state.
 func NewRawFlow() *RawFlow {
 	return &RawFlow{
 		Flow: *NewFlow(),
@@ -38,82 +40,80 @@ func NewRawFlow() *RawFlow {
 
 // --- Raw state access (for orchestrator use) ---
 
-// RawState returns a copy of the raw state.
+// RawState returns a copy of the state as the task sees it, including what the task wrote.
 func (f *RawFlow) RawState() State {
 	return f.state.Clone()
 }
 
-// RawChanges returns a copy of what the task wrote.
+// RawChanges returns a copy of what the step wrote: the changes set with SetRawChanges, and what the task wrote on top
+// of them.
 func (f *RawFlow) RawChanges() Changes {
 	return f.changes.Clone()
 }
 
-// SetRawState replaces the entire state with a copy of the given state, without tracking changes.
+// SetRawState replaces the state that the task reads with a copy of the given state. Unlike Set, it does not record the
+// fields as written by the task.
 func (f *RawFlow) SetRawState(state State) {
 	f.state = state.Clone()
 }
 
-// SetRawChanges replaces what the task has written with a copy of the given changes.
+// SetRawChanges replaces what the step has written with a copy of the given changes, such as those of the step's
+// earlier runs. It does not apply them to the state that the task reads: set that with SetRawState.
 func (f *RawFlow) SetRawChanges(changes Changes) {
 	f.changes = changes.Clone()
 }
 
-// SetAttempt sets the attempt counter on the flow. Called by the orchestrator before dispatching
-// a task so that Retry can check whether attempts are exhausted.
+// SetAttempt sets how many times the step has called Retry before. [Flow.Attempt] returns it, and Retry computes its
+// delay and its limit from it.
 func (f *RawFlow) SetAttempt(attempt int) {
 	f.attempt = attempt
 }
 
-// SetRedeliveries sets the count of the step's redeliveries since it last started over or got its answer. Called by
-// the orchestrator before dispatching a task so that Redeliver can check whether its bound is reached.
+// SetRedeliveries sets how many times the host has redelivered the step before. [Flow.Redeliveries] returns it, and
+// Redeliver computes its delay and its limit from it.
 func (f *RawFlow) SetRedeliveries(redeliveries int) {
 	f.redeliveries = redeliveries
 }
 
-// SetCreatedAt records when the flow was created. Called by the orchestrator before dispatching a
-// task so the task can read it via Flow.CreatedAt().
+// SetCreatedAt sets when the flow was created, which [Flow.CreatedAt] returns.
 func (f *RawFlow) SetCreatedAt(createdAt time.Time) {
 	f.createdAt = createdAt
 }
 
-// SetUpdatedAt records when the flow last changed status. Called by the orchestrator before dispatching a
-// task so the task can read it via Flow.UpdatedAt().
+// SetUpdatedAt sets when the flow last changed status, which [Flow.UpdatedAt] returns.
 func (f *RawFlow) SetUpdatedAt(updatedAt time.Time) {
 	f.updatedAt = updatedAt
 }
 
-// SetStepCreatedAt records when the step was created, preserved across retries. Called by the
-// orchestrator before dispatching a task so the task can read it via Flow.StepCreatedAt().
+// SetStepCreatedAt sets when the step was created, which [Flow.StepCreatedAt] returns.
 func (f *RawFlow) SetStepCreatedAt(stepCreatedAt time.Time) {
 	f.stepCreatedAt = stepCreatedAt
 }
 
-// SetFlowKey records the external key of the flow being dispatched, so the task can read it via
-// Flow.FlowKey(). Called by the orchestrator before dispatching a task.
+// SetFlowKey sets the key of the flow, which [Flow.FlowKey] returns.
 func (f *RawFlow) SetFlowKey(flowKey string) {
 	f.flowKey = flowKey
 }
 
-// SetStepKey records the external key of the step being dispatched, so the task can read it via
-// Flow.StepKey(). Called by the orchestrator before dispatching a task.
+// SetStepKey sets the key of the step, which [Flow.StepKey] returns.
 func (f *RawFlow) SetStepKey(stepKey string) {
 	f.stepKey = stepKey
 }
 
-// SetInterruptResolution records that an interrupt park has resolved, with the resume data the caller
-// supplied, so flow.Interrupt returns it (with yield=false) on re-entry instead of re-arming. The
-// orchestrator calls this only once the interrupt has actually been resumed; an un-resumed step leaves
-// the flow's default (not resolved).
+// SetInterruptResolution makes the step one whose interrupt was answered: [Flow.Interrupt] returns resumeData with
+// yield=false instead of asking. The state is not copied, so do not modify it afterwards.
 func (f *RawFlow) SetInterruptResolution(resumeData State) {
 	f.interruptDone = true
 	f.resumeData = resumeData
 }
 
-// SetSubgraphResolution records that a subgraph park has resolved, with the child's final state (result)
-// and error (nil for none), so flow.Subgraph returns them (with yield=false) on re-entry instead of re-arming.
-// The orchestrator calls this only once the subflow has actually completed. The error is kept as an
-// *errors.TracedError without its stack: its message, status code, fault code, trace ID and properties reach the
-// task.
+// SetSubgraphResolution makes the step one whose subgraph has ended: [Flow.Subgraph] returns the child's final state
+// and its error, nil for none, with yield=false instead of requesting a child. The state is not copied, so do not
+// modify it afterwards.
+//
+// The task receives the error as an *errors.TracedError without a stack. If err is one itself, its message, status
+// code, fault code, trace ID and properties are kept. Any other error keeps only its message, and reads as a 500, even
+// if it wraps an error that has a status.
 func (f *RawFlow) SetSubgraphResolution(result State, err error) {
 	f.subgraphDone = true
 	f.subgraphResult = result
@@ -128,8 +128,8 @@ func (f *RawFlow) SetSubgraphResolution(result State, err error) {
 	}
 }
 
-// SetCancellation records that the step runs after its flow was cancelled, so Retry and Redeliver return err instead of
-// arming. As for SetSubgraphResolution, the error's stack is dropped.
+// SetCancellation makes the step one that runs after its flow was cancelled: Retry and Redeliver return err and
+// schedule nothing. A nil err undoes it. The task receives the error without its stack.
 func (f *RawFlow) SetCancellation(err error) {
 	f.cancelledErr = nil
 	if err != nil {
@@ -144,13 +144,14 @@ func (f *RawFlow) SetCancellation(err error) {
 
 // --- Control signal inspection (what the task asked of the orchestrator) ---
 
-// GotoRequested returns the task name set by Goto, or empty if not set.
+// GotoRequested returns the name of the task that the task asked for with Goto, or "" if it did not.
 func (f *RawFlow) GotoRequested() string {
 	return f.gotoNext
 }
 
-// RetryRequested returns the backoff parameters (initialDelay, multiplier, maxDelay) and true if Retry
-// was called. With a jitter, initialDelay is the delay drawn for the next attempt, and multiplier is 1.
+// RetryRequested returns the backoff that the task asked for, and reports in ok whether it did: whether a call to Retry
+// returned yield=true. If that call passed a jitter, initialDelay is the delay already drawn for the next attempt, and
+// multiplier is 1. A zero maxDelay means no cap.
 func (f *RawFlow) RetryRequested() (initialDelay time.Duration, multiplier float64, maxDelay time.Duration, ok bool) {
 	if !f.retry {
 		return 0, 0, 0, false
@@ -158,9 +159,10 @@ func (f *RawFlow) RetryRequested() (initialDelay time.Duration, multiplier float
 	return f.backoffInitialDelay, f.backoffDelayMultiplier, f.backoffMaxDelay, true
 }
 
-// RetryDelay returns the backoff before the next attempt of a step that called Retry on the given attempt
-// (0-based): min(initialDelay * multiplier^attempt, maxDelay), or zero if Retry was not called. The parameters are
-// RetryRequested's.
+// RetryDelay returns how long the step waits before it runs again, given its attempt when it called Retry, counted from
+// 0, or zero if it did not call Retry. The delay is min(initialDelay * multiplier^attempt, maxDelay), with the values
+// that RetryRequested returns: a multiplier of 0 keeps the delay constant, and a zero maxDelay means no cap. A Sleep is
+// not included.
 func (f *RawFlow) RetryDelay(attempt int) time.Duration {
 	if !f.retry {
 		return 0
@@ -168,8 +170,9 @@ func (f *RawFlow) RetryDelay(attempt int) time.Duration {
 	return backoffDelay(f.backoffInitialDelay, f.backoffDelayMultiplier, f.backoffMaxDelay, attempt)
 }
 
-// RedeliverRequested returns the backoff parameters (initialDelay, multiplier, maxDelay) and true if Redeliver was
-// called. With a jitter, initialDelay is the delay drawn for the next run, and multiplier is 1.
+// RedeliverRequested returns the backoff that the host asked for, and reports in ok whether it did: whether a call to
+// Redeliver returned yield=true. If that call passed a jitter, initialDelay is the delay already drawn for the next
+// run, and multiplier is 1. A zero maxDelay means no cap.
 func (f *RawFlow) RedeliverRequested() (initialDelay time.Duration, multiplier float64, maxDelay time.Duration, ok bool) {
 	if !f.redeliver {
 		return 0, 0, 0, false
@@ -177,9 +180,10 @@ func (f *RawFlow) RedeliverRequested() (initialDelay time.Duration, multiplier f
 	return f.backoffInitialDelay, f.backoffDelayMultiplier, f.backoffMaxDelay, true
 }
 
-// RedeliverDelay returns the backoff before the next run of a step that called Redeliver after the given number of
-// redeliveries: min(initialDelay * multiplier^redeliveries, maxDelay), or zero if Redeliver was not called. The
-// parameters are RedeliverRequested's.
+// RedeliverDelay returns how long the step waits before it is sent again, given its number of redeliveries when
+// Redeliver was called, or zero if it was not. The delay is min(initialDelay * multiplier^redeliveries, maxDelay), with
+// the values that RedeliverRequested returns: a multiplier of 0 keeps the delay constant, and a zero maxDelay means no
+// cap. A Sleep is not included.
 func (f *RawFlow) RedeliverDelay(redeliveries int) time.Duration {
 	if !f.redeliver {
 		return 0
@@ -250,21 +254,21 @@ func backoffFits(initialDelay time.Duration, multiplier float64, maxDelay time.D
 	}
 }
 
-// SleepRequested returns the duration set by Sleep, or zero if none was set. A negative duration - which
-// Sleep accepts as a no-op, and which a Flow decoded off the wire from a remote task may carry - reads as zero.
+// SleepRequested returns the duration that the task asked for with Sleep, or zero if it did not ask or if the duration
+// was negative.
 func (f *RawFlow) SleepRequested() time.Duration {
 	return max(f.sleepDuration, 0)
 }
 
-// InterruptRequested returns the interrupt's name and payload, and true if Interrupt was called. The name is empty if
-// the task left it for the engine to generate. A Flow decoded off the wire from a remote task may carry a name that
-// Interrupt would have refused.
+// InterruptRequested returns the name and the payload that the task passed to Interrupt, and reports whether it asked
+// to interrupt the flow. The name is empty if the task left it to the engine to generate one. A Flow decoded from the
+// reply of a task server may carry a name that Interrupt would have refused.
 func (f *RawFlow) InterruptRequested() (name string, payload State, requested bool) {
 	return f.interruptName, f.interruptPayload, f.interrupt
 }
 
-// SubgraphRequested returns the request URL, input state, and true if Subgraph was called. The engine
-// loads the graph by URL.
+// SubgraphRequested returns the workflow URL and the input that the task passed to Subgraph, and reports whether it
+// asked for a child.
 func (f *RawFlow) SubgraphRequested() (url string, input State, ok bool) {
 	if f.subgraphURL == "" {
 		return "", State{}, false

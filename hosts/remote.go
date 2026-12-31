@@ -39,20 +39,26 @@ import (
 	"github.com/microbus-io/errors"
 )
 
-// The headers Remote sets on a task request, beside Content-Type and Accept.
+// The headers that Remote sets on a request, besides Content-Type and Accept.
 const (
-	// HeaderIdempotencyKey carries the step key. See Remote for what it identifies.
+	// HeaderIdempotencyKey is the header that holds the key of the step, on a task request. The key is the same on every
+	// run of the step, so a task server can use it to make the task's side effects idempotent.
 	HeaderIdempotencyKey = "Idempotency-Key"
-	// HeaderAttempt carries the step's retry attempt, flow.Attempt.
+	// HeaderAttempt is the header that holds how many times the step called flow.Retry, on a task request. It is 0 on
+	// the first run, and does not count the times that Remote sends the step again because the task server gave no
+	// answer.
 	HeaderAttempt = "Dwarf-Attempt"
-	// HeaderBudgetMillis carries the whole milliseconds left in the step's time budget.
+	// HeaderBudgetMillis is the header that holds the whole milliseconds left for the task to reply, on a task request:
+	// what is left of the step's time budget, or of the Timeout of Remote's client if that ends sooner.
 	HeaderBudgetMillis = "Dwarf-Budget-Millis"
-	// HeaderBaggage carries the flow's baggage as JSON in printable ASCII, on graph and task requests alike, when
-	// it has any.
+	// HeaderBaggage is the header that holds the flow's baggage, on graph and task requests alike. It is a JSON object
+	// in printable ASCII, in which other characters are \u escapes. A flow without baggage has no such header.
 	HeaderBaggage = "Dwarf-Baggage"
 )
 
-// DefaultHTTPRetryHorizon is how long Remote keeps a step waiting for its task server when HTTPRetryHorizon is zero.
+// DefaultHTTPRetryHorizon is the limit on how long a step waits for a task server that gives no answer, if
+// [Remote.HTTPRetryHorizon] is zero. It limits the sum of the delays between requests, and not the time that the
+// requests take.
 const DefaultHTTPRetryHorizon = 10 * time.Minute
 
 // The backoff of a step waiting for a task server that gave no answer, and the share of each redelivery's delay
@@ -96,86 +102,127 @@ func newDefaultTransport() *http.Transport {
 	return t
 }
 
-/*
-Remote is an engine.Host that loads graphs and runs tasks across HTTP. It is meant for tests, development and
-low-volume use on a trusted network, and is not hardened for production: it has no authentication of its own, it
-has not been measured under load, over HTTP/1.1 every request in flight holds a connection of its own, and a step
-waiting for an unreachable task server is polled by dispatching it again.
-
-Its zero value is ready to use; pass it to Engine.SetHost. It handles http and https URLs only: for any other URL
-LoadGraph reports no such graph, and ExecuteTask returns an error with status 404. It follows a redirect that
-keeps the request as sent, whatever the client's redirect policy: any redirect of LoadGraph's GET, and a 307 or 308
-of a task's POST. A 301, 302 or 303 of a task's POST, which would resend it as a GET without its body, is an error
-with that status. More than 10 redirects, and a redirect that cannot be followed - a Location that does not parse,
-or names no http or https URL - are errors with status 502, a 301, 302 or 303 of a task's POST included when its
-Location does not parse. A redirect carries the request's headers, baggage included, to
-its target, on another host too.
-
-LoadGraph sends a GET to the workflow URL and decodes the reply's body as a workflow.Graph in its JSON encoding
-(Graph.MarshalJSON). A 404 is a graph that does not exist, and any other status that is not a 2xx is an error with
-that status. A server that cannot be reached or does not reply in time is an error with status 503, which a caller
-of Create or a task's flow.Subgraph can retry.
-
-ExecuteTask sends a POST to the task URL whose body is the step's carrier (workflow.RequestCarrier), with these
-headers beside Content-Type and Accept, both application/json:
-
-	Idempotency-Key       the step key
-	Dwarf-Attempt         the step's retry attempt, flow.Attempt
-	Dwarf-Budget-Millis   the whole milliseconds left in the step's time budget
-	Dwarf-Baggage         the flow's baggage as JSON in printable ASCII, when it has any
-
-A proxy in front of the task server may refuse large headers, often past about 8 KB, so baggage that travels this
-way stays small. The request runs under the step's time budget, and the outcome is:
-
-  - A 2xx reply: its body is the task's result (workflow.ResultCarrier), its changes and control signals. A 2xx
-    without one, such as a 204, is an error with status 502. A result that arms flow.Redeliver, which is the host's
-    alone, is the task's error (workflow.ValidateResult).
-  - Any other status: the task's error, with that status and the body as its message (the "error" field of a JSON
-    body, or the body's text). A JSON body's other fields are the error's properties, as the errors package encodes
-    them: a task server that encodes the cancellation flow.Retry returned ends the step cancelled. Remote reads
-    no status as a request to wait, a 429 or a 503 included: a task server that wants the step run again later
-    replies with a result carrying flow.Retry.
-  - No answer - a server that cannot be reached, or a reply lost after the request was sent: the step is
-    dispatched again later, after a backoff from 1s doubling to 30s, each delay shortened by a random part of up to 20%
-    so the steps waiting on one server do not reach it together. Past HTTPRetryHorizon the step fails with
-    status 503.
-  - No reply within the time budget, the request having been sent: the step fails with status 408.
-  - A certificate the client refuses: status 502. A request the client cannot send: status 400.
-
-A step waits with flow.Redeliver, so it keeps what it has resolved: run again after Resume it has the same resume
-data, and after its subgraph returned the same result. A request sent again after a wait carries the same
-Dwarf-Attempt. The horizon counts the step's redeliveries (flow.Redeliveries) since it last started over or got its
-answer, never the task's own retries. A step that runs after its flow was cancelled does not wait: ExecuteTask returns
-the cancellation.
-
-Execution is at-least-once. The step key is the same on every run of the step: after a lost reply, after a wait,
-after flow.Retry, after Resume and after its subgraph returns. A task server makes the task's side effects idempotent by
-it; one that stores replies by it must not replay a reply that carries a control signal, since the next run of the
-step needs a different one. The standard library's client treats a request with an Idempotency-Key as safe to send
-again, and may resend one on a reused connection that fails before the reply, under the same Dwarf-Attempt. A task
-server that decodes the request with workflow.RequestCarrier and encodes its reply with workflow.ResultCarrier
-replies in the request's carrier version.
-*/
+// Remote is an engine.Host that loads graphs and runs tasks over HTTP. It is meant for tests, development and
+// low-volume use on a trusted network, and is not hardened for production: it does not authenticate, it has not been
+// measured under load, and it finds out that a task server is back only by sending the step to it again.
+//
+// The zero value is ready to use. Pass it to Engine.SetHost. A Remote is safe for concurrent use, as long as you do
+// not change its fields while the engine runs.
+//
+// # Loading a graph
+//
+// LoadGraph sends a GET to the workflow URL, and decodes the body of a 2xx reply as a [workflow.Graph] in its JSON
+// format. The outcome of anything else is:
+//
+//   - A 404 reply, or a URL that is not http or https: there is no such graph, so Engine.Create returns an error
+//     with status 404.
+//   - Any other status: an error with that status, and with the message and properties of the reply, as for a task.
+//   - A server that cannot be reached, does not reply in time or closes the connection before the end of its reply:
+//     an error with status 503. The caller of Create, or the task that called flow.Subgraph, can try again.
+//   - A body that is not a graph, or is over 512 MiB, or a certificate that the client refuses: an error with status
+//     502. A request that the client cannot send is an error with status 400.
+//
+// # Running a task
+//
+// ExecuteTask sends a POST to the task URL. Its body is the step in the JSON format of [workflow.RequestCarrier], and
+// it has these headers, besides Content-Type and Accept, which are both application/json:
+//
+//	Idempotency-Key       the step key
+//	Dwarf-Attempt         how many times the step called flow.Retry, as flow.Attempt returns it
+//	Dwarf-Budget-Millis   the whole milliseconds left for the task to reply
+//	Dwarf-Baggage         the flow's baggage as JSON in printable ASCII, if it has any
+//
+// A proxy in front of the task server may refuse large headers, often those over about 8 KB, so keep baggage small.
+//
+// The task must reply before the step's time budget ends. When the budget ends, or the engine cancels the task as it
+// shuts down, Remote drops the request and does not accept a later reply. The task server must therefore stop the task
+// when its request is cancelled, or once Dwarf-Budget-Millis have passed. The outcome of a request is:
+//
+//   - A 2xx reply is the task's result, in the JSON format of [workflow.ResultCarrier]. If the body is empty, as
+//     with a 204, is not a result, or is over 512 MiB, the task fails with status 502. If the task called
+//     flow.Redeliver, which only a host may do, it fails with status 400.
+//   - Any other status is the task's error, with that status. If the body is a JSON object with a string in its
+//     "error" field, that string is the message, and the other fields are the error's properties, as the errors
+//     package encodes them. So if a task server replies with the cancellation that flow.Retry returned, encoded in
+//     this way, the step ends as cancelled. Otherwise, the message is the text of the body, or the status line if it
+//     is empty. Remote reads up to 1 MiB of the body, and keeps up to 16 KiB of the message.
+//   - If the server cannot be reached, the time budget ends before the request was sent, or the connection closes
+//     before the whole reply arrived, Remote waits for the server: the engine sends the step again later, as
+//     described below.
+//   - If the request was sent and the time budget ends before the reply, the task fails with status 408.
+//   - If the client refuses the server's certificate, the task fails with status 502. If the client cannot send the
+//     request, the task fails with status 400, and if the task URL is not http or https, with status 404.
+//
+// Remote takes no status as a request to wait, not even a 429 or a 503, and not the 502 or 503 of a proxy whose task
+// server is down. A task server that wants the step to run again later replies with a result in which the task called
+// flow.Retry.
+//
+// # Waiting for a task server
+//
+// A step waits 1 second before it is sent again, and twice as long each time after that, up to 30 seconds. Each delay
+// is shortened by a random part of up to 20%, so that the steps that wait for one server do not all reach it together.
+// Once the delays add up to more than HTTPRetryHorizon, the task fails with status 503. The time that the requests
+// themselves take does not count.
+//
+// The wait uses flow.Redeliver, so it does not start the step over: Dwarf-Attempt stays the same, and so does the
+// answer to an interrupt or the result of a subgraph that the step already has. The delays start over when the task
+// calls flow.Retry, when an interrupt is answered and when a subgraph returns. A step that runs after its flow was
+// cancelled does not wait, and ExecuteTask returns the cancellation.
+//
+// A handler that panics in a Go net/http server closes the connection without a reply. Remote cannot tell this from a
+// lost reply, so the task runs again until HTTPRetryHorizon. Recover from the panic in the task server and reply with
+// an error, such as a 500, to fail the task at once.
+//
+// # Running a task more than once
+//
+// A task can run more than once for the same step, for example after a lost reply. The Idempotency-Key is the same on
+// every run of the step, so use it to make the task's side effects idempotent. It also stays the same after
+// flow.Retry, after an interrupt is answered and after a subgraph returns. A task server that stores replies under the
+// key must therefore not send a stored reply again if it holds a control signal, such as a Retry: the next run of the
+// step needs a different one.
+//
+// Because of the Idempotency-Key header, the client of the Go standard library may itself send a request again, if it
+// used an open connection that fails before the reply. Both requests then have the same Dwarf-Attempt.
+//
+// A task server that decodes the request with workflow.RequestCarrier and encodes its reply with
+// workflow.ResultCarrier replies in the version of the request, so it also works with an engine of an older version
+// that it can still read.
+//
+// # Redirects
+//
+// Remote follows up to 10 redirects, whatever the redirect policy of the client: any 301, 302, 303, 307 or 308 when it
+// loads a graph, but only a 307 or 308 when it runs a task. A 301, 302 or 303 would drop the body of a task's request,
+// so it is an error with that status. An eleventh redirect is an error with status 502. So is a redirect whose Location
+// does not parse, and one that Remote would follow but whose Location is not an http or https URL.
+//
+// A redirect sends the same headers to its target, even on another host, and that includes the baggage.
 type Remote struct {
-	// Client sends the requests. Nil uses a client of Remote's own: a copy, made when the package loads, of the
-	// standard library's default transport, keeping up to 512 idle connections to each task server rather than 2.
-	// Over HTTP/1.1 each request in flight holds a connection, so the requests in flight to one task server address
-	// are bounded by the engine host's ephemeral ports; HTTP/2 over TLS carries them on a few connections.
+	// Client sends the requests. If it is nil, Remote uses a client of its own, with a copy of the standard library's
+	// default transport that keeps up to 512 idle connections to each task server rather than 2. Over HTTP/1.1, each
+	// request in flight holds a connection, so the ports of the engine's machine limit how many requests can be in
+	// flight to one task server. HTTP/2 over TLS carries them on a few connections.
 	//
-	// Remote tells a server it could not reach from a reply it lost by the request's progress, which the client's
-	// transport reports through net/http/httptrace, as the standard library's does; with a transport that reports
-	// none it cannot tell them apart, and a refused connection is an error with status 400 rather than a wait. The
-	// client's Timeout bounds the whole exchange, every redirect and the reply's body included, as the step's time
-	// budget does: a request sent and unanswered by then fails with status 408.
+	// The client's Timeout covers the whole exchange, with every redirect and the body of the reply. For a task, it works
+	// as a shorter time budget: if the request was sent and the Timeout passes before the reply, the task fails with
+	// status 408. A timeout of the transport alone, such as http.Transport.ResponseHeaderTimeout, counts as a lost
+	// reply, so the step is sent again. The client's CheckRedirect is not used.
+	//
+	// The transport must report the progress of a request through net/http/httptrace, as that of the standard library
+	// does. Otherwise, Remote cannot tell that a server refused the connection, and the task fails with status 400
+	// instead of waiting for the server.
 	Client *http.Client
-	// HTTPRetryHorizon bounds how long a step waits for a task server that gives no answer: the backoff summed over
-	// the step's redeliveries since it last started over or got its answer, as flow.Redeliver's giveUpAfter bounds
-	// it, before each delay is shortened at random. Zero is DefaultHTTPRetryHorizon; a negative value fails the step
-	// at once.
+	// HTTPRetryHorizon limits how long a step waits for a task server that gives no answer. It limits the sum of the
+	// delays between requests, before they are shortened at random, and does not count the time that the requests take.
+	// Zero means [DefaultHTTPRetryHorizon], 10 minutes. If it is negative, or shorter than the first delay of 1 second,
+	// the task fails at once with status 503.
 	HTTPRetryHorizon time.Duration
 }
 
-// LoadGraph implements engine.Host.
+// LoadGraph loads the graph at workflowURL with a GET request, which also carries the baggage of ctx. The engine calls
+// it, as part of engine.Host. It returns nil and no error if there is no such graph: the server replied with a 404, or
+// the URL is not http or https. It returns an error with status 503 if the server cannot be reached or does not reply
+// in time, and one with status 502 if the reply is not a graph. Any other status of the server is the status of the
+// error. If ctx is cancelled, it returns the error of ctx.
 func (r *Remote) LoadGraph(ctx context.Context, workflowURL string) (graph *workflow.Graph, err error) {
 	if !isHTTP(workflowURL) {
 		return nil, nil
@@ -214,7 +261,14 @@ func (r *Remote) LoadGraph(ctx context.Context, workflowURL string) (graph *work
 	return graph, nil
 }
 
-// ExecuteTask implements engine.Host.
+// ExecuteTask runs the task at taskURL with a POST request, and sets the task's changes and control signals on flow.
+// The engine calls it, as part of engine.Host. An error is the task's, and has the status of the server's reply, or
+// one that Remote chose, such as a 408 for a reply that did not arrive before the deadline of ctx. If ctx is
+// cancelled, ExecuteTask returns the error of ctx.
+//
+// If the server gives no answer, ExecuteTask calls flow.Redeliver and returns nil, so that the engine sends the step
+// again later. A host that delegates to a Remote must therefore not call [workflow.ValidateResult] on the flow, which
+// would take that for an error of the task.
 func (r *Remote) ExecuteTask(ctx context.Context, taskURL string, flow *workflow.Flow) error {
 	if !isHTTP(taskURL) {
 		return errors.New("task not found: %s", taskURL, http.StatusNotFound)

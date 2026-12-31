@@ -29,16 +29,18 @@ import (
 // noAttempt is archive_attempt_at's value for a live root with no archive attempt: the column's default.
 var noAttempt = time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
 
-// NoAttemptSQL returns the SQL of archive_attempt_at's "no attempt" value on driver, holding one placeholder, and the
-// argument to bind to it. Every stamp of a live root but a publication writes it in the same UPDATE, so a root stamped
-// with an attempt is one published to the archive.
+// NoAttemptSQL returns the SQL expression, with one placeholder, and the argument to bind to it, of the
+// archive_attempt_at of a live root that has no archive attempt. A statement that stamps a live root for deletion must
+// write this value too, unless it publishes the root to the archive: reads take a stamped root that has an attempt for
+// a published one, and look for it in the archive.
 func NoAttemptSQL(driver string) (expr string, arg string) {
 	return database.SQLTime(driver, noAttempt)
 }
 
-// AttemptedSQL is the condition, on a live flows row, that it has an archive attempt, with the no-attempt value
-// inlined as the column's default spells it: idx_dwarf_flows_attempt is partial on exactly this, and a planner uses a
-// partial index only for a query whose own predicate implies the index's - which a bound value cannot show.
+// AttemptedSQL returns the SQL condition that a live flows row has an archive attempt: a copy into the archive that has
+// started, or that was published if the row is also stamped for deletion. The condition starts with the name of its
+// column, so put an alias and a dot before it where the query needs one. It binds nothing, since a planner uses the
+// partial index on the attempts only for a query that spells out the value.
 func AttemptedSQL(driver string) string {
 	if driver == "sqlite" {
 		return "archive_attempt_at>'2000-01-01 00:00:00.000'" // text, compared as NOW_UTC() spells it

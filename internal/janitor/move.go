@@ -100,9 +100,11 @@ type removal struct {
 	flows, unarchived int
 }
 
-// MoveTrees moves the closed trees of roots, due with no grace, into day's archive tables in one transaction, as a
-// round archiving into day would, and returns how many flow rows it moved. It is for a test that files a tree on a day
-// of its choosing.
+// MoveTrees moves the closed trees of the given roots into day's archive tables in one transaction, without waiting out
+// the archive grace, and returns how many flows it moved. It is for tests that need a tree on a day of their choosing.
+// A root is passed over if it is not closed, is stamped for deletion, has an archive attempt, or, on PostgreSQL, MySQL
+// and MariaDB, is locked by another transaction. day's tables must exist, and roots must hold between 1 and
+// database.MaxListIDs ids.
 func MoveTrees(ctx context.Context, db *sequel.DB, seams *seamster.Seamster, archive *archiver.Archive, day int, roots []int) (moved int, err error) {
 	due, dueArgs := closedDueSQL(0)
 	removed, err := move(ctx, db, seams, roots, due, dueArgs, &filingDay{day: day, archive: archive})

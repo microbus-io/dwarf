@@ -14,12 +14,17 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package keys encodes and decodes the engine's composite flow and step keys. A flow key is
-// "{shard}-{hour}-{flowID}-{token}" and a step key "{shard}-{hour}-{flowID}-{stepID}-{token}", with a 1-based
-// shard: the shard routes the request, the hour is the flow's creation hour (hours since 2000-01-01 00:00 UTC,
-// shared by the flow and every one of its steps), the ids are the per-shard sequential row ids - a step key names
-// its flow too - and the random token is an unguessable write capability. CorrelationID derives the token-free,
-// capability-free identifier that observability sinks must use.
+// Package keys composes and parses the engine's flow keys and step keys. A flow key is
+// "{shard}-{hour}-{flowID}-{token}" and a step key is "{shard}-{hour}-{flowID}-{stepID}-{token}":
+//   - The shard is the index of the shard that holds the flow, at least 1.
+//   - The hour is when the flow was created, in whole hours since 2000-01-01 00:00 UTC. A step key carries the hour of
+//     its flow, not of the step.
+//   - The ids are those of the rows, and are unique only within the shard.
+//   - The token is random, and is what makes the key a secret: whoever holds the key can act on the flow. A step has a
+//     token of its own.
+//
+// Parsing a key checks only its form. Whether the flow or step exists, and has that hour and token, is for the caller
+// to check in the database. Never put a key into logs, spans or metrics: use [CorrelationID] there.
 package keys
 
 import (
@@ -33,21 +38,26 @@ import (
 	"github.com/microbus-io/errors"
 )
 
-// NewFlowKey composes a flow key from its parts: "{shard}-{hour}-{flowID}-{token}" with a 1-based shard. It is the
-// inverse of ParseFlowKey - a key it builds parses back to the parts it was given.
+// NewFlowKey composes the flow key "{shard}-{hour}-{flowID}-{token}". It does not check the parts. [ParseFlowKey]
+// parses the key back to them if the shard is at least 1, the hour is 0 to 2^31-1, the flow ID is not negative, and the
+// token is one that RandomIdentifier(16) returned.
 func NewFlowKey(shardNum, hour, flowID int, token string) string {
 	return strconv.Itoa(shardNum) + "-" + strconv.Itoa(hour) + "-" + strconv.Itoa(flowID) + "-" + token
 }
 
-// NewStepKey composes a step key from its parts: "{shard}-{hour}-{flowID}-{stepID}-{token}" with a 1-based shard,
-// the hour and flow its flow's. It is the inverse of ParseStepKey.
+// NewStepKey composes the step key "{shard}-{hour}-{flowID}-{stepID}-{token}". The hour is the one that the step's flow
+// was created in, and the token is the step's own. It does not check the parts. [ParseStepKey] parses the key back to
+// them if the shard is at least 1, the hour is 0 to 2^31-1, the ids are not negative, and the token is one that
+// RandomIdentifier(16) returned.
 func NewStepKey(shardNum, hour, flowID, stepID int, token string) string {
 	return strconv.Itoa(shardNum) + "-" + strconv.Itoa(hour) + "-" + strconv.Itoa(flowID) + "-" + strconv.Itoa(stepID) +
 		"-" + token
 }
 
-// ParseFlowKey extracts the shard, creation hour, numeric flow ID and flow token from a composite flow key.
-// Format: "{shard}-{hour}-{flowID}-{token}" with a 1-based shard.
+// ParseFlowKey returns the parts of the flow key "{shard}-{hour}-{flowID}-{token}". A malformed key, a step key
+// included, is a 400. Only the exact form that [NewFlowKey] composes is accepted: a sign, a leading zero, a space or an
+// uppercase digit in the token makes the key malformed, so no two keys that parse name the same parts. The flow may not
+// exist, nor its shard.
 func ParseFlowKey(flowKey string) (shardNum int, hour int, flowID int, flowToken string, err error) {
 	ids, token, err := parseKey(flowKey, 1, "invalid flow key")
 	if err != nil {
@@ -56,8 +66,10 @@ func ParseFlowKey(flowKey string) (shardNum int, hour int, flowID int, flowToken
 	return ids[0], ids[1], ids[2], token, nil
 }
 
-// ParseStepKey extracts the shard, its flow's creation hour, the numeric flow and step IDs and the step token from a
-// composite step key. Format: "{shard}-{hour}-{flowID}-{stepID}-{token}" with a 1-based shard.
+// ParseStepKey returns the parts of the step key "{shard}-{hour}-{flowID}-{stepID}-{token}", where the hour is the one
+// that the step's flow was created in. A malformed key, a flow key included, is a 400. Only the exact form that
+// [NewStepKey] composes is accepted: a sign, a leading zero, a space or an uppercase digit in the token makes the key
+// malformed, so no two keys that parse name the same parts. The step may not exist, nor its shard.
 func ParseStepKey(stepKey string) (shardNum int, hour int, flowID int, stepID int, stepToken string, err error) {
 	ids, token, err := parseKey(stepKey, 2, "invalid step key")
 	if err != nil {
@@ -121,20 +133,20 @@ func canonicalInt(s string) (int64, bool) {
 	return n, true
 }
 
-// CorrelationID is the non-secret, capability-free flow identifier for telemetry (spans, logs,
-// metrics): "{shard}-{hour}-{flowID}", the flow key with its random token segment omitted. It uniquely identifies
-// the flow for correlation - {shard} disambiguates the per-shard sequential flow_id - but grants nothing. It is
-// deliberately NOT a valid engine key: no operation accepts it, so a trace/log reader cannot escalate it into the
-// flow's write capability. It is a prefix of the flow key, so a caller that can already list flows - and so already
-// receives their keys - finds the flow by searching for it followed by "-" within its shard.
-// Every place a flow identifier crosses into an observability sink must use this, never the token-bearing
-// key (which belongs only on the task carrier and in-memory waiter matching).
+// CorrelationID returns the identifier of a flow for logs, spans and metrics: "{shard}-{hour}-{flowID}", the flow key
+// without its token. Use it wherever a flow is named in telemetry, never the key, which would let a reader of the logs
+// act on the flow. The correlation ID identifies the flow uniquely but grants nothing: no operation accepts it as a
+// key.
+//
+// It is a prefix of the flow key, so someone who may list flows finds the flow by searching for the ID followed by "-",
+// within its shard.
 func CorrelationID(shardNum, hour, flowID int) string {
 	return strconv.Itoa(shardNum) + "-" + strconv.Itoa(hour) + "-" + strconv.Itoa(flowID)
 }
 
-// RandomIdentifier generates a random hex string of n characters (4n bits of entropy). It mints the unguessable
-// token segment of flow and step keys.
+// RandomIdentifier returns n random lowercase hex digits, 4 bits of entropy each, from a cryptographic source. The
+// token of a flow key or a step key takes an n of 16, the only length that the parsers accept. It panics if n is
+// negative.
 func RandomIdentifier(n int) string {
 	b := make([]byte, n/2+1)
 	rand.Read(b)

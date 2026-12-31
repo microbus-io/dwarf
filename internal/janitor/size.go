@@ -29,8 +29,9 @@ import (
 	"github.com/microbus-io/sequel"
 )
 
-// MaxBatchFlows is the most flows one atomic batch archives together: they share one archive time, whose
-// flows ListClosed returns whole, so this bounds by how much a page passes its Limit. A single tree of more goes alone.
+// MaxBatchFlows is the most flows that fast and sweep archiving archive in one batch, except for a single tree that
+// holds more, which goes alone. The flows of a batch share one archive time, and a page of ListClosed returns all the
+// flows of a time together, so this bounds how far such a page can go past its Limit.
 const MaxBatchFlows = 4096
 
 // size is an amount of a tree: its rows, flows and steps alike, their payload bytes - the sum of the rows' *_bytes

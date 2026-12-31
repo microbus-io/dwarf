@@ -21,9 +21,10 @@ limitations under the License.
 //		// nothing could be detected; fall back to a fixed size
 //	}
 //
-// The sources, in order: the Go runtime's soft memory limit (GOMEMLIMIT or debug.SetMemoryLimit), when set;
-// then, on Linux, the tightest of the memory limits on this process's cgroup and its ancestors, and physical
-// memory. Elsewhere only the first.
+// The Go runtime's soft memory limit (GOMEMLIMIT or debug.SetMemoryLimit) comes first. If it is set, it is the answer,
+// even where a container's limit or the physical memory is smaller. Otherwise, on Linux, the answer is the smallest of
+// the physical memory and the memory limits on this process's cgroup and on its ancestors, with the cgroup filesystem
+// mounted at /sys/fs/cgroup. On other systems, nothing else is looked at.
 package memlimit
 
 import (
@@ -31,7 +32,8 @@ import (
 	"runtime/debug"
 )
 
-// Source names where a detected limit came from.
+// SourceGoMemLimit, SourceCgroup, SourcePhysical and SourceNone name where a detected limit came from. SourceGoMemLimit
+// also stands for a limit set with debug.SetMemoryLimit.
 const (
 	SourceGoMemLimit = "GOMEMLIMIT"
 	SourceCgroup     = "cgroup"
@@ -39,8 +41,11 @@ const (
 	SourceNone       = "none"
 )
 
-// Detect returns the memory this process may use, in bytes, and the source it came from. It returns 0 and
-// SourceNone when nothing could be detected.
+// Detect returns the memory that this process may use, in bytes, and the source that it came from. It returns 0 and
+// SourceNone if nothing could be detected, which is always so outside Linux when the Go runtime has no memory limit. A
+// GOMEMLIMIT of "off" or 0 counts as no limit.
+//
+// Detect reads the limits anew on each call, so call it once and keep the result if the size must not change.
 func Detect() (int64, string) {
 	if limit := debug.SetMemoryLimit(-1); limit > 0 && limit < math.MaxInt64 {
 		return limit, SourceGoMemLimit

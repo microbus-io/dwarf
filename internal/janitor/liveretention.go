@@ -31,23 +31,23 @@ import (
 	"go.opentelemetry.io/otel/metric"
 )
 
-// JobLiveRetention is the name the engine adds its live retention job under.
+// JobLiveRetention is the name that the engine adds its live retention job under.
 const JobLiveRetention = "live_retention"
 
-// ReasonArchiveFailed is the reason attribute of dwarf_flows_reaped for the flows of a closed tree past its retention
-// that archiving never moved: records lost from the archive.
+// ReasonArchiveFailed is the reason attribute of dwarf_flows_reaped for the flows of closed trees that LiveRetention
+// gave up on: records that are lost from the archive.
 const ReasonArchiveFailed = "archive_failed"
 
-// LiveRetention is the job that gives up on the closed trees archiving never moved once their retention has passed:
-// archiving failing for the whole retention keeps them live, and they would otherwise stay forever. It stamps them for
-// deletion, due at once, and leaves the deletion to the deletion of stamped trees, as a Delete does. A tree is past
-// its retention when its filing day - the day of its close plus the archive grace - ended retentionDays days before
-// today, on the database's clock and the archive's day length; the cutoff is rechecked under the root's lock, so an
-// archive failure never becomes permission to delete sooner. Each sweep walks the closed roots before the cutoff in
-// close order, a batch of roots a transaction. A failed batch is taken again a root at a time; a root that fails alone
-// is held - counted and passed - and the next sweep comes back to it. No residue class: every root past its retention
-// is overdue by the steal grace, so a class would restrict nothing, and a stamp is one small statement under the root
-// lock.
+// LiveRetention is the job that gives up on the closed trees that are still not archived once their retention has
+// passed, normally because archiving kept failing. It stamps them for deletion, and the deletion jobs delete them. The
+// flows count under ReasonArchiveFailed when they are stamped, and again under ReasonDeleted when they are deleted.
+//
+// A tree is past its retention once the day on which it was due to be archived, its close plus the grace, ended
+// retentionDays ago, on the database's clock. Days are the archive's.
+//
+// When a batch fails, its trees are tried again one at a time. A tree that fails alone is passed, and the next sweep
+// tries it again. Only the first 8 such trees of a sweep are logged. While its janitor is active, the job reports their
+// number as dwarf_archive_held_roots.
 type LiveRetention struct {
 	archive       *archiver.Archive
 	retentionDays int
@@ -65,9 +65,12 @@ type LiveRetention struct {
 	after dueRoot
 }
 
-// NewLiveRetention returns a live retention job over the shard's archive - for its days, not its tables - keeping
-// retentionDays of archive: at 0 nothing is retained and the job does nothing, closed trees being deleted as they come
-// due. Its settings are the engine's defaults until set; set them before adding it to a janitor.
+// NewLiveRetention returns a live retention job that keeps closed trees live for retentionDays, in the days of archive,
+// whose tables it does not use. At 0 or less, or with a nil archive, the job does nothing: at a retention of 0,
+// FastArchiving deletes closed trees as they come due.
+//
+// By default the grace is a minute, and a transaction stamps up to 500 trees. Change that before adding the job to a
+// janitor.
 func NewLiveRetention(archive *archiver.Archive, retentionDays int) *LiveRetention {
 	return &LiveRetention{
 		archive:       archive,
@@ -78,13 +81,13 @@ func NewLiveRetention(archive *archiver.Archive, retentionDays int) *LiveRetenti
 	}
 }
 
-// SetGrace sets the archive grace: how long a closed root waits in the live tables before it is due, which with its
-// close sets its filing day.
+// SetGrace sets the archive grace: how long after its close a tree is due to be archived, from which its retention
+// counts. The default is a minute. Give it the same value as FastArchiving.SetGrace.
 func (l *LiveRetention) SetGrace(d time.Duration) {
 	l.grace = d
 }
 
-// SetBatch sets how many roots one transaction stamps at most (500, at most database.MaxListIDs).
+// SetBatch sets how many trees one transaction stamps at most: 500 by default, and at most database.MaxListIDs.
 func (l *LiveRetention) SetBatch(roots int) {
 	l.batchRoots = min(roots, database.MaxListIDs)
 }

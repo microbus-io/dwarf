@@ -18,298 +18,636 @@ package diagnostics
 
 import "strings"
 
-// Join builds the targeted form of a seam name: the base name, then the entity it targets, joined with ":".
-// A consult site and the test that arms it both call it, so neither can spell the join the other does not -
-// a site consulting Join(FaultExecuteTask, taskName) is armed by Inject(Join(FaultExecuteTask, "Charge")). A
-// targeted name and the bare one are DIFFERENT seams, so a site wanting both fires both.
+// Join builds the name of a seam that targets one entity, such as a task or a shard: the base name, and then the parts,
+// joined with ":". Use it both where the engine consults the seam and in the test that arms it:
 //
-// It assembles a string on every call, which a production hot path pays whether or not the seams are live;
-// such sites guard it behind Enabled() on the registry.
+//	seams.Inject(diagnostics.Join(diagnostics.FaultExecuteTask, "Charge"))
+//
+// A joined name and the bare one are different seams. Arming one does not arm the other.
+//
+// Join allocates a string even while the seams are disabled. In production code, call it only after Enabled of the
+// seams reported true.
 func Join(parts ...string) string {
 	return strings.Join(parts, ":")
 }
 
-// Every name below is a seam a test addresses through Seams, and its comment says how. "By X" marks a targeted
-// name, Join(name, X), which arming or waiting on the bare name does not reach; "bare and by X" marks a site that
-// consults or fires both, as separate seams; a comment that says neither is a bare name. "Task" is the task's name
-// in the graph, not the URL ExecuteTask receives.
+// The faults that a test can arm, with Inject or InjectN of the engine's seams. Each fault makes one place in the
+// engine fail in the way that its comment describes, and is used up by the first time that the place is reached, so
+// InjectN(name, n) makes it fail n times. A comment that says "joined with" gives the entity that [Join] adds to the
+// name: arming the bare name does nothing there, unless the comment says otherwise. A task's name is its name in the
+// graph, and not its URL.
 //
-// Every component's seams are named here - the engine's, the pistons', the Sonars', the janitors' - so there is one
-// catalogue, and a test arms the very string a component consults.
-
-// --- Fault injection ---
-//
-// Each arming is consumed by one consult. "Per attempt" marks a site inside a retry loop, where every attempt
-// consults afresh, so InjectN sets how many attempts fail.
+// Each fault whose name ends in CommitLost, except FaultSubgraphSpawnCommitLost, passes [CheckpointCommitLost].
 const (
-	// Startup and connection pools:
-	FaultInitRuntime  = "initRuntime"  // Startup's runtime initialization fails, after the shards are open and the fleet joined
-	FaultSlowPoolPush = "slowPoolPush" // recomputePools reaches CheckpointPoolPushHeld between reading the roles and pushing the derived sizes
+	// --- Startup and connection pools ---
 
-	// Host calls:
-	FaultLoadGraph        = "loadGraph"        // by workflow URL: LoadGraph returns a synthetic error
-	FaultExecuteTask      = "executeTask"      // by task: ExecuteTask returns a synthetic error, as if the task failed
-	FaultPanicExecuteTask = "panicExecuteTask" // by task: ExecuteTask panics, exercising host-call panic isolation
+	// FaultInitRuntime makes Startup fail in its last stage, once the shards are open and this replica has joined the
+	// fleet, but before any worker starts.
+	FaultInitRuntime = "initRuntime"
 
-	// Dispatch:
-	FaultDropDoorbell        = "dropDoorbell"        // the local work doorbell is dropped, so the step waits for a refiller scan
-	FaultClaimReadContention = "claimReadContention" // per attempt: the MySQL/MariaDB post-claim read returns lock contention before scanning a row
-	FaultStateRefsDeadline   = "stateRefsDeadline"   // per attempt: a dispatch's resolve of its state refs runs past its database deadline
-	FaultProbeLeaseErr       = "probeLeaseErr"       // per attempt: persist's payload-free probe write returns a database error, as during an outage
-	FaultPanicBatchLeader    = "panicBatchLeader"    // an arrival batch's leader panics once it holds the stripe, as a bug in its work would
-	FaultRecoveryResetErr    = "recoveryResetErr"    // the post-execution recovery reset write errors
+	// FaultSlowPoolPush makes one recompute of the connection pools' sizes pass CheckpointPoolPushHeld, after it read
+	// which shards it dispatches and before it sets the sizes. It fails nothing by itself: break at the checkpoint to
+	// hold that recompute alone.
+	FaultSlowPoolPush = "slowPoolPush"
 
-	// The step-completion write:
-	FaultPersistErr           = "persistErr"           // by task, per attempt: the write returns a non-contention database error
-	FaultPersistConnErr       = "persistConnErr"       // by task, per attempt: the write fails on a lost connection, an error sequel.IsConnectionError recognizes
-	FaultPersistDeadline      = "persistDeadline"      // by task, per attempt: the write runs past its database deadline, an error database.IsDeadline recognizes
-	FaultPersistLandedErr     = "persistLandedErr"     // by task, per attempt: the write lands, then returns a non-contention database error, as when a commit's acknowledgement is lost
-	FaultCompletionContention = "completionContention" // by task, per attempt: the write returns a lock-contention error
-	FaultLeaseStaleWrite      = "leaseStaleWrite"      // by task: the write carries a stale lease_seq (zombie)
-	FaultRerouteWriteErr      = "rerouteWriteErr"      // by task, per attempt: the Cancel-covered reroute's follow-up write returns a non-contention database error
-	FaultRerouteStaleWrite    = "rerouteStaleWrite"    // by task: the Cancel-covered reroute's follow-up write carries a stale lease_seq (zombie)
+	// --- Host calls ---
 
-	// Transitions:
-	FaultContention       = "contention"       // by task: the transition transaction returns a lock-contention error
-	FaultTransitionCommit = "transitionCommit" // by task: the post-completion transition transaction errors
-	FaultSkipRefSeed      = "skipRefSeed"      // a transition does not seed the ref cache, so its successors resolve their refs from the database
-	FaultRetryRewindErr   = "retryRewindErr"   // by task, per attempt: the flow.Retry rewind returns a non-contention database error
+	// FaultLoadGraph, joined with a workflow URL, discards a graph that the host loaded and makes the load an error
+	// with status 500 instead, for Create and for a subgraph alike. A load that fails by itself does not use it up.
+	FaultLoadGraph = "loadGraph"
 
-	// Interrupts:
-	FaultInterruptStaleWrite = "interruptStaleWrite" // the interrupt path's in-transaction lease-generation read is forced to mismatch (zombie)
-	FaultInterruptChainWrite = "interruptChainWrite" // the interrupt path's combined chain update fails and applies nothing (deadlock victim)
+	// FaultExecuteTask, joined with a task's name, turns a run that succeeded into an error with status 500. The task
+	// has already run, so its side effects happened. A run that fails by itself does not use it up.
+	FaultExecuteTask = "executeTask"
 
-	// Failing and completing a flow:
-	FaultFailStepErr        = "failStepErr"        // by task: failStep errors before it writes anything, as if the database were unreachable
-	FaultFailFlowFinalState = "failFlowFinalState" // failing a flow cannot compute its final state, so it terminalizes with an empty one
-	FaultCompleteFlowCommit = "completeFlowCommit" // the flow-completion transaction errors
-	FaultDropSignalStop     = "dropSignalStop"     // the flow-stop signal delivers nothing (lost terminal wake)
+	// FaultPanicExecuteTask, joined with a task's name, panics in place of the call to the host, as if the host
+	// panicked. The task does not run.
+	FaultPanicExecuteTask = "panicExecuteTask"
 
-	// Subgraphs:
-	FaultSubgraphSpawnErr        = "subgraphSpawnErr"        // by the child's workflow URL: the spawn errors before its transaction, with the caller step not yet parked
-	FaultSubgraphSpawnCommitLost = "subgraphSpawnCommitLost" // by the child's workflow URL: the spawn commits but reports an error, as if its acknowledgement were lost
-	FaultSpawnResolveContention  = "spawnResolveContention"  // by task, per attempt: the write delivering a failed spawn to its caller returns a lock-contention error
-	FaultHandbackContention      = "handbackContention"      // by task, per attempt: the hand-back of an interrupted call's step returns a lock-contention error
-	FaultCompleteSurgraphErr     = "completeSurgraphErr"     // per attempt: the write reviving a completed child's parked caller returns a non-contention database error
-	FaultSubgraphReviveLost      = "subgraphReviveLost"      // a child's completion commits without reviving its parked caller
-	FaultDeliverFailureErr       = "deliverFailureErr"       // bare and by the parked caller's task, for per-level control: deliverFlowFailureToParent drops the caller's re-dispatch (lost delivery)
+	// --- Dispatch ---
 
-	// Cancel, Terminate, Resume and Fork:
-	FaultTerminateCommit = "terminateCommit" // Terminate's mark transaction errors
-	FaultExpireTerminate = "expireTerminate" // the expiration pass's mark of a root fails, rolled back
-	FaultResumeCommit    = "resumeCommit"    // the Resume transaction errors
-	FaultForkCommit      = "forkCommit"      // the Fork transaction errors
+	// FaultDropDoorbell drops one offer of a step that became due to this replica's dispatcher, so the step waits for
+	// the next scan of the database.
+	FaultDropDoorbell = "dropDoorbell"
 
-	// Lost commit acknowledgements. Each transaction COMMITS, then reports a lost connection - an error
-	// sequel.IsConnectionError recognizes - as when the reply to its COMMIT is lost on the way back. Per attempt
-	// where the caller retries the transaction. The step-completion write, the subgraph spawn and the janitor's
-	// moves have their own (FaultPersistLandedErr, FaultSubgraphSpawnCommitLost, FaultJanitorLostResponse).
-	FaultAdvanceCommitLost      = "advanceCommitLost"      // by task, per attempt: the transition transaction (successors, a cohort arrival, a cohort resolved)
-	FaultArrivalBatchCommitLost = "arrivalBatchCommitLost" // by the leading arrival's task: the transaction landing a cohort's queued arrivals together
-	FaultFanInDirectCommitLost  = "fanInDirectCommitLost"  // by task, per attempt: a fan-out source's straight route to its own fan-in
-	FaultCompleteFlowCommitLost = "completeFlowCommitLost" // by flow id, per attempt: the flow-completion transaction
-	FaultFailStepCommitLost     = "failStepCommitLost"     // by task: failStep's transaction (the step, its flow or cohort, a failure delivered to a parked caller)
-	FaultReviveCommitLost       = "reviveCommitLost"       // by the child's flow id: the wedge sweep's delivery of a completed child's result to its parked caller
-	FaultDeliverErrorCommitLost = "deliverErrorCommitLost" // by the child's flow id: the wedge sweep's delivery of a closed child's error to its parked caller
-	FaultCreateCommitLost       = "createCommitLost"       // by workflow URL: the transaction inserting a flow and its entry step (Create, Run, a subgraph spawn)
-	FaultResumeCommitLost       = "resumeCommitLost"       // by flow id: the Resume transaction
-	FaultTerminateCommitLost    = "terminateCommitLost"    // by the root's flow id: Terminate's mark; by the subtree's top: the orphaned-child sweep's termination (terminateSubtree)
-	FaultForkCommitLost         = "forkCommitLost"         // by the fork step's flow id: the Fork transaction
-	// CheckpointCommitLost, by the fault's name (not its target): one of the faults above fired - its transaction
-	// committed - and the operation is about to see the lost connection and retry. A test holds it there to record
-	// what the commit left before the retry can touch it.
+	// FaultClaimReadContention makes an attempt to read a step right after its claim fail with lock contention, on
+	// MySQL and MariaDB, where that read is a statement of its own. Each attempt uses up one.
+	FaultClaimReadContention = "claimReadContention"
+
+	// FaultStateRefsDeadline makes one read of the large state fields that a step's state refers to exceed its
+	// database deadline, so the step is handed back for another dispatch.
+	FaultStateRefsDeadline = "stateRefsDeadline"
+
+	// FaultProbeLeaseErr makes an attempt of the write that checks whether the database accepts writes return a
+	// database error, as during an outage. The engine makes it after a write of a step's outcome failed. Each attempt
+	// uses up one.
+	FaultProbeLeaseErr = "probeLeaseErr"
+
+	// FaultPanicBatchLeader makes the dispatch that writes the arrivals of several fan-out branches together panic,
+	// once it holds the lock over them.
+	FaultPanicBatchLeader = "panicBatchLeader"
+
+	// FaultRecoveryResetErr makes the write fail that takes a step back for another run after its execution failed on
+	// the database.
+	FaultRecoveryResetErr = "recoveryResetErr"
+
+	// --- The step-completion write ---
+
+	// FaultPersistErr, joined with a task's name, makes an attempt of the write that completes a step return a
+	// database error that is not lock contention. Each attempt uses up one.
+	FaultPersistErr = "persistErr"
+
+	// FaultPersistConnErr, joined with a task's name, makes an attempt of the write that completes a step fail on a
+	// lost connection, with an error that sequel.IsConnectionError recognizes. The write does not land. Each attempt
+	// uses up one.
+	FaultPersistConnErr = "persistConnErr"
+
+	// FaultPersistDeadline, joined with a task's name, makes an attempt of the write that completes a step exceed its
+	// database deadline, with an error that database.IsDeadline recognizes. The write does not land. Each attempt uses
+	// up one.
+	FaultPersistDeadline = "persistDeadline"
+
+	// FaultPersistLandedErr, joined with a task's name, lets an attempt of the write that completes a step land, and
+	// then returns a database error that is not lock contention, as when the reply to the write is lost. Each attempt
+	// uses up one.
+	FaultPersistLandedErr = "persistLandedErr"
+
+	// FaultCompletionContention, joined with a task's name, makes an attempt of the write that completes a step fail
+	// with lock contention. Each attempt uses up one.
+	FaultCompletionContention = "completionContention"
+
+	// FaultLeaseStaleWrite, joined with a task's name, makes the write that completes a step carry an outdated
+	// lease_seq, as that of a worker that lost its lease does, so it changes nothing.
+	FaultLeaseStaleWrite = "leaseStaleWrite"
+
+	// FaultRerouteWriteErr, joined with a task's name, makes an attempt of the write that follows the completion of a
+	// cancelled step, and sends it to its error handler, return a database error that is not lock contention. Each
+	// attempt uses up one.
+	FaultRerouteWriteErr = "rerouteWriteErr"
+
+	// FaultRerouteStaleWrite, joined with a task's name, makes the write that follows the completion of a cancelled
+	// step, and sends it to its error handler, carry an outdated lease_seq, so it changes nothing.
+	FaultRerouteStaleWrite = "rerouteStaleWrite"
+
+	// --- Transitions ---
+
+	// FaultContention, joined with a task's name, makes an attempt of the transaction that moves the flow on after the
+	// task's step fail with lock contention, before it writes anything.
+	FaultContention = "contention"
+
+	// FaultTransitionCommit, joined with a task's name, makes the transaction that moves the flow on after the task's
+	// step fail before it writes anything, with an error that is not retried in place. The step is already completed
+	// by then.
+	FaultTransitionCommit = "transitionCommit"
+
+	// FaultSkipRefSeed keeps one transition from putting its large state fields in the cache, so the next steps read
+	// them from the database.
+	FaultSkipRefSeed = "skipRefSeed"
+
+	// FaultRetryRewindErr, joined with a task's name, makes an attempt of the write that starts a step over after
+	// flow.Retry return a database error that is not lock contention. Each attempt uses up one.
+	FaultRetryRewindErr = "retryRewindErr"
+
+	// --- Interrupts ---
+
+	// FaultInterruptStaleWrite makes the transaction of an interrupt find that another worker has claimed the step
+	// since, so it rolls back.
+	FaultInterruptStaleWrite = "interruptStaleWrite"
+
+	// FaultInterruptChainWrite makes the statement fail that marks an interrupted step and its callers as interrupted,
+	// so the transaction applies nothing, as when a deadlock ends it.
+	FaultInterruptChainWrite = "interruptChainWrite"
+
+	// --- Failing and completing a flow ---
+
+	// FaultFailStepErr, joined with a task's name, makes the recording of a step's failure return an error before it
+	// writes anything, as if the database were unreachable.
+	FaultFailStepErr = "failStepErr"
+
+	// FaultFailFlowFinalState makes the final state of a failing flow impossible to compute, so the flow closes with
+	// an empty one.
+	FaultFailFlowFinalState = "failFlowFinalState"
+
+	// FaultCompleteFlowCommit makes the transaction that completes a flow fail before it writes anything. The flow's
+	// last step is already completed by then.
+	FaultCompleteFlowCommit = "completeFlowCommit"
+
+	// FaultDropSignalStop drops one signal that a flow stopped, so an Await returns only once it reads the flow's row.
+	// CheckpointFlowStopped is still passed.
+	FaultDropSignalStop = "dropSignalStop"
+
+	// --- Subgraphs ---
+
+	// FaultSubgraphSpawnErr, joined with the child's workflow URL, makes the start of a subgraph fail with status 500
+	// before its transaction, so the caller's step is not parked and there is no child.
+	FaultSubgraphSpawnErr = "subgraphSpawnErr"
+
+	// FaultSubgraphSpawnCommitLost, joined with the child's workflow URL, lets the transaction that starts a subgraph
+	// commit, and then reports an error with status 500, as if the reply to the commit were lost.
+	FaultSubgraphSpawnCommitLost = "subgraphSpawnCommitLost"
+
+	// FaultSpawnResolveContention, joined with the caller's task name, makes an attempt of the write that hands a
+	// caller the error of a subgraph that did not start fail with lock contention. Each attempt uses up one.
+	FaultSpawnResolveContention = "spawnResolveContention"
+
+	// FaultHandbackContention, joined with a task's name, makes an attempt of the write that gives back the step of an
+	// interrupted call fail with lock contention. Each attempt uses up one.
+	FaultHandbackContention = "handbackContention"
+
+	// FaultCompleteSurgraphErr makes an attempt of the write that resumes the parked caller of a completed child
+	// return a database error that is not lock contention. The transaction around it rolls back. Each attempt uses up
+	// one.
+	FaultCompleteSurgraphErr = "completeSurgraphErr"
+
+	// FaultSubgraphReviveLost lets the completion of a child commit without resuming its parked caller, which then
+	// waits for crash recovery.
+	FaultSubgraphReviveLost = "subgraphReviveLost"
+
+	// FaultDeliverFailureErr lets the failure of a child commit without handing the error to its parked caller, which
+	// then waits for crash recovery. Arm the bare name for the next child to fail, or join it with the name of the
+	// caller's task to choose the level of a nested subgraph.
+	FaultDeliverFailureErr = "deliverFailureErr"
+
+	// --- Cancel, Terminate, Resume and Fork ---
+
+	// FaultTerminateCommit makes the transaction of Terminate fail before it writes anything.
+	FaultTerminateCommit = "terminateCommit"
+
+	// FaultExpireTerminate makes the termination of one expired flow fail before it writes anything.
+	FaultExpireTerminate = "expireTerminate"
+
+	// FaultResumeCommit makes the transaction of Resume that wakes the interrupted step fail before it writes
+	// anything.
+	FaultResumeCommit = "resumeCommit"
+
+	// FaultForkCommit makes the transaction of Fork fail before it writes anything.
+	FaultForkCommit = "forkCommit"
+
+	// --- Lost replies to a commit ---
+
+	// FaultAdvanceCommitLost, joined with a task's name, lets the transaction that moves the flow on after the task's
+	// step commit, and then reports a lost connection, with an error that sequel.IsConnectionError recognizes. Each
+	// attempt uses up one.
+	FaultAdvanceCommitLost = "advanceCommitLost"
+
+	// FaultArrivalBatchCommitLost, joined with the task's name of the first branch in the batch, lets the transaction
+	// that writes the arrivals of several fan-out branches together commit, and then reports a lost connection.
+	FaultArrivalBatchCommitLost = "arrivalBatchCommitLost"
+
+	// FaultFanInDirectCommitLost, joined with a task's name, lets the transaction that takes a fan-out source straight
+	// to its own fan-in, with no branches, commit, and then reports a lost connection. Each attempt uses up one.
+	FaultFanInDirectCommitLost = "fanInDirectCommitLost"
+
+	// FaultCompleteFlowCommitLost, joined with a flow id, lets the transaction that completes the flow commit, and
+	// then reports a lost connection. Each attempt uses up one.
+	FaultCompleteFlowCommitLost = "completeFlowCommitLost"
+
+	// FaultFailStepCommitLost, joined with a task's name, lets the transaction that fails the task's step commit, with
+	// the failure of its flow or the error handed to a parked caller, and then reports a lost connection.
+	FaultFailStepCommitLost = "failStepCommitLost"
+
+	// FaultReviveCommitLost, joined with the child's flow id, lets the transaction by which crash recovery hands a
+	// completed child's result to its parked caller commit, and then reports a lost connection.
+	FaultReviveCommitLost = "reviveCommitLost"
+
+	// FaultDeliverErrorCommitLost, joined with the child's flow id, lets the transaction by which crash recovery hands
+	// a closed child's error to its parked caller commit, and then reports a lost connection.
+	FaultDeliverErrorCommitLost = "deliverErrorCommitLost"
+
+	// FaultCreateCommitLost, joined with a workflow URL, lets the transaction that inserts a flow and its first step
+	// commit, and then reports a lost connection. It applies to Create, Run and a subgraph alike.
+	FaultCreateCommitLost = "createCommitLost"
+
+	// FaultResumeCommitLost, joined with the root's flow id, also where the interrupted step is in a subgraph, lets
+	// the transaction of Resume commit, and then reports a lost connection.
+	FaultResumeCommitLost = "resumeCommitLost"
+
+	// FaultTerminateCommitLost, joined with a flow id, lets a termination commit, and then reports a lost connection.
+	// The id is the root's for Terminate, and the topmost flow's for crash recovery that terminates a child left open
+	// under a closed parent.
+	FaultTerminateCommitLost = "terminateCommitLost"
+
+	// FaultForkCommitLost, joined with the id of the flow that holds the fork's step, lets the transaction of Fork
+	// commit, and then reports a lost connection.
+	FaultForkCommitLost = "forkCommitLost"
+
+	// CheckpointCommitLost, joined with the name of a fault whose name ends in CommitLost, is passed once that fault
+	// has fired, between the commit and the operation learning of the lost connection. Break there to record what the
+	// commit left before a retry can touch it. FaultSubgraphSpawnCommitLost does not pass it.
 	CheckpointCommitLost = "commitLost"
 
-	// The refiller:
-	FaultRefillScanErr  = "refillScanErr"  // a shard's piston's priority-band scan errors
-	FaultRefillFetchErr = "refillFetchErr" // a shard's piston's FetchSteps fails without touching the database
+	// --- Finding due steps ---
 
-	// The backlog gauges:
-	FaultBacklogQueryErr = "backlogQueryErr" // a shard's backlog aggregate fails without touching the database, as one timing out against a deep backlog
+	// FaultRefillScanErr makes one scan for a shard's due steps fail without touching the database. The first shard to
+	// scan uses it up.
+	FaultRefillScanErr = "refillScanErr"
 
-	// The peer registry:
-	FaultPeerReadErr = "peerReadErr" // bare and by shard: a shard's registry reading fails, so this replica goes BLIND on that shard
-	FaultPeerBeatErr = "peerBeatErr" // bare and by shard: a shard's registry beat writes nothing, so this replica stops proving its liveness THERE, while running on
+	// FaultRefillFetchErr makes one fetch of the steps chosen from a shard fail without touching the database. The
+	// first shard to fetch uses it up.
+	FaultRefillFetchErr = "refillFetchErr"
 
-	// Reaping and archiving:
-	FaultReapSelectErr       = "reapSelectErr"       // the janitor's due-root SELECT errors
-	FaultReapSizeErr         = "reapSizeErr"         // by root flow_id: sizing a selected root fails
-	FaultReapMidTree         = "reapMidTree"         // bare and by root flow_id: a move or delete fails after its steps, before its flows
-	FaultReapContention      = "reapContention"      // the archive move fails on lock contention (a deadlock victim)
-	FaultReapArchiveErr      = "reapArchiveErr"      // an archive move or staging chunk fails with an error that is not lock contention
-	FaultReapStageChunk      = "reapStageChunk"      // by root flow_id: a staging chunk fails under its root's lock, before it writes
-	FaultReapStageLost       = "reapStageLost"       // by root flow_id: a staging chunk commits, then reports an error, as a lost response
-	FaultJanitorLostResponse = "janitorLostResponse" // a move or a deletion chunk commits and its response is lost; targeted at a root
-	FaultArchiveDelete       = "archiveDeleteErr"    // by root flow_id: an archived tree's deletion fails before it commits
-	FaultArchiveMark         = "archiveMarkErr"      // by root flow_id: a Delete's or Purge's mark of an archived root fails
-	FaultArchiveMaintainErr  = "archiveMaintainErr"  // an archive maintenance pass fails after its work
+	// --- The backlog gauges ---
 
-	// The janitors, beside the names above, which their jobs consult too:
-	FaultJanitorRetentionStamp = "janitorRetentionStamp" // by root flow_id: live retention's stamp fails under its roots' locks
-	FaultJanitorMarkedProbe    = "janitorMarkedProbe"    // the archive deletion sweep's probe of a day's marked roots fails
+	// FaultBacklogQueryErr makes the query behind one shard's backlog metrics fail without touching the database, as
+	// when it times out on a deep backlog. The first shard to query uses it up.
+	FaultBacklogQueryErr = "backlogQueryErr"
+
+	// --- The peer registry ---
+
+	// FaultPeerReadErr makes a read of a shard's registry of replicas fail, so this replica does not know its peers on
+	// that shard. Arm the bare name for the next read of any shard, or join it with the shard's index.
+	FaultPeerReadErr = "peerReadErr"
+
+	// FaultPeerBeatErr drops a write by which this replica shows a shard's registry that it is alive, while it goes on
+	// running. Arm the bare name for the next such write on any shard, or join it with the shard's index.
+	FaultPeerBeatErr = "peerBeatErr"
+
+	// --- Archiving and deletion ---
+
+	// FaultReapSelectErr makes one query for the closed or deleted flows that a janitor job is to remove fail.
+	FaultReapSelectErr = "reapSelectErr"
+
+	// FaultReapSizeErr, joined with a root's flow id, makes the read that sizes the root's tree fail.
+	FaultReapSizeErr = "reapSizeErr"
+
+	// FaultReapMidTree makes a move to the archive, or a deletion, fail after it deleted steps and before it deletes
+	// their flows, so its transaction rolls back. Arm the bare name for the next tree, or join it with a root's flow
+	// id.
+	FaultReapMidTree = "reapMidTree"
+
+	// FaultReapContention makes an attempt of a move to the archive fail as the victim of a deadlock. Each attempt
+	// uses up one.
+	FaultReapContention = "reapContention"
+
+	// FaultReapArchiveErr makes a write to the archive fail with an error that is not lock contention, whether a move
+	// of whole trees or one chunk of a large tree.
+	FaultReapArchiveErr = "reapArchiveErr"
+
+	// FaultReapStageChunk, joined with a root's flow id, makes the copy of one chunk of a large tree to the archive
+	// fail before it writes, with the root locked.
+	FaultReapStageChunk = "reapStageChunk"
+
+	// FaultReapStageLost, joined with a root's flow id, lets the copy of one chunk of a large tree to the archive
+	// commit, and then reports an error, as when the reply is lost.
+	FaultReapStageLost = "reapStageLost"
+
+	// FaultJanitorLostResponse, joined with a root's flow id, lets a move to the archive, or one chunk of a deletion,
+	// commit, and then reports an error, as when the reply is lost.
+	FaultJanitorLostResponse = "janitorLostResponse"
+
+	// FaultArchiveDelete, joined with a root's flow id, makes the deletion of the archived tree fail after its
+	// statements ran and before it commits.
+	FaultArchiveDelete = "archiveDeleteErr"
+
+	// FaultArchiveMark, joined with a root's flow id, makes the statement of Delete or Purge that marks the archived
+	// root for deletion fail before it runs.
+	FaultArchiveMark = "archiveMarkErr"
+
+	// FaultArchiveMaintainErr makes one pass over a shard's archive days report an error, after it did its work.
+	FaultArchiveMaintainErr = "archiveMaintainErr"
+
+	// FaultJanitorRetentionStamp, joined with a root's flow id, makes the write that marks flows past their retention
+	// for deletion fail, with their roots locked.
+	FaultJanitorRetentionStamp = "janitorRetentionStamp"
+
+	// FaultJanitorMarkedProbe makes one search of an archive day for the flows marked for deletion fail.
+	FaultJanitorMarkedProbe = "janitorMarkedProbe"
 )
 
-// --- Execution checkpoints ---
+// The checkpoints that the engine passes, on which a test can wait with Waiter, hold the engine with Break, or count
+// with Visits. A comment that says "joined with" gives the entity that [Join] adds to the name: the bare name is not
+// passed there, unless the comment says otherwise.
 const (
-	// Flow stops and Await:
+	// --- Flow stops and Await ---
 
-	// CheckpointFlowStopped is fired bare and by (flow key, status) when signalStop reports a stop - completed,
-	// failed, terminated, cancelled or interrupted. It is a rendezvous, waited on rather than frozen, that lets a
-	// test wait for exact engine progress instead of polling status or sleeping. The bare name catches whichever
-	// flow stops first, which is all a single-flow test needs; the targeted one waits for ONE flow to reach ONE
-	// status while others - a subgraph child, a fan-out sibling, a peer replica's work - stop concurrently.
-	//
-	// The targeted form is meaningful only because signalStop runs POST-COMMIT: when it fires, the status is
-	// durable, so a test reading the row immediately after sees it - the exact guarantee a status poll spun for.
+	// CheckpointFlowStopped is passed when a flow has completed, failed, terminated, cancelled or been interrupted.
+	// The status is committed by then, so a test can read it right away. Wait on the bare name for the next flow to
+	// stop, or join it with a flow key and a status to wait for that flow to reach that status.
 	CheckpointFlowStopped = "flowStopped"
 
-	// CheckpointAwaitParked is fired bare and by flow key when an Await has registered on the latch board and is
-	// about to block. It is the mirror of CheckpointFlowStopped: that one says a flow settled, this one says a
-	// caller was already waiting when it did.
-	//
-	// Registration order is not a correctness question - the board is POLLED, so a key that settles before its
-	// caller arrives is reported by the next sweep, and await reads once before parking anyway. It is a question
-	// about what a TEST exercised. A test of a blocked caller being woken must get its Await onto the board before
-	// the thing it waits for happens, and the only alternative to this rendezvous is a sleep long enough to make
-	// that likely - which on a slow machine silently becomes its opposite: the Await registers after the stop, its
-	// own first read answers it, every assertion still passes, and the wake path under test never ran.
-	//
-	// It is fired through latch.Board's SetOnPark hook rather than from await, because registering and blocking
-	// are deliberately one call there (the gap is the race Close is careful not to leave). The hook is wired only
-	// when the seams are enabled, so a production board carries none.
+	// CheckpointAwaitParked is passed when a call of Await begins to wait for a flow that has not stopped. Wait on it
+	// before you stop the flow, to be sure that the test covers an Await that is woken, and not one that finds the
+	// flow already stopped. Use the bare name for any flow, or join it with a flow key.
 	CheckpointAwaitParked = "awaitParked"
 
-	// CheckpointAwaitReleased is fired by flow key when a parked Await has been released from the board and is
-	// about to read the flow. A Break here holds the caller between the release and the read, so a test can
-	// expire the caller's ctx inside that window.
+	// CheckpointAwaitReleased, joined with a flow key, is passed when a waiting Await has been woken and is about to
+	// read the flow. Break there to let the caller's context end in between.
 	CheckpointAwaitReleased = "awaitReleased"
 
-	// Step execution:
-	CheckpointClaimBeforeRead         = "claimBeforeRead"         // by (shard, step id, the generation it claimed): the MySQL/MariaDB claim, after its CAS committed and before it reads the row back
-	CheckpointClaimRead               = "claimRead"               // bare and by (shard, step id): a claim has read its step's row and its flow's, before anything acts on them
-	CheckpointBeforeCancelRoute       = "beforeCancelRoute"       // after the completion write of a step its claim covered that ran - a held caller, a covered run's replay - before it is routed to its handler or failed as cancelled
-	CheckpointBeforeTransitionTx      = "beforeTransitionTx"      // bare and by (shard, step id): after the step is marked completed, before whichever transaction transitions it
-	CheckpointBeforeRetryRewind       = "beforeRetryRewind"       // bare and by (shard, step id): before the flow.Retry rewind transaction
-	CheckpointBeforeRedeliverRewind   = "beforeRedeliverRewind"   // before the flow.Redeliver rewind
-	CheckpointBeforeInterruptTx       = "beforeInterruptTx"       // bare and by (shard, step id): the interrupt path, after it read the surgraph chain and before its transaction
-	CheckpointBeforeCompleteFlowWrite = "beforeCompleteFlowWrite" // flow completion, just before its transaction's status-gate write
-	CheckpointBeforeRecoveryReset     = "beforeRecoveryReset"     // the post-execution recovery path, just before its fenced step-reset transaction
-	CheckpointClaimedDispatchDone     = "claimedDispatchDone"     // bare and by (shard, step id): step execution returned after winning its claim, recovery reset included
-	CheckpointTaskRegistered          = "taskRegistered"          // bare and by (shard, step id): the host call is registered as interruptible, just before it is made
-	CheckpointBeforeHandback          = "beforeHandback"          // bare and by (shard, step id): an interrupted call's step, holding its turn, before it is handed back
+	// --- Running a step ---
 
-	// CheckpointFlowRowWrite counts, by flow id, the dwarf_flows lock grabs the transition transaction issues.
-	// It is read with Visits and never armed with Wait or Break, so a visit just increments and returns.
-	//
-	// It pins a performance property no correctness test can see: a NON-FINAL cohort arrival issues ZERO
-	// flow-row statements. Grabbing the flow row on every arrival serializes a whole cohort on one row (measured
-	// at fan-out width 64: 20 of 43 active backends queued on that one statement), so the grab is deferred to the
-	// arrival that resolves the cohort. A reintroduced per-arrival grab changes no OUTCOME - the fan-in still
-	// fires and every fixture still passes - it silently costs ~20% throughput. Hence a counter rather than a
-	// state assertion.
-	//
-	// Counts are per flow and cumulative over its whole life (Visits never resets), so a test reads the delta it
-	// cares about. A Transact contention retry re-runs the closure and legitimately re-counts, so a test
-	// asserting an exact count must be single-worker and contention-free.
+	// CheckpointClaimBeforeRead, joined with the shard, the step id and the lease_seq of the claim, is passed on MySQL
+	// and MariaDB after a claim committed and before it reads the step.
+	CheckpointClaimBeforeRead = "claimBeforeRead"
+
+	// CheckpointClaimRead is passed when a claim has read its step and the step's flow, before anything acts on them.
+	// Use the bare name, or join it with the shard and the step id.
+	CheckpointClaimRead = "claimRead"
+
+	// CheckpointBeforeCancelRoute is passed after a step that a Cancel covers was completed, before it is sent to its
+	// error handler or fails as cancelled.
+	CheckpointBeforeCancelRoute = "beforeCancelRoute"
+
+	// CheckpointBeforeTransitionTx is passed after a step was completed, before the transaction that moves its flow
+	// on. Use the bare name, or join it with the shard and the step id.
+	CheckpointBeforeTransitionTx = "beforeTransitionTx"
+
+	// CheckpointBeforeRetryRewind is passed before the write that starts a step over after flow.Retry. Use the bare
+	// name, or join it with the shard and the step id.
+	CheckpointBeforeRetryRewind = "beforeRetryRewind"
+
+	// CheckpointBeforeRedeliverRewind is passed before the write that schedules a step again after flow.Redeliver.
+	CheckpointBeforeRedeliverRewind = "beforeRedeliverRewind"
+
+	// CheckpointBeforeInterruptTx is passed after an interrupt found the callers of its flow, before its transaction.
+	// Use the bare name, or join it with the shard and the step id.
+	CheckpointBeforeInterruptTx = "beforeInterruptTx"
+
+	// CheckpointBeforeCompleteFlowWrite is passed before the transaction that completes a flow. The flow's last step
+	// is already completed by then.
+	CheckpointBeforeCompleteFlowWrite = "beforeCompleteFlowWrite"
+
+	// CheckpointBeforeRecoveryReset is passed before the write that takes a step back for another run after its
+	// execution failed on the database.
+	CheckpointBeforeRecoveryReset = "beforeRecoveryReset"
+
+	// CheckpointClaimedDispatchDone is passed when a worker is done with a step that it claimed, whatever the outcome.
+	// Use the bare name, or join it with the shard and the step id.
+	CheckpointClaimedDispatchDone = "claimedDispatchDone"
+
+	// CheckpointTaskRegistered is passed just before the call to the host, from when on an interruption cancels that
+	// call. Use the bare name, or join it with the shard and the step id.
+	CheckpointTaskRegistered = "taskRegistered"
+
+	// CheckpointBeforeHandback is passed before the step of an interrupted call is given back. Use the bare name, or
+	// join it with the shard and the step id.
+	CheckpointBeforeHandback = "beforeHandback"
+
+	// --- Counters ---
+
+	// CheckpointFlowRowWrite, joined with a flow id, counts how often the transaction that moves the flow on locks the
+	// flow's row. Read it with Visits, to show that a fan-out branch that is not the last to arrive takes no such
+	// lock. The count covers the flow's whole life, so compare two readings. A retry of the transaction counts again.
 	CheckpointFlowRowWrite = "flowRowWrite"
 
-	// Counted with Visits, like CheckpointFlowRowWrite, for the statements a performance property is about:
-	CheckpointGraphRead     = "graphRead"     // a dispatch read its flow's graph column, neither cache holding the parse
-	CheckpointFlowSelfFixup = "flowSelfFixup" // a new flow's own-id columns were written by an UPDATE after its INSERT (off PostgreSQL)
+	// CheckpointGraphRead counts how often a step read its flow's graph from the database, because it was not cached.
+	// Read it with Visits.
+	CheckpointGraphRead = "graphRead"
 
-	// Subgraphs:
-	CheckpointBeforeSubgraphSpawn    = "beforeSubgraphSpawn"    // before the transaction that parks a subgraph caller and creates its child
-	CheckpointSubgraphSpawnParked    = "subgraphSpawnParked"    // inside the spawn's transaction, after the caller is parked and before the child is inserted
-	CheckpointSubgraphSpawnAbandoned = "subgraphSpawnAbandoned" // a spawn rolled back because its caller step is no longer running
-	CheckpointBeforeSpawnResolve     = "beforeSpawnResolve"     // before a failed spawn is delivered to its caller
-	CheckpointBeforeCallerRevive     = "beforeCallerRevive"     // inside a child's completion transaction, the child's flow row written, before its caller's revive
-	CheckpointCallerRevived          = "callerRevived"          // a child's completion committed with its caller's revive, before the caller's doorbell
-	CheckpointBeforeFailureDelivery  = "beforeFailureDelivery"  // inside a child's loss transaction, the child's flow row written, before its loss is delivered to its caller
-	CheckpointLossRootRead           = "lossRootRead"           // inside a flow's loss transaction, its root's stops and reason read, before its closing write
+	// CheckpointFlowSelfFixup counts how often a new root flow needed an UPDATE after its INSERT to store its own id,
+	// which is on every database but PostgreSQL. Read it with Visits.
+	CheckpointFlowSelfFixup = "flowSelfFixup"
 
-	// Resume, Cancel, Terminate, Fork, Continue and Delete:
-	CheckpointResumeBeforeStore         = "resumeBeforeStore"         // Resume, after it found no prompt under its name and before the transaction that stores its answer
-	CheckpointResumeLeafSelected        = "resumeLeafSelected"        // Resume, after it selected the leaf interrupt and before it reads the leaf's park record
-	CheckpointResumeBeforeFlowWrite     = "resumeBeforeFlowWrite"     // Resume, just before its transaction's flow-status gate write
-	CheckpointCancelBeforeWatermark     = "cancelBeforeWatermark"     // Cancel, after its read of the tree, before its watermark transaction
-	CheckpointTerminateAfterScan        = "terminateAfterScan"        // terminateSubtree, after its pre-transaction scan of the tree, before its transaction
-	CheckpointTerminateAfterStepsLocked = "terminateAfterStepsLocked" // terminateSubtree, in its transaction, after its first step UPDATE and before it locks the flow rows
-	CheckpointTerminateAfterRescan      = "terminateAfterRescan"      // terminateSubtree, in its transaction, after its scan for children spawned since the first scan
-	CheckpointForkBeforeClone           = "forkBeforeClone"           // Fork, before its first transaction
-	CheckpointForkRootLocked            = "forkRootLocked"            // Fork, in its transaction, after it locked the source root and before it reads the source
-	CheckpointForkPublished             = "forkPublished"             // Fork classified a published live source; its archive pass follows
-	CheckpointContinuePublished         = "continuePublished"         // Continue read a published live source; its archive pass follows
-	CheckpointBeforeDeleteStamp         = "beforeDeleteStamp"         // Delete, after it read the root, before it acts on what it read
+	// --- Subgraphs ---
 
-	// Reads, each fired on every side it reads:
-	CheckpointFingerprintFlowRead = "fingerprintFlowRead" // Fingerprint, after the flow row and before it counts the steps
-	CheckpointHistoryFlowRead     = "historyFlowRead"     // History, after the flow row and before the tree
-	CheckpointListClosedPage      = "listClosedPage"      // ListClosed, after a shard's page and before the rest of its last archive time
-	CheckpointInterruptsSelected  = "interruptsSelected"  // Interrupts, after it selected the waiting steps and before it reads their prompts
-	CheckpointStepRead            = "stepRead"            // Step, after the step row and before its refs and navigation
+	// CheckpointBeforeSubgraphSpawn is passed before the transaction that parks the caller of a subgraph and creates
+	// the child.
+	CheckpointBeforeSubgraphSpawn = "beforeSubgraphSpawn"
 
-	// Background recovery:
-	CheckpointLeaseRecoverySelected = "leaseRecoverySelected" // lease recovery, after it selected expired steps and before its by-id reset; reached only when it found some
-	CheckpointWedgeSweepSelected    = "wedgeSweepSelected"    // the wedged-park sweep, after it selected parked callers with no open child and before it reads each one's latest child; reached only when it found some
+	// CheckpointSubgraphSpawnParked is passed inside the transaction that starts a subgraph, after it parked the
+	// caller and before it inserts the child.
+	CheckpointSubgraphSpawnParked = "subgraphSpawnParked"
 
-	CheckpointRecoveryPassDone = "recoveryPassDone" // a recovery job's pass, once it has returned, cancelled or not; joined with the job's name and the shard
+	// CheckpointSubgraphSpawnAbandoned is passed when the start of a subgraph rolled back because its caller's step is
+	// no longer running.
+	CheckpointSubgraphSpawnAbandoned = "subgraphSpawnAbandoned"
 
-	// Startup and connection pools:
-	CheckpointRuntimeStarted = "runtimeStarted" // initRuntime, once the engine reports itself started, before the crew starts
-	CheckpointBeforeLaunch   = "beforeLaunch"   // Startup, its shards open and sized, before its last read of a Shutdown request and initRuntime
-	CheckpointPoolPushHeld   = "poolPushHeld"   // recomputePools, inside poolsLock between reading the roles and pushing the sizes; reached only by the recompute FaultSlowPoolPush picks
+	// CheckpointBeforeSpawnResolve is passed before a caller is handed the error of a subgraph that did not start.
+	CheckpointBeforeSpawnResolve = "beforeSpawnResolve"
 
-	// The refiller, each fired bare and by shard:
+	// CheckpointBeforeCallerRevive is passed inside the transaction that completes a child, after it wrote the child's
+	// flow and before it resumes the caller. On SQLite a break there holds the database's write lock, so make no
+	// database call until you release it.
+	CheckpointBeforeCallerRevive = "beforeCallerRevive"
 
-	// CheckpointRefillCycleDone is fired when a shard's piston completes a cycle that PUSHED, so that its cache
-	// partition now reflects the plan.
-	//
-	// Offer admits a step into an EMPTY partition unconditionally, while Cache.Pop ranks partitions by the bands
-	// they hold and never consults the current plan, so a doorbell-admitted hint is indistinguishable from a
-	// plan-selected one until the owning shard's next cycle reconciles it. Every shard reconciles on its own
-	// cadence, so a test that needs the fleet's partitions to agree with the plan before it asserts dispatch ORDER
-	// must wait for a cycle per shard; no amount of elapsed time substitutes, because one starved piston is
-	// exactly the case that breaks it.
+	// CheckpointCallerRevived is passed after the completion of a child committed and resumed its caller, before the
+	// caller's step is offered to the dispatcher.
+	CheckpointCallerRevived = "callerRevived"
+
+	// CheckpointBeforeFailureDelivery is passed inside the transaction that closes a failed or cancelled child, after
+	// it wrote the child's flow and before it hands the error to the caller. On SQLite a break there holds the
+	// database's write lock, so make no database call until you release it.
+	CheckpointBeforeFailureDelivery = "beforeFailureDelivery"
+
+	// CheckpointLossRootRead is passed inside the transaction that closes a failed or cancelled flow, after it read
+	// whether the flow's root was cancelled or terminated and before it writes the flow's status.
+	CheckpointLossRootRead = "lossRootRead"
+
+	// --- Resume, Cancel, Terminate, Fork, Continue and Delete ---
+
+	// CheckpointResumeBeforeStore is passed when Resume found no interrupt that waits under its name, before it stores
+	// the answer for later.
+	CheckpointResumeBeforeStore = "resumeBeforeStore"
+
+	// CheckpointResumeLeafSelected is passed when Resume has found the interrupted step, before it reads the step's
+	// callers.
+	CheckpointResumeLeafSelected = "resumeLeafSelected"
+
+	// CheckpointResumeBeforeFlowWrite is passed before the transaction by which Resume wakes the interrupted step.
+	CheckpointResumeBeforeFlowWrite = "resumeBeforeFlowWrite"
+
+	// CheckpointCancelBeforeWatermark is passed when Cancel has read that the root is open, before its transaction.
+	CheckpointCancelBeforeWatermark = "cancelBeforeWatermark"
+
+	// CheckpointTerminateAfterScan is passed when crash recovery that terminates a child left open under a closed
+	// parent has found the flows beneath the child, before its transaction. Terminate itself does not pass it.
+	CheckpointTerminateAfterScan = "terminateAfterScan"
+
+	// CheckpointTerminateAfterStepsLocked is passed inside the transaction by which crash recovery terminates a child
+	// left open under a closed parent, after it terminated the steps and before it locks the flows. Terminate itself
+	// does not pass it.
+	CheckpointTerminateAfterStepsLocked = "terminateAfterStepsLocked"
+
+	// CheckpointTerminateAfterRescan is passed inside the transaction by which crash recovery terminates a child left
+	// open under a closed parent, after it looked for children that started since the first search. Terminate itself
+	// does not pass it.
+	CheckpointTerminateAfterRescan = "terminateAfterRescan"
+
+	// CheckpointForkBeforeClone is passed when Fork has checked its arguments, before its first transaction.
+	CheckpointForkBeforeClone = "forkBeforeClone"
+
+	// CheckpointForkRootLocked is passed inside the transaction of Fork, after it locked the source's root and before
+	// it reads the source.
+	CheckpointForkRootLocked = "forkRootLocked"
+
+	// CheckpointForkPublished is passed when Fork finds that its source, still in the live tables, has been archived,
+	// before it looks in the archive.
+	CheckpointForkPublished = "forkPublished"
+
+	// CheckpointContinuePublished is passed when Continue finds that its source, still in the live tables, has been
+	// archived, before it looks in the archive.
+	CheckpointContinuePublished = "continuePublished"
+
+	// CheckpointBeforeDeleteStamp is passed when Delete has read that the root is closed, before it acts on that.
+	CheckpointBeforeDeleteStamp = "beforeDeleteStamp"
+
+	// --- Reads ---
+
+	// CheckpointFingerprintFlowRead is passed when Fingerprint has read the flow, before it reads the steps. A read of
+	// the archive passes it too.
+	CheckpointFingerprintFlowRead = "fingerprintFlowRead"
+
+	// CheckpointHistoryFlowRead is passed when History has read the flow, before it reads the steps and subgraphs. A
+	// read of the archive passes it too.
+	CheckpointHistoryFlowRead = "historyFlowRead"
+
+	// CheckpointListClosedPage is passed when ListClosed has read a page of a shard, before it reads the rest of the
+	// flows with the page's last archive time.
+	CheckpointListClosedPage = "listClosedPage"
+
+	// CheckpointInterruptsSelected is passed when Interrupts has found the waiting steps, before it reads their
+	// prompts.
+	CheckpointInterruptsSelected = "interruptsSelected"
+
+	// CheckpointStepRead is passed when Step has read the step, before it reads its large state fields and its
+	// neighbors. A read of the archive passes it too.
+	CheckpointStepRead = "stepRead"
+
+	// --- Crash recovery ---
+
+	// CheckpointLeaseRecoverySelected is passed when crash recovery has found running steps whose lease expired or
+	// whose replica may be gone, before it takes any back. A pass that finds none does not pass it.
+	CheckpointLeaseRecoverySelected = "leaseRecoverySelected"
+
+	// CheckpointWedgeSweepSelected is passed when crash recovery has found parked callers without an open child,
+	// before it reads the child of each. A pass that finds none does not pass it.
+	CheckpointWedgeSweepSelected = "wedgeSweepSelected"
+
+	// CheckpointRecoveryPassDone, joined with the name of a recovery job and the shard, is passed at the end of each
+	// pass of the job, also of one that failed or was cancelled.
+	CheckpointRecoveryPassDone = "recoveryPassDone"
+
+	// --- Startup and connection pools ---
+
+	// CheckpointRuntimeStarted is passed inside Startup, when the engine accepts operations but no worker has started.
+	CheckpointRuntimeStarted = "runtimeStarted"
+
+	// CheckpointBeforeLaunch is passed inside Startup, when the shards are open, before Startup checks for the last
+	// time whether Shutdown was called.
+	CheckpointBeforeLaunch = "beforeLaunch"
+
+	// CheckpointPoolPushHeld is passed by a recompute of the connection pools' sizes, after it read which shards it
+	// dispatches and before it sets the sizes. Only a recompute that FaultSlowPoolPush picks passes it, and it holds
+	// the lock that every other recompute waits for.
+	CheckpointPoolPushHeld = "poolPushHeld"
+
+	// --- Finding due steps ---
+
+	// CheckpointRefillCycleDone is passed when a shard's cached steps have been replaced by the ones just chosen. Use
+	// the bare name for any shard, or join it with a shard's index. Until it is passed, a shard's cache can hold a
+	// step that was added as it became due, so a test of the order in which steps run must first wait for it on every
+	// shard. No amount of waiting time takes its place.
 	CheckpointRefillCycleDone = "refillCycleDone"
 
-	CheckpointRefillTallyDone   = "refillTallyDone"   // a shard's piston published a tally from a real scan
-	CheckpointRefillStole       = "refillStole"       // a shard's piston selected steps from OUTSIDE its residue class
-	CheckpointRefillTallyBegin  = "refillTallyBegin"  // a shard's piston began a tally cycle, past its idle check and before its first query
-	CheckpointRefillSupplyBegin = "refillSupplyBegin" // a shard's piston began a supply cycle, past its idle check and before its first query
+	// CheckpointRefillTallyDone is passed when a scan for a shard's due steps succeeded. Use the bare name for any
+	// shard, or join it with a shard's index.
+	CheckpointRefillTallyDone = "refillTallyDone"
 
-	// The peer registry:
+	// CheckpointRefillStole is passed when this replica fetched steps from another replica's part of a shard. Use the
+	// bare name for any shard, or join it with a shard's index.
+	CheckpointRefillStole = "refillStole"
 
-	// CheckpointPeerPass is fired by shard as that shard's Sonar starts a registry pass - its beat and its read.
-	// Passes run one at a time, so a visit also says the previous pass is over: two visits counted from a moment
-	// mean a whole read ran after it. That is how a test waits for a reading that was attempted, where the Sonar's
-	// own BlindFor grows with the clock whether or not anything read.
+	// CheckpointRefillTallyBegin is passed before each scan for a shard's due steps, by a replica that dispatches the
+	// shard. Use the bare name for any shard, or join it with a shard's index.
+	CheckpointRefillTallyBegin = "refillTallyBegin"
+
+	// CheckpointRefillSupplyBegin is passed before each choice and fetch of a shard's due steps, by a replica that
+	// dispatches the shard. Use the bare name for any shard, or join it with a shard's index.
+	CheckpointRefillSupplyBegin = "refillSupplyBegin"
+
+	// --- The peer registry ---
+
+	// CheckpointPeerPass, joined with a shard's index, is passed at the start of each pass over the shard's registry
+	// of replicas, which writes this replica's row and reads all. Passes do not overlap, so once a test has counted
+	// two more, a whole pass has run since it began to count, even if its read failed.
 	CheckpointPeerPass = "peerPass"
 
-	// Reaping and archiving:
-	CheckpointReapBatchLocked      = "reapBatchLocked"      // a janitor batch has locked its due roots, inside its transaction
-	CheckpointReapDeleted          = "reapDeleted"          // a move or a deletion chunk has run its deletes, inside its transaction, before its commit
-	CheckpointReapBeforeRootDelete = "reapBeforeRootDelete" // a chunked deletion is about to recheck and delete its root
-	CheckpointReapChunkDone        = "reapChunkDone"        // a chunk of a chunked deletion has committed and been counted
-	CheckpointReapStageChunkDone   = "reapStageChunkDone"   // a staging chunk, or the publication, has committed
-	CheckpointReapArchiveDeleted   = "reapArchiveDeleted"   // a transaction deleting archived trees (Delete, Purge, the archive deletion sweep) has committed
-	CheckpointArchivePassDone      = "archivePassDone"      // the archive loop, after each pass over the shards
-	CheckpointArchiveMaintained    = "archiveMaintained"    // archive retention, after each pass keeping a shard's archive days
-	CheckpointJanitorBatchTurn     = "janitorBatchTurn"     // bare and by job name: a janitor's batch has taken its turn, before its first statement
-	CheckpointJanitorFailed        = "janitorFailed"        // a janitor job reported a failure - a statement, a refused batch, a pass, a root a sweep held - past the log limits too; never at a stop
+	// --- Archiving and deletion ---
+
+	// CheckpointReapBatchLocked is passed inside the transaction of a move to the archive or of a deletion of whole
+	// trees, after it locked the roots.
+	CheckpointReapBatchLocked = "reapBatchLocked"
+
+	// CheckpointReapDeleted is passed inside the transaction of a move to the archive or of a deletion, after its
+	// statements ran and before it commits.
+	CheckpointReapDeleted = "reapDeleted"
+
+	// CheckpointReapBeforeRootDelete is passed inside the last transaction of a deletion in chunks, before it checks
+	// that the tree is empty and deletes the root.
+	CheckpointReapBeforeRootDelete = "reapBeforeRootDelete"
+
+	// CheckpointReapChunkDone is passed when one chunk of a deletion in chunks has committed.
+	CheckpointReapChunkDone = "reapChunkDone"
+
+	// CheckpointReapStageChunkDone is passed when a chunk of a large tree has been copied to the archive, or the
+	// finished copy has been published there, and committed.
+	CheckpointReapStageChunkDone = "reapStageChunkDone"
+
+	// CheckpointReapArchiveDeleted is passed when a transaction that deletes archived trees has committed.
+	CheckpointReapArchiveDeleted = "reapArchiveDeleted"
+
+	// CheckpointArchivePassDone is passed when this replica has read which archive days exist on the shards that it
+	// does not dispatch.
+	CheckpointArchivePassDone = "archivePassDone"
+
+	// CheckpointArchiveMaintained is passed at the end of each pass that makes and drops a shard's archive days, also
+	// of one that failed.
+	CheckpointArchiveMaintained = "archiveMaintained"
+
+	// CheckpointJanitorBatchTurn is passed when a janitor job may use the database for its next batch, before the
+	// batch's first statement. Use the bare name for any job, or join it with a job's name.
+	CheckpointJanitorBatchTurn = "janitorBatchTurn"
+
+	// CheckpointJanitorFailed is passed when a janitor job reports a failure, even if the failure is not logged
+	// because the log already holds enough of the same. A job that is cut short by a stop passes nothing.
+	CheckpointJanitorFailed = "janitorFailed"
 )
 
-// --- Recorded variables ---
-
-// VariablePoolIdle is the idle-connection size the engine DERIVED for a shard, targeted by shard index
-// (Join(VariablePoolIdle, strconv.Itoa(idx))). It is recorded wherever a derived size is pushed, so a
-// test can read the half of the derived pool size that has no other witness: database/sql reports the
-// configured max OPEN size through DBStats.MaxOpenConnections, but nothing reports the configured max idle -
-// DBStats.Idle is the number of connections currently idle, which is traffic, not configuration. The value
-// recorded is the engine's derivation, before the test-mode connection cap clamps what the pool actually
-// takes.
+// VariablePoolIdle, joined with a shard's index, records how many idle connections the engine chose to keep open to the
+// shard, as an int. Read it with Capture. It is recorded each time the engine sets the size of the shard's pool, and is
+// the chosen number, before a test engine's limit on connections reduces it.
 const VariablePoolIdle = "poolIdle"
 
-// VariableLockOrder is the flow-id list a tree operation's chunked lock passes bind, targeted by the operation
-// (Join(VariableLockOrder, "terminate")), recorded as a copy on each run of
-// the passes. The order the statements took their rows in is in no row, so this is its only witness.
+// VariableLockOrder, joined with "terminate", records the flow ids that the last termination of an orphaned subgraph by
+// crash recovery locked, in the order in which it locked them, as a slice of any that holds ints. Read it with Capture.
 const VariableLockOrder = "lockOrder"

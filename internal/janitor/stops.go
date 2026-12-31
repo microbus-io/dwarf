@@ -27,22 +27,24 @@ import (
 	"github.com/microbus-io/sequel"
 )
 
-// JobStops is the name the engine adds its stops job under.
+// JobStops is the name that the engine adds its stops job under.
 const JobStops = "stops"
 
-// StoppingRoot is an open root asked to stop, as the stops job found it: its key's parts, the stops asked of it (its
-// parked bits) and its cancel_watermark, carried for the pass.
+// StoppingRoot is an open root that was asked to stop. FlowID, CreatedHour and Token are the parts of its flow key,
+// Parked holds the stops asked of it, as the bits of its parked column, and Cutoff is its cancel_watermark.
 type StoppingRoot struct {
 	FlowID, CreatedHour, Parked int
 	Token                       string
 	Cutoff                      int
 }
 
-// StopWalk is where the walk of a stopping tree stands: the flow it is in and the last step done there, both 0 before
-// the walk begins, and when it last reached the tree's end, zero while it goes on. Parked is the root's stops as the job
-// listed them when the walk began, which a walk reaching its end keeps until the next begins: a walk under way starts
-// over when the stops change, and one at its end is walked again at once when they do. EndFlow and EndStep are the
-// pass's own.
+// StopWalk is where the walk of a stopping tree stands. The job keeps one for each tree and hands it to every StopPass
+// on that tree. A zero StopWalk is a walk that has not begun.
+//
+// Flow and Step are the flow that the walk is in and the last step done there. The pass moves them on, and sets Flow
+// and Step to 0 and Done to the current time when it reaches the end of the tree. Done is zero until then. Parked is
+// the job's: the root's stops when the walk began. EndFlow and EndStep are for the pass's own use. When the job walks a
+// tree again from the start, it zeroes the whole StopWalk.
 type StopWalk struct {
 	Flow, Step       int
 	Done             time.Time
@@ -50,20 +52,26 @@ type StopWalk struct {
 	EndFlow, EndStep int
 }
 
-// StopPass is the work on one stopping tree, from where walk stands: it walks at most budget of the tree's steps, does
-// what each needs, moves walk past them - setting walk.Done when it reaches the tree's end - and returns how many it
-// read. It returns an error only for a statement that failed; the walk stays where it last moved to.
+// StopPass does the work on one stopping tree, from where walk stands. It reads at most about budget rows, does what
+// each step needs for the stop to reach it, moves walk past them, and returns how many rows it read, which the job
+// takes for progress. It returns an error only for a statement that failed, and leaves walk where it last moved to. The
+// job logs the error and tries the tree again on its next turn.
+//
+// The pass runs under a turn on the shard that the job holds, so it must not wait for another. ctx ends when the job is
+// stopped or the batch's deadline passes. Two replicas can briefly walk the same tree, so guard each write on what the
+// pass read.
 type StopPass func(ctx context.Context, root StoppingRoot, walk *StopWalk, budget int) (read int, err error)
 
-// Stops is the job that does the janitor's work on the roots asked to stop: a round finds stopping roots of this
-// replica's residue class, then walks their trees through the pass it is given, a budget of steps a round between them.
-// The roots take turns, a lap at a time: a lap's end is the highest stopping root when it begins, a round goes on
-// after the last root the previous one gave a turn, a page of roots at a time, and the next lap begins from the oldest
-// once this one reaches its end. So no root waits behind more than a lap, a root marked meanwhile waits for the next,
-// and no tree's walk holds the others to a round's end. Reading the roots costs the round's budget too. The positions are kept in memory, a walk per tree: the root's mark is the durable record, so a position lost
-// costs a walk from the start. A tree walked to its end is walked again from the start once the backstop has passed
-// since, for as long as its root is listed - the walk is not a complete record, since a step behind the position can
-// change - and at once when its root's stops differ from those its walk began with: a stop asked since.
+// Stops is the job that finds the open roots that were asked to stop and walks their trees through the pass that it is
+// given. When two replicas dispatch the shard, they divide the roots between them.
+//
+// A round spends one budget of rows across the trees, for finding the roots as well as for walking them. The trees take
+// turns, so a large one does not hold back the others, and a root that is asked to stop meanwhile gets its turn once
+// every root before it has had one.
+//
+// A tree that was walked to its end is walked again from the start once the backstop has passed, for as long as its
+// root is listed, since steps behind the walk can change. It is walked again at once if another stop is asked of its
+// root. The positions are kept in memory only: after a restart or a Resume, each tree is walked from the start.
 type Stops struct {
 	pass     StopPass
 	backstop time.Duration
@@ -79,8 +87,9 @@ type Stops struct {
 	lap    map[int]bool
 }
 
-// NewStops returns a stops job that walks each stopping tree through pass, again from the start every backstop after
-// it reached the end, and reads at most batch steps a round.
+// NewStops returns a stops job that walks each stopping tree through pass, and walks it again once backstop has passed
+// since the walk reached its end. batch is about how many rows a round reads, and counts as 1 when it is less. backstop
+// must be positive: at 0 the job walks the trees back to back.
 func NewStops(pass StopPass, backstop time.Duration, batch int) *Stops {
 	return &Stops{pass: pass, backstop: backstop, batch: max(batch, 1), walks: map[int]*StopWalk{}, lap: map[int]bool{}}
 }

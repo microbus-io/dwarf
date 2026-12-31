@@ -32,16 +32,23 @@ import (
 	"go.opentelemetry.io/otel/metric"
 )
 
-// JobFastDeletion is the kind of the engine's fast deletion jobs, each added under ShareName(JobFastDeletion, k).
+// JobFastDeletion is the kind of the engine's fast deletion jobs. The k-th is added under ShareName(JobFastDeletion,
+// k).
 const JobFastDeletion = "fast_deletion"
 
-// ReasonDeleted is the reason a stamped tree is deleted, the reason attribute of dwarf_flows_reaped.
+// ReasonDeleted is the reason attribute of dwarf_flows_reaped for trees that were stamped for deletion and never
+// archived.
 const ReasonDeleted = "deleted"
 
-// FastDeletion is the job that deletes the stamped trees - a Delete's, a DeleteOnCompletion's, a published tree's live
-// copy - as they come due: one batch a round, the stamped roots of its share after its position in flow_id order, the
-// position then past them whatever became of them. It passes a tree too large for a batch, left to the deletion in
-// chunks, and the roots it fails on or finds held, leaving them behind its position.
+// FastDeletion is the job that deletes the live trees that are stamped for deletion as their stamps come due, a batch a
+// round, in the order of their root's flow_id. A stamp comes from a Delete, a DeleteOnCompletion, an expiration, a
+// Retry that retires a subgraph flow, LiveRetention, LargeArchiving when it has published a tree, or a retention of 0.
+//
+// The job never goes back for a root that it has passed, unless it starts over, as it does on a Resume and when the set
+// of replicas that dispatch the shard changes. It passes the trees that are too large for a batch, those that it fails
+// on or finds held by another transaction, and those of a peer when two replicas dispatch the shard. A stamp that comes
+// due on a flow_id below its position is behind it as well. Pair it with a SweepDeletion, which deletes all of these
+// later.
 type FastDeletion struct {
 	share      share
 	batchRoots int
@@ -64,8 +71,8 @@ type FastDeletion struct {
 	boundary atomic.Pointer[boundary]
 }
 
-// NewFastDeletion returns a fast deletion job with the engine's default batch until SetBatch; set it before adding the
-// job to a janitor.
+// NewFastDeletion returns a fast deletion job that takes every stamped root, in the default batch. Change that before
+// adding the job to a janitor.
 func NewFastDeletion() *FastDeletion {
 	return &FastDeletion{
 		share:      share{1, 1},
@@ -75,16 +82,17 @@ func NewFastDeletion() *FastDeletion {
 	}
 }
 
-// SetShare sets which of a shard's fast deletion jobs this one is, the k-th of of, from 1 (1 of 1, every root): a
-// shard's jobs of k from 1 to of each take their share of its stamped roots, and none takes another's. The sweep behind
-// it sweeps the same share.
+// SetShare makes this job number k, counting from 1, of a number of fast deletion jobs on the shard, given as of. The
+// jobs of a shard divide its roots between them, so add one for each k from 1 to of. By default a job takes every root,
+// as with 1 of 1. The sweep that follows this job takes the same share.
 func (f *FastDeletion) SetShare(k, of int) {
 	f.share = share{k, of}
 }
 
-// SetBatch sets one batch: how many due roots it considers (500, at most database.MaxListIDs), and about how many rows (4,000) and payload bytes
-// (16 MiB; 0 sets no byte limit) one transaction deletes - at least one tree. A tree over a batch is passed, left to the
-// deletion in chunks.
+// SetBatch sets how many due roots a round considers (500 by default, at most database.MaxListIDs), and the most that
+// one transaction deletes: about how many rows, flows and steps alike (4,000), and about how many bytes of payload (16
+// MiB, where 0 sets no limit). A tree over the rows or the bytes is left to the SweepDeletion that follows this job,
+// which deletes it in chunks.
 func (f *FastDeletion) SetBatch(roots, rows, bytes int) {
 	f.batchRoots, f.batchRows, f.batchBytes = min(roots, database.MaxListIDs), rows, bytes
 }

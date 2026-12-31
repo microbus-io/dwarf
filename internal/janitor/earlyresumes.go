@@ -24,7 +24,7 @@ import (
 	"github.com/microbus-io/errors"
 )
 
-// JobEarlyResumes is the name the engine adds its early-resumes job under.
+// JobEarlyResumes is the name that the engine adds its early-resumes job under.
 const JobEarlyResumes = "early_resumes"
 
 // earlyResumesIdle is how long the job waits between passes. What it deletes is in nobody's way: the table is small, and
@@ -35,14 +35,15 @@ const earlyResumesIdle = 5 * time.Minute
 // SQL Server takes the whole table.
 const earlyResumesBatch = 1000
 
-// EarlyResumes is the job that deletes the answers no interrupt took: the rows of dwarf_early_resumes whose flow has
-// closed, or has left the live tables. A round is one pass over the table.
+// EarlyResumes is the job that deletes the answers that no interrupt took: the rows of dwarf_early_resumes whose flow
+// has closed or has left the live tables. A round is one pass over the table. A pass that deleted something is followed
+// at once by another, and any other pass, a failed one included, by a wait of 5 minutes.
 type EarlyResumes struct {
 	j         *Janitor
 	batchRows int
 }
 
-// NewEarlyResumes returns an early-resumes job.
+// NewEarlyResumes returns an early-resumes job. It has no settings.
 func NewEarlyResumes() *EarlyResumes {
 	return &EarlyResumes{batchRows: earlyResumesBatch}
 }

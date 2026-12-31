@@ -14,16 +14,23 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// The bench command drives the dwarf engine through its public API against a real database and measures
-// step/flow/MB throughput and latency at a sweep of closed-loop concurrencies. It is the harness of the
-// cloud benchmark campaign: a minimal in-process host (no transport framework), an RTT sampler for
-// the database round-trip term of the sizing model, and one self-contained JSON artifact per run.
+// Bench measures the throughput and latency of the Dwarf engine against a real database. By default it runs flows at
+// each of the -concurrency levels in turn, where that many callers each create a flow, wait for its outcome and start
+// over. It prints a line for each level, with the flows, steps and MB per second and the latency of a flow.
 //
-// Example (local smoke, SQLite):
+// The tasks run in the same process as the engine, so the results show the cost of the engine and the database, and not
+// of a network between the engine and its tasks. Bench also measures the round trip to the database throughout the run.
+//
+// Each run writes a JSON file with its configuration, environment and results, to a new file under bench/results unless
+// -out names one. Other flags select another load or mode, such as -open-loop, -soak, -volume and -real. Run it with
+// -help to list them all.
+//
+// To check that it works, run it without -dsn. It then uses a temporary SQLite database, which it deletes at the end:
 //
 //	go run ./bench -window 10s -warmup 2s -concurrency 8,32
 //
-// Example (RDS PostgreSQL):
+// To measure a database server, name it with -dsn. The run creates Dwarf's tables there and leaves them, with the rows
+// that it wrote, so use a new database for each run:
 //
 //	go run ./bench -dsn 'postgres://user:pass@db.xyz.us-east-1.rds.amazonaws.com:5432/dwarf' \
 //	  -workload linear -workers 64 -max-connections 30 -concurrency 8,16,32,64,128,256 \

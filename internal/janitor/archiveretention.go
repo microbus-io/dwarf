@@ -28,17 +28,19 @@ import (
 	"go.opentelemetry.io/otel/metric"
 )
 
-// JobArchiveRetention is the name the engine adds its archive retention job under.
+// JobArchiveRetention is the name that the engine adds its archive retention job under.
 const JobArchiveRetention = "archive_retention"
 
 // maintainFailedDescription is archive retention's counter's description.
 const maintainFailedDescription = "Counts archive maintenance passes that failed, by shard: the pass that makes the days ahead and drops the expired days, run hourly by a dispatcher of the shard. One failure is retried by the next pass; a run of them leaves the days ahead unmade, and one to two days of them stop archiving (dwarf_archive_failing_seconds). A pass cut short by Shutdown is not counted."
 
-// ArchiveRetention is the job that keeps a shard's archive days: each round makes the days ahead - archiving into today
-// waits for tomorrow's tables - and drops the days past the retention, with their directory rows, through the archiver
-// (Maintain). A round every pass interval: hourly, or a twenty-fourth of a day shorter than a day. A round that made
-// a new day's tables or dropped a day made progress, so the job's progress age reads how long since its days last
-// moved: up to a day and a pass interval while it works.
+// ArchiveRetention is the job that keeps a shard's archive days. Each round is one pass of Archive.Maintain: it makes
+// the tables of the days ahead, without which archiving stops, and drops the days past the retention. A pass runs when
+// the job starts and then every PassInterval.
+//
+// A pass that saw the tables of a new day, or dropped one, made progress. While the job works, its age in
+// Janitor.JobAges therefore grows to about a day and a pass interval. A failed pass is logged and counted, and the next
+// one retries.
 type ArchiveRetention struct {
 	archive       *archiver.Archive
 	retentionDays int
@@ -49,7 +51,8 @@ type ArchiveRetention struct {
 	failed    metric.Int64Counter
 }
 
-// NewArchiveRetention returns an archive retention job over the shard's archive, keeping retentionDays of days.
+// NewArchiveRetention returns an archive retention job over the shard's archive that keeps a day until retentionDays
+// after it ended. 0 or less keeps no day before today. With a nil archive the job does nothing.
 func NewArchiveRetention(archive *archiver.Archive, retentionDays int) *ArchiveRetention {
 	return &ArchiveRetention{archive: archive, retentionDays: retentionDays}
 }
@@ -76,8 +79,8 @@ func (a *ArchiveRetention) idleWait() time.Duration {
 	return PassInterval(a.archive.DayLength())
 }
 
-// PassInterval is how often the archive's days are kept, for a day of dayLength: hourly for a day of a day or longer,
-// a twenty-fourth of a shorter one - a test's day of seconds - and at least a second.
+// PassInterval returns how often to maintain or refresh an archive whose days are dayLength long: every hour, or every
+// twenty-fourth of a day that is shorter than 24 hours, but at least a second apart.
 func PassInterval(dayLength time.Duration) time.Duration {
 	return min(max(dayLength/24, time.Second), time.Hour)
 }

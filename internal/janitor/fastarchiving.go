@@ -33,10 +33,12 @@ import (
 	"go.opentelemetry.io/otel/metric"
 )
 
-// JobFastArchiving is the kind of the engine's fast archiving jobs, each added under ShareName(JobFastArchiving, k).
+// JobFastArchiving is the kind of the engine's fast archiving jobs. The k-th is added under ShareName(JobFastArchiving,
+// k).
 const JobFastArchiving = "fast_archiving"
 
-// The reason a closed tree is deleted without archiving, the reason attribute of dwarf_flows_reaped.
+// ReasonNoRetention is the reason attribute of dwarf_flows_reaped for closed trees deleted without archiving, because
+// the retention is 0.
 const ReasonNoRetention = "no_retention"
 
 // The default settings, the engine's.
@@ -55,12 +57,18 @@ const probeInterval = time.Second
 // would otherwise consume.
 var noSeams = seamster.New(false)
 
-// FastArchiving is the job that archives closed trees as they come due: one batch a round, the closed roots of its share
-// after its position in close order, the position then past them whatever became of them. At a retention of 0 it
-// deletes them instead. It passes the roots that are not its own - one with an archive attempt, one over the staging
-// threshold, and at a retention of 0 one too large for a batch, which it stamps for deletion in chunks - and the roots
-// it fails on or finds held, leaving them behind its position. It reports dwarf_archive_lag_seconds and
-// dwarf_archive_failing_seconds while its janitor is active.
+// FastArchiving is the job that archives closed trees as they come due, a batch a round, in the order in which they
+// closed. At a retention of 0 it deletes them instead.
+//
+// The job never goes back for a root that it has passed, unless it starts over, as it does on a Resume and when the set
+// of replicas that dispatch the shard changes. It passes the roots that it fails on or finds held by another
+// transaction, and those of a peer when two replicas dispatch the shard, so pair it with a SweepArchiving, which takes
+// them later. It also passes the trees that other jobs finish: one whose archive attempt has started, one over the
+// staging threshold (SetStaging), whose attempt it starts for LargeArchiving to copy, and at a retention of 0 one too
+// large for a batch, which it stamps for the deletion jobs.
+//
+// While its janitor is active, the job reports dwarf_archive_lag_seconds and dwarf_archive_failing_seconds for its
+// share.
 type FastArchiving struct {
 	archive       *archiver.Archive
 	retentionDays int
@@ -101,9 +109,12 @@ type FastArchiving struct {
 	failSince, failLast time.Time
 }
 
-// NewFastArchiving returns a fast archiving job into archive - nil when the shard has none, and closed roots then stay
-// live at a positive retention - keeping retentionDays of archive: 0 keeps none, and closed trees are deleted. Its
-// settings are the engine's defaults until set; set them before adding it to a janitor.
+// NewFastArchiving returns a fast archiving job into archive, which keeps retentionDays of days. At 0 or less, closed
+// trees are deleted without archiving. If archive is nil and the retention is positive, the job does nothing and closed
+// trees stay live.
+//
+// By default the job takes every root, a minute after its close, in the default batch, and stages no tree. Change that
+// before adding the job to a janitor.
 func NewFastArchiving(archive *archiver.Archive, retentionDays int) *FastArchiving {
 	return &FastArchiving{
 		archive:       archive,
@@ -116,37 +127,41 @@ func NewFastArchiving(archive *archiver.Archive, retentionDays int) *FastArchivi
 	}
 }
 
-// SetShare sets which of a shard's fast archiving jobs this one is, the k-th of of, from 1 (1 of 1, every root): a
-// shard's jobs of k from 1 to of each take their share of its closed roots, and none takes another's. The sweep behind
-// it sweeps the same share.
+// SetShare makes this job number k, counting from 1, of a number of fast archiving jobs on the shard, given as of. The
+// jobs of a shard divide its roots between them, so add one for each k from 1 to of. By default a job takes every root,
+// as with 1 of 1. The sweep that follows this job takes the same share.
 func (f *FastArchiving) SetShare(k, of int) {
 	f.share = share{k, of}
 }
 
-// SetGrace sets how long after its close a closed root is archived (a minute).
+// SetGrace sets the archive grace: how long after its close a tree is due to be archived, or deleted at a retention of
+// 0. The default is a minute.
 func (f *FastArchiving) SetGrace(d time.Duration) {
 	f.grace = d
 }
 
-// SetBatch sets one batch: how many due roots it considers (500, at most database.MaxListIDs), and about how many rows, flows and steps alike
-// (4,000), and payload bytes (16 MiB; 0 sets no byte limit) one transaction moves - at least one tree.
+// SetBatch sets how many due roots a round considers (500 by default, at most database.MaxListIDs), and the most that
+// one transaction moves: about how many rows, flows and steps alike (4,000), and about how many bytes of payload (16
+// MiB, where 0 sets no limit). A tree over the rows or the bytes is moved whole, in a transaction of its own, unless it
+// is staged (SetStaging) or the retention is 0.
 func (f *FastArchiving) SetBatch(roots, rows, bytes int) {
 	f.batchRoots, f.batchRows, f.batchBytes = min(roots, database.MaxListIDs), rows, bytes
 }
 
-// SetStaging sets the size above which a closed tree is archived in stages rather than in one transaction, and passed
-// by fast archiving: in rows (0, none staged), and in payload bytes beside it (0, no byte threshold).
+// SetStaging sets the size above which a tree is archived in stages by LargeArchiving, rather than moved in one
+// transaction: in rows, flows and steps alike, or in bytes of payload, whichever it passes first. With 0 rows, the
+// default, no tree is staged, whatever bytes says. With 0 bytes, only the rows count. Set it only on a shard that also
+// has LargeArchiving jobs. It has no effect at a retention of 0.
 func (f *FastArchiving) SetStaging(rows, bytes int) {
 	f.stageRows, f.stageBytes = rows, bytes
 }
 
-// SetQuietMargin sets whether archiving stops a margin before its day ends (on): off, a round archives into its day
-// however near the day's end. For tests.
+// SetQuietMargin sets whether archiving pauses shortly before the archive's day ends, so that a move rarely runs past
+// midnight. It is on by default. The margin is a minute, an eighth of a day that is shorter than 8 minutes, and nothing
+// for a day under 16 seconds. Turning it off is for tests.
 func (f *FastArchiving) SetQuietMargin(on bool) {
 	f.noQuietMargin = !on
 }
-
-// The ways a round takes its cut.
 
 // attach creates the job's instruments on j's meter, and registers its gauges.
 func (f *FastArchiving) attach(j *Janitor, name string) {

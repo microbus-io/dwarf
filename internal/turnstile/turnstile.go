@@ -14,45 +14,33 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package turnstile bounds how many callers may hold a resource at once AND decides which waiter is
-// admitted next: the lowest priority band, and within a band the job that has been at the resource longest.
+// Package turnstile bounds how many callers may hold a resource at once, and decides which waiting caller is next: the
+// one with the best (lowest) priority band, and within a band the job that has been at the resource longest.
 //
-// A job declares itself once, and every call it goes on to make takes its turns from the context:
+// Declare a job once, and take a turn from its context at each call that holds the resource:
 //
-//	ctx = set.ContextWithPriority(ctx, shard, priority) // once, when the JOB begins
+//	ctx = set.ContextWithPriority(ctx, shard, priority) // once, when the job begins
 //	...
-//	pass := turnstile.WaitTurn(ctx)                     // at each call that holds the resource
+//	pass := turnstile.WaitTurn(ctx) // at each call that holds the resource
 //	defer pass.Return()
 //	...
-//	ctx = turnstile.Away(ctx, d)                        // back from d spent waiting on something else
+//	ctx = turnstile.Away(ctx, d) // after the job spent d on something else
 //
-// Nothing is wrapped: each call site chooses where its own pass begins and ends, and holds it until the resource is
-// released - a query's until its rows are closed.
+// Take the pass before the resource, and return it only after you let go of the resource. A query holds its connection
+// until its rows are closed, and a transaction until it ends, so one pass covers all the statements of a transaction.
+// Never wait for a pass while you hold the resource, or another pass of the same shard. The callers that hold the
+// resource and wait for a pass, and those that hold a pass and wait for the resource, can otherwise block each other
+// forever.
 //
-// A PASS MUST STRICTLY ENCLOSE THE RESOURCE IT ORDERS ACCESS TO - for the whole time it is held, which for
-// a query means until its rows are closed and for a transaction means until it commits. Never take a pass
-// while already holding the resource: with a pass for every unit of the resource, callers holding units
-// without passes and callers holding passes without units deadlock each other, and neither side can break
-// the cycle. Where a unit is held across several operations, one pass wraps them all rather than one per
-// operation.
+// A job keeps its place in line for all of its turns, so a job in progress goes ahead of one that arrived later. Only
+// its time at the resource counts: after a long wait on something else, call [Away] so that the job does not outrank
+// those that waited here meanwhile.
 //
-// THE CLAIM IS THE JOB'S, NOT THE CALL'S, AND IT AGES ONLY AT THE RESOURCE. Claim.Since is when the job
-// arrived and Claim.Seq identifies it, and both stay fixed for every turn it takes - which is what makes the
-// ordering first-in-first-out over JOBS rather than over calls: a caller coming back for its next turn keeps
-// its place and is served ahead of work that arrived later, so a job in progress finishes before a new one
-// begins. Time the job spends away on something else does not count: Away moves Since forward by it, so a
-// job back from a long wait ranks by the time it has spent at the resource, not by how long it was gone. The
-// claim is trusted entirely, so it must not come from anywhere a caller could pick its own place in line -
-// which is why a context's claim can only be set through this package.
+// A band is served only when no better band is waiting. Do not give a band to callers that can arrive faster than they
+// are served, or the bands below it never get a turn.
 //
-// Ordering is by priority band first, so a band is served to exhaustion before the next one is looked at.
-// A band therefore cannot be given to any caller that can arrive faster than it is served, or the bands
-// below it never run at all.
-//
-// Close is the stop signal: it releases every waiter and the turnstile admits nobody forever after.
-// Concurrency is live (Resize), because the resource it is sized against moves at runtime.
-//
-// One Turnstile governs one resource, and a Set holds one per shard.
+// A [Turnstile] governs one resource, and a [Set] holds one Turnstile per shard. Both can be resized at any time, and
+// closing them releases every waiting caller.
 package turnstile
 
 import (
@@ -62,21 +50,20 @@ import (
 	"time"
 )
 
-// Claim is what a caller is asking with, and the whole of what orders it against the other waiters: the
-// band it sits in, when its work at the resource began, and a tiebreak for the two of those being equal.
-//
-// Since is the age of the JOB, not of the call, less any time the job spent away (Away). Seq identifies the
-// job when two of them share a Since, which a clock coarser than the arrival rate makes common; it must
-// therefore be constant for every turn one job takes, or two tied jobs interleave instead of one finishing
-// first.
+// Claim is what orders a waiting caller among the others: the lowest Priority first, then the earliest Since, then the
+// lowest Seq. Callers with equal claims are served in the order that they arrived.
 type Claim struct {
 	Priority int
-	Since    time.Time
-	Seq      uint32
+	// Since is when the job arrived at the resource, moved forward by the time that it spent away. It is the same for
+	// all turns of the job, except after [Away].
+	Since time.Time
+	// Seq tells apart two jobs with the same Since, which a coarse clock makes common. It must be the same for all
+	// turns of a job, or the turns of the two jobs interleave.
+	Seq uint32
 }
 
-// Turnstile admits up to a configured number of concurrent holders, choosing among waiters by priority and
-// then by age. Safe for concurrent use by any number of goroutines. The zero value is not usable; call New.
+// Turnstile admits a limited number of callers at a time, and the others wait in the order of their claims. Create one
+// with [New]: the zero value admits nobody. It is safe for concurrent use.
 type Turnstile struct {
 	mu sync.Mutex
 	// avail is how many passes are free right now. It goes NEGATIVE only when a live Resize shrinks the
@@ -154,8 +141,8 @@ func (w *waiters) Pop() any {
 	return e
 }
 
-// New returns a Turnstile issuing at most concurrency passes at a time. A concurrency of zero admits
-// nobody until Resize gives it one.
+// New returns a Turnstile that issues at most concurrency passes at a time. If concurrency is zero or negative, callers
+// wait until Resize raises it.
 func New(concurrency int) *Turnstile {
 	if concurrency < 0 {
 		concurrency = 0
@@ -163,14 +150,12 @@ func New(concurrency int) *Turnstile {
 	return &Turnstile{avail: concurrency, size: concurrency}
 }
 
-// WaitTurn blocks until this claim is the best one waiting on a free pass, the ctx is done, or the
-// turnstile closes.
+// WaitTurn waits until a pass is free and no better claim is waiting. It returns false if no pass was issued, because
+// ctx ended during the wait or because the turnstile is closed: check ctx.Err to tell the two apart. If a pass is free
+// at once, the caller gets it even if ctx has already ended.
 //
-// ok is false when no pass was issued, which is either the ctx expiring or a close; the caller's own
-// ctx.Err() tells the two apart. The returned Pass is safe to Return either way.
-//
-// The returned Pass is not reusable and not safe to share: it names one issued pass, and returning it
-// twice is a no-op rather than a second release.
+// Return the pass when the resource is no longer held. If none was issued, the Pass is the zero Pass, which is safe to
+// return.
 func (t *Turnstile) WaitTurn(ctx context.Context, claim Claim) (Pass, bool) {
 	t.mu.Lock()
 	if t.closed {
@@ -223,10 +208,8 @@ func (t *Turnstile) WaitTurn(ctx context.Context, claim Claim) (Pass, bool) {
 	}
 }
 
-// TryWaitTurn issues a pass only if one is free right now, never waiting. It takes one under exactly the
-// condition WaitTurn's fast path does - a free pass with nobody queued - so it cannot barge past a waiter,
-// and it presents no claim because it never joins the queue. ok is false when no pass was issued: none
-// free, somebody already waiting, or the turnstile closed.
+// TryWaitTurn takes a pass if one is free and nobody is waiting for it, and never waits. It returns false if it got no
+// pass, also when the turnstile is closed.
 func (t *Turnstile) TryWaitTurn() (Pass, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -256,10 +239,9 @@ func (t *Turnstile) releaseLocked() {
 	t.grantLocked()
 }
 
-// Resize changes the ceiling, live. The available count moves by its DELTA, never to the new value, so
-// passes held right now stay held - assigning the ceiling outright would issue those a second time.
-// Shrinking below what is held drives the count negative, which simply admits nobody until enough holders
-// return, and needs no special case. A grow hands the new passes straight to the waiters at the head.
+// Resize sets how many passes may be out at a time. If you raise it, the best waiting callers get the new passes at
+// once. If you lower it below the number of passes that are out, those stay valid, and nobody is admitted until enough
+// of them are returned. A negative concurrency counts as zero.
 func (t *Turnstile) Resize(concurrency int) {
 	if concurrency < 0 {
 		concurrency = 0
@@ -271,28 +253,24 @@ func (t *Turnstile) Resize(concurrency int) {
 	t.mu.Unlock()
 }
 
-// Size reports the configured ceiling.
+// Size returns how many passes may be out at a time.
 func (t *Turnstile) Size() int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.size
 }
 
-// Snapshot reports the passes currently free and the callers currently queued, for metrics. available is
-// signed only because a live Resize can shrink the ceiling below what is held.
-//
-// Both numbers are instantaneous, so a turnstile that was saturated for a whole window without ever being
-// sampled empty reads the same as an idle one. The durable measure is how long callers actually waited,
-// which Pass.Waited reports per acquisition.
+// Snapshot returns how many passes are free and how many callers are waiting right now, for metrics. available is
+// negative while more passes are out than a Resize allows. To tell whether the turnstile holds callers back over time,
+// record [Pass.Waited] instead, since a single reading misses what happens between two readings.
 func (t *Turnstile) Snapshot() (available, waiting int) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.avail, t.q.Len()
 }
 
-// Close permanently releases every waiter; WaitTurn reports !ok forever after. Idempotent. It is the only
-// stop signal, so a caller parked here is unreachable until it is called - closing whatever else the
-// callers park on is not enough to drain them.
+// Close releases every waiting caller without a pass, and WaitTurn returns false from then on. Passes that are out stay
+// valid. Close cannot be undone, and closing twice does nothing.
 func (t *Turnstile) Close() {
 	t.mu.Lock()
 	if !t.closed {
@@ -306,21 +284,17 @@ func (t *Turnstile) Close() {
 	t.mu.Unlock()
 }
 
-// Pass is one issued turn. Return it when the work that holds the resource is done.
+// Pass is one turn. Call Return when the work that holds the resource is done. The zero Pass holds no turn.
 type Pass struct {
 	t      *Turnstile
 	tok    *token
 	waited time.Duration
 }
 
-// Return hands the pass back, admitting the best waiting caller. Calling it twice is a no-op: a second
-// release would issue a pass that was never taken, inflating the ceiling past the resource it is sized
-// against - which does not fail loudly, it quietly moves the waiting somewhere that has no ordering.
-// Returning a pass that was never issued (the !ok case, or the zero value) is also a no-op.
+// Return gives the turn back, to the best waiting caller if there is one. Returning a pass twice, or returning a Pass
+// that holds no turn, does nothing, so you can always defer it.
 //
-// Not calling it at all is the failure this cannot absorb: admission decays with every leak until it
-// stops. Where the acquire and the return sit in different functions, call it unconditionally on the way
-// out - the no-op cases are what make that safe.
+// A pass that is never returned is lost: the turnstile admits one caller less from then on, until it admits nobody.
 func (p Pass) Return() {
 	if p.t == nil {
 		return
@@ -333,9 +307,8 @@ func (p Pass) Return() {
 	p.t.mu.Unlock()
 }
 
-// Waited reports how long WaitTurn blocked before issuing this pass. It is zero for a pass taken without
-// queueing, and it is the signal that says whether the turnstile is the binding constraint - the free-pass
-// count cannot, being a single instant.
+// Waited returns how long the caller waited for this pass. It is zero if a pass was free at once. It is also zero if no
+// pass was issued, even if the caller waited until its context ended.
 func (p Pass) Waited() time.Duration {
 	return p.waited
 }

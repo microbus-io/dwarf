@@ -25,12 +25,15 @@ import (
 	"github.com/microbus-io/errors"
 )
 
-// How long a call of each kind may run, unless SetTimeoutShort, SetTimeoutMedium or SetTimeoutLong changed it for the
-// shard.
 const (
-	ShortTimeout  = 30 * time.Second
+	// ShortTimeout is how long a call under Shard.DeadlineShort may run, unless SetTimeoutShort changed it for the
+	// shard.
+	ShortTimeout = 30 * time.Second
+	// MediumTimeout is how long a call under Shard.DeadlineMedium may run, unless SetTimeoutMedium changed it for the
+	// shard.
 	MediumTimeout = 5 * time.Minute
-	LongTimeout   = 10 * time.Minute
+	// LongTimeout is how long a call under Shard.DeadlineLong may run, unless SetTimeoutLong changed it for the shard.
+	LongTimeout = 10 * time.Minute
 )
 
 // kind is a call's kind, which sets its timeout.
@@ -57,38 +60,42 @@ func (e *deadlineError) Unwrap() error { return context.DeadlineExceeded }
 // causes are the kinds' causes. One per kind, so a deadline nested in one of another kind is told apart from it.
 var causes = [numKinds]*deadlineError{{kind: short}, {kind: medium}, {kind: long}}
 
-// DeadlineShort returns ctx bounded by the short timeout, and the cancel to call as soon as the call is done with the
-// database - after its Scan, after its rows close, after its Transact returns. Every statement of a transaction runs
-// on the returned context, and the call's error goes through Deadlined.
+// DeadlineShort returns ctx bounded by the short timeout, 30 seconds by default, and a cancel. The time starts now, so
+// call it just before the database call, after waiting for the turn. Call cancel once, as soon as the call is done with
+// the database: after its Scan, after its rows close, or after its Transact returns. Run every statement of a
+// transaction on the returned context, and pass the call's error through [Deadlined].
 //
 //	dbCtx, cancel := sh.DeadlineShort(ctx)
 //	err := sh.DB().QueryRowContext(dbCtx, ...).Scan(...)
 //	err = database.Deadlined(dbCtx, err)
 //	cancel()
 //
-// Pick the kind by the call's whole work - a transaction or a traversal, not its first statement:
-//   - Short: a fixed amount of database work, reads and writes alike - a claim, a step's own writes, a batch of a fixed
-//     size, a walk of a bounded chain.
-//   - Medium (DeadlineMedium): work that grows with one flow - a fan-out's width, a list's length - though it names
-//     that flow by its key.
-//   - Long (DeadlineLong): work that spans flows - a scan of a shard's due steps, or of its closed roots.
+// Pick the kind by the call's whole work, that of the transaction or the traversal and not of its first statement:
+//   - Short is for a fixed amount of database work, reads and writes alike: a claim, a step's own writes, a batch of a
+//     fixed size, a walk of a bounded chain.
+//   - Medium ([Shard.DeadlineMedium]) is for work that grows with one flow, such as with the width of a fan-out or the
+//     length of a list, even if the call names that flow by its key.
+//   - Long ([Shard.DeadlineLong]) is for work that spans flows: a scan of a shard's due steps, or of its closed roots.
 //
-// Pass a context that cannot be cancelled, or one this caller alone derives from: every call on a cancellable
-// context registers with it, so concurrent callers deriving deadlines from one shared cancellable context all take
-// its lock. A call that runs past its deadline fails with an error IsDeadline matches, and is counted (Deadlines). A
-// ctx whose own deadline comes sooner keeps it. On MySQL, MariaDB and SQL Server the driver can finish a transaction,
-// or write to the socket, past the deadline, so there the deadline does not bound everything. A deadline nested in
-// another of this package's is counted once, under the one whose timer ended the call.
+// Pass a context that cannot be cancelled, or one that only this caller derives from. Every call on a cancellable
+// context registers with it, so callers that share one all contend for its lock. If ctx has a deadline of its own that
+// comes sooner, that one holds.
+//
+// Cancel counts the call in [Shard.Deadlines] if the deadline has passed by then. If one of this package's deadlines is
+// inside another, only the one that ended the call counts it. On MySQL, MariaDB and SQL Server the driver can keep
+// finishing a transaction past the deadline, and on SQL Server also keep writing to the socket, so a call there can
+// return later than its deadline.
 func (s *Shard) DeadlineShort(ctx context.Context) (context.Context, context.CancelFunc) {
 	return s.deadline(ctx, short)
 }
 
-// DeadlineMedium is DeadlineShort for work that grows with one flow.
+// DeadlineMedium is [Shard.DeadlineShort] with the medium timeout, 5 minutes by default, for work that grows with one
+// flow, such as with the width of a fan-out.
 func (s *Shard) DeadlineMedium(ctx context.Context) (context.Context, context.CancelFunc) {
 	return s.deadline(ctx, medium)
 }
 
-// DeadlineLong is DeadlineShort for work that spans flows.
+// DeadlineLong is [Shard.DeadlineShort] with the long timeout, 10 minutes by default, for work that spans flows.
 func (s *Shard) DeadlineLong(ctx context.Context) (context.Context, context.CancelFunc) {
 	return s.deadline(ctx, long)
 }
@@ -120,52 +127,61 @@ func (s *Shard) timeout(k kind) time.Duration {
 	return ShortTimeout
 }
 
-// Timeouts is how long a call of each kind may run on this shard.
+// Timeouts returns how long a call of each kind that starts now may run on this shard.
 func (s *Shard) Timeouts() (shortTimeout, mediumTimeout, longTimeout time.Duration) {
 	return s.timeout(short), s.timeout(medium), s.timeout(long)
 }
 
-// SetTimeoutShort changes how long a short call may run on this shard, for a test; zero restores ShortTimeout. Safe to
-// call while calls run: each reads it when it starts.
+// SetTimeoutShort changes how long a short call may run on this shard, for a test. Zero or less restores
+// [ShortTimeout]. It is safe to use while calls run, and applies to those that start after it.
 func (s *Shard) SetTimeoutShort(d time.Duration) {
 	s.timeouts[short].Store(int64(d))
 }
 
-// SetTimeoutMedium changes how long a medium call may run on this shard, for a test; zero restores MediumTimeout.
+// SetTimeoutMedium changes how long a medium call may run on this shard, for a test. Zero or less restores
+// [MediumTimeout]. It is safe to use while calls run, and applies to those that start after it.
 func (s *Shard) SetTimeoutMedium(d time.Duration) {
 	s.timeouts[medium].Store(int64(d))
 }
 
-// SetTimeoutLong changes how long a long call may run on this shard, for a test; zero restores LongTimeout.
+// SetTimeoutLong changes how long a long call may run on this shard, for a test. Zero or less restores [LongTimeout].
+// It is safe to use while calls run, and applies to those that start after it.
 func (s *Shard) SetTimeoutLong(d time.Duration) {
 	s.timeouts[long].Store(int64(d))
 }
 
-// Deadlines is how many short, medium and long calls have run past their deadline on this shard since it opened.
+// Deadlines returns how many short, medium and long calls have run past their deadline on this shard since it opened. A
+// call is counted when its cancel is called, and only if this package's deadline ended it, not a sooner one of its
+// caller.
 func (s *Shard) Deadlines() (shortCalls, mediumCalls, longCalls int64) {
 	return s.deadlines[short].Load(), s.deadlines[medium].Load(), s.deadlines[long].Load()
 }
 
-// IsDeadline reports whether err is a call's context deadline passing - one this package set, or one its caller's
-// context carried.
+// IsDeadline reports whether err says that a context's deadline passed, whether this package set the deadline or the
+// caller's context brought it. Pass a database call's error through [Deadlined] first, or some deadlines are missed.
 func IsDeadline(err error) bool {
 	return errors.Is(err, context.DeadlineExceeded)
 }
 
-// IsShardDeadline reports whether err is a call one of this package's deadlines cut short, marked by Deadlined - not
-// one its caller's own deadline ended, which IsDeadline matches as well.
+// IsShardDeadline reports whether err is of a call that one of this package's deadlines cut short. It recognizes only
+// an error that has passed through [Deadlined]. It is false when the caller's own deadline ended the call, which only
+// [IsDeadline] matches.
 func IsShardDeadline(err error) bool {
 	var d *deadlineError
 	return errors.As(err, &d)
 }
 
-// Deadlined returns err marked as a deadline when ctx's deadline has passed, so IsDeadline matches it, and
-// IsShardDeadline too when the deadline was one of this package's. Pass every call's error through it with the call's
-// context: a deadline does not always surface as one - a transaction rolled back as its deadline passed reports
-// sql.ErrTxDone from its Commit, and a driver may report a cancellation it never had acknowledged as a stream error. A
-// no-row result is the database's answer, not a failure, and is left as it is, as is an error carrying a status other
-// than 500: the caller's own code chose it - a 409 a transaction's callback returned, a 413 for a payload too large -
-// and a deadline passing as the transaction rolled back does not make it one.
+// Deadlined returns err marked as a deadline if ctx's deadline has passed, so that [IsDeadline] matches it, and
+// [IsShardDeadline] too if the deadline was one of this package's. Pass the error of every database call through it,
+// with the context that the call ran on, because a deadline does not always surface as one: a transaction that was
+// rolled back as its deadline passed reports [sql.ErrTxDone] from its commit, and a driver may report a stream error.
+//
+// Three results come back as they are, whether or not the deadline has passed: nil, [sql.ErrNoRows] itself (not an
+// error that wraps it), and an error with a status other than 500. The caller's own code chose such a status, as when a
+// transaction's callback returns a 409.
+//
+// A marked error does not say that the work was not done: a transaction whose deadline passes during its commit may
+// have committed.
 //
 //	err = sh.DB().Transact(dbCtx, func(tx *sequel.Tx) error { ... })
 //	err = database.Deadlined(dbCtx, err)

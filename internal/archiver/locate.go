@@ -30,22 +30,28 @@ import (
 	"github.com/microbus-io/sequel"
 )
 
-// DirectoryTable is the live table naming the flows a locate would not find on its own - those archived on a day other
-// than their creation day and the day after it - with the day each was archived on: (flow_id, day).
+// DirectoryTable is the directory: a live table of (flow_id, day) rows that names the day of each flow archived on a
+// day other than its creation day and the day after it. LocateFlow cannot find such a flow by its creation hour.
+// Whoever archives a flow writes its row, in the same transaction (DirectoryHours).
 const DirectoryTable = "dwarf_flow_days"
 
-// VisibleSQL is the condition that the flow aliased f is visible, given its root aliased r, joined on
-// r.flow_id=NULLIF(f.root_flow_id, f.flow_id): a root unmarked itself, or a child whose root is in the same tables and
-// unmarked (UnmarkedSQL). It is the one rule every reader of the flows tables applies, live and archived: a root marked
-// for deletion has its whole tree hidden with it; an archived child whose root is not in its day is a copy not
-// published, and hidden too. The NULLIF keeps a root from probing itself.
+// VisibleSQL returns the SQL condition that a flow is not hidden by a deletion or by an archiving that is not finished.
+// f is the alias of the flow's row, and r that of its root, taken from the same flows table by a LEFT JOIN on
+// r.flow_id=NULLIF(f.root_flow_id, f.flow_id), which matches no row for a root.
+//
+// A root is visible unless it is marked for deletion (UnmarkedSQL), and a subgraph flow is visible if its root is there
+// and is not marked. An archived subgraph flow whose root is not in the same day belongs to a copy that is not
+// published, so it is hidden.
+//
+// Apply the condition to every read of the archive and to the lists of flows. In the live tables it also hides a
+// DeleteOnCompletion flow as soon as it closes, whose outcome can still be read by its key until its deletion is due.
 func VisibleSQL(f, r string) string {
 	return "((" + f + ".root_flow_id=" + f + ".flow_id AND " + UnmarkedSQL(f) + ") OR " + UnmarkedSQL(r) + ")"
 }
 
-// UnmarkedSQL is the condition that the root aliased r is not marked for deletion. unpark_after_ms>0 marks it only
-// with no stop bit set: on an open root asked to stop, the stops in its parked bits, it is when the janitor's work on
-// the tree is due, and a stopping tree stays readable. An archived root is closed, so its bits are clear.
+// UnmarkedSQL returns the SQL condition that the root whose alias is r, in a live or an archive flows table, is not
+// marked for deletion. The mark is a positive unpark_after_ms while parked is 0. An open root that was asked to stop
+// also has a positive unpark_after_ms, but its parked is not 0, so its tree stays readable.
 func UnmarkedSQL(r string) string {
 	return "(" + r + ".unpark_after_ms=0 OR " + r + ".parked<>0)"
 }
@@ -53,13 +59,19 @@ func UnmarkedSQL(r string) string {
 // forgetBatch is how many of the directory's expired rows one statement deletes: one bound list.
 const forgetBatch = database.MaxListIDs
 
-// LocateFlow returns the day whose archive tables hold the flow with the given id and creation hour, if it is
-// archived, and a 404 if no day does. It does not check the flow's token: the caller's read of the day's tables, with
-// the flow's token and hour, says whether the flow is the one asked for. A whole tree is archived on one day, so the day
-// holds the flow's steps and its subgraph flows too. It reads no catalog of its own.
+// LocateFlow returns the day whose archive tables hold the flow with the given id and creation hour. The flow's steps
+// and the rest of its tree are in the same day. It returns a 404 if it finds no such day, and also if hour lies more
+// than a day ahead of this process's clock. Any other failure is returned as it is, never as a 404.
 //
-// A day the directory names is returned without checking that it still has its tables: the caller's read of a day
-// dropped since fails with an error sequel.IsUndefinedTableError recognizes, and the caller reads it as not found.
+// The day is only where to look. Read the flow there by its token and hour, under the condition of VisibleSQL, before
+// taking it as found:
+//   - The token is not checked.
+//   - The day may be past the retention, if it is not dropped yet.
+//   - A day that comes from the directory (DirectoryTable) is returned as written there. The flow may be marked for
+//     deletion or belong to a copy that is not published, and the day's tables may be gone. Reading them then fails
+//     with an error that sequel.IsUndefinedTableError recognizes: treat it as not found.
+//
+// LocateFlow runs one statement, and one or two more if a day that it looks in has no tables.
 func (a *Archive) LocateFlow(ctx context.Context, flowID, hour int) (day int, err error) {
 	created := a.creationDay(hour)
 	// The database mints the hour, so a key created more than a day past this replica's clock - a day of skew between
@@ -153,9 +165,9 @@ func (a *Archive) locateIn(ctx context.Context, flowID int, probed []int) (found
 	return found, errors.Trace(rows.Err())
 }
 
-// DirectoryHours returns the creation hours whose flows, archived on day, the directory must name: those created in an
-// hour below before (a creation day earlier than day-1) or at or above from (a creation day after day). Every other
-// flow archived on day was created on day or the day before, and a locate finds it by its creation hour alone.
+// DirectoryHours returns which flows need a row in the directory (DirectoryTable) when they are archived on day: those
+// created in an hour below before, or in from or later. LocateFlow finds every other flow, created on day or on the day
+// before it, by its creation hour alone.
 func (a *Archive) DirectoryHours(day int) (before, from int) {
 	return a.dayStartHour(day - 1), a.dayStartHour(day + 1)
 }

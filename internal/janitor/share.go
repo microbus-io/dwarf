@@ -21,8 +21,10 @@ import (
 	"strings"
 )
 
-// ShareName is the name of the k-th job of a kind on a shard, job its kind's name (JobFastArchiving, JobFastDeletion,
-// JobLargeArchiving), and of the sweep behind a fast job (JobSweepArchiving, JobSweepDeletion): job_k.
+// ShareName returns the name under which to add the k-th job of a kind on a shard, counting from 1, such as
+// fast_archiving_1 for JobFastArchiving. Use it for the kinds that a shard can have several jobs of: JobFastArchiving,
+// JobFastDeletion and JobLargeArchiving, and the sweeps JobSweepArchiving and JobSweepDeletion, which take the k of the
+// fast job that they follow.
 func ShareName(job string, k int) string {
 	return job + "_" + strconv.Itoa(k)
 }

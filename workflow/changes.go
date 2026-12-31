@@ -27,43 +27,44 @@ import (
 	"github.com/microbus-io/errors"
 )
 
-// AdditionSuffix marks a field in the JSON of Changes as an addition: elements appended to the array the field
-// held in the step's input. A field name that ends with it cannot be written by a task.
+// AdditionSuffix ends the name of a field in the JSON of Changes if the value is an addition: the elements that the
+// step appended to the list that the field held. A task cannot write a field whose name ends with it.
 const AdditionSuffix = "+"
 
 /*
-Changes is what a step writes to its flow's state, as the orchestrator records it. Each field it writes is either
-a value, which replaces the field, or deletes it when the value is null, or an addition (below). A field is
-exactly one of these. State.Apply applies Changes onto a state.
+Changes is what a step writes to its flow's state. For each field, it holds one of three things: a value, which replaces
+the field, a null, which deletes it, or an addition, which appends elements to the list that the field holds.
+[State.Apply] applies Changes to a state.
 
 A task does not use Changes directly: Flow.Set and Flow.Del build them.
 
-Its JSON is one object, a deleted field holding a null:
+The JSON of Changes is one object, in which a deleted field holds a null. This one replaces messages and deletes
+scratch:
 
 	{"messages": ["m"], "scratch": null}
 
-replaces messages and deletes scratch.
+Only the engine records an addition, when a step's new value for a field only extends the list that the field held. The
+JSON holds the added elements under the field's name followed by [AdditionSuffix]. A task server can receive one in the
+changes of the step's earlier runs, and must return it unchanged.
 
-An addition is recorded only by the orchestrator: a field whose new value only extends the array it held, stored
-as the elements it gained under the name with AdditionSuffix.
-
-A zero Changes is empty and safe to read (Names, Len, Mentions, MarshalJSON all work on it), but the mutating
-methods do not allocate, so Set, Del and Compose panic on it: build one with NewChanges or UnmarshalJSON.
+Changes refers to shared data, as a map does: a copy made by assignment sees the same writes, so use Clone for an
+independent one. The zero Changes is empty and can be read, but Set and Del panic on it. To write, start with
+[NewChanges]. Changes is not safe for concurrent use if a goroutine writes to it.
 */
 type Changes struct {
 	writes    State
 	additions State
 }
 
-// NewChanges returns empty Changes.
+// NewChanges returns empty Changes that are ready to write to.
 func NewChanges() Changes {
 	writes, _ := NewState()
 	additions, _ := NewState()
 	return Changes{writes: writes, additions: additions}
 }
 
-// ChangesOf returns Changes that write every field of s with its value as given. A null deletes the field when
-// the Changes are applied, and contributes nothing to a field a reducer combines when they are folded.
+// ChangesOf returns Changes that write every field of s with the value that it holds. A field that holds a null is a
+// delete, or contributes nothing where a reducer combines the field's values.
 func ChangesOf(s State) Changes {
 	c := NewChanges()
 	for k := range s.Names() {
@@ -72,29 +73,31 @@ func ChangesOf(s State) Changes {
 	return c
 }
 
-// IsZero reports whether the Changes were never initialized.
+// IsZero reports whether the Changes were never initialized. Changes made by NewChanges are not zero, even if they are
+// empty.
 func (c Changes) IsZero() bool {
 	return c.writes.IsZero()
 }
 
-// Clone returns a copy of the Changes that shares no map with them.
+// Clone returns an independent copy of the Changes. A clone of the zero Changes is ready to write to.
 func (c Changes) Clone() Changes {
 	return Changes{writes: c.writes.Clone(), additions: c.additions.Clone()}
 }
 
-// Writes returns the fields written, and their new values; a deleted field holds a null. It is the Changes' own
-// State: a mutation of it mutates the Changes.
+// Writes returns the fields that the Changes replace or delete, with their new values. A deleted field holds a null.
+// The result is not a copy: modifying it modifies the Changes.
 func (c Changes) Writes() State {
 	return c.writes
 }
 
-// Additions returns the fields extended, and the elements each gained. It is the Changes' own State: a mutation
-// of it mutates the Changes.
+// Additions returns the fields whose lists the Changes extend, with the elements that each gained. The result is not a
+// copy: modifying it modifies the Changes.
 func (c Changes) Additions() State {
 	return c.additions
 }
 
-// Names iterates the fields the Changes write or extend, in unspecified order.
+// Names iterates the names of the fields that the Changes replace, delete or extend, in unspecified order. Do not
+// modify the Changes during the iteration.
 func (c Changes) Names() iter.Seq[string] {
 	return func(yield func(string) bool) {
 		for _, m := range []State{c.writes, c.additions} {
@@ -107,12 +110,12 @@ func (c Changes) Names() iter.Seq[string] {
 	}
 }
 
-// Len returns the number of fields the Changes write or extend.
+// Len returns the number of fields that the Changes replace, delete or extend.
 func (c Changes) Len() int {
 	return c.writes.Len() + c.additions.Len()
 }
 
-// Mentions reports whether the Changes write or extend the field, a delete included.
+// Mentions reports whether the Changes replace, delete or extend the field.
 func (c Changes) Mentions(name string) bool {
 	_, written := c.writes.d[name]
 	_, added := c.additions.d[name]
@@ -124,10 +127,9 @@ func (c Changes) IsDeleted(name string) bool {
 	return c.writes.IsDeleted(name)
 }
 
-// Set records that value replaces the field, or deletes it if value is a nil or a nil pointer; a nil slice or map is an
-// empty one. It returns an error if the value cannot
-// be marshalled or if name is not a valid state field name (IsValidFieldName); on an error the Changes are
-// unchanged.
+// Set records that value replaces the field. If value is nil or a nil pointer, the field is deleted, while a nil slice
+// or map sets it to an empty list or object. Set returns an error, and leaves the Changes as they were, if the value
+// cannot be marshalled to JSON or if name is not a valid state field name (see [IsValidFieldName]).
 func (c Changes) Set(name string, value any) error {
 	raw, err := marshalWrite(name, value)
 	if err != nil {
@@ -137,8 +139,8 @@ func (c Changes) Set(name string, value any) error {
 	return nil
 }
 
-// Del records that the field is deleted, whatever its reducer. It returns an error if name is not a valid state
-// field name (IsValidFieldName).
+// Del records that the field is deleted. It returns an error if name is not a valid state field name (see
+// [IsValidFieldName]).
 func (c Changes) Del(name string) error {
 	if err := checkFieldName(name); err != nil {
 		return errors.Trace(err)
@@ -162,10 +164,10 @@ func (c Changes) write(name string, v jsontext.Value) {
 	c.writes.d[name] = orNull(v)
 }
 
-// Compose applies later Changes onto these, mutating the receiver, so that applying the result equals applying
-// the two in turn: a later write replaces, and a later addition extends what the field was written or added.
-// Like State.ApplyAll, it does not validate the values it composes. On an error the receiver is left partly
-// composed; discard it.
+// Compose adds later Changes to these, so that applying the result equals applying the two in turn: a later write
+// replaces an earlier one, and a later addition extends what the field was given before. It does not check that the
+// values are well-formed JSON. It returns an error if an addition extends a value that is not a list. The Changes are
+// then partly composed, so discard them.
 func (c Changes) Compose(later Changes) error {
 	for k, v := range later.writes.d {
 		c.write(k, v)
@@ -218,13 +220,13 @@ func orNull(v jsontext.Value) jsontext.Value {
 	return v
 }
 
-// MarshalJSON writes the Changes as one JSON object: each write under its field's name, a delete as a null, and
-// each addition under its name with AdditionSuffix.
+// MarshalJSON encodes the Changes as one JSON object. Each write is under its field's name, with a null for a delete,
+// and each addition is under the field's name followed by [AdditionSuffix].
 func (c Changes) MarshalJSON() ([]byte, error) {
 	return jsonv1.Marshal(c)
 }
 
-// MarshalJSONTo writes the Changes as MarshalJSON describes.
+// MarshalJSONTo writes the Changes as one JSON object, in the form that MarshalJSON describes.
 func (c Changes) MarshalJSONTo(enc *jsontext.Encoder) error {
 	all := make(map[string]jsontext.Value, c.Len())
 	for k, v := range c.writes.d {
@@ -236,7 +238,7 @@ func (c Changes) MarshalJSONTo(enc *jsontext.Encoder) error {
 	return json.MarshalEncode(enc, all)
 }
 
-// UnmarshalJSONFrom reads the Changes as UnmarshalJSON does.
+// UnmarshalJSONFrom reads the Changes from one JSON object or a null, as UnmarshalJSON does.
 func (c *Changes) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	data, err := dec.ReadValue()
 	if err != nil {
@@ -245,9 +247,10 @@ func (c *Changes) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	return c.UnmarshalJSON(data)
 }
 
-// UnmarshalJSON reads Changes as MarshalJSON writes them. A name ending with AdditionSuffix is an addition to the
-// field without it, unless that field is written too, which wins; any other name is a write. An empty payload
-// and a JSON null are empty Changes; anything but an object is an error.
+// UnmarshalJSON decodes the JSON object that MarshalJSON writes, and replaces what the Changes held. A name that ends
+// with [AdditionSuffix] is an addition to the field without the suffix, unless the object also writes that field, in
+// which case the addition is ignored. An empty input and a JSON null give empty Changes. Anything else but an object is
+// an error, and leaves the Changes empty. The names are not checked to be valid state field names.
 func (c *Changes) UnmarshalJSON(data []byte) error {
 	*c = NewChanges()
 	data = bytes.TrimSpace(data)

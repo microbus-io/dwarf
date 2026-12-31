@@ -18,49 +18,48 @@ package workflow
 
 import "time"
 
-// Query specifies the filters, the time window and the limit for listing or purging flows.
+// Query selects the flows that ListOpen, ListRecentlyClosed and ListClosed return, and that Purge removes. A flow has
+// to match every filter that is set, and a filter left at zero matches every flow. Text filters other than Search match
+// the whole value, case included.
 //
-// The window is FromTime, inclusive, to ToTime, exclusive. ListClosed and Purge need both; for ListOpen and
-// ListRecentlyClosed each is optional. Times compare to the millisecond.
-// ListOpen's and ListRecentlyClosed's window is on when a flow last changed status (FlowSummary.UpdatedAt);
-// ListClosed's and Purge's on when a flow was archived (FlowSummary.ArchivedAt), and may reach at most 31 days.
-// A text filter must be valid UTF-8 without NUL characters.
+// Limit is always required. FromTime and ToTime are required for ListClosed and Purge, and optional for ListOpen and
+// ListRecentlyClosed. A query that is not valid is refused with a 400, such as one with a text filter that is not valid
+// UTF-8 or holds a NUL character.
 type Query struct {
-	Status      string `json:"status,omitzero"`
+	// Status selects the flows with this status: running or interrupted for ListOpen, and completed, failed, terminated or
+	// cancelled for the others. Any other status is refused with a 400.
+	Status string `json:"status,omitzero"`
+	// WorkflowURL selects the flows of the workflow with this URL, as it was given to Create.
 	WorkflowURL string `json:"workflowURL,omitzero"`
-	// WorkflowName filters to flows whose graph display name (the human-friendly name set via
-	// NewGraph) equals this value. Distinct from WorkflowURL, which matches the resolve key. Empty
-	// disables the filter; composes with WorkflowURL.
+	// WorkflowName selects the flows whose graph has this name, as it was given to NewGraph.
 	WorkflowName string `json:"workflowName,omitzero"`
-	// FairnessKey filters to flows with this scheduling fairness key. The host typically sets the
-	// fairness key to the tenant, so this is how "list flows for tenant X" is expressed. Empty
-	// disables the filter.
+	// FairnessKey selects the flows with this fairness key. If your host uses the tenant as the key, this lists the flows
+	// of one tenant. You cannot select the flows that have no key.
 	FairnessKey string `json:"fairnessKey,omitzero"`
-	// Priority filters to flows at this scheduling priority band. Zero disables the filter
-	// (valid priorities are >= 1).
+	// Priority selects the flows with this priority.
 	Priority int `json:"priority,omitzero"`
-	// FromTime is the window's lower bound, inclusive: ListOpen and ListRecentlyClosed list flows last updated at or
-	// after it, ListClosed flows archived at or after it. Zero disables it.
+	// FromTime is the start of the time window, inclusive, to the millisecond. ListOpen and ListRecentlyClosed compare the
+	// window with FlowSummary.UpdatedAt, and ListClosed and Purge with FlowSummary.ArchivedAt.
+	//
+	// For ListClosed and Purge, the window is first cut to what the archive can hold: the days within the retention, up to
+	// now. What is left may reach at most 31 days in UTC, today and the 30 before it for example, or the call is a 400.
 	FromTime time.Time `json:"fromTime,omitzero"`
-	// ToTime is the window's upper bound, exclusive: ListOpen and ListRecentlyClosed list flows last updated before it,
-	// ListClosed flows archived before it. Zero disables it.
+	// ToTime is the end of the time window, exclusive, to the millisecond. It must not be before FromTime.
 	ToTime time.Time `json:"toTime,omitzero"`
-	// IncludeSubgraphs adds subflows to the results alongside roots. They are excluded by default -
-	// a subflow is an internal execution detail most callers never want in a list. Pair it with
-	// WorkflowURL (a graph that runs only as a subgraph has no root flows under that URL) to locate every run
-	// of a graph that executed as a subgraph; FlowSummary.Subgraph marks which kind each returned flow is.
-	// Purge rejects this flag with a 400 (a subflow is purged only as part of its root's subtree,
-	// never directly - doing so would strand its parent); Purge always targets roots only.
+	// IncludeSubgraphs adds the flows that ran as subgraphs of others, which the lists otherwise leave out.
+	// FlowSummary.Subgraph tells the two apart. Set it together with WorkflowURL to find every run of a workflow that
+	// others call as a subgraph. Purge refuses it with a 400, since a subgraph is only removed together with its root
+	// flow.
 	IncludeSubgraphs bool `json:"includeSubgraphs,omitzero"`
-	// Shard restricts the query to the shard with this index, as declared in the engine's shard spec.
-	// Zero queries all shards.
+	// Shard selects the flows on the shard with this index, as declared in the engine's shard spec. Zero selects all
+	// shards. An index that the engine does not have is refused with a 400.
 	Shard int `json:"shard,omitzero"`
-	// Search is a case-insensitive substring matched against the flow's WorkflowURL, WorkflowName,
-	// Error, TerminateReason, CancelReason, and the flow key. Any '%' or '_' in the value is matched literally, not as a wildcard, so "a_b" matches only
-	// "a_b" (not "axb") and "50%" matches only a literal "50%".
+	// Search selects the flows with this text anywhere in their WorkflowURL, WorkflowName, Error, TerminateReason,
+	// CancelReason or flow key, ignoring case. The text is matched literally: '%' and '_' are not wildcards.
 	Search string `json:"search,omitzero"`
-	// Limit is the most flows ListOpen and ListRecentlyClosed return, and the most roots Purge removes: required, at most
-	// 65,536. ListClosed returns that many and every other flow archived in the same millisecond as the last. The result
-	// is the first in the call's order across every shard queried. A search over many days wants a low Limit.
+	// Limit is the most flows that the call returns, or that Purge removes, over all shards: from 1 to 65,536. The call
+	// takes the first ones in its order, which is the latest first for the lists and the oldest first for Purge. Subgraphs
+	// that Purge removes with their root flow do not count. ListClosed can return more than Limit, because it adds every
+	// other flow that was archived in the same millisecond as the last one. For a Search over many days, use a low Limit.
 	Limit int `json:"limit,omitzero"`
 }

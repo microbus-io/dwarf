@@ -23,7 +23,8 @@ import (
 	"github.com/microbus-io/sequel"
 )
 
-// Job is a job a Janitor runs: one this package's constructors return - NewFastArchiving, NewRecovery and the rest.
+// Job is a job that a Janitor runs. Only this package's types implement it: make one with NewFastArchiving, NewRecovery
+// or another of the constructors.
 type Job interface {
 	// attach readies the job to run on j under name, creating its instruments on j's meter; name labels what they record.
 	attach(j *Janitor, name string)
@@ -57,7 +58,6 @@ type handle interface {
 // takes it.
 const stealGrace = 30 * time.Second
 
-// The descriptions of the counters more than one job creates, each word for word the same in every one of them: two instruments of one name and different descriptions are exported as two streams of that name.
 // The idle waits: how long a job waits after a round without progress. A fast job polls for work that keeps arriving.
 // A repair job - a sweep, large-tree archiving - normally has none: polled every second it would cost a turn and its
 // reads every second on every shard, and retry a root or tree that keeps failing every second - a
@@ -68,6 +68,8 @@ const (
 	repairIdle = 30 * time.Second
 )
 
+// The descriptions of the instruments that more than one job creates, each word for word the same in every one of them:
+// two instruments of one name and different descriptions are exported as two streams of that name.
 const (
 	archivedDescription   = "Counts flows moved from the live tables into the archive, by shard: each root and every subgraph flow of its tree. Its rate plus dwarf_flows_reaped's, against dwarf_flows_closed, is archiving keeping up - a closed root waits the archive grace (a minute) in the live tables, so the two track each other a minute apart."
 	stagedRowsDescription = "Counts rows a staged archive copied into the archive, by shard: the flows and steps of a tree too large to archive in one transaction, written chunk by chunk before it is published. A chunk run again counts only what was not there. Read beside dwarf_archive_oldest_attempt_seconds: an age that grows while this moves is a large tree copying; one that grows while this is flat is a copy that is stuck, and the logs say why."

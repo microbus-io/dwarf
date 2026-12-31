@@ -14,37 +14,33 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package workers holds the demand side of dispatch: a CREW of goroutines that pop step candidates from
-// the cache and hand each to one callback. The supply side - selecting which candidates are there to be
-// popped - is elsewhere.
+// Package workers holds the goroutines that process step candidates: a [Crew] that takes candidates from the cache and
+// hands each to one callback. Which candidates are in the cache is decided elsewhere.
 //
-// The crew knows nothing about steps, flows, or databases. It owns three things and no more: how many
-// goroutines exist, when one more is worth spawning, and how they shut down without racing each other.
-// What "processing a candidate" means is the caller's, passed in as a func.
+// The crew knows nothing about steps, flows or databases. It decides how many goroutines exist and shuts them down in
+// order. What processing a candidate means is the caller's, passed in as a function.
 //
 //	crew, err := workers.New(cache, gate, process)
-//	crew.SetMax(ceiling)
+//	crew.SetMax(ceiling) // before Start: without it, nothing starts
 //	crew.Start(ctx, resident)
 //	...
-//	cache.Close() // releases the goroutines parked waiting for work
-//	gate.Close()  // releases the goroutines waiting on a permit
+//	cache.Close() // releases the goroutines that wait for work
+//	gate.Close()  // however the caller closes its gate: releases the goroutines that wait for a permit
 //	crew.Drain()
 //
-// It is GROW-ON-DEMAND: a worker that has just taken a candidate adds a peer if NOBODY is left idle, so the crew
-// holds a standing reserve of one.
+// The crew grows on demand. If a worker takes a candidate and no other worker is left idle, it starts one more, up to
+// Max. It shrinks the same way: a worker that held a candidate for less than half of the last two minutes exits with a
+// chance of one in four, but never below Min.
 //
-// It SHRINKS the same way - locally, with no coordinator: a worker that has held a candidate for too little
-// of its own recent wall clock retires on a coin flip, never below Min. See considerRetirement.
+// The gate belongs to the caller, and bounds work on a resource that the crew knows nothing about. A worker takes a
+// permit before it takes a candidate, and the callback hands the permit back when it is done with the resource. A
+// worker that waits for a permit counts as idle, so the crew stops growing while the gate is full.
 //
-// The gate belongs to the caller: the crew holds *a* gate without knowing what it gates, takes a permit
-// before removing work from the cache, and hands it back when the handler says so. A worker waiting for a permit
-// counts idle, so a gate that blocks is what stops growth at saturation.
+// The cache and the gate stop the crew, not ctx: close both, in that order, then call Drain. Every Set method,
+// Interrupt and every getter are safe to call from any goroutine at any time. Start and Drain must not overlap.
 //
-// The cache and the gate, not ctx, are the stop signals: close them, then Drain. Every Set* is safe to
-// call from anywhere at any time; Start and Drain are the caller's lifecycle and must not overlap.
-//
-// A callback can register one call as interruptible (Job.Interruptible), and Interrupt cancels every call so
-// registered, refusing every registration after it. It stops calls in flight; it does not stop the crew.
+// A callback can register one call at a time as interruptible ([Job.Interruptible]). [Crew.Interrupt] cancels every
+// call registered so and refuses later ones. It stops calls in flight, but does not stop the crew.
 package workers
 
 import (
@@ -66,36 +62,34 @@ import (
 // instead, so a parked worker is always there to be woken. Pinned by
 // TestCrew_WorkArrivingWhileFullyCommittedStillGrows.
 
-// ProcessFunc handles one popped candidate, the job. It is called on a crew goroutine, and the crew cares about
-// nothing it does except that it eventually returns - an error is logged, a panic is caught, and either
-// way the goroutine goes back for the next candidate.
+// ProcessFunc handles one candidate, the job j. It is called on a goroutine of the crew, for many jobs at once. An
+// error is logged and a panic is caught and logged, and in both cases the goroutine goes on to the next candidate. The
+// function must return, and must not end its goroutine with runtime.Goexit, as FailNow of a test does.
 //
-// j.Release hands the gate's permit back. The HANDLER owns when, because only it knows the point in its own
-// work at which the bounded resource stops being held - typically just before a long call that holds
-// nothing. It is safe to call more than once and safe never to call: the crew calls it unconditionally on the
-// way out, so no early return can leak a permit.
+// ctx is the context that the gate returned, derived from the one given to Start. It is not cancelled when the crew
+// stops, unless the caller cancels it.
+//
+// Call j.Release to hand the permit back as soon as the work no longer holds the resource that the gate bounds,
+// typically just before a long call. It is safe to call more than once, and if you never call it, the crew does once
+// the function returns.
 type ProcessFunc func(ctx context.Context, j *Job) error
 
-// Gate bounds how many goroutines may be working against whatever resource actually binds. The crew treats
-// it opaquely: take a permit before removing work from the cache, hand it back when the handler says so.
+// Gate bounds how many goroutines may work at once against a resource of the caller's choice. The crew takes a permit
+// before it takes a candidate from the cache. It must be safe for concurrent use.
 //
-// Acquire blocks, and reports !ok only when the gate CLOSES - one of the two stop signals. The crew only
-// ever ENTERS: whatever the gate does for work on its way out is the handler's business, not the crew's.
+// Acquire waits for a permit on the shard. It returns ok false only once the gate has closed, which stops the worker,
+// and the close must release every worker that waits. The crew passes the returned context to the callback in place of
+// the one it was given, so a gate can attach what it wants the callback to have. A gate with nothing to attach returns
+// ctx itself.
 //
-// It returns a context, which the crew passes to the handler in place of the one it was given. That is how
-// a gate that carries per-unit-of-work state - an admission time, a band, whatever identifies this work to
-// the resource - gets it to the handler without the crew knowing any of it exists. A gate with nothing to
-// add returns the context unchanged.
+// TryAcquire is Acquire without the wait. If the shard has no permit to give right now, it returns acquired false and
+// holds nothing. The worker then tries other shards that have work, and waits in Acquire only if none that it tried has
+// a permit. ok is false only once the gate has closed.
 //
-// TryAcquire is Acquire without the wait: acquired is false, with nothing held, when the shard has no permit
-// to give right now. The crew uses it to move a worker to another shard with work rather than queue it
-// behind one that is full; ok is false only when the gate closes.
+// release hands the permit back. The crew calls it once for each permit, and not at all if ok or acquired is false.
 //
-// No capacity query is the interface on purpose. The crew never asks whether the gate has room; it lets a
-// worker BLOCK and reads that instead, because a worker waiting for a permit holds no candidate and so counts
-// idle - which stops growth at its own next check. Saturation therefore needs no reporting, and a gate that
-// meters more than one thing needs no say in how it is summarised. TryAcquire keeps that: it is an attempt
-// to take a permit, not a question about how many are left.
+// Let Acquire block rather than return without a permit: the crew reads a worker that waits there as idle, which is
+// what stops its growth when the resource is saturated.
 type Gate interface {
 	Acquire(ctx context.Context, shard int) (gated context.Context, release func(), ok bool)
 	TryAcquire(ctx context.Context, shard int) (gated context.Context, release func(), acquired, ok bool)
@@ -106,10 +100,11 @@ type Gate interface {
 // a longer walk.
 const maxReroutes = 8
 
-// Crew is a grow-on-demand set of goroutines draining one candidate cache through one gate.
+// Crew is a set of goroutines that grows on demand and takes candidates from one cache through one gate. Create it with
+// [New].
 //
-// Every Set* is safe to call from anywhere at any time. Start and Drain are the caller's lifecycle and
-// must not overlap.
+// Every Set method, Interrupt and every getter are safe to call from any goroutine at any time. Start and Drain must
+// not overlap.
 type Crew struct {
 	// cache is the candidate source, and its close is what ends every goroutine - see Start.
 	cache *candidates.Cache
@@ -201,8 +196,9 @@ type Crew struct {
 	interrupting atomic.Bool
 }
 
-// New returns a crew over a cache, the gate that bounds its concurrency, and the callback that handles what
-// it pops. Nothing is spawned until Start.
+// New returns a crew over a cache, the gate that bounds its work, and the callback that handles each candidate. All
+// three are required, and the cache must have been initialized before Start. Nothing runs until Start, and Max is 0
+// until SetMax.
 func New(cache *candidates.Cache, gate Gate, process ProcessFunc) (*Crew, error) {
 	if cache == nil {
 		return nil, errors.New("cache is required")
@@ -228,39 +224,40 @@ func New(cache *candidates.Cache, gate Gate, process ProcessFunc) (*Crew, error)
 	return c, nil
 }
 
-// SetMax caps how far the crew may grow. Live: it is read on every spawn decision rather than captured,
-// so a caller that re-derives it (from a connection budget, a fleet count, anything) takes effect at once.
+// SetMax sets how many goroutines the crew may grow to. Call it before Start, since the crew starts with a Max of 0, at
+// which nothing runs. A negative n counts as 0.
 //
-// It retires nothing itself - lowering it stops growth rather than forcing a shrink. A crew above a lowered
-// Max comes down only as its own workers measure themselves surplus, and only as far as Min.
+// It can be changed at any time, and the next worker that takes a candidate goes by the new value. A crew whose workers
+// are all busy therefore starts to use a raised Max only once one of them finishes. Lowering Max ends no goroutine: the
+// crew stops growing, and comes down as its workers find too little to do, but never below Min.
 func (c *Crew) SetMax(n int) { c.max.Store(int32(max(0, n))) }
 
-// Max is the current ceiling.
+// Max is how many goroutines the crew may grow to, as last given to SetMax.
 func (c *Crew) Max() int { return int(c.max.Load()) }
 
-// Resident is how many goroutines exist. It rises on demand and falls as workers retire, never below Min.
+// Resident is how many goroutines exist. It rises on demand and falls as surplus workers exit. While the crew runs, it
+// does not fall below Min, unless Max was lower than Min at Start. It is 0 after Drain.
 func (c *Crew) Resident() int { return int(c.resident.Load()) }
 
-// Min is the floor retirement may not cross, set by Start.
+// Min is the number of goroutines below which no worker exits for lack of work: the resident count given to Start.
 func (c *Crew) Min() int { return int(c.min.Load()) }
 
-// Idle is how many goroutines are not currently holding a candidate.
+// Idle is how many goroutines hold no candidate: those that wait for work, those that wait for a permit, and those just
+// started.
 func (c *Crew) Idle() int { return int(c.idle.Load()) }
 
-// SetLogger sets the logger. Nil restores the discarding default.
-// SetGateWaitObserver registers a callback invoked with how long each worker took to get a permit, against
-// the shard it got one on - including any time spent trying shards that had none to give. It is optional
-// and unset by default (the crew emits no metrics - instrument names are a public surface, so they belong to
-// the owner), and it is called on EVERY acquire including the uncontended ones, so an observer that counts
-// sees acquires and one that sums sees the mean.
+// SetGateWaitObserver sets a function to call each time a worker gets a permit, with the shard it got the permit on and
+// how long that took, including the time spent on other shards that had none to give. It is called for every permit,
+// also for one that took no wait, and for one whose worker then finds the candidate gone. Without an observer, nothing
+// is reported.
 //
-// It exists because the gate's own free-permit count is instantaneous: a reservation saturated for a whole
-// window without ever being sampled empty is indistinguishable from an idle one. The wait is the durable
-// half. The callback runs on the worker's own goroutine, before it takes any work, so it must not block.
+// f runs on the worker's goroutine before the worker takes a candidate, so it must not block. It must not panic either:
+// unlike a panic in the callback, one here is not caught. f must not be nil, and there is no way to remove an observer.
 func (c *Crew) SetGateWaitObserver(f func(shard int, waited time.Duration)) {
 	c.gateWait.Store(&f)
 }
 
+// SetLogger sets the logger for the errors and panics of the callback. Without one, or with nil, they are discarded.
 func (c *Crew) SetLogger(l *slog.Logger) {
 	if l == nil {
 		l = slog.New(slog.DiscardHandler)
@@ -268,18 +265,15 @@ func (c *Crew) SetLogger(l *slog.Logger) {
 	c.logger.Store(l)
 }
 
-// Start spawns the resident set and returns immediately; the goroutines run until the cache closes.
+// Start starts resident goroutines, or Max if that is lower, and returns at once. They run until the cache or the gate
+// closes. Call SetMax first.
 //
-// resident is separate from Max because they answer different questions. The resident set is what the
-// caller wants running unconditionally - sized from whatever throughput it expects to sustain - while Max
-// is the ceiling growth may reach, which is typically far larger and deliberately never spawned up front.
-// It is ALSO Min, the floor retirement may not cross - which is what makes a caller passing resident == Max
-// (a pinned crew) opt out of both growth and retirement without having to say so.
+// resident is what the caller wants to have running whatever the load, and becomes Min. Max is how far the crew may
+// grow from there, and is typically much larger. Pass the same number for both to fix the size of the crew. With a
+// resident of 0 the crew never processes anything, since only a worker that takes a candidate starts another.
 //
-// The stop signals are the cache and the gate, not ctx, and that is not an oversight. A goroutine with no
-// candidate to run is blocked in one of them, which nothing but a close will release; and ctx here is the
-// one handed to process, which the caller usually wants live until after every in-flight handler has
-// committed its work. So the caller closes both and then calls Drain.
+// ctx is passed on to the gate and the callback. Cancelling it does not stop the crew, so keep it live until Drain has
+// returned if the callbacks have work to commit.
 func (c *Crew) Start(ctx context.Context, resident int) {
 	c.runCtx = ctx
 	c.spawnLock.Lock()
@@ -291,12 +285,9 @@ func (c *Crew) Start(ctx context.Context, resident int) {
 	c.spawn(resident)
 }
 
-// Drain closes the crew to new goroutines and waits for every existing one to finish. The caller must
-// close the cache AND the gate FIRST, or this blocks forever on goroutines parked in one of them.
-//
-// Closing before waiting is the load-bearing half: a worker can try to spawn a peer at any instant, and an
-// Add racing a Wait panics. Only workers spawn, so the flag alone covers it - there is no separate grower
-// goroutine to stop first.
+// Drain stops the crew from growing and waits for every goroutine to end, those inside a callback included, for as long
+// as that takes. Close the cache and then the gate first, or Drain waits forever for the workers that are blocked on
+// them. To shorten the wait for long calls, use [Crew.Interrupt].
 func (c *Crew) Drain() {
 	c.spawnLock.Lock()
 	c.spawnClosed = true

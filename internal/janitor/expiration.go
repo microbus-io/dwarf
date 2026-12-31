@@ -21,17 +21,25 @@ import (
 	"time"
 )
 
-// JobExpiration is the name the engine adds its expiration job under.
+// JobExpiration is the name that the engine adds its expiration job under.
 const JobExpiration = "expiration"
 
-// ExpirePass is one expiration pass over a shard: it walks the flows after the flow_id after, ends the expired open
-// roots it finds - marking each for deletion as it ends it - and returns the flow_id to go on after, 0 once it has
-// swept the shard, and whether it made progress: ended a root, or stopped at its own budget with more to read.
+// ExpirePass is one expiration pass over a shard. It walks the flows after the flow_id after, 0 for the oldest, and
+// asks each open root that has expired to terminate and to be deleted once it has closed. It returns the flow_id that
+// the next pass goes on after, 0 once it has walked to the end, and whether it made progress: it asked a root to
+// terminate, or stopped at its own budget with more to read.
+//
+// The pass runs under a turn on the shard that the job holds, so it must not wait for another. ctx ends when the job is
+// stopped or the batch's deadline passes. The pass logs its own failures.
 type ExpirePass func(ctx context.Context, after int) (next int, progress bool)
 
-// Expiration is the job that ends the flows still open past the flow expiration, through the pass it is given: a
-// round is one pass, from the position the last one stopped at. The deletion of what it ends is fast and sweep
-// deletion's. A round every hour, or every half of the expiration when that is shorter, at least a minute apart.
+// Expiration is the job that ends the flows that are still open past the flow expiration, through the pass that it is
+// given. A round is one pass, which goes on from where the last one stopped. A pass that made progress is followed at
+// once by the next, until one has walked to the end of the flows.
+//
+// The walk then starts again from the oldest flow after an hour, or after half the expiration if that is shorter, but
+// at least a minute later. The same wait follows a pass that made no progress, such as one that failed at its first
+// statement. A flow is therefore ended up to that long after it expires.
 type Expiration struct {
 	expiration time.Duration
 	pass       ExpirePass
@@ -42,7 +50,8 @@ type Expiration struct {
 	swept time.Time
 }
 
-// NewExpiration returns an expiration job for flows open longer than expiration, which runs pass.
+// NewExpiration returns an expiration job that runs pass. expiration is how long a flow may stay open. It only sets the
+// job's pace here, and the pass applies it to the flows.
 func NewExpiration(expiration time.Duration, pass ExpirePass) *Expiration {
 	return &Expiration{expiration: expiration, pass: pass}
 }

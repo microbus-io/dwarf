@@ -34,7 +34,7 @@ import (
 	"go.opentelemetry.io/otel/metric"
 )
 
-// JobLargeArchiving is the kind of the engine's large-tree archiving jobs, each added under
+// JobLargeArchiving is the kind of the engine's large-tree archiving jobs. The k-th is added under
 // ShareName(JobLargeArchiving, k).
 const JobLargeArchiving = "large_archiving"
 
@@ -46,12 +46,18 @@ const stageGroup = 4096
 // attempt's day already holds, so the bound costs a reread, never a row.
 const maxStages = 64
 
-// LargeArchiving is the job that archives the trees whose staged archive attempt has started - trees too large to move
-// in one transaction, whose attempt fast archiving starts - in stages: each copied into its attempt's day over as many
-// transactions as it takes, invisible there, then published in one small one, its live tree stamped for deletion with
-// the attempt kept. One tree at a time, by flow_id, a chunk a batch until it publishes, fails, is found held or waits
-// for its day's next day; then the next. A tree whose chunk fails keeps its attempt and is taken again when the
-// position comes round to it.
+// LargeArchiving is the job that archives the trees that are too large to move in one transaction: those whose archive
+// attempt FastArchiving or SweepArchiving has started (FastArchiving.SetStaging). It copies a tree over as many
+// transactions as it takes, invisible to reads of the archive, into the day on which its attempt started. It then
+// publishes the copy in one small transaction, which also stamps the live tree for the deletion jobs.
+//
+// The job copies one tree at a time. It turns to the next when a tree is published, fails, is held by another
+// transaction, or has to wait until the tables of the day after its own exist. A tree that was left is taken again when
+// its turn comes round, and goes on from where its copy stood. If the attempt's day is dropped meanwhile, the copy
+// starts again in today.
+//
+// While its janitor is active, the job reports dwarf_archive_oldest_attempt_seconds and dwarf_archive_failing_seconds
+// for its share.
 type LargeArchiving struct {
 	archive       *archiver.Archive
 	retentionDays int
@@ -96,28 +102,33 @@ type stagePos struct {
 	flow, stepAfter int
 }
 
-// NewLargeArchiving returns a large-tree archiving job into archive, keeping retentionDays of archive - at 0 it archives
-// nothing, and a tree an attempt was started for is fast archiving's to delete - with the engine's default batch until
-// SetBatch; set it before adding the job to a janitor.
+// NewLargeArchiving returns a large-tree archiving job into archive, which keeps retentionDays of days. At 0 or less,
+// or with a nil archive, the job does nothing, and at a retention of 0 FastArchiving deletes the trees whose attempt
+// had started.
+//
+// By default the job takes every started attempt, in chunks of the default batch. Change that before adding the job to
+// a janitor.
 func NewLargeArchiving(archive *archiver.Archive, retentionDays int) *LargeArchiving {
 	return &LargeArchiving{archive: archive, retentionDays: retentionDays, batchRows: defaultBatchRows, batchBytes: defaultBatchBytes}
 }
 
-// SetBatch sets one chunk of a copy: about how many rows (4,000) and payload bytes (16 MiB; 0 sets no byte limit) one
-// transaction copies - at least one row.
+// SetBatch sets the most that one transaction copies: about how many rows, flows and steps alike (4,000 by default),
+// and about how many bytes of payload (16 MiB, where 0 sets no limit). A single row over the limit is copied alone.
 func (l *LargeArchiving) SetBatch(rows, bytes int) {
 	l.batchRows, l.batchBytes = rows, bytes
 }
 
-// SetShare sets which of a shard's large-tree archiving jobs this one is, the k-th of of, from 1 (1 of 1, every
-// attempt): a shard's jobs of k from 1 to of each copy the started archives of their share of its roots, and none
-// copies another's. A share is by flow_id alone, with no residue class: every replica runs every share.
+// SetShare makes this job number k, counting from 1, of a number of large-tree archiving jobs on the shard, given as
+// of. The jobs of a shard divide its started attempts between them, so add one for each k from 1 to of. By default a
+// job takes every attempt, as with 1 of 1. When two replicas dispatch the shard, both work on the same shares: they
+// take turns on a tree, and copy no row twice.
 func (l *LargeArchiving) SetShare(k, of int) {
 	l.share = share{k, of}
 }
 
-// SetQuietMargin sets whether an attempt replacing one whose day was dropped starts only up to a margin before the
-// day's end (on, the default), so its stamp groups have room in the day.
+// SetQuietMargin sets whether an attempt that replaces one whose day was dropped may not start shortly before the day
+// ends. It is on by default. The margin is a minute, an eighth of a day that is shorter than 8 minutes, and nothing for
+// a day under 16 seconds. It does not hold back a copy that has started. Turning it off is for tests.
 func (l *LargeArchiving) SetQuietMargin(on bool) {
 	l.noQuietMargin = !on
 }
@@ -251,8 +262,9 @@ func (l *LargeArchiving) round(ctx context.Context, batch batchFunc) bool {
 }
 
 // batch takes one chunk of the tree after the position whose attempt has started, on h, and reports whether it made
-// progress - copied rows, published, or replaced an attempt whose day was dropped - and the root it took, 0 for none.
-// A root in lap, already taken this round, is not taken again: the round's lap is over.
+// progress - copied rows, published, or replaced an attempt whose day was dropped; not a chunk that copied the last
+// rows and then found the day after the attempt's not whole - and the root it took, 0 for none. A root in lap, already
+// taken this round, is not taken again: the round's lap is over.
 func (l *LargeArchiving) batch(ctx context.Context, h handle, lap map[int]bool) (progress bool, root int) {
 	if l.archive == nil || l.retentionDays <= 0 {
 		return false, 0 // nothing is archived: a tree with an attempt is fast archiving's to delete

@@ -14,10 +14,11 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package hosts provides ready-made implementations of the engine's Host interface: the seam through which
-// the engine fetches workflow graphs and dispatches tasks.
+// Package hosts provides ready-made implementations of engine.Host, the interface through which the engine loads
+// workflow graphs and runs tasks. [Mux] runs tasks as Go functions in the engine's own process, and [Remote] sends them
+// to task servers over HTTP. Pass either one to Engine.SetHost, or call it from a Host of your own.
 //
-// It depends only on the workflow package, not on the engine or its database drivers.
+// The package does not import the engine or its database drivers.
 package hosts
 
 import (
@@ -29,12 +30,19 @@ import (
 	"github.com/microbus-io/errors"
 )
 
-// Mux is an engine.Host that routes graph fetches and task dispatches, by URL, to graphs and Go functions
-// registered on it. It suits tests, and an application whose tasks run in-process, with no transport
-// between the engine and its tasks. Pass it to Engine.SetHost.
+// Mux is an engine.Host that maps URLs to workflow graphs and Go functions in the same process. It suits tests, and
+// applications whose tasks run in the engine's process. Make one with [NewMux], since registering on a zero Mux panics,
+// and pass it to Engine.SetHost.
 //
-// A multi-replica test needs nothing else from it: replicas coordinate through the database they share,
-// so several engines pointed at one test database ARE a fleet.
+//	mux := hosts.NewMux()
+//	mux.HandleGraph("https://example.com/greeting", graph)
+//	mux.HandleTask("https://example.com/greet", func(ctx context.Context, flow *workflow.Flow) error {
+//		return flow.Set("greeting", "Hello "+flow.GetString("name"))
+//	})
+//	err := eng.SetHost(mux)
+//
+// A URL is only a key: it is matched exactly, and nothing is sent to it. A Mux is safe for concurrent use, so you can
+// register graphs and tasks while the engine runs. Several engines in one process can share a Mux.
 type Mux struct {
 	mu     sync.RWMutex
 	graphs map[string]*workflow.Graph
@@ -49,22 +57,29 @@ func NewMux() *Mux {
 	}
 }
 
-// HandleGraph registers a workflow graph under workflowURL, the URL passed to Engine.Create or Engine.Run.
+// HandleGraph registers a workflow graph under workflowURL, the URL that Engine.Create, Engine.Run and Flow.Subgraph
+// name it by. It replaces a graph that is already registered there, for the flows created from then on. Do not change a
+// graph after you register it, because the engine may be reading it.
 func (p *Mux) HandleGraph(workflowURL string, graph *workflow.Graph) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.graphs[workflowURL] = graph
 }
 
-// HandleTask registers a task handler under taskURL, the URL a graph binds to a task with SetURL. The
-// handler reads the flow's baggage, if any, with workflow.BaggageFrom(ctx).
+// HandleTask registers a task handler under taskURL, the URL that a graph binds to a task with Graph.SetURL. It
+// replaces a handler that is already registered there, for the runs that start from then on.
+//
+// The engine calls a handler from many goroutines at once. ctx carries the deadline of the step's time budget, and the
+// flow's baggage, which workflow.BaggageFrom returns. The handler must return when ctx ends, since nothing else can
+// stop it. An error that it returns is the task's error.
 func (p *Mux) HandleTask(taskURL string, handler func(ctx context.Context, flow *workflow.Flow) error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.tasks[taskURL] = handler
 }
 
-// LoadGraph implements engine.Host.
+// LoadGraph returns the graph registered under workflowURL, or an error with status 404 if there is none. The engine
+// calls it, as part of engine.Host. The graph is the registered one and not a copy.
 func (p *Mux) LoadGraph(ctx context.Context, workflowURL string) (graph *workflow.Graph, err error) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -75,8 +90,14 @@ func (p *Mux) LoadGraph(ctx context.Context, workflowURL string) (graph *workflo
 	return g, nil
 }
 
-// ExecuteTask implements engine.Host. A task that arms flow.Redeliver, which is the host's alone, fails with the error
-// workflow.ValidateResult reports. A host that delegates to Mux does not check again.
+// ExecuteTask runs the handler registered under taskURL, and returns its error. The engine calls it, as part of
+// engine.Host. If no handler is registered there, it returns an error with status 404. If ctx has already ended, it
+// returns the error of ctx and does not run the handler.
+//
+// If the handler succeeds but called flow.Redeliver, which only a host may do, ExecuteTask returns an error with status
+// 400. This is the check of [workflow.ValidateResult], so a host that delegates to a Mux must not repeat it.
+//
+// ExecuteTask does not recover from a handler that panics. The engine does, and takes the panic as the task's error.
 func (p *Mux) ExecuteTask(ctx context.Context, taskURL string, flow *workflow.Flow) error {
 	p.mu.RLock()
 	h, ok := p.tasks[taskURL]

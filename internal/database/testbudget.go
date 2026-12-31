@@ -27,7 +27,8 @@ import (
 // per-test engines can open pools
 // against ONE shared backend server concurrently (once fixtures run `t.Parallel()`), and that server's
 // `max_connections` is finite. Each ShardSet reserves its WHOLE pool budget from a per-driver global
-// semaphore at Open and releases it at Close, so the sum of live test pools never exceeds the cap.
+// semaphore at Open and releases it at Close, so the sum of live test pools stays within the cap - except
+// for a set that alone asks for more than the cap: it reserves all of it, and its pools can still grow past it.
 //
 // The reservation is one weight per engine, acquired ATOMICALLY (never per connection or per shard): a
 // per-connection global limiter would deadlock the moment one engine's multi-shard OnEach needs several

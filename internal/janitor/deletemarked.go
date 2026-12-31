@@ -33,18 +33,20 @@ import (
 	"go.opentelemetry.io/otel/metric"
 )
 
-// JobArchiveDeletionSweep is the name the engine adds its archive deletion sweep under.
+// JobArchiveDeletionSweep is the name that the engine adds its archive deletion sweep under.
 const JobArchiveDeletionSweep = "archive_deletion_sweep"
 
 // deletionsPendingDescription is the archive deletion sweep's gauge's description.
 const deletionsPendingDescription = "Archived trees marked for deletion that the last archive deletion sweep found and could not delete - held by another transaction, or failing - by shard. Hidden from reads. A Delete or Purge only marks, so marked trees wait for the next sweep; a count that stays above zero across sweeps is the one to look at. A retained day the sweep could not read is logged, and its trees are not counted."
 
-// DeleteMarked is the archive deletion sweep: the job that deletes the archived trees a Delete or a Purge marked for
-// deletion - every one of them, the calls only mark - and the archive copy of a published tree a Delete took back. Each
-// sweep goes through the retained days, oldest first, finding each day's marked roots by a probe of the day's deletion
-// index; the trees a batch holds are deleted together, a larger one in chunks, one tree at a time. A failed batch is
-// taken again a root at a time; a root that fails alone is held - counted and passed - and the next sweep comes back
-// to it. No residue class: replicas meeting on a root skip it on PostgreSQL and MySQL.
+// DeleteMarked is the archive deletion sweep: the job that deletes the archived trees that are marked for deletion. A
+// Delete or a Purge of an archived tree only marks it, and this job does the rest.
+//
+// Each sweep goes through the days within the retention, oldest first. Trees are deleted together up to the size of a
+// batch, and a larger one in chunks, one tree at a time. When a batch fails, its trees are tried again one at a time. A
+// tree that fails alone is passed, and the next sweep tries it again. Only the first 8 such trees of a sweep are
+// logged. A tree that another transaction holds is passed as well, except that SQL Server and SQLite wait for it. The
+// job reports the trees that it could not delete as dwarf_archive_deletions_pending while its janitor is active.
 type DeleteMarked struct {
 	archive       *archiver.Archive
 	retentionDays int
@@ -75,8 +77,8 @@ type DeleteMarked struct {
 	observed            bool
 }
 
-// NewDeleteMarked returns an archive deletion sweep over the shard's archive, which keeps retentionDays of days. Its
-// settings are the engine's defaults until set; set them before adding it to a janitor.
+// NewDeleteMarked returns an archive deletion sweep over the shard's archive, which keeps retentionDays of days.
+// Without a SetBatch it uses the default batch. With a nil archive the job does nothing.
 func NewDeleteMarked(archive *archiver.Archive, retentionDays int) *DeleteMarked {
 	return &DeleteMarked{
 		archive:       archive,
@@ -88,8 +90,9 @@ func NewDeleteMarked(archive *archiver.Archive, retentionDays int) *DeleteMarked
 	}
 }
 
-// SetBatch sets one batch at most: how many roots (500, at most database.MaxListIDs), and about how many rows (4,000) and payload bytes (16 MiB; 0
-// sets no byte limit) one transaction deletes - at least one tree, and one chunk of a larger one.
+// SetBatch sets the most that one transaction deletes: how many trees (500 by default, at most database.MaxListIDs),
+// about how many rows, flows and steps alike (4,000), and about how many bytes of payload (16 MiB, where 0 sets no
+// limit). A tree over the rows or the bytes is deleted in chunks of that size.
 func (d *DeleteMarked) SetBatch(roots, rows, bytes int) {
 	d.batchRoots, d.batchRows, d.batchBytes = min(roots, database.MaxListIDs), rows, bytes
 }

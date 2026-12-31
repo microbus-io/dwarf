@@ -26,9 +26,11 @@ const (
 	errorTypeCancelled = "cancelled"
 )
 
-// IsCancelled reports whether err is a cancellation delivered by the engine's Cancel operation: the error an
-// onError handler reads as onErr when its step was cancelled, or the error flow.Subgraph returns when the
-// subflow was cancelled. Returning that error from a task keeps it a cancellation.
+// IsCancelled reports whether err is the cancellation that Engine.Cancel delivers to a flow. A task meets it in three
+// places: as the onErr field that an onError transition hands its task if the step was cancelled, as the error of
+// Flow.Subgraph if the child was cancelled, and as the error of Flow.Retry in a cancelled flow. If a task returns the
+// error, or one that wraps it with %w, it stays a cancellation, and does not count as a failure of the flow.
+// IsCancelled is false for context.Canceled, and for a flow that was terminated.
 func IsCancelled(err error) bool {
 	var te *errors.TracedError
 	// A nil *TracedError passed as an error is a non-nil interface that As matches, so te can still be nil.

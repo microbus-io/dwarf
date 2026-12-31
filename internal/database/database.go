@@ -14,14 +14,27 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package database owns the engine's sharded SQL connections: it opens and migrates every shard, routes by
-// 1-based shard index, orders access to each shard's connections by turns, bounds each call by its class's deadline,
-// fans an operation out over all shards, and closes them. It is DB-lifecycle-complete (open → migrate → size → fan-out → close) and speaks only in
-// resolved connection-pool sizes - the sizing *policy* (how many connections a worker count implies) stays with the
-// caller, which hands ShardSet the computed integers via Config and SetShardPool.
+// Package database owns the engine's sharded SQL connections. A [ShardSet] opens and migrates every shard, finds a
+// shard by its index, runs an operation on all shards at once, and closes them. A [Shard] orders access to its
+// connections by turns, and bounds each call by a deadline. How many connections a shard gets is the caller's decision,
+// passed in [Config] and then to [ShardSet.SetShardPool].
 //
-// Importing it registers sequel's virtual function SEEK_FROM(table, index(column)), with which an UPDATE or DELETE
-// reaches its rows by a seek on SQL Server (seekFrom).
+//	var set database.ShardSet
+//	err := set.Open(ctx, database.Config{Shards: shards, TurnsPerConn: 2, Diags: diags})
+//	set.SetShardPool(1, idle, open) // the turns let every caller through unordered until a shard is sized
+//	...
+//	set.CloseTurns() // releases the callers waiting for a turn
+//	set.Close()      // once the work on the shards has finished
+//
+// Importing the package registers the virtual function SEEK_FROM(table, index(column)) with sequel, for the whole
+// process. An UPDATE or DELETE whose WHERE clause is not one primary-key equality carries it before the WHERE, so that
+// SQL Server reaches the rows by a seek on that index rather than by a scan, which waits on rows that other
+// transactions hold. An index of 1 is the primary key. The table must be the statement's own target, and the WHERE
+// clause must restrict the column by = or IN. On the other databases it expands to nothing, but a malformed call fails
+// on all of them.
+//
+//	UPDATE dwarf_steps SET status=? SEEK_FROM(dwarf_steps, 1(step_id)) WHERE step_id IN (...)
+//	DELETE FROM dwarf_flows SEEK_FROM(dwarf_flows, idx_dwarf_flows_root(root_flow_id)) WHERE root_flow_id IN (...)
 package database
 
 import (
@@ -47,45 +60,55 @@ import (
 // sequenceName namespaces this engine's migrations in sequel_migrations; do not change once deployed.
 const sequenceName = "github.com/microbus-io/dwarf"
 
-// ShardConfig is one shard's open-time configuration: its DSN and its resolved pool sizes. The
-// connection-sizing formula is the caller's concern; this package applies the two integers verbatim.
+// ShardConfig is the configuration that one shard opens with: its data source name and the size of its connection pool,
+// which stays in effect until [ShardSet.SetShardPool] changes it.
 type ShardConfig struct {
-	// DSN is the sequel data source name, used EXACTLY as given: it is never formatted or substituted, so
-	// a percent-encoded credential survives it intact. In test mode (Config.TestID set) it is a template -
-	// an empty DSN falls back to SEQUEL_TESTING_DSN and then the SQLite in-memory default, and a "%d" is
-	// replaced with the shard index, which is what makes each shard's test database distinct.
-	DSN          string
+	// DSN is the data source name of the shard's database, whose form tells sequel the driver. It is not a template, so
+	// a percent-encoded credential or a "%d" in it stays as it is. An empty DSN fails Open. Some connection options are
+	// set for you: loc is UTC on MySQL and MariaDB whatever the DSN says, and unless the DSN chooses otherwise, the
+	// session's time zone is UTC on PostgreSQL and busy_timeout is 2 seconds on SQLite.
+	//
+	// In test mode (Config.TestID set) DSN is a template instead: a "%d" is replaced with the shard index, so that each
+	// shard gets a database of its own. If DSN is empty there, the SEQUEL_TESTING_DSN environment variable is used, and
+	// without that, a SQLite database in memory.
+	DSN string
+	// MaxIdleConns is how many idle connections the pool keeps. At 0 or less it keeps none.
 	MaxIdleConns int
+	// MaxOpenConns is how many connections the pool opens at most. Set it to at least 1: database/sql takes 0 or less
+	// as no limit.
 	MaxOpenConns int
 }
 
-// Config is the full open-time configuration of a ShardSet.
+// Config is the configuration that [ShardSet.Open] opens a set with.
 type Config struct {
-	// Shards maps each shard index to its configuration. Indices must be >= 1 but need not be
-	// contiguous (index 0 is the "no shard / all shards" sentinel). A nil/empty map defaults to a
-	// single shard 1 with an empty DSN and a minimal pool.
+	// Shards maps each shard index to its configuration. An index must be at least 1, and the indices need not be
+	// contiguous. A nil or empty map stands for a single shard 1 with an empty DSN, 2 idle and 8 open connections,
+	// which opens only in test mode.
 	Shards map[int]ShardConfig
-	// TestID, when non-empty, wraps each shard via sequel.CreateTestingDatabase into an isolated, auto-dropped
-	// database keyed on (driver, base DSN, TestID) - the resolved per-shard DSNs already distinguish the shards.
+	// TestID turns on test mode when it is not empty: each shard opens an isolated database made for the test, which is
+	// dropped when the last set using it closes. In one process, sets with the same TestID and DSNs share their
+	// databases. The TestID function derives one from a test's name.
 	TestID string
-	// TestConnCap, when > 0 (and TestID != ""), caps every shard's pool at this many connections and
-	// reserves TestConnCap*numShards from a per-driver global budget for the Open->Close lifetime, so many
-	// parallel test engines against one server stay under its max_connections (see testbudget.go). Ignored
-	// entirely in production (TestID == "").
+	// TestConnCap caps the pool of every shard at this many connections in test mode, so that tests running in parallel
+	// stay under their server's connection limit. Open reserves the connections of all its shards at once from a budget
+	// that the process shares per driver, and Close gives them back. While the budget is used up, Open waits for other
+	// sets to close, even past the end of its ctx. 0 means no cap and no reservation, and TestConnCap is ignored
+	// outside test mode.
 	TestConnCap int
-	// TurnsPerConn is how many turns a shard admits at once per connection of its pool, applied by SetShardPool.
-	// Until SetShardPool sizes a shard, its turns let every caller through unordered.
+	// TurnsPerConn is how many turns a shard admits at once for each connection of its pool. SetShardPool applies it.
+	// Until then, or if TurnsPerConn is 0, the shard's turns let every caller through unordered.
 	TurnsPerConn int
 
-	// Diags is what the shards' sequel layer reports through: its logger, limited to what is above debug level,
-	// and the tracer and meter providers it instruments itself with. Nil reports nowhere.
+	// Diags is what the shards' databases report through: its logger, which gets only records above debug level, and
+	// its tracer and meter providers. If nil, they report nowhere.
 	Diags *diagnostics.Diags
 }
 
-// ShardSet is the engine's set of open, migrated database shards. The zero value is a usable, empty set. The
-// shard indices are fixed for the set's life (established at Open), so a caller may size per-shard state from
-// Indices()/NumShards() and key it by the shard arg without racing a concurrent change. Indices are sparse:
-// they must be unique and >= 1 but need not be contiguous.
+// ShardSet is the engine's set of open, migrated database shards. The zero value is an empty set, ready to Open. The
+// shards do not change between Open and Close, so you can size per-shard state from Indices or NumShards. An index is
+// at least 1, and the indices need not be contiguous.
+//
+// A ShardSet is safe for concurrent use, except that Open must not run at the same time as another Open or a Close.
 type ShardSet struct {
 	mu      sync.RWMutex
 	shards  map[int]*Shard
@@ -101,10 +124,17 @@ type ShardSet struct {
 	releaseBudget func()
 }
 
-// Open opens and migrates every shard, applying cfg's pool sizes and telemetry, and measures each shard's server: its
-// round-trip time and its connection limit (Shard.RTT, Shard.MaxConnections). On any shard failure it closes
-// the shards already opened this attempt (so a partial failure leaks no connections and leaves the set empty
-// for a clean retry) and returns the error. Not safe to call concurrently with itself; call once at startup.
+// Open opens every shard of cfg and brings its schema up to date, then measures its server: the round-trip time, the
+// connection limit and the clock ([Shard.RTT], [Shard.MaxConnections], [Shard.Opened]). If a shard fails to open, Open
+// closes the shards it has opened and returns the error, which leaves the set empty for another try. The migrations
+// that completed stay. A measurement that fails does not fail Open: it reads as 0.
+//
+// An index under 1, or two shards with the same DSN, is a 400. The DSNs are compared as text, so two spellings of one
+// database are not caught: it would open as two shards, which corrupts both. On PostgreSQL, Open fails if the role that
+// it connects as does not own the engine's tables.
+//
+// Only ctx bounds the migrations, so on a context without a deadline a server that hangs holds Open for good. After a
+// successful Open, Close the set before you open it again, or the connections of the first Open leak.
 func (s *ShardSet) Open(ctx context.Context, cfg Config) error {
 	shards := cfg.Shards
 	if len(shards) == 0 {
@@ -144,7 +174,8 @@ func (s *ShardSet) Open(ctx context.Context, cfg Config) error {
 	for _, idx := range indices {
 		dsn := resolveShardDSN(cfg, idx, shards[idx].DSN)
 		// Two shards resolving to the same database would collapse onto one another - distinct flows would
-		// share flow_id sequences and every cross-shard invariant breaks. Loud error, never silent.
+		// share flow_id sequences and every cross-shard invariant breaks. Only equal text is caught: two spellings of
+		// one database pass.
 		if prev, ok := seen[dsn]; ok {
 			closeAll()
 			return errors.New("shards %d and %d resolve to the same DSN", prev, idx, http.StatusBadRequest)
@@ -328,8 +359,8 @@ func applyTelemetry(cfg Config, db *sequel.DB) {
 	db.SetMeterProvider(cfg.Diags.MeterProvider())
 }
 
-// Shard returns the shard of the given index. An unknown index returns a uniform not-found error: a flow key
-// referencing an unregistered shard must be indistinguishable from a bad key.
+// Shard returns the shard of the given index. If the set has no such shard, or is not open, the error is the 404
+// "flow not found" of a flow key that matches no flow, so it can go to the caller who passed the key.
 func (s *ShardSet) Shard(n int) (*Shard, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -340,7 +371,7 @@ func (s *ShardSet) Shard(n int) (*Shard, error) {
 	return sh, nil
 }
 
-// Has reports whether the given shard index is registered.
+// Has reports whether the set has an open shard of the given index.
 func (s *ShardSet) Has(n int) bool {
 	s.mu.RLock()
 	_, ok := s.shards[n]
@@ -348,7 +379,7 @@ func (s *ShardSet) Has(n int) bool {
 	return ok
 }
 
-// NumShards returns the number of open shards.
+// NumShards returns the number of open shards, 0 before Open and after Close.
 func (s *ShardSet) NumShards() int {
 	s.mu.RLock()
 	n := len(s.shards)
@@ -356,23 +387,21 @@ func (s *ShardSet) NumShards() int {
 	return n
 }
 
-// Indices returns the open shard indices in ascending order.
+// Indices returns the indices of the open shards in ascending order, in a slice that is the caller's to keep.
 func (s *ShardSet) Indices() []int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return slices.Clone(s.indices)
 }
 
-// OnEach fans op out over every shard concurrently using an errgroup-style wait. Every shard is always
-// attempted; if several fail, the error of the LOWEST shard index is the one returned (deterministic, not
-// whichever failed first - the ops run concurrently, so "first" would be a race).
+// OnEach calls op once for every shard, on all shards at the same time, and returns when every call has returned. op
+// must therefore be safe to run concurrently with itself, takes its own turn on the shard, and sets its own deadline. A
+// set that is not open has no shards, so OnEach returns nil without calling op.
 //
-// The returned error carries a "shard" property naming the failing shard. Without it an operator sees the
-// a background sweep or the refiller fail with a bare driver error and no clue WHICH database is unhealthy - and this
-// package's whole contract is that a persistent outage degrades loudly. The property is a NAMED pair
-// deliberately: an unnamed int in this errors package is read as an HTTP status code, so passing the index
-// bare would silently set the error's status.
+// A failure on one shard neither stops nor cancels the others, whose work stays done. If any call fails, OnEach returns
+// one error, that of the lowest failing shard index, with the index in its "shard" property.
 func (s *ShardSet) OnEach(ctx context.Context, op func(ctx context.Context, db *sequel.DB, shard int) error) error {
+	// The "shard" property is a named pair: this errors package reads an unnamed int as an HTTP status code.
 	indices := s.Indices()
 	if len(indices) == 1 {
 		sh, err := s.Shard(indices[0])
@@ -402,10 +431,11 @@ func (s *ShardSet) OnEach(ctx context.Context, op func(ctx context.Context, db *
 	return nil
 }
 
-// SetShardPool applies idle and open pool sizes to one shard, clamped to the test-mode cap so the engine's
-// derived sizing can never grow a pool past the reserved budget, and sizes the shard's turns to TurnsPerConn
-// per connection of open. Every change to a pool goes through here, so the turns always follow the pool. An
-// unknown index is a no-op.
+// SetShardPool sets how many connections shard n keeps idle and opens at most, and lets Config.TurnsPerConn turns per
+// open connection through at once. In test mode Config.TestConnCap caps the pool, but the turns still follow the open
+// that you pass. Change a pool only through this method, never on the shard's own database, which would leave the turns
+// and the cap behind. Pass an open of at least 1: database/sql takes 0 or less as no limit, and the turns then stay as
+// they were. If the set has no shard n, SetShardPool does nothing.
 func (s *ShardSet) SetShardPool(n, idle, open int) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -426,7 +456,8 @@ func (s *ShardSet) SetShardPool(n, idle, open int) {
 	}
 }
 
-// Gate returns a gate that takes a job's first turn on a shard (Gate).
+// Gate returns a [Gate] on the turns of the set's shards. Call it after Open, and again after the set is opened anew: a
+// gate made before Open orders nothing, and never reports that the turns have closed.
 func (s *ShardSet) Gate() *Gate {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -437,7 +468,9 @@ func (s *ShardSet) Gate() *Gate {
 	return &Gate{gate: turns.Gate(bandCommon)}
 }
 
-// Turns reports, for each shard, the turns free and the callers waiting for one, for metrics.
+// Turns returns, by shard index, how many turns are free and how many callers wait for one, for metrics. A shard that
+// SetShardPool has not sized yet is not in the maps. The number of free turns is negative while more are held than the
+// shard admits, after its pool shrank.
 func (s *ShardSet) Turns() (available, waiting map[int]int) {
 	s.mu.RLock()
 	turns := s.turns
@@ -448,8 +481,10 @@ func (s *ShardSet) Turns() (available, waiting map[int]int) {
 	return turns.Snapshot()
 }
 
-// CloseTurns releases every caller waiting for a turn and lets every later caller through unordered; a Gate
-// reports !ok from then on. The shards stay open: it is the first half of a drain, so work under way finishes.
+// CloseTurns releases every caller waiting for a turn, and lets every later caller through unordered. A [Gate] reports
+// ok as false from then on, which tells its callers to take no new work. The shards stay open so that work under way
+// can finish: call CloseTurns first when you stop, and Close when that work is done. The turns open again only with the
+// next Open. Calling it twice, or before Open, is harmless.
 func (s *ShardSet) CloseTurns() {
 	s.mu.RLock()
 	turns := s.turns
@@ -459,7 +494,9 @@ func (s *ShardSet) CloseTurns() {
 	}
 }
 
-// Close closes the shards' turns and connections and empties the set.
+// Close closes the shards' turns and connections and empties the set, which can then be opened again. Finish the work
+// on the shards first: a call on a [Shard] kept past Close fails. In test mode, closing the last set on a test database
+// drops it. Calling Close twice, or on a set that is not open, is harmless.
 func (s *ShardSet) Close() {
 	s.CloseTurns()
 	s.mu.Lock()

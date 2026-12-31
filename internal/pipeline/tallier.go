@@ -25,40 +25,35 @@ import (
 	"github.com/microbus-io/errors"
 )
 
-// NoBand is the band reported when nothing is due - on this shard (TallyResult.Band) or anywhere in the
-// fleet (SupplyResult.GlobalBand).
+// NoBand is the band to report when nothing is due. It is worse than any real band.
 const NoBand = math.MaxInt
 
-// BandSource is the Tallier's database side - read-only.
+// BandSource is the database query that a [Tallier] makes. It only reads.
 type BandSource interface {
-	// ScanBand reports this shard's best due band and one tally per fairness key per due band, best bands
-	// first, or NoBand and no tallies when nothing is due here. It returns O(distinct keys x bands) rows,
-	// never O(backlog); each tally's Count is expected to be capped at the planning capacity, and it may
-	// stop at the band where its counts reach that capacity, since no fill reaches past it.
+	// ScanBand returns the shard's best due band, and one tally per fairness key and due band, or [NoBand] and no
+	// tallies if nothing is due. It may cap each tally's Count at the planning capacity, and may leave out the bands
+	// past the one at which the counts add up to that capacity. The tallies are handed over to the planner, so return a
+	// new slice each time.
 	ScanBand(ctx context.Context, shard int) (band int, tallies []planner.Tally, err error)
 }
 
-// TallyResult is one tally cycle's outcome, for logging and metrics. Nothing here is a control signal: a
-// caller reads it and carries on.
+// TallyResult is the outcome of one [Tallier.Cycle], for logs and metrics.
 type TallyResult struct {
-	// Slept is the pace this cycle waited out before looking. Total is what the cycle itself cost and
-	// EXCLUDES it, so the period is Slept+Total.
+	// Slept is how long the cycle slept first. Total does not include it, so the loop's period is the sum of the two.
+	// Of a cycle that was canceled during the sleep, only Slept and Err are set.
 	Slept    time.Duration
 	Tallying time.Duration
 	Total    time.Duration
 
-	// Band is this shard's own best due band, or NoBand when nothing is due here or the scan failed.
+	// Band is this shard's own best due band, or [NoBand] if nothing is due here or the scan did not succeed.
 	Band int
 
-	// Err is set when the scan failed. The cycle has already dealt with it; this is for the log line.
+	// Err is why the scan failed, or the context's error if it ended first. The cycle has already dealt with it.
 	Err error
 }
 
-// Tallier publishes what one shard has due, into the planner every shard plans from.
-//
-// Cycle is NOT safe for concurrent use - one Tallier per shard, driven by one goroutine, is the whole
-// intended shape, and the cadence timestamps are unsynchronized on that basis. The cadence setters are the
-// deliberate exception and may be called from anywhere.
+// Tallier reports what one shard has due to the planner. Create one with [NewTallier], and call [Tallier.Cycle] in a
+// loop from a single goroutine. The other methods are safe to call from anywhere.
 type Tallier struct {
 	pacer
 
@@ -67,9 +62,8 @@ type Tallier struct {
 	planner *planner.Planner
 }
 
-// NewTallier returns a Tallier for one shard, paced at DefaultInterval and DefaultMinGap until told
-// otherwise. It is where a wiring mistake is caught, which is why Cycle itself has no error return to spend
-// on one.
+// NewTallier returns a [Tallier] for one shard, paced at [DefaultInterval] and [DefaultMinGap]. It returns an error if
+// shard is less than 1, or if source or plan is nil.
 func NewTallier(shard int, source BandSource, plan *planner.Planner) (*Tallier, error) {
 	if shard < 1 {
 		return nil, errors.New("shard must be positive, got %d", shard)
@@ -85,16 +79,15 @@ func NewTallier(shard int, source BandSource, plan *planner.Planner) (*Tallier, 
 	return t, nil
 }
 
-// Shard is the shard this Tallier reports on.
+// Shard returns the shard that this Tallier reports on.
 func (t *Tallier) Shard() int { return t.shard }
 
-// Cycle scans this shard's band and reports it to the planner, sleeping first for whatever the cadence
-// still owes. It never returns an error; see the package doc.
+// Cycle sleeps until the next scan is due, then scans the shard and reports the result to the planner. The first cycle
+// does not sleep.
 //
-// A failed scan means this shard could not LOOK, and it must then leave planning: a stale claim on a band
-// that fills the batch leaves every peer no capacity to spill into, and they dispatch nothing. It deliberately does NOT touch
-// the candidate cache - which is not this loop's to touch at all - because the failure means "unknown", not
-// "nothing is due".
+// If the scan fails, or ctx ends it, Cycle clears the shard from the planner. Otherwise the shard would go on claiming
+// capacity for work that it cannot serve. The shard's cached candidates stay, since a failed scan does not mean that
+// nothing is due. If ctx ends during the sleep, Cycle does nothing and returns the context's error in the result.
 func (t *Tallier) Cycle(ctx context.Context) TallyResult {
 	r := TallyResult{Band: NoBand}
 	r.Slept = t.wait(ctx)

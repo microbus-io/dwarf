@@ -32,7 +32,14 @@ const (
 	defaultAttentionText = "#f4f2ef"
 )
 
-// FlowRenderer renders the execution history of a flow as a Mermaid flowchart.
+// FlowRenderer draws the history of a flow as a Mermaid flowchart: its steps, colored by status, with how long each
+// took and the subgraphs that they called. Create one with [NewFlowRenderer], adjust it with its With methods, which
+// return the same renderer so that you can chain them, and call [FlowRenderer.Render].
+//
+// Colors are CSS colors, such as "#32a7c1". On a page with a light and a dark theme, use custom properties such as
+// "var(--primary)", and the diagram follows the theme without being rendered again. If the text color is empty, the
+// diagram does not set one, and the text inherits its color from the page. Colors are written into the diagram as they
+// are, so do not take them from an untrusted source.
 type FlowRenderer struct {
 	steps         []FlowStep
 	primaryFill   string
@@ -47,7 +54,8 @@ type FlowRenderer struct {
 	linkParam     string
 }
 
-// NewFlowRenderer creates a renderer for a flow's execution history.
+// NewFlowRenderer creates a renderer for the steps that Engine.History returns, with default colors and the diagram
+// running from top to bottom. A step without a StepKey is left out.
 func NewFlowRenderer(steps []FlowStep) *FlowRenderer {
 	return &FlowRenderer{
 		steps:         steps,
@@ -76,66 +84,59 @@ func hasInflightStep(steps []FlowStep) bool {
 	return false
 }
 
-// The four With*Colors setters each take a (fill, text) pair and together cover every step status. Values
-// may be hex literals for a static rendering, or CSS custom-property references like "var(--primary)" for a
-// page that tracks its own light/dark theme - the browser then resolves them through the SVG's cascade and
-// the diagram re-colors on a theme toggle with no re-render. To let host CSS own the text color entirely,
-// pass "currentColor" as the fill and "" as the text: the generated classDef omits `color:` and Mermaid
-// inherits it.
-
-// WithPrimaryColors overrides the pair used for completed and running steps (running additionally gets a
-// dashed border).
+// WithPrimaryColors sets the fill and text colors of completed and running steps. A running step also has a dashed
+// border. The fill is also the color of the lines.
 func (r *FlowRenderer) WithPrimaryColors(fill, text string) *FlowRenderer {
 	r.primaryFill = fill
 	r.primaryText = text
 	return r
 }
 
-// WithSecondaryColors overrides the pair used for pending steps and for the start/end terminals.
+// WithSecondaryColors sets the fill and text colors of pending steps, and of the start and the end.
 func (r *FlowRenderer) WithSecondaryColors(fill, text string) *FlowRenderer {
 	r.secondaryFill = fill
 	r.secondaryText = text
 	return r
 }
 
-// WithErrorColors overrides the pair used for failed, terminated, and cancelled steps.
+// WithErrorColors sets the fill and text colors of failed, terminated and cancelled steps.
 func (r *FlowRenderer) WithErrorColors(fill, text string) *FlowRenderer {
 	r.errorFill = fill
 	r.errorText = text
 	return r
 }
 
-// WithAttentionColors overrides the pair used for interrupted steps. It is deliberately distinct from the
-// error pair: an interrupt means "needs human input," not "went wrong."
+// WithAttentionColors sets the fill and text colors of interrupted steps, which wait for input from outside.
 func (r *FlowRenderer) WithAttentionColors(fill, text string) *FlowRenderer {
 	r.attentionFill = fill
 	r.attentionText = text
 	return r
 }
 
-// WithTopDown renders the diagram top-to-bottom (the default).
+// WithTopDown draws the diagram from top to bottom, which is the default.
 func (r *FlowRenderer) WithTopDown() *FlowRenderer {
 	r.direction = "TD"
 	return r
 }
 
-// WithLeftRight renders the diagram left-to-right.
+// WithLeftRight draws the diagram from left to right.
 func (r *FlowRenderer) WithLeftRight() *FlowRenderer {
 	r.direction = "LR"
 	return r
 }
 
-// WithLinks makes every step node clickable, emitting a Mermaid click directive that navigates to
-// "?<paramName>=<stepKey>", with the step key query-escaped - so a host page can turn the diagram into a step
-// inspector by reading that query parameter. paramName is at most 32 characters: an ASCII letter or underscore,
-// then ASCII letters, digits, underscores or hyphens. Any other name, like empty (the default), emits no click
-// directives.
+// WithLinks makes every step in the diagram a link to "?<paramName>=<step key>", with the step key escaped for a URL.
+// The page that shows the diagram can read that query parameter to show the details of the step.
+//
+// paramName is at most 32 characters: an ASCII letter or underscore, then ASCII letters, digits, underscores or
+// hyphens. With an empty or any other name the diagram has no links, which is the default.
 func (r *FlowRenderer) WithLinks(paramName string) *FlowRenderer {
 	r.linkParam = linkParamOrNone(paramName)
 	return r
 }
 
-// Render returns the Mermaid flowchart representation. An empty history renders as an empty flowchart.
+// Render returns the history as the text of a Mermaid flowchart. The end is drawn only once no step is pending, running
+// or interrupted. With no steps, the diagram has only the start and the end.
 func (r *FlowRenderer) Render() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "flowchart %s\n", r.direction)

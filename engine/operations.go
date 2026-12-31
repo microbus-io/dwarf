@@ -735,7 +735,7 @@ func (e *Engine) enqueueStep(ctx context.Context, shard, stepID int) {
 	}
 	// Every caller of this cold path is RE-offering a step this replica already dispatched once - a revived
 	// surgraph caller, a resumed interrupt leaf, an unwedged park - so the step still carries the claim
-	// reservation its earlier dispatch took, and those dispatches finish far inside the ~1-2s window. Left
+	// reservation its earlier dispatch took, and those dispatches finish far inside the 2-4s window. Left
 	// in place it makes this replica skip its own re-dispatch: every worker that pops the step is turned
 	// away by TryClaim, and the refiller keeps re-selecting it, until the reservation ages out. Same reason
 	// and same treatment as the recovery-defer reset and the flow.Retry rewind (dispatch.go), which is the

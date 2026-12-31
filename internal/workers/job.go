@@ -23,11 +23,11 @@ import (
 	"github.com/microbus-io/dwarf/internal/candidates"
 )
 
-// Job is the candidate a worker is processing, handed to the crew's callback with everything that belongs to it:
-// the gate's permit, which Release hands back, and the one call the callback may register as interruptible.
+// Job is the candidate that a worker is processing, with what belongs to it: the permit of the gate, which Release
+// hands back, and the one call that the callback may register as interruptible.
 //
-// It is valid only until the callback returns. Each worker owns one Job and refills it for its next candidate, so
-// a callback must not keep it, and must use it only from the goroutine the callback runs on.
+// It is valid only until the callback returns, since the worker reuses it for its next candidate. Do not keep it, and
+// use it only from the goroutine that the callback runs on.
 type Job struct {
 	candidates.Job
 
@@ -50,16 +50,17 @@ type worker struct {
 	crew *Crew
 }
 
-// NewJob returns a job that runs outside any crew, for a caller that processes a candidate itself. release hands
-// back whatever the caller took for it, and may be nil. Interrupt can never reach its call.
+// NewJob returns a job that belongs to no crew, for a caller that processes a candidate itself. release hands back
+// whatever the caller took for the job, and may be nil. Nothing calls it unless the caller calls Release. No Interrupt
+// reaches the job's calls.
 func NewJob(j candidates.Job, release func()) *Job {
 	w := &worker{}
 	w.job = Job{Job: j, release: release, w: w}
 	return &w.job
 }
 
-// Release hands the gate's permit back. It is safe to call more than once and safe never to call: the crew calls
-// it again once the callback returns.
+// Release hands back the permit of the gate. It is safe to call more than once. If the callback never calls it, the
+// crew does once the callback returns.
 func (j *Job) Release() {
 	if r := j.release; r != nil {
 		j.release = nil
@@ -67,9 +68,13 @@ func (j *Job) Release() {
 	}
 }
 
-// Interruptible registers cancel as the way to interrupt the call the job is about to make. It reports false,
-// registering nothing, once the crew is interrupting: the caller must not start the call. Call it last before the call,
-// and after a true, end the registration with Settled on every path, once the call has returned or been abandoned.
+// Interruptible registers cancel as the way to interrupt the call that the job is about to make. Call it last before
+// the call. It returns false once the crew has been interrupted: do not start the call then. Interrupt may have called
+// cancel all the same.
+//
+// After a true, call Settled on every path, once the call has returned or was abandoned. A job has one registration at
+// a time, so do not register a second call before that. cancel must not be nil, and may run on another goroutine, even
+// after Settled has returned.
 func (j *Job) Interruptible(cancel context.CancelFunc) bool {
 	w := j.w
 	// The slot gets a cell of its own that nothing writes again: Interrupt calls what it swapped out after Settled
@@ -87,9 +92,9 @@ func (j *Job) Interruptible(cancel context.CancelFunc) bool {
 	return true
 }
 
-// Settled ends the registration Interruptible made, and reports whether Interrupt claimed the call. A claimed call
-// is cancelled by Interrupt, which may not have done so yet when Settled returns. A job with nothing registered
-// reports false.
+// Settled ends the registration that Interruptible made, and reports whether Interrupt claimed the call. Interrupt
+// cancels a call that it claimed, but may not have done so yet when Settled returns. Without a registration, Settled
+// returns false.
 func (j *Job) Settled() (interrupted bool) {
 	if !j.registered {
 		return false
@@ -99,10 +104,12 @@ func (j *Job) Settled() (interrupted bool) {
 	return j.w.call.Swap(nil) == nil
 }
 
-// Interrupt cancels every call registered with Interruptible, and from then on Interruptible refuses. It cannot be
-// undone, and calling it again does nothing more. Interruptible refuses, and every registered call is claimed, by the
-// time Interrupt returns; the cancels themselves run on goroutines of their own, so it waits for none of them, nor for
-// the interrupted calls to return.
+// Interrupt cancels every call registered with [Job.Interruptible], and makes Interruptible refuse from then on. It
+// cannot be undone, and a second call does nothing.
+//
+// By the time it returns, Interruptible refuses and every registered call has been claimed, so that its Settled reports
+// the interrupt. The cancels run on goroutines of their own. Interrupt waits neither for them nor for the interrupted
+// calls to return. Workers go on taking candidates until the cache and the gate close.
 func (c *Crew) Interrupt() {
 	if c.interrupting.Swap(true) {
 		return

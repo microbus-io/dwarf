@@ -14,14 +14,14 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package latch parks callers on a key until something reports that key done.
+// Package latch parks callers on a key until something reports that the key is done.
 //
-// A Board is the set of keys callers are waiting on. A caller parks with Latch and gets back the status
-// that ended its wait. The owner drives Sweep on its own ticker: each pass hands every latched key to
-// the StatusResolver callback and wakes the callers whose keys come back done.
+// A [Board] is the set of keys that callers are waiting on. A caller parks with Latch, and gets back the status that
+// ended its wait. The owner of the board calls Sweep on a ticker of its own. Each sweep hands every latched key to the
+// StatusResolver callback, and wakes the callers of the keys that come back as done.
 //
 //	board, err := latch.New(func(ctx context.Context, keys []string) (map[string]string, error) {
-//		// Look up keys however you like; report ONLY the ones whose wait is over.
+//		// Look up the keys, and report only those whose wait is over.
 //		return done, err
 //	})
 //
@@ -33,16 +33,14 @@ limitations under the License.
 //
 //	status, err := board.Latch(ctx, key) // blocks until the key is reported done
 //
-// Two things wake a parked caller: a sweep, and Release for an owner that learns a key is done by some
-// other means. Close ends every wait at shutdown.
+// Two things report a key as done: a sweep, and a call to Release by an owner that learns of it in some other way.
+// Close ends every wait at shutdown.
 //
-// The board holds no database handle, spawns no goroutine, picks no cadence, and has no opinion on what
-// a status string means - StatusResolver decides which keys are done, and the ticker decides how
-// often. Nothing needs arming before a key can settle: a key already done when Latch is called is
-// reported by the next sweep, so registration order costs latency at worst.
+// The board starts no goroutine, and gives no meaning to a status: the StatusResolver decides which keys are done, and
+// the ticker how often it is asked. A key that is already done when Latch is called is reported by the next sweep, so
+// it does not matter which comes first. Without sweeps, only a Release that comes after the caller has parked wakes it.
 //
-// Latch, Release, Latched and Close are safe to call from anywhere at any time. Sweep is not: drive it
-// from one goroutine.
+// Drive Sweep from one goroutine. All other methods are safe for concurrent use.
 package latch
 
 import (
@@ -55,34 +53,35 @@ import (
 	"github.com/microbus-io/errors"
 )
 
-// StatusResolver reports which of the given keys are done waiting, and with what status.
+// StatusResolver reports which of the given keys are done, and with what status.
 //
-// A key it OMITS stays latched, so reporting nothing is how to say "still waiting". It may report a key
-// that is not in keys; that release simply finds no waiter.
+// Leave out a key to keep its callers waiting. A key that is reported wakes its callers whatever its status is, even an
+// empty one. A key in the result that nobody waits on is ignored.
 //
-// It is called with at least one key and never concurrently with itself, and is free to chunk, pad,
-// group or route the keys however it needs. On error it may still return whatever it did resolve: those
-// releases are applied, and the keys it did not report are asked about again on the next sweep.
+// The board calls it with at least one key and no duplicates, in sorted order, from the goroutine that calls Sweep. A
+// result returned together with an error still counts: its keys are released, and the others are asked about again in
+// the next sweep. No lock is held during the call, so it may use the board, but not call Sweep.
 type StatusResolver func(ctx context.Context, keys []string) (map[string]string, error)
 
-// ErrClosed is what Latch returns once the board is closed. It carries no status code; a caller mapping
-// errors onto a transport translates it there.
+// ErrClosed is the error that Latch returns once the board is closed. Check for it with errors.Is. It carries no HTTP
+// status code, so a caller that needs one has to add it.
 var ErrClosed = errors.New("latch board is closed")
 
-// Result is one sweep's outcome, for logging and metrics. Nothing in it is a control signal: read it and
-// carry on.
+// Result is the outcome of one sweep, for logging and metrics. It needs no action, not even if it holds an error, since
+// the next sweep asks again.
 type Result struct {
-	// Latched is how many distinct keys the sweep asked about, Reported how many of those came back done,
-	// and Released how many parked callers were woken (one key can hold several).
-	Latched  int
+	// Latched is how many distinct keys the sweep asked about.
+	Latched int
+	// Reported is how many keys the StatusResolver reported as done, including any that nobody waits on.
 	Reported int
+	// Released is how many callers were parked on the reported keys. One key can hold several, and a caller that an
+	// earlier release or Close has just woken, and that has not left the board yet, is counted again.
 	Released int
 
-	// Duration spans the whole pass, StatusResolver included.
+	// Duration is how long the whole sweep took, including the StatusResolver.
 	Duration time.Duration
 
-	// Err is what StatusResolver returned. Any releases it reported alongside the error have already been
-	// applied; this is for the log line.
+	// Err is the error of the StatusResolver, if any. The keys that it reported along with the error were released.
 	Err error
 }
 
@@ -94,10 +93,8 @@ type wake struct {
 	closed bool
 }
 
-// Board is the set of keys callers are parked on.
-//
-// Latch, Release, Latched and Close are safe to call from anywhere at any time. Sweep is NOT safe for
-// concurrent use - drive it from one goroutine, which also means StatusResolver is never re-entered.
+// Board is the set of keys that callers are parked on. Create one with [New]. Drive Sweep from one goroutine, which
+// also means that the StatusResolver is never called concurrently. All other methods are safe for concurrent use.
 type Board struct {
 	resolve StatusResolver
 	onPark  atomic.Pointer[func(key string)]
@@ -107,20 +104,12 @@ type Board struct {
 	closed  bool
 }
 
-// SetOnPark registers a callback fired by [Board.Latch] once a caller is ON the board and about to block,
-// or clears it when nil. It is the observation point a caller outside this package cannot reach for
-// itself: registering and blocking are one call here - deliberately, since a gap between them is exactly
-// the race Close is careful not to leave - so "the caller is parked" has no other moment.
+// SetOnPark sets a function that [Board.Latch] calls once its caller is on the board and about to block, or removes it
+// if fn is nil. It lets a test know that a caller is parked before it settles the key, which nothing else outside this
+// package can tell.
 //
-// It exists for the one thing a duration cannot state. Registration order is not a correctness question
-// (the board is polled, so a key that settles before its caller arrives is reported by the next sweep),
-// but it IS the premise of any test about a caller that was ALREADY blocked when the key settled - and
-// left to a sleep, that premise silently degrades into its opposite on a slow machine: the caller
-// registers late, its own first read answers it, and the test passes having exercised nothing.
-//
-// The callback runs on the parking goroutine while it holds no lock of this package's, so it may do as it
-// likes; a board with none set pays one atomic load per Latch. It is NOT called for a Latch turned away
-// by a closed board, which never parks.
+// The function runs on the goroutine that called Latch and delays only that caller. No lock is held, so it may use the
+// board. It is not called for a Latch that a closed board turns away.
 func (b *Board) SetOnPark(fn func(key string)) {
 	if fn == nil {
 		b.onPark.Store(nil)
@@ -129,7 +118,7 @@ func (b *Board) SetOnPark(fn func(key string)) {
 	b.onPark.Store(&fn)
 }
 
-// New returns an empty board over the callback that reports which keys are done.
+// New returns an empty board that asks resolve which keys are done. It returns an error if resolve is nil.
 func New(resolve StatusResolver) (*Board, error) {
 	if resolve == nil {
 		return nil, errors.New("resolve is required")
@@ -140,11 +129,13 @@ func New(resolve StatusResolver) (*Board, error) {
 	}, nil
 }
 
-// Latch parks the caller on one key and returns the status that ended its wait.
+// Latch parks the caller on one key, and returns the status with which a sweep or a Release reports the key as done. It
+// returns the error of ctx if ctx ends first, and [ErrClosed] if the board is closed, before the call or during the
+// wait. An empty key is an error. Match both errors with errors.Is.
 //
-// It returns when the key is reported done - by a sweep or by a direct Release - and otherwise on ctx,
-// or with ErrClosed once the board is closed. A key already done when Latch is called is reported by the
-// next sweep, so a caller wanting to skip that wait checks the key itself first.
+// A key that is already done when Latch is called is reported by the next sweep. To avoid that wait, check the key
+// yourself first. A status can also come from a lookup that began before the caller parked, so if a key's status can
+// change, read it again after Latch returns.
 func (b *Board) Latch(ctx context.Context, key string) (string, error) {
 	if key == "" {
 		return "", errors.New("key is required")
@@ -178,9 +169,12 @@ func (b *Board) Latch(ctx context.Context, key string) (string, error) {
 	}
 }
 
-// Release wakes every caller parked on one key and reports how many there were. It is the direct path,
-// for a caller that learns a key is done by some means other than a sweep; a sweep releases through it
-// too. Releasing a key nobody holds is a no-op.
+// Release wakes every caller parked on one key, with the given status, and returns how many there were. Use it when you
+// learn that a key is done in some other way than a sweep. It never blocks, and does nothing for a key that nobody
+// waits on, not even for a caller that parks on the key later.
+//
+// A caller keeps the first status that it was given. One that was already woken and has not left the board yet is
+// counted again, without effect.
 func (b *Board) Release(key string, status string) int {
 	b.lock.Lock()
 	parked := slices.Clone(b.waiters[key])
@@ -196,12 +190,12 @@ func (b *Board) Release(key string, status string) int {
 	return len(parked)
 }
 
-// Sweep runs one detector pass: it asks StatusResolver about every latched key and releases the ones
-// that come back done. With nothing latched it does not call StatusResolver at all, so an idle board is
-// free.
+// Sweep asks the StatusResolver once about every latched key, and releases those that come back as done. If no key is
+// latched, it does not call the StatusResolver. A caller that parks during the sweep is asked about in the next one,
+// unless its key was already part of this one.
 //
-// It never returns an error, only a Result carrying one - a failed pass needs no decision from the
-// caller, since the next sweep asks again.
+// The ctx is only passed on to the StatusResolver. Sweep returns no error of its own: a failed lookup is in the Result,
+// and needs no action, because the next sweep asks again. So do not stop sweeping when one fails.
 func (b *Board) Sweep(ctx context.Context) Result {
 	started := time.Now()
 	keys := b.keys()
@@ -224,24 +218,24 @@ func (b *Board) Sweep(ctx context.Context) Result {
 	return r
 }
 
-// Latched is how many distinct keys currently have someone parked on them.
+// Latched returns how many distinct keys have at least one caller parked on them.
 func (b *Board) Latched() int {
 	b.lock.Lock()
 	defer b.lock.Unlock()
 	return len(b.waiters)
 }
 
-// Waiting is how many callers are parked on one key.
+// Waiting returns how many callers are parked on one key, including any that were woken and have not left the board
+// yet.
 func (b *Board) Waiting(key string) int {
 	b.lock.Lock()
 	defer b.lock.Unlock()
 	return len(b.waiters[key])
 }
 
-// Close wakes every parked caller with ErrClosed and rejects later Latch calls. It is idempotent, and it
-// does not stop a Sweep already in flight - the owner drives that and stops driving it.
-//
-// A caller already released keeps its status: shutdown never overwrites an answer that was delivered.
+// Close wakes every parked caller with [ErrClosed], and turns away later calls to Latch in the same way. A caller that
+// was already given a status keeps it. Close does not wait for the callers to return, and does not stop a sweep in
+// progress: stop driving Sweep yourself. Closing a closed board does nothing.
 func (b *Board) Close() {
 	b.lock.Lock()
 	defer b.lock.Unlock()

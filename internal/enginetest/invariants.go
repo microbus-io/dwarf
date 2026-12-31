@@ -36,9 +36,9 @@ const (
 	nonTerminalSQL = "('" + workflow.StatusPending + "', '" + workflow.StatusRunning + "', '" + workflow.StatusInterrupted + "')"
 	openFlowSQL    = "('" + workflow.StatusRunning + "', '" + workflow.StatusInterrupted + "')"
 
-	// notDoomedStep and notDoomedFlow exclude the rows of a tree whose root is scheduled for deletion. Delete of an
-	// interrupted flow cancels it and leaves its interrupted leaf and parked callers for the janitor to remove with
-	// the whole tree, so a doomed tree legitimately holds shapes a live one may not. A root's unpark_after_ms is a
+	// notDoomedStep and notDoomedFlow exclude the rows of a tree whose root is scheduled for deletion, which
+	// legitimately holds shapes a live one may not: chunked deletion takes a large tree's rows a chunk at a time, and
+	// a child that a Retry retired is a root at the depth it ran at. A root's unpark_after_ms is a
 	// deletion stamp only with no stop bit set (dr.parked, qualified: the subqueries read the steps' parked too).
 	notDoomedStep = " AND NOT EXISTS (SELECT 1 FROM dwarf_flows df JOIN dwarf_flows dr ON dr.flow_id=df.root_flow_id" +
 		" WHERE df.flow_id=s.flow_id AND dr.unpark_after_ms>0 AND dr.parked=0)"
@@ -56,7 +56,7 @@ type invariantCheck struct {
 // a child completed and its caller not yet revived), which is why AssertInvariants must run after the workload has
 // quiesced.
 var invariantChecks = []invariantCheck{
-	// A closed flow retains no non-terminal step. A doomed tree is excluded: its interrupted leaf waits for the janitor.
+	// A closed flow retains no non-terminal step. A closed root stamped for deletion is excluded.
 	{"closed flow with a non-terminal step",
 		"SELECT COUNT(*) FROM dwarf_steps s JOIN dwarf_flows f ON s.flow_id=f.flow_id" +
 			" WHERE f.status IN " + terminalSQL + " AND f.unpark_after_ms=0 AND s.status IN " + nonTerminalSQL},
@@ -214,14 +214,14 @@ var invariantChecks = []invariantCheck{
 			" AND status IN ('" + workflow.StatusPending + "', '" + workflow.StatusRunning + "')"},
 }
 
-// AssertInvariants is the reusable end-of-test sweep that proves a workload never left a shape the recovery
-// machinery exists to catch, nor one it could not: it runs the invariant checks by direct SQL against every shard of
-// the engine and fails the test, naming the check and the shard, for each that counts a violating row.
+// AssertInvariants checks the flows and steps in the live tables of every shard of the engine against what must hold
+// whenever the engine is at rest, such as that a closed flow has no step left to run. It fails the test for each rule
+// that rows violate, with the rule, the shard and the number of rows. Archived flows are not checked. Call it at the
+// end of a test, before Shutdown, after which the engine has no shards to check.
 //
-// Call it only after the workload has quiesced - every Await returned, every repair the test induced driven - because
-// several checks are transiently violated while work is in flight. It asserts once, against the state as it stands.
-// Do not retry it for a few seconds on the theory that a violation is work still in flight: a settle can only ever
-// hide a real violation, and a check that waits for an invariant to come true is not asserting one.
+// Call it only when nothing is in flight: every Await has returned, and the test has run every repair that it provoked.
+// While the engine works, some of the rules do not hold for a moment. Do not call it again until it passes, since that
+// would hide a real violation.
 func AssertInvariants(t *testing.T, e Engine) {
 	t.Helper()
 	assert := testarossa.For(t)
@@ -235,8 +235,8 @@ func AssertInvariants(t *testing.T, e Engine) {
 	AssertInvariantsIn(t, shards)
 }
 
-// AssertInvariantsIn is AssertInvariants against the given shard databases, keyed by shard index: for a database
-// no engine in the test has open, such as one a benchmark run left behind.
+// AssertInvariantsIn makes the checks of [AssertInvariants] on the given databases, keyed by shard index. Use it for
+// databases that no engine in the test has open, such as those that a benchmark left behind. The caller closes them.
 func AssertInvariantsIn(t *testing.T, shards map[int]*sequel.DB) {
 	t.Helper()
 	assert := testarossa.For(t)
@@ -252,9 +252,9 @@ func AssertInvariantsIn(t *testing.T, shards map[int]*sequel.DB) {
 	}
 }
 
-// Outcomes is a record of every closed outcome on an engine's shards at one moment - each closed flow's status,
-// final state, error and cancel reason, and each terminal step's status, changes and error - taken by CaptureOutcomes
-// and compared against a later moment by AssertOutcomesKept.
+// Outcomes is a record of what was final on an engine's shards at one moment: the status, final state, error and cancel
+// reason of each closed flow, and the status, changes and error of each finished step. [CaptureOutcomes] takes it, and
+// [AssertOutcomesKept] compares it with a later moment.
 type Outcomes struct {
 	flows   map[string]flowOutcome // by flow key
 	steps   map[string]stepOutcome // by shard and step id
@@ -274,9 +274,9 @@ type stepOutcome struct {
 	changes     []byte
 }
 
-// CaptureOutcomes records every closed outcome on the engine's shards: every closed flow, and every terminal step of
-// a closed flow or completed with its transition committed. Those are the outcomes nothing may change; a Delete, a
-// Purge or the janitor may only remove them, which AssertOutcomesKept reports.
+// CaptureOutcomes records the outcomes in the live tables of the engine's shards that nothing may change any more:
+// those of every closed flow, of its finished steps, and of every completed step of an open flow that the flow has
+// moved on from. Hand the record to [AssertOutcomesKept] later in the test. The engine may be running meanwhile.
 func CaptureOutcomes(t *testing.T, e Engine) Outcomes {
 	t.Helper()
 	assert := testarossa.For(t)
@@ -290,9 +290,9 @@ func CaptureOutcomes(t *testing.T, e Engine) Outcomes {
 	return CaptureOutcomesIn(t, shards)
 }
 
-// CaptureOutcomesIn records the closed outcomes CaptureOutcomes does, read from the given databases by shard index
-// rather than through an engine: for a test that records them while no engine runs there, as after a process that
-// held the shard was killed and before its replacement starts.
+// CaptureOutcomesIn records what [CaptureOutcomes] does, from the given databases, keyed by shard index. Use it while
+// no engine runs on them, such as after a process was killed and before its replacement starts. The caller closes
+// them.
 func CaptureOutcomesIn(t *testing.T, shards map[int]*sequel.DB) Outcomes {
 	t.Helper()
 	assert := testarossa.For(t)
@@ -352,12 +352,13 @@ func CaptureOutcomesIn(t *testing.T, shards map[int]*sequel.DB) Outcomes {
 	return out
 }
 
-// AssertOutcomesKept fails the test for every outcome in before that the engine's shards now hold differently: a
-// closed flow whose status, final state, error or cancel reason changed, or a terminal step whose status, changes or
-// error did, or that is gone while its flow is not. JSON is compared by value, not by its bytes. A flow no longer in
-// the live tables is not compared; its key is returned, for the test to account for - a Delete, a Purge, or a move
-// to the archive that a read by key should still answer. A tree stamped for deletion may be losing its steps a chunk
-// at a time, so a step deleted from it is not failed; every step it still holds is compared, its status included.
+// AssertOutcomesKept fails the test for every outcome in before that has changed since: a closed flow whose status,
+// final state, error or cancel reason is different, a finished step whose status, changes or error is different, and a
+// step that is gone although its flow is not. JSON is compared by value, and not by its bytes.
+//
+// It returns the keys of the flows that are no longer in the live tables, without comparing them. The test has to
+// account for each: it was deleted or purged, or it was archived, in which case the engine still reads it by its key. A
+// flow that is being deleted can lose its steps before it is gone itself, which does not fail the test.
 func AssertOutcomesKept(t *testing.T, e Engine, before Outcomes) (removed []string) {
 	t.Helper()
 	assert := testarossa.For(t)

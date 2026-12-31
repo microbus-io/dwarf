@@ -25,49 +25,46 @@ import (
 	"github.com/microbus-io/errors"
 )
 
-// StepSource is the Supplier's database side - the one query it makes, read-only.
+// StepSource is the database query that a [Supplier] makes. It only reads.
 type StepSource interface {
-	// FetchSteps returns, for each (band, key) pair of the fetches, up to that band's PerKeyCap step ids,
-	// OLDEST FIRST within each pair. The ordering is the StepSource's responsibility - the cycle consumes the
-	// lists in order and does not re-sort them. A pair may come back short or missing. lineages maps a step id
-	// to its lineage, carried onto the step's candidate; a step it does not name has none.
+	// FetchSteps returns the ids of due steps for each key of each fetch, up to the fetch's PerKeyCap per key. The cycle
+	// takes them in the order returned, so it must return them oldest first. Where replicas share out the steps of a
+	// shard, those of this replica's own share come before any that it takes over from others. A key may come back with
+	// fewer steps, or be missing: the batch is then smaller. The lineages map gives the lineage of each step that has
+	// one, by step id.
 	FetchSteps(ctx context.Context, shard int, fetches []planner.Fetch) (steps map[planner.Slot][]int, lineages map[int]int, err error)
 }
 
-// SupplyResult is one supply cycle's outcome, for logging and metrics. Nothing here is a control signal: a
-// caller reads it and carries on.
+// SupplyResult is the outcome of one [Supplier.Cycle], for logs and metrics.
 type SupplyResult struct {
-	// Slept is the pace this cycle waited out before planning. Total spans planning through pushing and
-	// EXCLUDES it, so the period is Slept+Total.
+	// Slept is how long the cycle slept first. Total does not include it, so the loop's period is the sum of the two.
 	Slept    time.Duration
 	Planning time.Duration
 	Fetching time.Duration
 	Pushing  time.Duration
 	Total    time.Duration
 
-	// GlobalBand is the best band any shard holds, or NoBand when the fleet has nothing due.
+	// GlobalBand is the best band that any shard of the planner reports, or [NoBand] if none has anything due or the
+	// cycle was canceled before it planned.
 	GlobalBand int
 
-	// Selected is how many candidates were pushed, Discarded how many un-popped ones that replaced.
-	// Discarded rising toward Selected means the cycle is turning faster than the workers drain.
+	// Selected is how many candidates the cycle pushed. Discarded is how many candidates of earlier pushes it replaced
+	// before a worker took them. If Discarded comes close to Selected, the cycle runs faster than the workers drain the
+	// cache.
 	Selected  int
 	Discarded int
 
-	// Reconciled is whether the cycle reached its push - i.e. whether this shard's partition now reflects
-	// the plan. It is NOT the same as Err==nil: the two hold-everything paths (a fetch failure, an
-	// untallied shard) both leave the partition exactly as they found it, and only one of them is an
-	// error. A caller waiting on the partition being in a known state waits on this.
+	// Reconciled reports whether the cycle pushed, so that the shard's cached candidates now reflect the plan. Wait for
+	// it, and not for a nil Err: a cycle that finds the shard missing from the planner pushes nothing either, and that
+	// is not an error.
 	Reconciled bool
 
-	// Err is set when the fetch failed. The cycle has already dealt with it; this is for the log line.
+	// Err is why the fetch failed, or the context's error if it ended first. The cycle has already dealt with it.
 	Err error
 }
 
-// Supplier turns the planner's verdict into candidates in one shard's cache partition.
-//
-// Cycle is NOT safe for concurrent use - one Supplier per shard, driven by one goroutine, is the whole
-// intended shape, and the cadence timestamps are unsynchronized on that basis. The cadence setters are the
-// deliberate exception and may be called from anywhere.
+// Supplier turns one shard's plan into candidates in the cache. Create one with [NewSupplier], and call
+// [Supplier.Cycle] in a loop from a single goroutine. The other methods are safe to call from anywhere.
 type Supplier struct {
 	pacer
 
@@ -77,9 +74,8 @@ type Supplier struct {
 	cache   *candidates.Cache
 }
 
-// NewSupplier returns a Supplier for one shard, paced at DefaultInterval and DefaultMinGap until told
-// otherwise. It is where a wiring mistake is caught, which is why Cycle itself has no error return to spend
-// on one.
+// NewSupplier returns a [Supplier] for one shard, paced at [DefaultInterval] and [DefaultMinGap]. It returns an error
+// if shard is less than 1, or if source, plan or cache is nil. The cache must be initialized before the first cycle.
 func NewSupplier(shard int, source StepSource, plan *planner.Planner, cache *candidates.Cache) (*Supplier, error) {
 	if shard < 1 {
 		return nil, errors.New("shard must be positive, got %d", shard)
@@ -98,11 +94,16 @@ func NewSupplier(shard int, source StepSource, plan *planner.Planner, cache *can
 	return s, nil
 }
 
-// Shard is the shard this Supplier fills for.
+// Shard returns the shard that this Supplier fills.
 func (s *Supplier) Shard() int { return s.shard }
 
-// Cycle plans, fetches and pushes - sleeping first for whatever the cadence still owes - and reports what
-// happened. It never returns an error; see the package doc.
+// Cycle sleeps until the next push is due, then plans, fetches the planned steps, and replaces the shard's cached
+// candidates with them. The first cycle does not sleep. If the plan gives the shard nothing to dispatch, the cycle
+// fetches nothing and empties the shard's cached candidates.
+//
+// Cycle leaves the cached candidates as they are in three cases: the planner holds no report from the shard, because
+// its scan failed or did not run yet; the fetch fails; or ctx ends during the sleep. Only the last two set the result's
+// Err. A failed fetch does not remove the shard from the planner, since what it reported as due is still true.
 func (s *Supplier) Cycle(ctx context.Context) SupplyResult {
 	r := SupplyResult{GlobalBand: NoBand}
 	r.Slept = s.wait(ctx)

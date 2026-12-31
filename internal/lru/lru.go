@@ -14,18 +14,22 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package lru provides a small thread-safe LRU cache with a per-entry TTL.
+// Package lru provides a small LRU cache whose entries expire. It is safe for concurrent use.
 //
-// A count-bounded cache holds at most a number of entries, each expiring a fixed time after it was stored:
+// A cache made with [New] holds up to a number of entries, and each expires a fixed time after it was stored:
 //
 //	graphs := lru.New[string, *Graph](4096, 15*time.Minute)
 //	graphs.Store(key, g)
+//	g, ok := graphs.Load(key)
 //
-// A weighted cache is bounded by both a total weight the caller assigns to each entry (bytes, for a cache of
-// payloads) and an entry count, and an entry expires once it has gone unread for the idle time:
+// A cache made with [NewWeighted] is bounded by the total of the weights that the caller gives the entries, such as
+// their size in bytes, and by their number. Each entry expires once it has not been used for the idle time:
 //
 //	payloads := lru.NewWeighted[int, []byte](1<<30, 65536, 5*time.Minute)
 //	data, _ = payloads.LoadOrStoreWeighted(id, data, int64(len(data)))
+//
+// The cache has no goroutine of its own. An expired entry is never returned, but it can stay in memory, and count
+// toward the bounds, until it is loaded or evicted.
 package lru
 
 import (
@@ -34,7 +38,8 @@ import (
 	"time"
 )
 
-// Cache is a small thread-safe LRU with a per-entry TTL.
+// Cache is an LRU cache whose entries expire. Create one with [New] or [NewWeighted]: the zero value is not usable. It
+// is safe for concurrent use. Values are not copied, so all callers that load a key share its value.
 type Cache[K comparable, V any] struct {
 	mu         sync.Mutex
 	maxWeight  int64 // total weight allowed; non-positive = no bound by weight
@@ -54,8 +59,9 @@ type entry[K comparable, V any] struct {
 	lastUsed time.Time // when stored, or, for an idle TTL, last loaded
 }
 
-// New creates a cache bounded to maxEntries, each entry expiring ttl after it was stored. A non-positive
-// maxEntries disables eviction by count; a non-positive ttl disables expiry. Store each entry with Store.
+// New creates a cache of up to maxEntries entries, in which an entry expires once ttl has passed since it was stored,
+// however often it is loaded. Storing the key again starts its time over. If maxEntries is not positive, there is no
+// limit on the number of entries, and if ttl is not positive, entries do not expire.
 func New[K comparable, V any](maxEntries int, ttl time.Duration) *Cache[K, V] {
 	return &Cache[K, V]{
 		maxEntries: maxEntries,
@@ -66,9 +72,13 @@ func New[K comparable, V any](maxEntries int, ttl time.Duration) *Cache[K, V] {
 	}
 }
 
-// NewWeighted creates a cache bounded to a total weight of maxWeight and to maxEntries entries, each entry
-// expiring once it has gone unloaded for idle. Store each entry with StoreWeighted or LoadOrStoreWeighted,
-// giving its weight. A non-positive bound disables it; a non-positive idle disables expiry.
+// NewWeighted creates a cache of up to maxEntries entries with a total weight of up to maxWeight, in which an entry
+// expires once it has not been used for the idle time. Loading an entry, storing it and adding to its weight all count
+// as a use. If either bound is not positive, that bound does not apply, and if idle is not positive, entries do not
+// expire.
+//
+// Store each entry with StoreWeighted or LoadOrStoreWeighted, which take its weight. In a cache with an idle time, each
+// call that stores an entry or adds weight also removes the expired ones.
 func NewWeighted[K comparable, V any](maxWeight int64, maxEntries int, idle time.Duration) *Cache[K, V] {
 	return &Cache[K, V]{
 		maxWeight:  maxWeight,
@@ -81,7 +91,8 @@ func NewWeighted[K comparable, V any](maxWeight int64, maxEntries int, idle time
 	}
 }
 
-// Load returns the value for key if present and not expired, marking it most-recently-used.
+// Load returns the value under key and marks it as the most recently used. It reports false if the key is absent or
+// expired.
 func (c *Cache[K, V]) Load(key K) (V, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -92,15 +103,15 @@ func (c *Cache[K, V]) Load(key K) (V, bool) {
 	return zero, false
 }
 
-// Store inserts or updates key with a weight of one, evicting the least-recently-used entries when over
-// capacity.
+// Store stores value under key with a weight of one, replacing any value there, and evicts the least recently used
+// entries until the cache fits its bounds.
 func (c *Cache[K, V]) Store(key K, value V) {
 	c.StoreWeighted(key, value, 1)
 }
 
-// StoreWeighted inserts or updates key with the given weight, evicting the least-recently-used entries until
-// the cache fits its bounds. A value heavier than the whole weight bound is not stored, and any entry already
-// under key is removed. A non-positive weight is charged as one.
+// StoreWeighted stores value under key with the given weight, replacing any value there, and evicts the least recently
+// used entries until the cache fits its bounds. A value heavier than the cache's whole weight bound is not stored, and
+// the entry that was under key is removed. A weight below one counts as one.
 func (c *Cache[K, V]) StoreWeighted(key K, value V, weight int64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -125,9 +136,9 @@ func (c *Cache[K, V]) StoreWeighted(key K, value V, weight int64) {
 	c.evict()
 }
 
-// LoadOrStoreWeighted returns the live value under key, marking it most-recently-used, and reports true.
-// Otherwise it stores value with the given weight, as StoreWeighted does, and returns it with false - even
-// when value was too heavy to keep. A non-positive weight is charged as one.
+// LoadOrStoreWeighted returns the value under key and true, and marks it as the most recently used, if the key is
+// present and not expired. The value and weight given are then ignored. Otherwise it stores the given value, as
+// StoreWeighted does, and returns that value and false, even if the value was too heavy to be stored.
 func (c *Cache[K, V]) LoadOrStoreWeighted(key K, value V, weight int64) (V, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -142,9 +153,12 @@ func (c *Cache[K, V]) LoadOrStoreWeighted(key K, value V, weight int64) (V, bool
 	return value, false
 }
 
-// AddWeight adds delta to the weight of the entry under key, if present, marking it most-recently-used (and,
-// for an idle TTL, used now), and evicts the least-recently-used entries until the cache fits its bounds. An
-// entry made heavier than the whole weight bound is removed.
+// AddWeight adds delta to the weight of the entry under key, which counts as a use of the entry, and evicts the least
+// recently used entries until the cache fits its bounds. If the entry becomes heavier than the cache's whole weight
+// bound, it is removed. AddWeight does nothing if the key is absent.
+//
+// An entry that has expired and was not removed yet is still present here. In a cache with an idle time, adding to its
+// weight makes it available again.
 func (c *Cache[K, V]) AddWeight(key K, delta int64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -166,14 +180,14 @@ func (c *Cache[K, V]) AddWeight(key K, delta int64) {
 	c.evict()
 }
 
-// Weight returns the total weight of the entries held, expired ones included until they are removed.
+// Weight returns the total weight of the entries held, including expired ones that were not removed yet.
 func (c *Cache[K, V]) Weight() int64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.weight
 }
 
-// Len returns the number of entries held, expired ones included until they are removed.
+// Len returns the number of entries held, including expired ones that were not removed yet.
 func (c *Cache[K, V]) Len() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()

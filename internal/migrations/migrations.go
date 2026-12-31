@@ -14,15 +14,16 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package migrations holds the engine's SQL schema: the live tables' migrations, and the migrations that make and
-// alter one day's pair of archive tables.
+// Package migrations holds the engine's SQL schema as migrations for sequel's DB.Migrate: those of the live tables, and
+// those that make and alter the two archive tables of one day. Package database runs the live ones as it opens a shard.
+// This makes the tables of an archive day, or brings them up to date, and names one of them in a query:
 //
-//	err := db.Migrate(ctx, sequenceName, migrations.Live())
 //	dayFS, err := migrations.ArchiveDay(migrations.Archive(), day)
 //	err = db.Migrate(ctx, migrations.SequenceName(day), dayFS)
-//	rows := "SELECT ... FROM " + migrations.StepsTable(day)
+//	query := "SELECT COUNT(*) FROM " + migrations.StepsTable(day)
 //
-// A day is a count of days since 2000-01-01 UTC, of whatever length the caller counts in.
+// A day is identified by the number of days since 2000-01-01 UTC. The caller decides how long a day is, and must use
+// the same length throughout for one database.
 package migrations
 
 import (
@@ -52,20 +53,23 @@ var (
 	archive = mustSub(archiveFiles, "archive")
 )
 
-// Live returns the migrations of the live tables, numbered 1.sql, 2.sql and so on.
+// Live returns the migrations of the live tables, numbered 1.sql, 2.sql and so on. Always run them under the same
+// sequence name: under a new one they would all run again, against tables that exist.
 func Live() fs.FS {
 	return live
 }
 
-// Archive returns the migrations that make and alter a day's archive tables, numbered 1.sql, 2.sql and so on as
-// their own sequence. They name the day's tables dwarf_flows_archive and dwarf_steps_archive, which ArchiveDay
-// replaces; every statement in them is idempotent.
+// Archive returns the migrations that make and alter a day's archive tables, numbered 1.sql, 2.sql and so on. Do not
+// run them as they are: they name the tables dwarf_flows_archive and dwarf_steps_archive, which stand for those of a
+// day, and [ArchiveDay] puts in the names of one. Every statement in them can run again, so a run that failed partway
+// is completed by the next.
 func Archive() fs.FS {
 	return archive
 }
 
-// ArchiveDay returns the archive migrations in fsys, Archive() outside tests, for one day: every file with the day's
-// table names in place of the stand-ins, to run as the sequence SequenceName(day).
+// ArchiveDay returns the archive migrations for one day, to run under the sequence name [SequenceName] gives for it.
+// They are the files of fsys, which is [Archive] outside tests, with the tables and their indexes named for the day.
+// The error is one of reading fsys, which Archive does not cause.
 func ArchiveDay(fsys fs.FS, day int) (fs.FS, error) {
 	entries, err := fs.ReadDir(fsys, ".")
 	if err != nil {
@@ -84,16 +88,17 @@ func ArchiveDay(fsys fs.FS, day int) (fs.FS, error) {
 	return out, nil
 }
 
-// FlowsTable is the name of a day's archive table of flows.
+// FlowsTable returns the name of a day's archive table of flows. The table may not exist.
 func FlowsTable(day int) string { return flowsName + "_" + strconv.Itoa(day) }
 
-// StepsTable is the name of a day's archive table of steps.
+// StepsTable returns the name of a day's archive table of steps. The table may not exist.
 func StepsTable(day int) string { return stepsName + "_" + strconv.Itoa(day) }
 
-// SequenceName is the migration sequence of a day's archive tables.
+// SequenceName returns the name of the migration sequence of a day's archive tables. Each day has its own.
 func SequenceName(day int) string { return sequencePrefix + strconv.Itoa(day) }
 
-// DayOfTable returns the day of a day's archive table, by its name, and false for any other table.
+// DayOfTable returns the day that an archive table of flows or steps belongs to, by the name of the table. It returns
+// false for the name of any other table, one that only resembles an archive table's included.
 func DayOfTable(name string) (int, bool) {
 	for _, prefix := range []string{flowsName, stepsName} {
 		digits, ok := strings.CutPrefix(name, prefix+"_")

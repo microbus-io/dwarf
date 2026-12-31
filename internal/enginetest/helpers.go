@@ -27,21 +27,20 @@ import (
 	"github.com/microbus-io/testarossa"
 )
 
-// NoopHost is a Host that does nothing - LoadGraph returns no graph and ExecuteTask is a no-op. It
-// satisfies the engine's Host interface structurally (the methods reference only workflow types, so this
-// package needs no import of engine), and is used by tests that stand an engine up purely to exercise
-// wiring/config paths where no task ever runs.
+// NoopHost is an engine.Host that does nothing. It is for a test that only starts and configures an engine: it has no
+// graphs, so Create and Run return an error with status 404.
 type NoopHost struct{}
 
+// LoadGraph returns no graph and no error, which the engine reports as a graph that does not exist.
 func (NoopHost) LoadGraph(ctx context.Context, name string) (*workflow.Graph, error) { return nil, nil }
+
+// ExecuteTask succeeds without doing anything.
 func (NoopHost) ExecuteTask(ctx context.Context, name string, flow *workflow.Flow) error {
 	return nil
 }
 
-// WaitUntil polls cond until it returns true or timeout elapses, returning cond's final value. A generic
-// timing helper with no engine dependency; the cadence (5ms) is fine-grained enough for test observation
-// without busy-spinning. The timeout is a "did it hang" ceiling and stretches under -race like the other
-// helpers' ceilings, so pass it unscaled.
+// WaitUntil calls cond every 5 milliseconds until it returns true or the timeout passes, and reports whether it did. It
+// does not fail the test, so assert its result. Under -race the timeout is 5 times as long, so pass it unscaled.
 func WaitUntil(t *testing.T, timeout time.Duration, cond func() bool) bool {
 	t.Helper()
 	deadline := time.Now().Add(timeout * testTimeoutScale)
@@ -54,7 +53,9 @@ func WaitUntil(t *testing.T, timeout time.Duration, cond func() bool) bool {
 	return cond()
 }
 
-// FlowStatus returns the flow's current status column, read by direct SQL on the flow's shard.
+// FlowStatus returns the status of a flow as its row in the live tables has it, read with SQL and not through the
+// engine's operations. If the flow is not there, because it was deleted or archived, the test fails and FlowStatus
+// returns an empty string. A malformed key or a shard that the engine does not have ends in a panic.
 func FlowStatus(t *testing.T, e Engine, flowKey string) string {
 	t.Helper()
 	assert := testarossa.For(t)
@@ -68,7 +69,9 @@ func FlowStatus(t *testing.T, e Engine, flowKey string) string {
 	return status
 }
 
-// CountRows runs a COUNT(*)-style query on the given shard and returns the scalar count (-1 on a shard error).
+// CountRows runs a query that returns a single number, such as a SELECT COUNT(*), on the given shard, and returns that
+// number. If the query fails, the test fails and CountRows returns 0. If the engine does not have the shard, the test
+// fails and CountRows returns -1.
 func CountRows(t *testing.T, e Engine, shard int, query string, args ...any) int {
 	t.Helper()
 	assert := testarossa.For(t)
@@ -82,14 +85,14 @@ func CountRows(t *testing.T, e Engine, shard int, query string, args ...any) int
 	return n
 }
 
-// Lister is the slice of *engine.Engine's exported surface the list helpers use.
+// Lister holds the operations of *engine.Engine that [ListAll] uses.
 type Lister interface {
 	ListOpen(ctx context.Context, query workflow.Query) ([]workflow.FlowSummary, error)
 	ListClosed(ctx context.Context, query workflow.Query) ([]workflow.FlowSummary, error)
 }
 
-// Recent returns query with a window over the last day, reaching an hour past now, and a Limit of 1,000, each only where
-// the query sets none of its own.
+// Recent returns query with a FromTime a day ago, a ToTime an hour from now, and a Limit of 1,000, each only if query
+// leaves it zero.
 func Recent(query workflow.Query) workflow.Query {
 	if query.FromTime.IsZero() {
 		query.FromTime = time.Now().Add(-24 * time.Hour)
@@ -103,9 +106,12 @@ func Recent(query workflow.Query) workflow.Query {
 	return query
 }
 
-// ListAll returns the flows Recent(query) matches in every status: the live tables' (accessors.ListLive), then
-// ListClosed's, a flow archived between the two calls listed once. ListClosed is asked only for a status that may be
-// archived, or none. A test sees in it a flow it just closed, which is in neither public list until it is archived.
+// ListAll returns the open flows, the closed flows that are not archived yet, and the archived flows that match query,
+// with the defaults of [Recent]. Use it to find a flow that a test just closed, since neither ListOpen nor ListClosed
+// returns a flow between its close and its archiving.
+//
+// The archived flows come after the others, and each flow is listed once. The Limit applies to the two groups
+// separately, so ListAll can return up to twice as many flows.
 func ListAll(ctx context.Context, e Lister, query workflow.Query) ([]workflow.FlowSummary, error) {
 	query = Recent(query)
 	all, err := accessors.ListLive(e, ctx, query)

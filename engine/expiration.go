@@ -30,16 +30,23 @@ import (
 	"github.com/microbus-io/sequel"
 )
 
-// SetFlowExpiration sets how long after its creation a flow may still be running or interrupted. A flow still running or
-// interrupted once it is older than d is terminated, with its subgraphs, as Terminate does, and its TerminateReason
-// says it expired - unless a caller terminated it first, whose reason stands. Once it has closed it is deleted, not
-// archived: Snapshot and Await report the terminated outcome until the deletion, within a few minutes, and a
-// not-found error after it. The check runs every hour, or every half of d when that is shorter (at least a minute
-// apart), so a flow is terminated up to that long after it expires. 0, the default, never expires a flow.
+// SetFlowExpiration sets how long a flow may stay open, that is running or interrupted, before the engine terminates
+// it. The default is 0, which never does. It is a safeguard against forgotten flows, not a deadline for a single one.
 //
-// A flow created by Continue or Fork counts from its own creation. Use the same value on every replica sharing a
-// database: any replica dispatching a shard may expire its flows, so the smallest value in the fleet wins. A value
-// under a millisecond counts as one. Construction-time only.
+// A flow that is still open at the age of d, counted from its creation, is terminated with its subgraphs, as Terminate
+// does. Its TerminateReason says that it expired, unless a caller had already terminated it with another reason. A flow
+// made by Continue or Fork counts from its own creation, and a subgraph has no age of its own: it ends with the flow
+// that called it.
+//
+// The engine checks every hour, or every half of d if that is shorter, but at least a minute apart. A flow can
+// therefore stay open that much longer than d.
+//
+// An expired flow is deleted rather than archived. For up to a few minutes after it closes, Snapshot and Await still
+// return its terminated outcome, and then a 404.
+//
+// Use the same value on every replica that shares a database, since any of them may apply its own to all flows. It
+// returns a 400 if d is negative, and a positive d under a millisecond counts as one. Call it before Startup: once the
+// engine has started, or Shutdown has been called, it returns a 409.
 func (e *Engine) SetFlowExpiration(d time.Duration) error {
 	if e.configFrozen() {
 		return errSetAfterStartup("flow expiration")

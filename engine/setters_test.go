@@ -50,7 +50,7 @@ func TestSetters_ConstructionTimeOnly(t *testing.T) {
 	for _, err := range []error{
 		e.SetShard(ShardSpec{Index: 2, DSN: "file:other.sqlite"}), // shard set is immutable after Startup
 		e.SetMaxWorkers(8),
-		e.SetEngineID(12345),         // id is registered at Startup and baked into signal-echo suppression
+		e.SetEngineID(12345),         // the id is the key of the registry rows made at Startup
 		e.SetStateCacheSize(1 << 20), // the replica's one cache is sized at Startup
 		e.SetHost(noopHost{}),
 		e.SetLogger(nil),

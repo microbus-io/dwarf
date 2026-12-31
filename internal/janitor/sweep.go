@@ -27,15 +27,15 @@ import (
 	"go.opentelemetry.io/otel/metric"
 )
 
-// DefaultSweepOverdue is how long past its due time a root waits before a sweep behind a fast job takes it: the steal
-// grace, long enough for what failed a root - a Fork holding it, contention, a connection lost - to have cleared.
+// DefaultSweepOverdue is how long past its due time a root waits, by default, before a sweep takes it. The wait gives
+// what kept the fast job from taking the root, such as a lost connection or a Fork that held it, time to clear.
 const DefaultSweepOverdue = 30 * time.Second
 
 // sweepFailureLimit is how many batches a round of a sweep may fail before it gives way to the job's idle wait.
 const sweepFailureLimit = 8
 
 // heldLogLimit is how many held roots a sweep logs; the gauge counts the rest. A sweep through an outage holds every
-// root it takes, up to sweepFailureLimit a second.
+// root it takes, up to sweepFailureLimit a round.
 const heldLogLimit = 8
 
 // The kinds of the sweep gauges, one per sweep job: the trees it sweeps.
@@ -45,7 +45,8 @@ const (
 	kindRetention = "retention"
 )
 
-// HeldRootsDescription is the sweep gauge's description, the same for every kind.
+// HeldRootsDescription is the description of the dwarf_archive_held_roots gauge, which every sweep and live retention
+// report.
 const HeldRootsDescription = "Roots a sweep failed on singly: the larger of the current sweep's count and the last complete one's. Per replica, shard, kind and job: a replica's jobs of one kind hold disjoint roots, but two replicas can hold the same one, so aggregate replicas with max, not sum. Resets at restart or handoff."
 
 // sweep is a sweep job's account of its sweeps: whether one is under way, how many roots its next batch takes, and what

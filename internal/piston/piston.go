@@ -14,29 +14,25 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package piston supplies step candidates from one shard. One piston works one shard, firing the same two
-// cycles over and over against its own database on its own clock, with no barrier against its peers; an
-// engine with N shards runs N of them.
+// Package piston supplies step candidates from one shard. One [Piston] works one shard, in cycles that repeat against
+// that shard's database on a pace of their own. An engine with N shards runs N of them, and none waits for another.
 //
-// A piston is a CONSUMER of its database, never the owner: the handle is passed in already open and is
-// closed by whoever opened it, so there is no Open, no Close, and no say over pool sizes. It owns the two
-// supply loops, the two queries behind them, and its instruments; it borrows the planner and the candidate
-// cache, both shared with every other piston on the replica.
+// The shard arrives open, and whoever opened it closes it, once Run has returned. The planner and the candidate cache
+// are shared with the replica's other pistons.
 //
-// Run blocks and drives both loops until its context ends, each on its own goroutine and its own cadence:
+// Run drives two loops until its context ends, each on its own goroutine and at its own pace:
 //
-//	tally  (paced by the pipeline) -> record -> repeat
-//	supply (paced by the pipeline) -> record -> repeat
+//   - The tally loop reports to the planner what the shard has due.
+//   - The supply loop takes the shard's part of the plan, loads those steps, and puts them into the cache.
 //
-// Liveness reports whether the piston is turning, for an owner that publishes this replica's liveness
-// somewhere the fleet can see it.
+// Both only read the database. The steps are claimed by whoever takes them from the cache.
 //
-// SetIdle(true) skips both loops entirely, which is the await-only replica: it keeps holding connections,
-// but claims no work and reports itself idle. Going idle withdraws the shard from the shared planner and
-// empties its cache partition, so nothing is left claiming a band this piston no longer reports on.
+// Liveness reports whether the piston is turning, for an owner that publishes that to other replicas.
 //
-// Every Set* is live: the owner may re-derive any of them while Run is in flight. SetIdle is the one that
-// takes both loops to do properly - see its own doc.
+// SetIdle(true) stops both loops from working, for a replica that holds connections to the shard but claims no steps
+// there. It also removes the shard from the planner and empties its part of the cache.
+//
+// Every Set method is safe to call while Run runs, as is every getter.
 package piston
 
 import (
@@ -95,10 +91,10 @@ type instruments struct {
 	stolen        metric.Int64Counter
 }
 
-// Piston runs one shard's two supply loops and its heartbeat.
+// Piston runs the two loops that supply one shard's candidates. Create it with [New].
 //
-// Run spawns a goroutine per loop and blocks until both return. Every Set* is safe to call from another
-// one, at any time.
+// Every Set method and every getter are safe to call from any goroutine at any time. Run, Cycle, TallyCycle and
+// SupplyCycle are not safe to run at the same time as one another.
 type Piston struct {
 	shard int
 	// shardAttr labels every instrument this piston records, built once because the shard is immutable
@@ -176,13 +172,16 @@ type bandLag struct {
 	at    time.Time // when that band's statement was sent, the instant its NOW_UTC() approximates
 }
 
-// New returns a piston for one already-open shard: its queries run on the shard's database, take the shard's
-// priority turns, and keep to the residue class the shard reports. Each loop stamps its turns once per CYCLE rather
-// than once per query, which for the supply loop means the plan and the fetch share one stamp: re-stamping between
-// them would make the fetch look like a newer arrival than the plan it is resolving. The two LOOPS are stamped
-// separately, and that is correct - they are separate units of work on separate clocks. It reports through d: its
-// logger, its seams, and its meter, on which it creates its instruments (one it cannot create is logged and
-// records nothing). The planner and cache are shared with this replica's other pistons and are not owned here.
+// New returns a piston for one shard that is already open. Its queries run on the shard's database, take the shard's
+// priority turns, and keep to the share of the steps that the shard's Residency gives this replica. If the shard gives
+// none, it selects every step. plan and cache are shared with the replica's other pistons, and the cache must have been
+// initialized.
+//
+// d supplies the logger, the test seams and the meter for the piston's instruments. A nil d gives none of them. If an
+// instrument cannot be created, New logs the error and goes on without it.
+//
+// A new piston is not idle, and has the defaults of SetStealAfter, SetMaxPriority and the two cadences. New returns an
+// error only for a nil argument other than d, or a shard without a valid index or database.
 func New(sh *database.Shard, d *diagnostics.Diags, plan *planner.Planner, cache *candidates.Cache) (*Piston, error) {
 	if sh == nil {
 		return nil, errors.New("shard is required")
@@ -222,31 +221,20 @@ func New(sh *database.Shard, d *diagnostics.Diags, plan *planner.Planner, cache 
 	return p, nil
 }
 
-// Shard is the shard this piston works.
+// Shard is the index of the shard that this piston works.
 func (p *Piston) Shard() int { return p.shard }
 
-// SetIdle puts the piston in or out of idle. An idling piston runs no cycle and claims no work, so
-// Liveness reports it idle and its owner can keep this replica counted for the connections it holds while
-// excluding it from anything that divides work.
+// SetIdle makes the piston idle, or lets it work again. A piston is not idle by default. An idle piston runs no cycle,
+// and Liveness reports it as idle, so that its owner can keep this replica out of whatever divides the work of the
+// shard.
 //
-// The default is NOT idle: a fresh piston dispatches, which is the common case, and a zero value that
-// silently did nothing would be the worse default.
+// Going idle removes the shard from the planner, so that its due work no longer holds back worse priorities on the
+// replica's other shards, and empties its part of the cache. A cycle in flight goes on and may put either back. Run
+// removes them again once the cycle ends, so without Run, end the cycle first.
 //
-// "Idle" here is a configured MODE, distinct from the refill sense of the word (nothing is due), which
-// is a circumstance a dispatching piston meets all the time.
+// After SetIdle(false), Run resumes within a second.
 //
-// GOING IDLE WITHDRAWS THIS SHARD, and it must: the planner's contract is that every shard either tallies
-// or clears each cycle, and an idle piston does neither, so its last tally would stand forever. The
-// planner is shared with this replica's other pistons, so a stale claim on a better band that fills the
-// batch is the documented wedge - every live piston finds no capacity left to spill into and dispatches
-// nothing, indefinitely. Benign only if every piston is idle, and this setter is per-piston, so the API permits the
-// bad case. The cache partition goes for the same reason an empty plan clears it: nothing here is
-// dispatchable, so every cached candidate is a dead hint a worker would pop and burn a claim round-trip on.
-//
-// Both are the same positive statement an empty plan makes, so both use the same two calls. They are the
-// PROMPT half only: a cycle already in flight can re-tally or re-push after them, so each loop withdraws
-// again on its way into idle - see runTallier. This setter alone is not sufficient, and is not the thing to
-// reach for if that withdrawal ever needs strengthening.
+// Idle is a mode that the owner sets. A piston that finds nothing due is not idle in this sense.
 func (p *Piston) SetIdle(idle bool) {
 	p.idle.Store(idle)
 	if idle {
@@ -256,24 +244,19 @@ func (p *Piston) SetIdle(idle bool) {
 	}
 }
 
-// Idle reports whether the piston is idling.
+// Idle reports whether SetIdle made the piston idle. A cycle that was in flight then may still be running.
 func (p *Piston) Idle() bool { return p.idle.Load() }
 
-// SetStealAfter sets how many cycle periods a step outside this replica's residue class must have been DUE
-// before this replica will select it at all - and even then only for the slots its own class could not
-// fill, since the fetch ranks admitted steps by residue distance. Zero or negative disables stealing,
-// restoring strict residue partitioning.
+// SetStealAfter sets how long this replica leaves the steps of the shard's other dispatchers alone, for when one of
+// them is too slow to take its own share. periods counts cycles, by the slower of the two loops and at 20 milliseconds
+// each or more. The default is 4. Zero or less disables stealing, and the replica then selects only its own share.
 //
-// WHAT IT IS FOR. Partitioning hands each replica a disjoint class of step ids, which is what keeps peers
-// from racing for the same rows - but it also means a replica that is slow rather than DEAD keeps its class
-// while being unable to serve it, and nobody else will look at those steps. Measured on a three-replica
-// fleet with one replica crippled: throughput collapsed to a third of what the same fleet did with that
-// replica REMOVED from the divisor entirely, with its class aging past 30s while its healthy peers sat at a
-// third of a core. Two independent cripplings - a one-worker capacity cap and 10ms of injected latency -
-// produced the same cap, so it is a property of the partitioning rather than of how a replica goes slow.
+// Once a step has been due for that long, one designated dispatcher other than its owner may select it, and after twice
+// that long every dispatcher may. Even then this replica prefers its own: for each fairness key it takes steps of
+// others only where its own do not fill the plan. It has no effect while the shard gives this replica no share of its
+// own, since the replica then selects every step.
 //
-// It fails open on every axis: stealing only ever ADMITS rows, the claim CAS still grants every step, and a
-// replica whose own class can fill its batch ranks every foreign row behind its own and keeps none of them.
+// Stealing is safe at any setting, since only a claim gives a replica the step.
 func (p *Piston) SetStealAfter(periods int) {
 	if periods < 0 {
 		periods = 0
@@ -281,42 +264,37 @@ func (p *Piston) SetStealAfter(periods int) {
 	p.stealAfter.Store(int32(periods))
 }
 
-// StealAfter is the current steal grace in cycle periods; zero means stealing is off.
+// StealAfter is how many cycles a step of another dispatcher must have been due before this replica may select it, or 0
+// if stealing is off.
 func (p *Piston) StealAfter() int { return int(p.stealAfter.Load()) }
 
-// DefaultMaxPriority is the worst band a fresh piston counts.
+// DefaultMaxPriority is the worst priority that a new piston ranks on its own, until SetMaxPriority changes it.
 const DefaultMaxPriority = 5
 
-// SetMaxPriority sets the worst band the scan counts on its own: priorities run 1..maxBand. Work at a priority
-// beyond it is counted together as one overflow band and served after every band in the range. Every piston on
-// every replica sharing the shard should use the same value. A value below 1 is taken as 1. Read once per scan,
-// so it is safe to call on a running piston.
+// SetMaxPriority sets the worst priority that is ranked on its own, so that priorities run from 1 to maxBand. Steps
+// with a worse one are not lost: they are served after all of those, in the order of their priorities. A value below 1
+// counts as 1.
+//
+// Every replica that dispatches the shard should use the same value. Keep it small, since every scan counts each
+// priority separately, whether or not it has work. Set it before Run.
 func (p *Piston) SetMaxPriority(maxBand int) {
 	p.maxPriority.Store(int32(min(max(1, maxBand), math.MaxInt32)))
 }
 
-// MaxPriority is the worst band the scan counts.
+// MaxPriority is the worst priority that is ranked on its own, 5 by default.
 func (p *Piston) MaxPriority() int { return int(p.maxPriority.Load()) }
 
-// Liveness reports whether this piston is turning, for an owner that publishes the fact somewhere the
-// fleet can see it: the count of tally cycles completed so far, whether either loop is working right now,
-// and whether the piston is idling.
+// Liveness reports whether this piston is turning, for an owner that publishes that to other replicas.
 //
-// A COUNTER rather than a "since you last asked" flag, and that is the load-bearing part. A consuming
-// getter would create a contract - call it exactly once per publication, from exactly one caller - and any
-// second caller, a metric or a test, would silently clear the evidence and leave a healthy piston reading
-// as stalled. Holding the previous count is the reader's business, so this is a pure read that may be
-// called any number of times.
+// turns advances by one whenever both loops have completed a cycle without an error since it last advanced. It stops if
+// either loop keeps failing, since the piston then serves nothing even though the other goes on. A cycle that finds
+// nothing due counts. Keep the previous value and compare: the call only reads, so any number of callers can use it.
 //
-// The count advances only once BOTH loops have completed a cycle since it last advanced, because a turn has to
-// mean this piston can both LOOK at its shard and SERVE it. Taking it from either loop alone, or from the minimum
-// of their lifetime counts, reads a piston that serves nothing as alive - see tallyTurns.
+// busy is whether a loop has been in the work of its current cycle for longer than its own period, which is at least 20
+// milliseconds. A scan of a deep backlog can take many seconds, and the piston still serves the shard meanwhile. A
+// query that hangs also reads as busy, until its deadline ends it, 10 minutes by default.
 //
-// A loop inside its QUERIES counts, because a scan can legitimately run for tens of seconds on a deep
-// backlog where the executor cannot early-stop, and a piston in the middle of one is plainly still serving.
-// It is deliberately the queries and not the whole cycle: a cycle spends most of a healthy wall clock
-// asleep in its pace, so counting that would make busy permanently true and turn this into "the loop is
-// alive".
+// idle is what Idle reports.
 func (p *Piston) Liveness() (turns uint64, busy, idle bool) {
 	// Busy means a loop has been in its queries LONGER THAN ONE CYCLE PERIOD, not merely that one is. A
 	// cycle that fails instantly is also briefly in its queries, and a reader sampling on its own clock
@@ -336,14 +314,14 @@ func (p *Piston) Liveness() (turns uint64, busy, idle bool) {
 	return p.turns.Load(), busy, p.idle.Load()
 }
 
-// DispatchLag is how long the most overdue step this piston can see, at a band the plan reaches, has been
-// due, as of now: what the last completed band scan read, plus the time since it read it. ok is false until a
-// scan has completed, and while the piston is idle.
+// DispatchLag is how long the shard's most overdue step has been due, as of now: what the last successful scan read,
+// plus the time since. It therefore keeps growing while scans fail or take long, and even on a healthy shard reads up
+// to the time between two scans. It is zero if that scan found nothing due. ok is false until a scan has succeeded, and
+// while the piston is idle.
 //
-// It covers what the scan covers - the shard's due bands up to where they fill the cache, this replica's
-// residue class and foreign steps due past the steal grace - so the maximum across a shard's dispatchers is
-// the shard's figure. It reads zero when nothing is due, and leaves out every band worse than the planner's
-// reach: that work is held back by strict priority, not waiting on dispatch.
+// It covers the steps that this replica may select: its own share, and steps of other dispatchers that have been due
+// for long enough to steal. The maximum over the shard's dispatchers is the figure for the shard. It leaves out
+// priorities that the replica's plan does not reach, since better ones fill it: that work is held back by its priority.
 func (p *Piston) DispatchLag() (lag time.Duration, ok bool) {
 	r := p.lag.Load()
 	if r == nil || p.idle.Load() {
@@ -359,34 +337,36 @@ func (p *Piston) DispatchLag() (lag time.Duration, ok bool) {
 	return lag, true
 }
 
-// SetTallyCadence and SetSupplyCadence pace the two loops SEPARATELY, and there is deliberately no setter
-// for both at once.
+// SetTallyCadence sets the pace of the tally loop, which scans what the shard has due. interval is the time from the
+// start of one cycle to the start of the next. minGap is the least time from the end of one to the start of the next,
+// and holds if a cycle takes longer than the interval. A value of 0 or less removes that limit. The defaults are 50 and
+// 20 milliseconds.
 //
-// The loops are independent by design - the whole reason the piston has two - so "the" cycle period is not a
-// quantity that exists here. A single knob over both would let an owner express a cadence it does not mean,
-// and would tempt anything inside this package into keying a threshold off whichever loop the facade
-// happened to report; both are mistakes this API is shaped to make unavailable. Anything reasoning about how
-// often a loop comes round asks that loop, through Period().
-//
-// Both are live: the values are read once per cycle rather than captured, so an owner re-deriving them takes
-// effect on the very next cycle of each loop without a restart.
+// It has no effect on the supply loop, which has a pace of its own. A new value applies from the next time that the
+// loop begins to wait. The longer period of the two loops also sets how long SetStealAfter waits.
 func (p *Piston) SetTallyCadence(interval, minGap time.Duration) {
 	p.tallier.SetInterval(interval)
 	p.tallier.SetMinGap(minGap)
 }
 
-// TallyCadence is the tally loop's configured pacing.
+// TallyCadence is the pace of the tally loop, as set by SetTallyCadence.
 func (p *Piston) TallyCadence() (interval, minGap time.Duration) {
 	return p.tallier.Interval(), p.tallier.MinGap()
 }
 
-// SetSupplyCadence paces the supply loop; see SetTallyCadence.
+// SetSupplyCadence sets the pace of the supply loop, which fills the cache from the plan. interval is the time from the
+// start of one cycle to the start of the next. minGap is the least time from the end of one to the start of the next,
+// and holds if a cycle takes longer than the interval. A value of 0 or less removes that limit. The defaults are 50 and
+// 20 milliseconds.
+//
+// It has no effect on the tally loop, which has a pace of its own. A new value applies from the next time that the loop
+// begins to wait. The longer period of the two loops also sets how long SetStealAfter waits.
 func (p *Piston) SetSupplyCadence(interval, minGap time.Duration) {
 	p.supplier.SetInterval(interval)
 	p.supplier.SetMinGap(minGap)
 }
 
-// SupplyCadence is the supply loop's configured pacing.
+// SupplyCadence is the pace of the supply loop, as set by SetSupplyCadence.
 func (p *Piston) SupplyCadence() (interval, minGap time.Duration) {
 	return p.supplier.Interval(), p.supplier.MinGap()
 }
@@ -434,22 +414,15 @@ func newInstruments(m metric.Meter) (*instruments, error) {
 	return inst, nil
 }
 
-// Run drives both of the piston's loops until ctx is cancelled - one goroutine each, on independent
-// cadences - and blocks until both have returned. A caller runs it in a goroutine and waits on its own
-// WaitGroup.
+// Run drives both loops until ctx ends, and blocks until both have returned, so run it on a goroutine of its own. Both
+// loops only read the database, so it is safe to cancel ctx in the middle of a query. The first cycle of each starts at
+// once, and a failed cycle is logged and followed by the next.
 //
-// TWO LOOPS RATHER THAN ONE, because the band scan is O(due rows at the band) on every dialect (see
-// ScanBand) and nothing in its tally early-stops. A single loop would let a deep backlog's scan set the
-// whole cycle's period and therefore the rate candidates reach the workers - supplying least exactly when
-// the backlog is deepest. Kept apart, the supply loop turns at its own cadence on whatever the planner
-// already holds while a long scan runs beside it, and what a slow scan costs is the FRESHNESS of the
-// fairness tally, which is the cheap thing to be stale about.
+// The loops do not wait for each other. While a long scan runs on a deep backlog, the supply loop goes on from the last
+// tally, so candidates keep coming but the shares between fairness keys are less current.
 //
-// It publishes nothing about this replica's liveness itself - Liveness is a pure read an owner samples on
-// its own cadence, which is what keeps how often that is published independent of how long a cycle takes.
-// The independence is a correctness requirement rather than tidiness: a liveness signal gated on a cycle
-// RETURNING would let one deep-backlog scan drop a perfectly healthy replica out of its own fleet - which
-// should mean "the process is stuck", nothing less.
+// When Run returns, the shard's last tally can still be in the planner and its candidates in the cache. If the
+// replica's other pistons go on, call SetIdle(true) after Run has returned.
 func (p *Piston) Run(ctx context.Context) {
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -546,22 +519,22 @@ func (p *Piston) fireCheckpoint(ctx context.Context, name string) {
 	p.diags.CheckpointBy(ctx, name, p.shard)
 }
 
-// Cycle runs exactly one tally cycle and then one supply cycle - each paced as always - and returns both
-// results. It is the HAND-DRIVEN shape, for a caller that wants a full round trip at a moment of its own
-// choosing; Run does not do this, it turns the two loops independently.
+// Cycle runs one tally cycle and then one supply cycle, and returns both results. It waits for the pace of each loop
+// first. Use it to drive the piston by hand instead of with Run. Errors are in the results and are not logged.
 //
-// NOT safe to call concurrently with Run, or with itself: each loop's cadence timestamps are
-// single-goroutine state. A caller that drives cycles by hand should idle the piston first.
+// Do not call it while Run runs. An idle piston is no exception, since a cycle of Run that was in flight when it became
+// idle may still be going on. Cycle itself runs even if the piston is idle.
 func (p *Piston) Cycle(ctx context.Context) (pipeline.TallyResult, pipeline.SupplyResult) {
 	tr := p.TallyCycle(ctx)
 	sr := p.SupplyCycle(ctx)
 	return tr, sr
 }
 
-// SupplyCycle runs exactly ONE supply cycle - paced as always - records it, and returns what happened.
-// runSupplier is this in a loop.
+// SupplyCycle runs one cycle of the supply loop, after waiting for its pace, and returns what happened. An error is in
+// the result and is not logged. If the shard has no tally in the planner, or the query fails, its part of the cache
+// stays as it was.
 //
-// NOT safe to call concurrently with Run or with itself; see Cycle.
+// Do not call it while Run runs, or at the same time as itself.
 func (p *Piston) SupplyCycle(ctx context.Context) pipeline.SupplyResult {
 	p.fireCheckpoint(ctx, diagnostics.CheckpointRefillSupplyBegin)
 	ctx = p.sh.ContextWithPriority(ctx)
@@ -576,10 +549,10 @@ func (p *Piston) SupplyCycle(ctx context.Context) pipeline.SupplyResult {
 	return r
 }
 
-// TallyCycle runs exactly ONE tally cycle - paced as always - records it, and returns what happened.
-// runTallier is this in a loop.
+// TallyCycle runs one cycle of the tally loop, after waiting for its pace, and returns what happened. An error is in
+// the result and is not logged. If the scan fails, the shard leaves the planner until a later scan succeeds.
 //
-// NOT safe to call concurrently with Run or with itself; see Cycle.
+// Do not call it while Run runs, or at the same time as itself.
 func (p *Piston) TallyCycle(ctx context.Context) pipeline.TallyResult {
 	p.fireCheckpoint(ctx, diagnostics.CheckpointRefillTallyBegin)
 	ctx = p.sh.ContextWithPriority(ctx)
@@ -797,29 +770,16 @@ func (s *residueSort) Swap(i, j int) {
 }
 func (s *residueSort) Less(i, j int) bool { return s.tiers[i] < s.tiers[j] }
 
-// ScanBand implements pipeline.BandSource. It returns this shard's best due priority band and one aggregate
-// row per fairness key per due band, for every band up to the one where the counts reach the cache capacity - no
-// fill reaches past it - in TWO statements whatever the number of bands:
+// ScanBand implements [pipeline.BandSource] for the tally loop. It returns the shard's best priority with due steps,
+// and a tally for each fairness key at each priority that has any. It stops at the priority where the counts reach the
+// capacity of the cache, since no plan goes further. If nothing is due, it returns pipeline.NoBand and no tallies.
 //
-//  1. COUNTS: every band 1..MaxPriority, each counted up to the cache capacity (bandCountsQuery). From them the
-//     scan knows exactly which bands a fill can reach.
-//  2. TALLY: one aggregate row per key at each of those bands, and nothing beyond them (bandTallyQuery).
+// Each tally's count is capped at the capacity of the cache. Priorities worse than MaxPriority are tallied each on its
+// own, after all others. Only steps that this replica may select count: its own share, and steps of other dispatchers
+// that have been due for long enough to steal.
 //
-// Nothing due anywhere costs the first statement only.
-//
-// It RETURNS O(distinct keys) rows per reached band but COSTS O(due rows) at the reached bands, on every dialect:
-// the GROUP BY reads every due row of a band to count it. Sharding divides this term; nothing in the query does.
-// The counts statement costs at most the capacity per band, and an empty band one index probe.
-//
-// The per-key count is CAPPED at the cache capacity here rather than in SQL. Capping is what the planner needs -
-// the count becomes the key's remaining demand, and no key can be assigned more than the whole batch - so the cap
-// is lossless.
-//
-// The partition filters both statements, so this replica tallies the bands ITS OWN class holds (plus foreign
-// steps past the steal grace). A band that only a peer's class holds is that peer's to serve.
-//
-// The shard argument is the pipeline's own and equals Shard(); it is accepted for symmetry with the
-// planner and cache calls, which are keyed the same way.
+// It returns one row per key and priority, but reads every due step at the priorities it tallies, so its cost grows
+// with the backlog there. It ignores shard, which is always the piston's own.
 func (p *Piston) ScanBand(ctx context.Context, shard int) (band int, tallies []planner.Tally, err error) {
 	// diagnostics.FaultRefillScanErr fails the scan without touching the database, so a test can drive the pipeline's
 	// scan-error policy - clear this shard from planning, leave its cache partition intact - which is
@@ -955,14 +915,15 @@ func (p *Piston) tallyBands(ctx context.Context, part string, partArgs []any, ba
 // capacity, with the partition predicate part spliced into every band - plus one OVERFLOW row, maxBand+1, counting
 // every priority beyond the range together.
 //
-// The overflow is what keeps work outside the range from stranding. Create refuses a priority beyond the maximum,
-// but a step can still carry one: a flow created before the maximum existed, or by a replica configured with a
-// larger one, and anything Continue, Fork or a subgraph inherits from either. Such work is served after every band
-// in the range, in its own priority order. In normal operation the overflow is empty and costs one index probe. Each band is its own branch, an equality
-// on priority with a LIMIT (TOP on mssql) inside, so each is a seek on idx_dwarf_steps_due - (parked, priority,
-// not_before) - that stops after capacity entries, and a band whose steps are all asleep is an empty range: the
-// seek's upper bound on not_before excludes them before any is read. The bands and the cap are inlined as integer
-// literals, never user input, so the statement's binds are only the partition's.
+// The overflow is what keeps work outside the range from stranding. Create refuses a priority beyond the maximum, but a
+// step can still carry one: a flow created before the maximum existed, or by a replica configured with a larger one, and
+// anything Continue, Fork or a subgraph inherits from either. Such work is served after every band in the range, in its
+// own priority order. In normal operation the overflow is empty and costs one index probe. Each band is its own branch,
+// an equality on priority with a LIMIT (TOP on mssql) inside, so each is a seek on idx_dwarf_steps_due - (parked,
+// priority, not_before) - that stops after capacity MATCHING entries (a partition's predicate is no part of the seek, so
+// the other replicas' steps are read past: about capacity times the dispatchers), and a band whose steps are all asleep
+// is an empty range: the seek's upper bound on not_before excludes them before any is read. The bands and the cap are
+// inlined as integer literals, never user input, so the statement's binds are only the partition's.
 //
 // Do not count every band with one GROUP BY priority instead. Without an equality on priority, a range on
 // not_before is no longer a seek, so the count reads every pending row, sleepers included - and it has no early
@@ -1025,23 +986,17 @@ func bandTallyQuery(part string, bands []int, maxBand int) string {
 	return b.String()
 }
 
-// FetchSteps implements pipeline.StepSource. It loads, per (band, key) pair the plan chose, up to that band's
-// per-key cap of this shard's oldest due steps, keyed and ordered oldest-first WITHIN each pair - which is all the
-// plan replay reads. One statement serves every band the plan reached. lineages maps each returned step that has a
-// lineage to it, and may hold steps the trim to the per-key cap dropped.
+// FetchSteps implements [pipeline.StepSource] for the supply loop. For each pair of a priority and a fairness key in
+// fetches it returns up to that priority's PerKeyCap due steps. A pair can come back short or not at all. lineages maps
+// each step that has a lineage to it, and can name steps that are not in steps.
 //
-// The statement's per-key cap is UNIFORM, the largest of the plan's per-band caps, and each pair is trimmed to its
-// own band's cap afterwards. On pgx, mssql and sqlite the pairs travel as one or two parameters (arrays on pgx,
-// JSON on the others) and are joined back to rows in SQL, so the bind count does not grow with the number of keys;
-// mysql binds two per pair - see fetchQuery for why.
+// Within a pair, this replica's own share comes first, then the steps that it may steal: those of the next dispatcher
+// in order, then those of the others. Each of these groups is ordered oldest first. If the shard gives this replica no
+// share of its own, the whole list is oldest first.
 //
-// Cost is O(pairs x perKey) rows examined on pgx and mssql, where the per-key cap is a LIMIT/TOP inside a lateral
-// join over an ordered index scan and therefore stops it. mysql and sqlite rank every due row of every chosen pair
-// and cut afterwards - O(due rows at the planned keys), the same shape ScanBand has everywhere.
-//
-// The bands are bound, not re-mined: the plan committed to them, and re-mining could pick a better one that
-// arrived between phases and mismatch the chosen keys. A bound priority does not defeat the selection index - only
-// a bound status would, which is why status stays inlined.
+// One statement loads all pairs. On PostgreSQL and SQL Server its cost grows with the number of steps asked for, and on
+// MySQL, MariaDB and SQLite with the number of due steps that the chosen keys have. It ignores shard, which is always
+// the piston's own.
 func (p *Piston) FetchSteps(ctx context.Context, shard int, fetches []planner.Fetch) (steps map[planner.Slot][]int, lineages map[int]int, err error) {
 	var pairs []planner.Slot
 	capOf := make(map[int]int, len(fetches))

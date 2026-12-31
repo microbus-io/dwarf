@@ -14,17 +14,15 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package accessors reaches into a running engine for code in this module outside package engine - its tests and
-// benchmarks: DB and Seams, the engine's shard set and seam registry; ListLive and ArchiveDays, which list the live
-// tables in every status and read the archive's days; DrainJanitors and DrainJanitorKinds, which run the janitors'
-// jobs, all of them or those of some kinds, for a test whose janitors run only when it drives them; FlowsClosed, the
-// count of flows an engine closed; SetRefillInterval, the benchmark override of the refill cycle period; and
-// ShardBudget, the pool the engine derives for a shard. The seams' names are internal/diagnostics':
+// Package accessors reaches into an engine for the tests and benchmarks of this module that are outside package engine.
+// Its functions inspect the engine's databases, inject faults, run its background jobs on demand, and override settings
+// that the engine does not expose:
 //
 //	accessors.Seams(eng).Inject(diagnostics.Join(diagnostics.FaultExecuteTask, "Charge"))
 //
-// The accessors take the engine as an any because this package cannot import package engine, which imports
-// it; they panic when given anything but an *engine.Engine, and are nil until package engine is linked in.
+// Every accessor but ShardBudget takes the engine as an any, because this package cannot import package engine, which
+// imports it. Pass an *engine.Engine: an accessor panics on anything else. The accessors are nil unless the program
+// imports package engine, whose initialization sets them. Do not assign to them.
 package accessors
 
 import (
@@ -36,61 +34,75 @@ import (
 	"github.com/microbus-io/seamster"
 )
 
-// DB returns the engine's shard set, for a test to inspect flow and step rows directly.
+// DB returns the engine's shard set, for a test to inspect flow and step rows directly. The set has no shards before
+// Startup and after Shutdown.
 var DB func(eng any) *database.ShardSet
 
-// Seams returns the engine's seam registry, for a test to arm faults and checkpoints and wait on them.
+// Seams returns the points in the engine's code where a test can inject a fault, or hold the engine at a checkpoint and
+// wait for it to get there. Their names are constants of package diagnostics. They do nothing outside a test binary.
 var Seams func(eng any) *seamster.Seamster
 
-// ListLive lists the flows in the engine's live tables in every status, open and closed - what ListOpen lists plus the
-// closed flows not archived yet - with ListOpen's rules otherwise, for a test that must see a flow it just closed.
+// ListLive lists the flows that are not archived yet, for a test that must see a flow that it just closed: the open
+// flows, as Engine.ListOpen returns them, together with the closed ones. query works as for ListOpen, its required
+// Limit included, but its Status can be any status.
 var ListLive func(eng any, ctx context.Context, query workflow.Query) ([]workflow.FlowSummary, error)
 
-// DrainJanitors runs the janitors' jobs until they make no progress, with the engine's settings as they stand - a
-// closed root waits its archive grace, which a test that lists or purges what it just closed sets to 0 before Startup
-// (SetArchiveGrace) - for a test whose janitors run only when it drives them.
+// DrainJanitors runs the engine's background jobs, such as archiving, deletion and crash recovery, on each shard in
+// turn until they make no more progress. An engine from NewEngineUnderTest runs them only then. A closed flow is still
+// archived only a minute after it closed, so a test that lists or purges what it just closed first sets that wait to 0
+// with [SetArchiveGrace].
+//
+// The jobs run only on the shards that this replica dispatches. DrainJanitors returns early if ctx ends, and reports no
+// errors.
 var DrainJanitors func(eng any, ctx context.Context)
 
-// DrainJanitorKinds is DrainJanitors over the jobs of kinds alone, the janitor's job names (janitor.JobStops), every
-// share of a kind included; no other job runs, and no kinds drains nothing. For a test that pins what those jobs do.
+// DrainJanitorKinds is [DrainJanitors] for the jobs of the given kinds alone, for a test of what those jobs do. A kind
+// is one of the job names of package janitor, such as janitor.JobStops. Where a kind's work is split over several jobs,
+// all of them run. With no kinds it does nothing.
 var DrainJanitorKinds func(eng any, ctx context.Context, kinds ...string)
 
-// ArchiveDays reads the archive days whose tables exist on a shard, ascending, for a benchmark that counts or sizes
-// the archive.
+// ArchiveDays returns the days that have archive tables on a shard, in ascending order, for a benchmark that counts or
+// sizes the archive. Each is a number of days since 2000-01-01 UTC, in days of the length that [SetArchiveDay] sets.
+// Before Startup, or for a shard that the engine does not have, there are none, and no error.
 var ArchiveDays func(eng any, ctx context.Context, shard int) ([]int, error)
 
-// FlowsClosed counts the flows this engine has closed - completed, failed, terminated or cancelled - with an atomic
-// read that needs no meter, for a benchmark to sum over the engines it runs in process. A flow is closed by whichever
-// replica dispatches its last step, so one engine's count means nothing alone.
+// FlowsClosed returns how many flows this engine has closed, whether completed, failed, terminated or cancelled, for a
+// benchmark that has no meter. Any replica can be the one that closes a flow, so with several of them add up the counts
+// of all.
 var FlowsClosed func(eng any) int64
 
-// SetRefillInterval pins every shard's refill cycle period to d on a running or configured engine, for a
-// benchmark sweep to hold the period at fixed values, or a fixture whose backlog makes the derived period too
-// short under -race; d <= 0 restores the derived period.
+// SetRefillInterval sets how often the engine looks for due steps on every shard, which it otherwise derives, for a
+// benchmark that compares fixed periods, or a test in which the derived one is too short under -race. Zero or less
+// restores the derived period. Call it before or after Startup.
 var SetRefillInterval func(eng any, d time.Duration) error
 
-// SetArchiveDay replaces the length of the archive's day, a whole number of seconds of at least 1s, before Startup:
-// for a benchmark that shows day rollover and retention under load within one run.
+// SetArchiveDay replaces the length of the archive's day, 24 hours by default, for a benchmark that shows days begin
+// and expire within one run. d must be a whole number of seconds, at least one. Call it before Startup: afterwards it
+// is an error.
 var SetArchiveDay func(eng any, d time.Duration) error
 
-// SetArchiveGrace sets how long a closed root waits in the live tables before it is archived, at least 0, before
-// Startup: for a benchmark that needs every closed flow archived within its window, or held longer.
+// SetArchiveGrace sets how long a flow stays in the live tables after it closes before it is due for archiving, a
+// minute by default, for a test or a benchmark that needs closed flows archived sooner, or held longer. d must not be
+// negative. Call it before Startup: afterwards it is an error.
 var SetArchiveGrace func(eng any, d time.Duration) error
 
-// SetMaxFanOutWidth sets the most branches one fan-out spawns, at least 1, before Startup: for a test of the limit
-// that cannot fan out a million times.
+// SetMaxFanOutWidth sets the most branches that one fan-out can have, 1,000,000 by default, for a test of the limit. A
+// step that fans out wider fails. n must be at least 1. Call it before Startup: afterwards it is an error.
 var SetMaxFanOutWidth func(eng any, n int) error
 
-// SetStageRows sets the tree size in rows above which a closed tree is archived in stages (0, never), at least 0,
-// before Startup.
+// SetStageRows sets how many rows a closed flow and its subgraphs can have before they are archived in several
+// transactions rather than in one, 262,144 by default. At 0 they always go in one, whatever SetStageBytes says. On SQL
+// Server, MySQL and MariaDB a tree larger than one of the archiving's batches goes in several even if n is higher. n
+// must not be negative. Call it before Startup: afterwards it is an error.
 var SetStageRows func(eng any, n int) error
 
-// SetStageBytes sets the tree payload in bytes above which a closed tree is archived in stages (0, no byte
-// threshold), at least 0, before Startup.
+// SetStageBytes sets how many bytes of payload a closed flow and its subgraphs can have before they are archived in
+// several transactions rather than in one, 128 MiB by default. At 0 only the rows count, as [SetStageRows] sets. n must
+// not be negative. Call it before Startup: afterwards it is an error.
 var SetStageBytes func(eng any, n int) error
 
-// ShardBudget is the connection budget the engine derives for one PostgreSQL shard with no MaxConnections
-// declared, at rttMs of round-trip time against a server whose max_connections is serverMax (0 = unknown) -
-// the pool a lone replica opens. A benchmark computes it ahead of a run to pin exactly the pool that ships,
-// since the engine's own Startup probe varies run to run.
+// ShardBudget returns the connection budget that the engine derives for a PostgreSQL shard whose ShardSpec sets no
+// MaxConnections, which is the pool that a lone replica opens there. rttMs is the round-trip time to the server in
+// milliseconds, and serverMax is its max_connections, or 0 if unknown. A benchmark uses it to pin the pool of a run,
+// since the round-trip time that the engine measures at Startup varies from run to run.
 var ShardBudget func(rttMs float64, serverMax int) int

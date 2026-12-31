@@ -27,23 +27,32 @@ import (
 	"github.com/microbus-io/errors"
 )
 
-// Flow is the carrier object passed to tasks. It holds the state and control
-// signals for a single step in a workflow execution.
+// Flow is what a task receives for one step of a workflow. The task reads the flow's state from it, writes its output
+// to it, and steers what happens next through its control methods: [Flow.Goto], [Flow.Retry], [Flow.Sleep],
+// [Flow.Interrupt] and [Flow.Subgraph].
 //
-// # A Flow is NOT safe for concurrent use
+// A control request takes effect only if the task returns nil. If the task returns an error, the request is dropped,
+// and so is everything that this run wrote. A run that makes more than one of the requests Goto, Retry, Interrupt and
+// Subgraph fails its step, and the failure does not go to the task's onError transition. A Sleep can accompany a Goto
+// or a Retry.
 //
-// A task owns its Flow exclusively for the duration of its execution, and the Flow carries no lock. A
-// task that fans out internally must therefore collect results in its own goroutines and write them to
-// the Flow from a single goroutine:
+// When a step runs its task again, after a Retry, after an answered Interrupt or after a Subgraph returned, the state
+// already includes what its earlier runs wrote.
 //
-//	// WRONG - concurrent map writes
+// # A Flow is not safe for concurrent use
+//
+// A task has its Flow to itself while it runs, and the Flow has no lock. If your task starts goroutines, let them
+// collect their results, and write the results to the Flow from a single goroutine before the task returns:
+//
+//	// WRONG: concurrent map writes
 //	var g errgroup.Group
 //	for _, id := range f.GetStrings("ids") {
 //	    g.Go(func() error { f.SetString("r_"+id, lookup(id)); return nil })
 //	}
 //	return g.Wait()
 //
-//	// RIGHT - fan out, then write from one goroutine
+//	// RIGHT: fan out, then write from one goroutine
+//	ids := f.GetStrings("ids")
 //	results := make([]string, len(ids))
 //	var g errgroup.Group
 //	for i, id := range ids {
@@ -56,13 +65,12 @@ import (
 //	    f.SetString("r_"+id, results[i])
 //	}
 //
-// This matters more than the usual "not thread-safe" caveat. Two goroutines writing a Flow trip the Go
-// runtime's concurrent-map-write detector, which is a *throw*, not a panic: it cannot be recovered, so
-// the engine's panic isolation around a task cannot contain it. One task that does this takes down the
-// whole replica, and every unrelated flow in flight on it.
+// This matters more than the usual "not thread-safe" caveat. When the Go runtime detects two goroutines writing a map
+// at once, it ends the process, and unlike a panic, this cannot be recovered. So one task that does this takes down the
+// whole process that it runs in, with every unrelated task in it.
 //
-// Fanning work out across STEPS (a forEach transition) is the first-class way to parallelize, and each
-// branch gets its own Flow.
+// To run work in parallel as steps of the workflow, fan out in the graph, such as with a forEach transition. Each
+// branch then gets a Flow of its own.
 type Flow struct {
 	// State: the task's view (input with what it wrote applied) and what it wrote.
 	state   State
@@ -120,7 +128,7 @@ type Flow struct {
 	carrierVersion int
 }
 
-// NewFlow creates a new Flow with initialized state. The zero Flow is ready to use as well.
+// NewFlow creates a Flow with an empty state. The zero Flow is ready to use as well.
 func NewFlow() *Flow {
 	state, _ := NewState()
 	return &Flow{
@@ -140,123 +148,128 @@ func NewFlow() *Flow {
 // so a mistyped read fails the step - routed to the graph's onError handler if it has one - with the stack
 // trace attached. Use Get to HANDLE a mistyped field instead of failing on it: it returns the error.
 
-// GetString returns a state field as a string. It returns "" if the field is absent, and panics if the
-// field holds a non-string.
+// GetString returns a state field as a string. It returns "" if the field is absent or deleted, and panics if the field
+// holds anything but a string, which fails the step. To handle a mismatch instead, use Get.
 func (f *Flow) GetString(name string) string { return f.state.GetString(name) }
 
-// GetStrings returns a state field as a string slice. It returns nil if the field is absent, and panics
-// if the field holds anything but an array of strings.
+// GetStrings returns a state field as a string slice. It returns nil if the field is absent or deleted, and panics if
+// the field holds anything but a list of strings, which fails the step. To handle a mismatch instead, use Get.
 func (f *Flow) GetStrings(name string) []string { return f.state.GetStrings(name) }
 
-// GetInt returns a state field as an int. It returns 0 if the field is absent, and panics if the field
-// holds a non-integer (a fractional number included).
+// GetInt returns a state field as an int. It returns 0 if the field is absent or deleted, and panics if the field holds
+// anything but a number written as an integer, which fails the step. Both 1.5 and 1.0 panic, so if a task in another
+// language may write 1.0, use GetFloat. To handle a mismatch instead, use Get.
 func (f *Flow) GetInt(name string) int { return f.state.GetInt(name) }
 
-// GetFloat returns a state field as a float64. It returns 0 if the field is absent, and panics if the
-// field holds a non-number.
+// GetFloat returns a state field as a float64. It returns 0 if the field is absent or deleted, and panics if the field
+// holds anything but a number, or a number beyond the range of a float64, which fails the step. To handle a mismatch
+// instead, use Get.
 func (f *Flow) GetFloat(name string) float64 { return f.state.GetFloat(name) }
 
-// GetBool returns a state field as a bool. It returns false if the field is absent, and panics if the
-// field holds a non-boolean.
+// GetBool returns a state field as a bool. It returns false if the field is absent or deleted, and panics if the field
+// holds anything but a boolean, which fails the step. To handle a mismatch instead, use Get.
 func (f *Flow) GetBool(name string) bool { return f.state.GetBool(name) }
 
-// GetDuration returns a state field, an integer number of nanoseconds as Set and SetDuration store it, as a
-// time.Duration. It returns 0 if the field is absent, and panics if the field holds anything but an integer.
+// GetDuration returns a state field as a time.Duration. The field must hold an integer number of nanoseconds, which is
+// how Set and SetDuration store a duration. GetDuration returns 0 if the field is absent or deleted, and panics if the
+// field holds anything but an integer, which fails the step. To handle a mismatch instead, use Get.
 func (f *Flow) GetDuration(name string) time.Duration { return f.state.GetDuration(name) }
 
-// Get unmarshals the state field named name into target, a non-nil pointer, and reports whether the field
-// was present. It reads the step's input state together with anything this task has already set.
+// Get unmarshals the state field named name into target, a non-nil pointer, and reports whether the field was present.
+// It sees what the task has written so far, on top of the state that the step was given.
 //
-// It coerces through JSON, so a stored number reads into an int or a float64 and a stored object into a
-// struct or a map. Use it for those, and wherever a type mismatch should be handled rather than fail the
-// step: Get returns the mismatch as an error, where the typed getters (GetInt, ...) panic.
+// The field is stored as JSON, so a number reads into an int or a float64, and an object into a struct or a map. The
+// names in an object match a struct's JSON tags, or its field names where there is no tag, and the match is
+// case-sensitive. Use Get for structs and maps, and wherever you want to handle a type mismatch: Get returns it as an
+// error, where the typed getters, such as GetInt, panic and fail the step.
 //
-// It decodes into target as encoding/json/v2 does, so an object is merged into what a struct, a map or an any already
-// holds: members it does not name keep their values, which lets a struct be filled with defaults first. In a loop,
-// declare a fresh target for each field.
+// An object is merged into what a struct, a map or an any already holds. Members that the object does not name keep
+// their values, so you can fill a struct with defaults first. In a loop, declare a fresh target for each field.
 //
-// An absent or cleared field returns (false, nil) and leaves target untouched, so a default set beforehand
-// survives:
+// For a field that is absent or deleted, Get returns (false, nil) and leaves target untouched, so a default that you
+// set beforehand survives:
 //
 //	limit := 10
 //	if _, err := f.Get("limit", &limit); err != nil {
 //		return err
 //	}
 //
-// A present value that cannot be unmarshalled into target's type returns (false, err).
+// If the value does not fit target's type, Get returns (false, err), and target may be partly filled.
 func (f *Flow) Get(name string, target any) (ok bool, err error) {
 	return f.state.Get(name, target)
 }
 
-// Has reports whether a state field exists. A cleared slot (JSON null) reads
-// as absent.
+// Has reports whether a state field is present and holds a value. A field that was deleted, or set to nil, is not
+// present.
 func (f *Flow) Has(name string) bool {
 	return f.state.Has(name)
 }
 
-// Parse unmarshals the flow's state into target, typically a pointer to a struct whose fields are matched by
-// their JSON tags. It reads the step's input state together with anything this task has already set. State
-// fields with no matching struct field are ignored, cleared fields are skipped, and struct fields with no
-// matching state field keep their values.
+// Parse unmarshals the flow's state into target, typically a pointer to a struct. It sees what the task has written so
+// far, on top of the state that the step was given. State fields match the struct's JSON tags, or its field names where
+// there is no tag, and the match is case-sensitive.
 //
-// Parse only reads. A task writes its output with Set and the typed setters.
+// State fields with no matching struct field are ignored, and struct fields with no matching state field keep their
+// values. If a value does not fit its field's type, Parse returns an error, and target may be partly filled.
+//
+// Parse only reads. A later change to target does not reach the flow: a task writes its output with Set and the typed
+// setters.
 func (f *Flow) Parse(target any) error {
 	return f.state.Parse(target)
 }
 
-// CreatedAt returns the wall-clock time at which the flow was created. Useful for tasks that
-// want to implement their own elapsed-time guard (e.g. "if time.Since(flow.CreatedAt()) > 24h
-// then return an error to fail the workflow"). Zero when called outside a dispatched task or
-// when the orchestrator has not populated it.
+// CreatedAt returns when the flow was created, by the database's clock. In a subgraph, that is when the subgraph's own
+// flow was created. A task can use it to limit the age of the flow, for example by returning an error if
+// time.Since(flow.CreatedAt()) is over 24 hours. It is zero outside a task that the engine runs.
 func (f *Flow) CreatedAt() time.Time {
 	return f.createdAt
 }
 
-// UpdatedAt returns the wall-clock time of the flow's last status change, such as its start or its latest
-// Resume; it does not move as steps run. Zero when called outside a dispatched task or when the orchestrator
-// has not populated it.
+// UpdatedAt returns when the flow's status last changed, by the database's clock: when it was created, or when it was
+// last interrupted or resumed. It does not move as steps run. It is zero outside a task that the engine runs.
 func (f *Flow) UpdatedAt() time.Time {
 	return f.updatedAt
 }
 
-// StepCreatedAt returns the wall-clock time at which this step was first created, preserved across
-// retries of the step. Retry's giveUpAfter does not use it; a task that wants an elapsed-time bound reads it
-// and gates Retry on it. Zero when called outside a dispatched task.
+// StepCreatedAt returns when this step was created, by the database's clock. It stays the same when the step runs
+// again, such as after a Retry. The giveUpAfter of Retry does not count from it, so a task that wants to limit the time
+// that has passed compares it with the clock before calling Retry. It is zero outside a task that the engine runs.
 func (f *Flow) StepCreatedAt() time.Time {
 	return f.stepCreatedAt
 }
 
-// Attempt returns the zero-based retry attempt counter for the current step: 0 on the first
-// execution, incremented by the orchestrator on each Retry. A task can gate on it to bound retries
-// by count (e.g. "if flow.Attempt() < 3") instead of, or alongside, Retry's time-based horizon.
-// A host's Redeliver leaves it as it is.
+// Attempt returns how many times this step has called Retry: 0 on the first run, and 1 more after each Retry. A task
+// can use it to limit retries by count, as in "if flow.Attempt() < 3", instead of or alongside Retry's giveUpAfter. A
+// run that repeats for another reason keeps the same Attempt: after a crash, after a host's Redeliver, after an
+// answered Interrupt or after a Subgraph returned.
 func (f *Flow) Attempt() int {
 	return f.attempt
 }
 
-// Redeliveries returns how many times the host redelivered the current step since it last started over or got its
-// answer: 0 on its first execution, after a Retry, after a Resume of its Interrupt and when its Subgraph returns,
-// incremented by the orchestrator on each Redeliver. A host reads it to bound its waits for a worker it cannot reach.
+// Redeliveries returns how many times the host has called Redeliver for this step. The count starts over at 0 after a
+// Retry, when an Interrupt is answered and when a Subgraph returns. A host reads it to limit how long it waits for a
+// worker that it cannot reach.
 func (f *Flow) Redeliveries() int {
 	return f.redeliveries
 }
 
-// FlowKey returns the external key of the flow this task is executing in, in the form
-// "{shard}-{hour}-{flowID}-{token}". Useful for correlating logs/traces or calling back into the engine
-// (e.g. History, Snapshot) for the task's own flow. Empty when called outside a dispatched task.
+// FlowKey returns the key of the flow that this task runs in, in the form "{shard}-{hour}-{flowID}-{token}". Use it to
+// correlate logs and traces, or to read the flow with Engine.History or Engine.Snapshot. In a subgraph, it is the key
+// of the subgraph's own flow, which can be read but not cancelled, terminated, deleted or continued. It is empty
+// outside a task that the engine runs.
 func (f *Flow) FlowKey() string {
 	return f.flowKey
 }
 
-// StepKey returns the external key of the step this task is executing, in the form
-// "{shard}-{hour}-{flowID}-{stepID}-{token}". Useful for correlating logs/traces or calling back into the engine
-// (e.g. Step) for the task's own step. Empty when called outside a dispatched task.
+// StepKey returns the key of the step that this task runs, in the form "{shard}-{hour}-{flowID}-{stepID}-{token}". Use
+// it to correlate logs and traces, to read the step with Engine.Step, or as an idempotency key. It is empty outside a
+// task that the engine runs.
 //
-// The key is the same on every execution of the step - a Retry, a Redeliver, or a re-run after a crash or an expired claim -
-// so it is the idempotency key for a side effect the step makes: pass it to a downstream that deduplicates by it,
-// or record it in the same transaction as the effect. A new step (a loop through Goto), a Fork, a Continue and a
-// new flow each have a new key, and their effects happen again. See
-// https://docs.dwarf.run/building-workflows/tasks/#idempotency.
+// The key is the same on every run of the step, whether it repeats because of a Retry, a Redeliver, or the crash of a
+// worker. That makes it the idempotency key for a side effect that the step makes: pass it to a service that
+// deduplicates by it, or record it in the same transaction as the effect. A new step has a new key, and its effects
+// happen again. That is the case for each round of a loop, for a Fork, a Continue and a new flow, and for the child
+// that Subgraph starts again after a Retry. See https://docs.dwarf.run/building-workflows/tasks/#idempotency.
 func (f *Flow) StepKey() string {
 	return f.stepKey
 }
@@ -277,20 +290,24 @@ func (f *Flow) ready() {
 	}
 }
 
-// Set writes a state field, replacing what it held. Use this for complex types (structs, maps, etc.). A nil slice sets
-// the field to an empty list and a nil map to an empty object; to delete the field, use Del. A nil itself, or a nil
-// pointer, is a null, which deletes it too.
+// Set writes a state field, replacing what it held. The value is stored as JSON, so it can be a struct, a map or any
+// other value that marshals to JSON. A []byte is stored as a base64 string, and a jsontext.Value, which is also a
+// json.RawMessage, as the JSON that it holds. A nil slice sets the field to an empty list, and a nil map to an empty
+// object. A nil itself, or a nil pointer, deletes the field, as Del does.
 //
-// A write replaces the field whatever reducer the graph declares for it: a reducer combines only the values
-// parallel branches hand their fan-in, and Continue's additional state. So inside a fan-out branch, write the
-// branch's own value - under ReducerAppend, Set("results", r) - and the fan-in adds it to the field; writing back
-// the value read there would add what the branch was handed once per branch. A task that accumulates a list reads
-// it, appends and writes it back, and the engine stores what the write added; inside a branch, it starts from the
-// branch's own first write.
+// A write replaces the field even if the graph declares a reducer for it. A reducer combines values in two places only:
+// where the parallel branches of a fan-out meet, and where Continue adds state to a completed flow. To accumulate a
+// list, read it, append to it and write it back. Inside a fan-out branch, write only what the branch produced, as in
+// Set("results", r) under ReducerAppend. The branches' values are then added to the field where they meet. If a branch
+// writes back a value that it was handed, that value is counted again for each such branch. A later step of the same
+// branch can read back what the branch wrote, and add to it.
 //
-// It returns an error naming the field if the value cannot be marshalled to JSON: a NaN, an +Inf, a channel, a string
-// that is not valid UTF-8 (carry binary data as a []byte, which is base64-encoded). It panics if name is
-// not a valid state field name (IsValidFieldName); the orchestrator turns the panic into a failure of the step.
+// What a run wrote is discarded if its task returns an error. If all that a step wrote comes to more than 256,000,000
+// bytes of JSON, the step fails, and the failure does not go to the task's onError transition.
+//
+// Set returns an error that names the field, and writes nothing, if the value cannot be marshalled to JSON, such as a
+// NaN, an infinity, a channel or a string that is not valid UTF-8. For binary data, use a []byte. Set panics if name is
+// not a valid state field name (see [IsValidFieldName]), which fails the step.
 func (f *Flow) Set(name string, value any) error {
 	mustBeFieldName(name)
 	raw, err := marshalWrite(name, value)
@@ -316,30 +333,36 @@ func (f *Flow) mustSet(name string, value any) {
 	}
 }
 
-// SetString writes a state string field, as Set does. It panics if the string is not valid UTF-8.
+// SetString writes a string to a state field, replacing what it held. It panics, which fails the step, if the string is
+// not valid UTF-8 or if name is not a valid state field name.
 func (f *Flow) SetString(name string, value string) { f.mustSet(name, value) }
 
-// SetStrings writes a state string slice field, as Set does. It panics if a string is not valid UTF-8.
+// SetStrings writes a list of strings to a state field, replacing what it held. A nil slice sets the field to an empty
+// list. It panics, which fails the step, if a string is not valid UTF-8 or if name is not a valid state field name.
 func (f *Flow) SetStrings(name string, value []string) { f.mustSet(name, value) }
 
-// SetInt writes a state int field, as Set does.
+// SetInt writes an int to a state field, replacing what it held. Integers beyond ±2^53 may be rounded when they are
+// read or combined, so hold a larger number, such as a 64-bit ID, as a string. SetInt panics, which fails the step, if
+// name is not a valid state field name.
 func (f *Flow) SetInt(name string, value int) { f.mustSet(name, value) }
 
-// SetFloat writes a state float64 field, as Set does. It panics on NaN or an infinity, which JSON cannot
-// represent.
+// SetFloat writes a float64 to a state field, replacing what it held. It panics, which fails the step, on NaN or an
+// infinity, which JSON cannot represent, or if name is not a valid state field name.
 func (f *Flow) SetFloat(name string, value float64) { f.mustSet(name, value) }
 
-// SetBool writes a state bool field, as Set does.
+// SetBool writes a bool to a state field, replacing what it held. It panics, which fails the step, if name is not a
+// valid state field name.
 func (f *Flow) SetBool(name string, value bool) { f.mustSet(name, value) }
 
-// SetDuration writes a state time.Duration field as an integer number of nanoseconds, as Set does. A reducer or a when
-// expression treats it as a number.
+// SetDuration writes a time.Duration to a state field as an integer number of nanoseconds, replacing what it held. A
+// reducer or a when expression treats it as a number. SetDuration panics, which fails the step, if name is not a valid
+// state field name.
 func (f *Flow) SetDuration(name string, value time.Duration) { f.mustSet(name, value) }
 
-// Del deletes the listed state fields, whatever reducer they have. Later reads in the task see each field as
-// absent. Inside a fan-out branch, deleting a field a reducer combines withdraws the branch's value from the fan-in,
-// which folds the other branches' values, or keeps what the branches were handed when none gives one. It panics,
-// like Set, if a name is not a valid state field name.
+// Del deletes the named state fields, whatever reducer they have. The task then sees each field as absent. Inside a
+// fan-out branch, deleting a field that has a reducer withdraws the branch's value: where the branches meet, only the
+// values of the other branches are combined, and if none of them gives one, the field keeps what the branches were
+// handed. Del panics, which fails the step, if a name is not a valid state field name (see [IsValidFieldName]).
 func (f *Flow) Del(names ...string) {
 	for _, n := range names {
 		mustBeFieldName(n)
@@ -349,31 +372,27 @@ func (f *Flow) Del(names ...string) {
 	}
 }
 
-// Clear deletes every state field, as Del on each, so it panics if the state holds a name that is not a valid
-// state field name. Useful at workflow boundaries or anywhere a task wants a blank slate before populating it.
+// Clear deletes every state field, as Del does. Use it where a task wants to start from a blank slate, such as at the
+// boundary of a workflow. Like Del, it panics if the state holds a name that is not a valid state field name.
 func (f *Flow) Clear() {
 	for _, k := range slices.Collect(f.state.Names()) {
 		f.Del(k)
 	}
 }
 
-// Snapshot captures an independent copy of the flow's current state (including any changes applied so far) -
-// for instance, to pass a subgraph the flow's whole state as its input.
-//
-// The copy is independent of the flow, so writing to the flow afterwards does not disturb it. It does not
-// materialize field values, so snapshotting a large carried payload costs a map entry rather than the payload.
+// Snapshot returns a copy of the flow's current state, including what the task has written so far. Use it, for
+// instance, to pass the flow's whole state to a subgraph as its input. The copy is independent: a later write to the
+// flow does not change it. It shares the stored values, so it is cheap in memory even if a field is large.
 func (f *Flow) Snapshot() State {
 	return f.state.Clone()
 }
 
 // --- Control ---
 
-// Goto overrides transition routing. The orchestrator skips condition evaluation and follows the specified
-// task instead.
-//
-// The target must be wired with graph.AddTransitionGoto(from, target) from this task. An unmatched target
-// FAILS the step - it does not fall through to normal routing - because a goto that silently did nothing
-// would send the flow down the very path the task was trying to override.
+// Goto makes the flow continue with the named task, without evaluating the conditions of the current task's
+// transitions. The graph must declare the jump with [Graph.AddTransitionGoto], from this task to that one. If it does
+// not, the step fails, and the failure does not go to the task's onError transition. If Goto is called more than once,
+// the last call counts, and an empty name withdraws the request.
 func (f *Flow) Goto(taskName string) {
 	f.gotoNext = taskName
 }
@@ -383,41 +402,46 @@ func (f *Flow) Goto(taskName string) {
 var generatedInterruptName = regexp.MustCompile(`^interrupt-[0-9]+-[0-9]+$`)
 
 /*
-Interrupt parks the flow to await external input, or returns the resume data once it has arrived.
+Interrupt pauses the flow until it gets external input, or returns that input once it has arrived.
 
-A name must be unique in its flow. If another step of the flow has already interrupted under the same name, whether it
-still waits or was answered, the step fails, and the failure does not go to the task's onError transition. Unique
-includes a name that a step used before it called Retry. The simplest way to keep to the rule is to pass an empty name:
-the engine then generates one, such as "interrupt-81234-3", which is always unique. Choose a name when something outside
-the flow must know it in advance, and make each one distinct: a forEach adds its item ("approval-<item>") and a loop its
-round ("approval-<round>"). A subgraph is a flow of its own, so two subgraphs may use the same name. A step that calls
-Retry may interrupt again under its own name, but an answer to the first asking that is sent twice can then answer the
-second. To rule that out, pass an empty name or add the attempt to it.
-
-A chosen name is 1 to 512 printable ASCII characters other than '|', neither beginning nor ending with a space (IsValidName).
-It cannot have the form of a generated name, "interrupt-<number>-<number>".
-
-On the first call (not yet resumed) it records the interrupt request with the given payload - surfaced to the
-awaiting caller so it can see what input the task needs - and returns yield=true. The task must return
-immediately.
-
-If Resume has already been called with that name, the answer is waiting: the call still returns yield=true, and the
-task is run again at once, without the flow being interrupted.
-
-On re-entry after Resume it unmarshals the resume data into out with yield=false and does not re-arm; the task
-proceeds. The name and the payload are ignored then. The payload is any JSON-marshalable value (a struct or a map[string]any); out is a pointer (a *struct or
-*map[string]any) the resume data is unmarshaled into by JSON tag, or nil to ignore it. The returned err is non-nil
-if the name is not valid, if the payload cannot be marshalled, if out fails to unmarshal, or if this step already parked: a step parks at
-most once, so a second Interrupt in one dispatch, or an Interrupt after a Subgraph, is rejected. A rejected call
-does not arm the interrupt. The payload is copied, so
-mutating it after the call does not change what is persisted. Symmetric with Subgraph: any in, pointer out.
+On the first call, Interrupt records the request and returns yield=true, and the task must return nil right away. The
+flow is then interrupted. Whoever answers finds the request, with its name and payload, through Engine.Interrupts, and
+answers it with Engine.Resume. The task then runs again from the top. This time, Interrupt unmarshals the answer into
+out, returns yield=false, and the task proceeds. If Resume was called with that name before the task asked, the first
+call still returns yield=true, and the task runs again at once, without the flow being interrupted.
 
 	var resume ResumeData
 	yield, err := flow.Interrupt("", map[string]any{"request": "userInput"}, &resume)
-	if yield {
-	    return nil // parked, awaiting Resume
+	if err != nil || yield {
+	    return err // nil: waiting for Resume
 	}
 	// proceed with resume
+
+The payload is any value that marshals to a JSON object, such as a struct or a map[string]any, or nil for none. It is
+copied, so a later change to it has no effect. The out argument is a pointer, such as a *struct or a *map[string]any, or
+nil to ignore the answer. Fields match its JSON tags, and the match is case-sensitive.
+
+A step can ask only once, unless a Retry starts it over, and can either interrupt or call a subgraph, not both. Before
+the answer arrives, a second Interrupt in one run returns an error, as does an Interrupt after a Subgraph. After it
+arrives, the name and the payload are ignored, and every call to Interrupt returns the same answer. To ask a second
+question, use another step.
+
+A name must be unique in its flow. If another step of the flow has already interrupted under the same name, whether it
+still waits or was answered, the step fails, and the failure does not go to the task's onError transition. That includes
+a name that a step used before it called Retry. The simplest way to keep to the rule is to pass an empty name: the
+engine then generates one, such as "interrupt-81234-3", which is always unique. Choose a name when something outside the
+flow must know it in advance, and make each one distinct: in a forEach, add the item ("approval-<item>"), and in a loop,
+the round ("approval-<round>"). A subgraph is a flow of its own, so two subgraphs may use the same name.
+
+A step that calls Retry may interrupt again under its own name, but if the first answer was sent twice, the second copy
+can then answer the second request. To rule that out, pass an empty name or add the attempt to it.
+
+A chosen name is 1 to 512 printable ASCII characters other than '|', neither beginning nor ending with a space (see
+[IsValidName]). It cannot have the form of a generated name, "interrupt-<number>-<number>".
+
+Interrupt returns an error, and does not pause the flow, if the name is not valid (status 400), if the payload does not
+marshal to a JSON object, or if the step has already interrupted or called a subgraph. It also returns an error if the
+answer does not fit out.
 */
 func (f *Flow) Interrupt(name string, payload any, out any) (yield bool, err error) {
 	if f.interruptDone {
@@ -457,43 +481,52 @@ func (f *Flow) Interrupt(name string, payload any, out any) (yield bool, err err
 }
 
 /*
-Subgraph runs a child workflow and unmarshals its result once it completes, parking the step in between.
+Subgraph runs another workflow as a child of this flow, and returns its result once it completes.
 
-Semantically a function call: only the explicit in argument crosses the boundary into the child, and only the explicit
-out crosses back. The parent's state does NOT auto-cross either direction. in is any JSON-marshalable value (a
-struct or a map[string]any) and becomes the child's initial state field-by-field; a nil in means "no arguments"
-(the child starts with empty state). A caller that wants the parent's full state to cross can pass flow.Snapshot() as
-in. The out argument is a pointer (a *struct or *map[string]any) into which the child's final state is unmarshaled
-by JSON tag; pass nil to ignore the result. Using a typed struct reads only the fields you declare, with type safety.
-
-On the first call (child not yet run) it arms the subgraph park with the child workflow URL and in and returns
-yield=true; the task must return immediately.
-
-On re-entry after the child terminates it unmarshals the child's final state into out, returns yield=false, and sets
-err if the child failed. Does not re-arm on re-entry. Like Interrupt, it returns an error without arming if in cannot
-be marshalled or this step already parked, and a 400 if workflowURL is not valid (IsValidURL).
-
-A child that could not be started comes back the same way, with no subflow created and nothing in out: err
-carries the host's error when the child's graph could not be loaded (a 503 when its source is unreachable), a 404
-when the graph does not exist, a 400 when it is invalid, a 408 when loading it did not finish within what was left of
-this task's time budget, or a 508 when this flow is already 64 subgraph levels below its root, the deepest subgraphs
-nest. Read the code with errors.StatusCode. Returning err takes the task's onError transition, if the graph has one;
-flow.Retry runs the task again, and its next Subgraph call starts a new child.
+On the first call, Subgraph records the request and returns yield=true, and the task must return nil right away. When
+the child ends, the task runs again from the top. This time, Subgraph unmarshals the child's final state into out and
+returns yield=false, with an error if the child failed or was cancelled ([IsCancelled] recognizes a cancellation).
 
 	var out ChildOut
 	yield, err := flow.Subgraph(childURL, ChildIn{Value: value}, &out)
 	if yield {
-	    return nil // parked, child running
+	    return nil // the child is running
 	}
 	if errors.StatusCode(err) == http.StatusServiceUnavailable {
 	    if yield, retryErr := flow.Retry(time.Second, 2.0, 30*time.Second, 0.2, time.Hour); yield || retryErr != nil {
-	        return retryErr // nil: spawn the child again later
+	        return retryErr // nil: start the child again later
 	    }
 	}
 	if err != nil {
 	    return err
 	}
 	// read fields from out
+
+Subgraph works like a function call. Only in crosses into the child, and only its final state crosses back: the child
+does not see this flow's state, and does not change it. The in argument is any value that marshals to a JSON object,
+such as a struct or a map[string]any, and its fields become the child's initial state. With a nil in, the child starts
+with an empty state. To hand over this flow's whole state, pass flow.Snapshot(). The out argument is a pointer, such as
+a *struct or a *map[string]any, or nil to ignore the result. Fields match its JSON tags, and the match is
+case-sensitive.
+
+A step can run only one child, unless a Retry starts it over, and can either call a subgraph or interrupt, not both.
+Before the child ends, a second Subgraph in one run returns an error, as does a Subgraph after an Interrupt. After it
+ends, workflowURL and in are ignored, and every call to Subgraph returns the result of that one child. To run a second
+child, use another step.
+
+Subgraph returns an error on the first call, and requests no child, if in does not marshal to a JSON object, if the step
+has already interrupted or called a subgraph, or with status 400 if workflowURL is not valid (see [IsValidURL]).
+
+If the child could not be started, the task runs again as if the child had failed, with nothing in out and one of these
+errors, whose status is in errors.StatusCode:
+  - the host's own error if it could not load the child's graph, such as a 503 if the graph cannot be reached right now
+  - 404 if the graph does not exist
+  - 400 if the graph is invalid, or if in holds a name that is not a valid state field name
+  - 408 if the graph did not load within what was left of this task's time budget
+  - 508 if this flow is already 64 subgraph levels below its root, the deepest that subgraphs nest
+
+If the task returns the error, it takes the task's onError transition, if the graph has one. If the task calls Retry, it
+runs again, and its next call to Subgraph starts a new child.
 */
 func (f *Flow) Subgraph(workflowURL string, in any, out any) (yield bool, err error) {
 	if f.subgraphDone {
@@ -536,13 +569,10 @@ func (f *Flow) Subgraph(workflowURL string, in any, out any) (yield bool, err er
 }
 
 /*
-Retry asks the orchestrator to run this task again with exponential backoff, starting the step over: a resolved
-Interrupt asks again and a returned Subgraph runs a new child. A step is what Retry repeats, so a task that must not
-ask its human again, or run its child again, when it retries does the work that may need retrying in the next step.
+Retry asks the engine to run this task again after a backoff delay.
 
-Retry carries no condition of its own - it is the single retry primitive, called inside whatever error branch the
-task decides is retryable. Keeping the condition explicit at the call site avoids the "retry on every error" trap
-(most errors - validation, bad input, business rejections - should not be retried):
+Retry has no condition of its own. Call it inside the error branch that your task decides is worth retrying, since most
+errors, such as a validation failure or a rejected input, are not:
 
 	result, err := callExternalAPI(ctx)
 	if isTransient(err) {
@@ -551,39 +581,47 @@ task decides is retryable. Keeping the condition explicit at the call site avoid
 	    }
 	}
 	if err != nil {
-	    return err // not transient, or past the bound
+	    return err // not transient, or past the limit
 	}
-	flow.Set("result", result)
+	return flow.Set("result", result)
 
-Retry returns yield=true while the retry is within its bound; the task returns nil and runs again after the delay.
-It returns yield=false and a nil err once the bound is reached; the task returns its own error. It arms nothing and
-returns an error in two cases, and the task returns that error:
-  - The step runs after its flow was cancelled: the cancellation, which IsCancelled recognizes, so the step's onError
-    handler receives it or the step ends cancelled.
-  - An argument is invalid, with status 400: initialDelay and maxIntervalDelay must not be negative,
-    delayMultiplier must be a finite number that is not negative, and jitter must be between 0 and 1.
+Retry returns yield=true while the retry is within giveUpAfter. The task must then return nil, and runs again after the
+delay: if it returns an error, that error ends the step instead. Once giveUpAfter is reached, Retry returns yield=false
+and a nil err, and the task returns its own error. Retry schedules nothing and returns an error in two cases, and the
+task returns that error:
+  - The flow was cancelled, and this step runs once more only because its subgraph returned. The error is the
+    cancellation, which [IsCancelled] recognizes. The step's onError transition receives it, or without one the step
+    ends cancelled.
+  - An argument is invalid, with status 400: initialDelay and maxIntervalDelay must not be negative, delayMultiplier
+    must be a finite number that is not negative, and jitter must be between 0 and 1.
 
-giveUpAfter bounds the total backoff: yield is true while the backoff delays of every attempt so far, the next one
-included, add up to at most giveUpAfter. Pass giveUpAfter <= 0 for unlimited retry. The bound counts only the
-delays Retry itself asks for, computed from this call's arguments and Attempt, never the clock: the engine cannot
-promise when an attempt runs, and time a step spends queued behind higher-priority work, or running, must not use
-up its retries. A Sleep is the task's own wait, whichever is called first, and is not counted either; a task that
-wants its sleeps bounded keeps its own budget, for example in a state field, and gates Retry on it. With a zero
-initialDelay the total stays zero and never reaches the bound, so bound immediate retries by Attempt: pass
-giveUpAfter 0 and check flow.Attempt() at the call site. The delays are counted before jitter shortens them, so the
-number of attempts does not depend on chance. The earlier attempts' delays are recomputed from this call's arguments:
-pass the same arguments on every call, and carry a wait that varies in a Sleep.
+A retry starts the step over: an answered Interrupt asks again, and a returned Subgraph runs a new child. If your task
+must not ask its human again, or run its child again, do the work that may need retrying in the next step. What the task
+wrote before it called Retry is kept, and the next run sees it in its state, so call Retry before an append that must
+not repeat.
 
-The delay before attempt N is min(initialDelay * delayMultiplier^N, maxIntervalDelay); pass a zero initialDelay for
-immediate retries, a zero maxIntervalDelay for no per-interval cap, and a delayMultiplier of 1.0 to hold the delay
-constant. Sleep, if also set, is added on top as a floor: to honor a provider's Retry-After, Sleep for it and Retry with
-a jitter, so the step waits at least that long and the steps told to wait together still spread out after it.
+giveUpAfter limits the total backoff: yield is true while the delays of every attempt so far, including the next one,
+add up to at most giveUpAfter. With giveUpAfter <= 0, there is no limit. The limit counts only the delays that Retry
+asks for, never the time on the clock, so a step that waits behind higher-priority work does not use up its retries. A
+Sleep is the task's own wait, and is not counted either. To limit your sleeps too, keep a budget of your own, for
+example in a state field, and check it before you call Retry. A zero initialDelay adds nothing to the total and never
+reaches the limit, so limit immediate retries by count: pass a giveUpAfter of 0 and check flow.Attempt() first. The
+delays are counted before jitter shortens them, so the number of attempts does not depend on chance. The delays of the
+earlier attempts are computed again from the arguments of this call, so pass the same arguments on every call, and put a
+wait that varies in a Sleep.
 
-jitter is the share of each delay that is random, from 0 to 1. Steps that fail in the same moment - a downstream's
-outage - share a schedule and come due together on every attempt; jitter spreads them. A delay d becomes a random one
-between (1-jitter)*d and d: with 0 it is d itself, with 0.2 at least 80% of it, with 1 anything up to d. Jitter only
-shortens a delay, so maxIntervalDelay and giveUpAfter stay upper limits, and never a Sleep. Carry a wait that must not
-be cut short in a Sleep, or pass 0.
+The first retry waits initialDelay, and each later one waits delayMultiplier times as long as the one before, up to
+maxIntervalDelay: the delay after attempt N, counted from 0 as in Attempt, is min(initialDelay * delayMultiplier^N,
+maxIntervalDelay). Pass a zero initialDelay to retry immediately, a zero maxIntervalDelay for no cap, and a
+delayMultiplier of 1.0 to keep the delay constant, as 0 does too. If you also call Sleep, its duration is added to the
+delay. To honor a provider's Retry-After, Sleep for it and call Retry with a jitter: the step waits at least that long,
+and steps that were told to wait together still spread out after it.
+
+jitter is the share of each delay that is random, from 0 to 1. Steps that fail in the same moment, such as when a
+service that they all call goes down, otherwise come due together on every attempt. Jitter turns a delay d into a random
+one between (1-jitter)*d and d: with 0 it is d itself, with 0.2 at least 80% of it, and with 1 anything up to d. Jitter
+only shortens a delay, so maxIntervalDelay and giveUpAfter stay upper limits, and it never shortens a Sleep. If a wait
+must not be cut short, put it in a Sleep, or pass a jitter of 0.
 */
 func (f *Flow) Retry(initialDelay time.Duration, delayMultiplier float64, maxIntervalDelay time.Duration, jitter float64, giveUpAfter time.Duration) (yield bool, err error) {
 	yield, err = f.backoff("Retry", initialDelay, delayMultiplier, maxIntervalDelay, jitter, giveUpAfter, f.attempt)
@@ -592,37 +630,47 @@ func (f *Flow) Retry(initialDelay time.Duration, delayMultiplier float64, maxInt
 }
 
 /*
-Redeliver is for a host, never for task code: it asks the orchestrator to send this step to its task again later,
-as it stands, because the host could not deliver it - the worker that runs the task could not be reached, or its
-reply was lost. Unlike Retry, it does not start the step over: the next run's Interrupt returns the same resume data,
-its Subgraph the same result of the same child, and Attempt stays as it was. What the step's earlier runs wrote is
-kept.
+Redeliver asks the engine to send this step to its task again later, as it stands. It is for a host, never for a task: a
+host calls it when it could not deliver the step, because it could not reach the worker that runs the task, or because
+the worker's reply was lost.
 
 	err := send(ctx, taskURL, flow)
 	if isUnreachable(err) {
-	    if yield, redeliverErr := flow.Redeliver(1*time.Second, 2.0, 30*time.Second, 0.2, 10*time.Minute); yield || redeliverErr != nil {
+	    yield, redeliverErr := flow.Redeliver(1*time.Second, 2.0, 30*time.Second, 0.2, 10*time.Minute)
+	    if yield || redeliverErr != nil {
 	        return redeliverErr // nil: sent again later
 	    }
 	    return errors.New("worker unreachable", http.StatusServiceUnavailable)
 	}
 
-Its results, arguments, backoff and bound are Retry's, the bound counted by Redeliveries instead of Attempt: yield is
-true while the backoff delays of every redelivery so far, the next one included, add up to at most giveUpAfter. A
-Retry resets Redeliveries, and so does the step resolving an Interrupt or a Subgraph. A step that runs after its flow
-was cancelled is not redelivered: Redeliver returns the cancellation, which the host returns. Pass a jitter if many steps
-can wait on one worker, or they all come due at once when it returns.
+Unlike Retry, Redeliver does not start the step over: in the next run, Interrupt returns the same answer, Subgraph
+returns the same result of the same child, and Attempt stays as it was. What the step's earlier runs wrote is kept.
 
-giveUpAfter is a backoff budget, not a deadline: time the step spends waiting on the engine - behind other work, or
-after a Shutdown - does not use it up. Choose it for how long a worker may stay unreachable, not from the task's time
-budget. A task that must finish by some time checks StepCreatedAt itself; the engine does not promise when a step runs.
+Redeliver returns yield=true while the redelivery is within giveUpAfter, and the host returns nil. Once giveUpAfter is
+reached, Redeliver returns yield=false and a nil err, and the host returns its own error. If the step runs after its
+flow was cancelled, Redeliver schedules nothing and returns the cancellation, which the host returns. If an argument is
+invalid, it returns an error with status 400: initialDelay and maxIntervalDelay must not be negative, delayMultiplier
+must be a finite number that is not negative, and jitter must be between 0 and 1.
 
-A task that arms Redeliver fails: the host checks what the task returned with ValidateResult, which refuses it. Called
-in a step of a cancelled flow it returns the cancellation first and arms nothing, as Retry does.
+The first redelivery waits initialDelay, and each later one waits delayMultiplier times as long as the one before, up to
+maxIntervalDelay, or without a cap if that is zero. A delayMultiplier of 0 or 1.0 keeps the delay constant. jitter is
+the share of each delay that is random: it shortens a delay d to a random one between (1-jitter)*d and d. Pass a jitter
+if many steps can wait for one worker, or they all come due at once when it returns.
 
-The backoff is the host's to choose, and a host that redelivers a call whose reply was lost, while the task may still be
-running, owns the overlap: a backoff shorter than the time the task can still run lets two runs overlap. For a call the
-engine's Shutdown cancelled, the engine lengthens the wait if it must: the step runs again no sooner than the call's
-deadline plus 30 seconds, or after the backoff if that is later. The Redeliver counts as any other.
+giveUpAfter limits the total backoff: yield is true while the delays of every redelivery so far, including the next one,
+add up to at most giveUpAfter. With giveUpAfter <= 0, there is no limit. The delays are computed from the arguments of
+this call and from Redeliveries, so pass the same arguments on every call. The count starts over after a Retry, when an
+Interrupt is answered and when a Subgraph returns. giveUpAfter is not a deadline: the time that the step waits in the
+engine, behind other work or while no engine runs, does not use it up. Choose it by how long a worker may stay
+unreachable, not by the task's time budget. A task that must finish by some time checks StepCreatedAt itself, since the
+engine does not promise when a step runs.
+
+If the host redelivers a call whose reply was lost, the task may still be running, and a backoff shorter than the time
+that it can still run lets two runs overlap. Choosing a long enough backoff is up to the host, with one exception. If
+the engine's Shutdown cancelled the call, the engine makes sure that the step runs again no sooner than 30 seconds after
+the call's deadline, or after the backoff if that is later. Such a Redeliver counts as any other.
+
+A task that calls Redeliver itself fails, because the host checks what the task returned with [ValidateResult].
 */
 func (f *Flow) Redeliver(initialDelay time.Duration, delayMultiplier float64, maxIntervalDelay time.Duration, jitter float64, giveUpAfter time.Duration) (yield bool, err error) {
 	yield, err = f.backoff("Redeliver", initialDelay, delayMultiplier, maxIntervalDelay, jitter, giveUpAfter, f.redeliveries)
@@ -630,14 +678,15 @@ func (f *Flow) Redeliver(initialDelay time.Duration, delayMultiplier float64, ma
 	return yield, err
 }
 
-// ValidateResult checks the flow a task returned. A host calls it after the task ran - in its own process, or across
-// a transport whose reply it decoded onto the flow - and returns its error as the task's own, so the step fails, or
-// takes its onError transition, as for any error the task returns. It reports a task that armed Redeliver, which is
-// the host's alone, whether or not the flow was cancelled.
+// ValidateResult checks the flow that a task returned, and returns an error with status 400 if the task called
+// Redeliver, which only the host may do. A host calls it after the task ran without an error, whether in its own
+// process or behind a transport whose reply the host decoded onto the flow. The host returns the error as the task's
+// own, so the step fails or takes its onError transition. A call to Redeliver that scheduled nothing, because it was
+// past its limit or the flow was cancelled, is not reported.
 //
-// The check belongs to the layer that ran the task or decoded its reply. A host that delegates to hosts.Mux or
-// hosts.Remote leaves it to them, and no host checks after its own Redeliver: checked again, a wait the inner host
-// armed reads as the task's.
+// Only the layer that ran the task or decoded its reply makes the check. A host that delegates to hosts.Mux or
+// hosts.Remote leaves it to them, and no host checks after its own Redeliver: the check would take the host's request
+// for the task's.
 func ValidateResult(f *Flow) error {
 	if f.redeliver {
 		return errors.New("Redeliver is for the host, not for a task: a task tries again with Retry", http.StatusBadRequest)
@@ -691,9 +740,14 @@ func shorten(d time.Duration, factor float64) time.Duration {
 	return d
 }
 
-// Sleep tells the orchestrator to wait for the given duration before the next execution. A non-positive
-// duration is a no-op (no sleep is requested), not an error - "wait for no time" and "do not wait" are the
-// same instruction, so a computed delay that lands at or below zero needs no guard at the call site.
+// Sleep makes the engine wait for the given duration before the flow's next run: the next step, or this step again if
+// the task also calls Retry. The wait starts when the task returns, and survives a restart of the engine. It is counted
+// in whole milliseconds, and a fraction is dropped. If the step runs its next steps in parallel, each of them waits.
+// Where the branches of a fan-out meet, only the Sleep of the branch that arrives last delays the next step.
+//
+// Sleep has no effect if the task returns an error, calls Interrupt or Subgraph, or is the last of its flow. If Sleep
+// is called more than once, the last call counts. A duration of zero or less means no wait, and is not an error, so a
+// computed delay needs no check first.
 func (f *Flow) Sleep(duration time.Duration) {
 	f.sleepDuration = duration
 }

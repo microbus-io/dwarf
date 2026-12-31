@@ -23,12 +23,12 @@ import (
 // fieldNameRule describes a valid state field name, for error messages.
 const fieldNameRule = "a state field name must start with an ASCII letter or underscore, followed by ASCII letters, digits, underscores or hyphens"
 
-// IsValidFieldName reports whether name is a valid state field name: an ASCII letter or underscore, followed by
-// ASCII letters, digits, underscores or hyphens. "orderID", "line_item" and "line-item-2" are valid; "2nd",
-// "-x", "a.b" and "total!" are not.
+// IsValidFieldName reports whether name is a valid state field name: an ASCII letter or underscore, followed by ASCII
+// letters, digits, underscores or hyphens. "orderID", "line_item" and "line-item-2" are valid; "2nd", "-x", "a.b" and
+// "total!" are not.
 //
-// A name with a hyphen is valid but cannot be referenced from a transition's 'when' expression, which reads
-// letters, digits and underscores.
+// A when expression of a transition cannot refer to a name that has a hyphen, since an expression reads only letters,
+// digits and underscores as a name.
 func IsValidFieldName(name string) bool {
 	if name == "" {
 		return false

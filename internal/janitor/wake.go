@@ -23,18 +23,28 @@ import (
 	"github.com/microbus-io/dwarf/internal/diagnostics"
 )
 
-// JobWake is the name the engine adds its wake job under.
+// JobWake is the name that the engine adds its wake job under.
 const JobWake = "wake"
 
-// WakePass wakes up to limit of the shard's parked sleepers whose wake is due - a lead before they are - restricted by
-// where (a SQL fragment that begins with " AND", and its arguments; empty for none), the earliest due first, and returns
-// how many it woke. It returns an error only for a statement that failed.
+// WakePass returns to dispatch up to limit of the shard's parked sleepers that come due within the lead given to
+// NewWake, the earliest first, and returns how many it woke. A parked sleeper is a step that waits out a long sleep or
+// backoff out of dispatch.
+//
+// where restricts the pass to this replica's part of the sleepers. It is empty, or an SQL fragment that starts with "
+// AND" and names the columns step_id and not_before of dwarf_steps without an alias, with whereArgs as its arguments.
+//
+// The pass runs under a turn on the shard that the job holds, so it must not wait for another. ctx ends when the job is
+// stopped or the batch's deadline passes. If a statement fails, the pass returns the error beside the count of those it
+// woke before, and the job logs it.
 type WakePass func(ctx context.Context, where string, whereArgs []any, limit int) (woken int, err error)
 
-// Wake is the job that unparks the shard's parked sleepers a lead before they are due, through the pass it is given: a
-// round is one pass of at most a batch, restricted to this replica's residue class of the shard's dispatchers plus
-// every sleeper whose wake is overdue by the steal grace. A pass that woke a sleeper made progress, so the job wakes a
-// batch after a batch while sleepers are due and polls every second when none is.
+// Wake is the job that returns the shard's parked sleepers to dispatch a lead before they are due, through the pass
+// that it is given. A round is one pass, of at most a batch. While passes wake sleepers they follow each other at once,
+// and otherwise the job looks every second.
+//
+// When two replicas dispatch the shard, they divide the sleepers between them. Either also wakes the other's once their
+// wake is 30 seconds late, so a replica that stalls delays no sleeper past its due time if the lead is longer than
+// that.
 type Wake struct {
 	pass  WakePass
 	lead  time.Duration
@@ -42,7 +52,8 @@ type Wake struct {
 	j     *Janitor
 }
 
-// NewWake returns a wake job that wakes sleepers lead before they are due through pass, at most batch a round.
+// NewWake returns a wake job that wakes sleepers through pass, at most batch of them a round, where less than 1 counts
+// as 1. lead is how long before they are due the pass wakes them: give the pass the same one.
 func NewWake(pass WakePass, lead time.Duration, batch int) *Wake {
 	return &Wake{pass: pass, lead: lead, batch: max(batch, 1)}
 }

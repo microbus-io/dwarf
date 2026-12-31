@@ -31,18 +31,22 @@ import (
 	"go.opentelemetry.io/otel/metric"
 )
 
-// JobSweepArchiving is the kind of the engine's sweep archiving jobs, the one behind ShareName(JobFastArchiving, k)
-// added under ShareName(JobSweepArchiving, k).
+// JobSweepArchiving is the kind of the engine's sweep archiving jobs. The one that follows the fast archiving job
+// ShareName(JobFastArchiving, k) is added under ShareName(JobSweepArchiving, k).
 const JobSweepArchiving = "sweep_archiving"
 
-// SweepArchiving is the job that archives the closed roots its fast archiving job left behind: one it failed on, found
-// held or could not start an attempt for, one whose close committed late behind its position, one of a slow peer's
-// class. Each sweep captures the fast job's position as it begins and walks the closed roots of its share at or behind
-// it in close order, taking those overdue by its window past the archive grace - what fast archiving has passed and is
-// no longer coming back for. It routes them as fast archiving does: moved, a tree over the staging threshold given its
-// attempt for large-tree archiving, one with an attempt passed, and at a retention of 0 deleted or stamped. A failed
-// batch is taken again a root at a time; a root that fails alone is held - counted, logged and passed - and the next
-// sweep comes back to it.
+// SweepArchiving is the job that archives the closed trees that a FastArchiving job left behind: one that it failed on
+// or found held by another transaction, one whose close committed late, or one that a slow peer should have taken.
+//
+// Each sweep takes the trees of the fast job's share that closed no later than where the fast job stood as the sweep
+// began, and that are overdue (SetOverdue). It treats them as the fast job does: it moves them, starts the archive
+// attempt of a tree over the staging threshold, and at a retention of 0 deletes them, or stamps for deletion one that
+// is too large for a batch. A tree whose attempt has started is left to LargeArchiving. When a batch fails, its trees
+// are tried again one at a time. A tree that fails alone is passed, and the next sweep tries it again. Only the first 8
+// such trees of a sweep are logged.
+//
+// While its janitor is active, the job reports dwarf_archive_failing_seconds, and the number of trees that failed alone
+// as dwarf_archive_held_roots.
 type SweepArchiving struct {
 	fast          *FastArchiving
 	archive       *archiver.Archive
@@ -76,9 +80,14 @@ type SweepArchiving struct {
 	sweepFailed bool
 }
 
-// NewSweepArchiving returns a sweep archiving job behind fast, the shard's fast archiving job, whose position bounds
-// each sweep, into archive - nil when the shard has none - keeping retentionDays of archive: 0 keeps none, and closed
-// trees are deleted. Its settings are the engine's defaults until set; set them before adding it to a janitor.
+// NewSweepArchiving returns a sweep archiving job that follows fast, a job on the same janitor, into archive, which
+// keeps retentionDays of days. At 0 or less, closed trees are deleted without archiving. If archive is nil and the
+// retention is positive, the job does nothing.
+//
+// The sweep takes only its share from fast. Give it the same archive, retention, grace, batch and staging, before
+// adding it to a janitor. By default it has the defaults of NewFastArchiving, and a window of DefaultSweepOverdue. A
+// sweep takes nothing until fast has run a round, nor once fast is removed: if you replace fast, add a new sweep that
+// follows the new job.
 func NewSweepArchiving(fast *FastArchiving, archive *archiver.Archive, retentionDays int) *SweepArchiving {
 	return &SweepArchiving{
 		fast:          fast,
@@ -93,29 +102,37 @@ func NewSweepArchiving(fast *FastArchiving, archive *archiver.Archive, retention
 	}
 }
 
-// SetGrace sets the archive grace: how long a closed root waits in the live tables before it is due.
+// SetGrace sets the archive grace: how long after its close a tree is due to be archived, or deleted at a retention of
+// 0. The default is a minute.
 func (s *SweepArchiving) SetGrace(d time.Duration) {
 	s.grace = d
 }
 
-// SetOverdue sets the sweep's window: how long past due a root waits before the sweep takes it (30 s).
+// SetOverdue sets how long past the archive grace a tree waits before the sweep takes it. The default is
+// DefaultSweepOverdue.
 func (s *SweepArchiving) SetOverdue(d time.Duration) {
 	s.overdue = d
 }
 
-// SetBatch sets one batch at most: how many roots (500, at most database.MaxListIDs), and about how many rows (4,000) and payload bytes (16 MiB; 0
-// sets no byte limit) one transaction moves - at least one tree.
+// SetBatch sets the most that one transaction moves: how many trees (500 by default, at most database.MaxListIDs),
+// about how many rows, flows and steps alike (4,000), and about how many bytes of payload (16 MiB, where 0 sets no
+// limit). A tree over the rows or the bytes is moved whole, in a transaction of its own, unless it is staged
+// (SetStaging) or the retention is 0.
 func (s *SweepArchiving) SetBatch(roots, rows, bytes int) {
 	s.batchRoots, s.batchRows, s.batchBytes = min(roots, database.MaxListIDs), rows, bytes
 }
 
-// SetStaging sets the staging threshold: a tree over rows rows or bytes payload bytes is given an archive attempt for
-// large-tree archiving rather than moved. 0 rows sets no threshold.
+// SetStaging sets the size above which a tree is archived in stages by LargeArchiving, rather than moved in one
+// transaction: in rows, flows and steps alike, or in bytes of payload, whichever it passes first. With 0 rows, the
+// default, no tree is staged, whatever bytes says. With 0 bytes, only the rows count. Set it only on a shard that also
+// has LargeArchiving jobs. It has no effect at a retention of 0.
 func (s *SweepArchiving) SetStaging(rows, bytes int) {
 	s.stageRows, s.stageBytes = rows, bytes
 }
 
-// SetQuietMargin sets whether archiving into a day stops a margin before it ends (on, the default).
+// SetQuietMargin sets whether archiving pauses shortly before the archive's day ends, so that a move rarely runs past
+// midnight. It is on by default. The margin is a minute, an eighth of a day that is shorter than 8 minutes, and nothing
+// for a day under 16 seconds. Turning it off is for tests.
 func (s *SweepArchiving) SetQuietMargin(on bool) {
 	s.noQuietMargin = !on
 }

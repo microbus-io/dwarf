@@ -15,22 +15,31 @@ limitations under the License.
 */
 
 /*
-Package janitor runs one shard's background jobs on the live and archive tables, each job on a goroutine of its own.
-Its jobs are fast archiving (NewFastArchiving) - closed trees moved into the archive, or deleted at a retention of 0,
-as they come due - large-tree archiving (NewLargeArchiving) - trees too large for one transaction copied into the
-archive in stages, then published - and fast deletion (NewFastDeletion) - the trees stamped for deletion deleted as
-they come due. Several fast jobs of one kind share out the shard's roots (SetShare), each with a sweep of its own
-behind it (NewSweepArchiving, NewSweepDeletion). Live retention (NewLiveRetention) stamps for deletion the closed
-trees archiving never moved once their retention has passed, the archive deletion sweep (NewDeleteMarked) deletes the
-archived trees a Delete or a Purge marked, and archive retention (NewArchiveRetention) makes the days ahead and drops
-the days past the retention. A recovery job (NewRecovery) runs a repair the engine passes it on the shard every
-interval, and three more jobs run a pass the engine gives them: expiration (NewExpiration) ends the flows still open
-past the flow expiration, stops (NewStops) walks the trees of the roots asked to stop, and wake (NewWake) unparks the
-parked sleepers a lead before they are due. The early-resumes job (NewEarlyResumes) deletes the answers that no
-interrupt took, once their flow has closed.
+Package janitor runs one shard's background jobs on the live and archive tables, each on a goroutine of its own.
 
-A Janitor serves one shard on one replica for the replica's run. It works only while it is active - while the replica
-dispatches the shard - and a paused one holds no goroutine and no connection:
+The jobs that archive and delete closed trees, a tree being a root flow with all its subgraph flows:
+  - Fast archiving (NewFastArchiving) moves closed trees into the archive as they come due, or deletes them at a
+    retention of 0.
+  - Large-tree archiving (NewLargeArchiving) copies a tree that is too large for one transaction into the archive in
+    stages, and then publishes it.
+  - Fast deletion (NewFastDeletion) deletes the trees that are stamped for deletion as their stamps come due.
+  - Sweep archiving and sweep deletion (NewSweepArchiving, NewSweepDeletion) each follow one fast job and take the trees
+    that it left behind.
+  - Live retention (NewLiveRetention) stamps for deletion the closed trees that could not be archived before their
+    retention passed.
+  - The archive deletion sweep (NewDeleteMarked) deletes the archived trees that a Delete or a Purge marked.
+  - Archive retention (NewArchiveRetention) makes the archive's tables for the days ahead and drops the days past the
+    retention.
+
+The other jobs, of which all but early resumes run a pass that the engine gives them:
+  - Expiration (NewExpiration) ends the flows that are still open past the flow expiration.
+  - Stops (NewStops) walks the trees of the roots that were asked to stop.
+  - Wake (NewWake) returns long sleepers to dispatch shortly before they are due.
+  - Recovery (NewRecovery) runs one of the engine's repairs at an interval.
+  - Early resumes (NewEarlyResumes) deletes the answers that no interrupt took, once their flow has closed.
+
+A Janitor serves one shard on one replica, for as long as the replica runs. It works only while it is active, which is
+while the replica dispatches the shard. A paused one holds no goroutine and no connection:
 
 	j := janitor.New(shard, diags)
 	for k := 1; k <= 2; k++ {
@@ -38,27 +47,36 @@ dispatches the shard - and a paused one holds no goroutine and no connection:
 		fa.SetShare(k, 2)
 		fa.SetGrace(grace)
 		j.AddJob(janitor.ShareName(janitor.JobFastArchiving, k), fa)
-		j.AddJob(janitor.ShareName(janitor.JobSweepArchiving, k), janitor.NewSweepArchiving(fa, archive, retentionDays))
+		sa := janitor.NewSweepArchiving(fa, archive, retentionDays)
+		sa.SetGrace(grace)
+		j.AddJob(janitor.ShareName(janitor.JobSweepArchiving, k), sa)
 	}
-	j.AddJob(janitor.ShareName(janitor.JobFastDeletion, 1), janitor.NewFastDeletion())
+	fd := janitor.NewFastDeletion()
+	j.AddJob(janitor.ShareName(janitor.JobFastDeletion, 1), fd)
+	j.AddJob(janitor.ShareName(janitor.JobSweepDeletion, 1), janitor.NewSweepDeletion(fd))
 	j.Start(ctx)
 	j.Resume() // this replica dispatches the shard
 	j.Pause()  // it stopped dispatching the shard
-	...
 	j.Stop()
 
-A job's settings are its own, set before it is added. To change them, add a new job under the same name: it
-replaces the old one, which starts over.
+Several fast jobs of one kind can divide the shard's roots between them (SetShare), each with a sweep of its own. A
+sweep takes its share from its fast job. The other settings, such as the grace and the batch, are set on each job
+separately, so give both the same.
 
-Each job is a loop of rounds: one that makes progress is followed at once by the next, one that does not by the job's
-idle wait. A round works in batches, each under a turn on the shard taken fresh for it, its statements on the shard's
-DB.
+Set a job's settings before you add it. To change them later, add a new job under the same name: it replaces the old one
+and starts over. When you replace a fast job, replace the sweep that follows it too.
 
-For a test that drives the jobs itself, SetManual starts no goroutine, and Drain runs the jobs' rounds until they
-stop making progress; DrainKinds runs only the jobs of the kinds it is given, every share of one included.
+Each job works in rounds. A round that makes progress is followed at once by the next, and one that does not by the
+job's idle wait: a second for the fast jobs, stops and wake, 30 seconds for the sweeps, live retention and large-tree
+archiving, and an interval of its own for each of the others. A round works in batches. Each batch first waits for a
+turn on the shard's connections, and then has 10 minutes for its statements. A batch that runs out of them has failed.
 
-Concurrency: every method may be called from any goroutine, a Drain beside the job goroutines included: one job's
-rounds never overlap.
+A test that drives the jobs itself calls SetManual, so that no goroutine starts, and runs the jobs with Drain or
+DrainKinds.
+
+The methods of a Janitor may be called from any goroutine, except SetManual and SetIdle, which come before Start. Two
+rounds of one job never overlap, even when a Drain runs beside the job's goroutine. The setters of a job are not safe to
+call once the job is added.
 */
 package janitor
 
@@ -77,7 +95,8 @@ import (
 	"go.opentelemetry.io/otel/metric"
 )
 
-// Janitor runs one shard's jobs while it is active.
+// Janitor runs one shard's jobs while it is active. Make it with New, and call Stop to release it, even if it was never
+// started.
 type Janitor struct {
 	shard        *database.Shard
 	diags        *diagnostics.Diags
@@ -118,9 +137,9 @@ type runningJob struct {
 	done   sync.WaitGroup
 }
 
-// New returns a paused Janitor of shard, with no job, reporting through d: its logger, its seams, and its meter, on
-// which it creates dwarf_janitor_batch_seconds and its jobs create theirs. An instrument that cannot be created is
-// logged and records nothing.
+// New returns a paused Janitor of shard with no jobs. It and its jobs report through d: its logger, its test seams and
+// its meter. The janitor itself records dwarf_janitor_batch_seconds, the time that each batch took. An instrument that
+// cannot be created is logged and records nothing.
 func New(shard *database.Shard, d *diagnostics.Diags) *Janitor {
 	j := &Janitor{shard: shard, diags: d}
 	var err error
@@ -134,21 +153,23 @@ func New(shard *database.Shard, d *diagnostics.Diags) *Janitor {
 	return j
 }
 
-// SetManual sets whether the janitor runs its jobs only in Drain, starting no goroutine. For tests; call it before
-// Start.
+// SetManual sets whether the janitor starts no goroutines and runs its jobs only in Drain and DrainKinds. It is for
+// tests. Call it before Start.
 func (j *Janitor) SetManual(manual bool) {
 	j.manual = manual
 }
 
-// SetIdle replaces every job's wait after a round without progress; 0 restores each job's own. For tests; call it
-// before Start.
+// SetIdle replaces how long every job waits after a round without progress. 0 or less restores each job's own wait. A
+// recovery job still starts a pass no sooner than its interval after the last one, and an expiration job a new sweep no
+// sooner than its own wait. SetIdle is for tests. Call it before Start.
 func (j *Janitor) SetIdle(d time.Duration) {
 	j.idle = d
 }
 
-// AddJob adds job under name, running it at once if the janitor is active. A job already under name is removed first,
-// so adding a job is how its settings are changed: the new one starts over. A job is added to one janitor only, and
-// nothing is added to a stopped janitor.
+// AddJob adds job under name, and runs it at once if the janitor is active. The name labels what the job reports.
+//
+// A job that is already under name is removed first, as by RemoveJob, so AddJob waits for its round in flight to end.
+// The new job starts over. Add a job once, to one janitor. On a stopped janitor, AddJob adds nothing.
 func (j *Janitor) AddJob(name string, job Job) {
 	j.edit.Lock()
 	defer j.edit.Unlock()
@@ -175,9 +196,9 @@ func (j *Janitor) AddJob(name string, job Job) {
 	j.life.Unlock()
 }
 
-// RemoveJob removes the job under name, cancelling it - a batch in flight is abandoned, its statement cancelled and
-// its transaction rolled back, a Drain's included - and returns once no round of it runs. A name with no job is a
-// no-op.
+// RemoveJob cancels the job under name, removes it, and returns once no round of it runs, in a Drain or otherwise. The
+// statement of a batch in flight is cancelled and its transaction rolled back. If no job has that name, RemoveJob does
+// nothing.
 func (j *Janitor) RemoveJob(name string) {
 	j.edit.Lock()
 	defer j.edit.Unlock()
@@ -214,16 +235,20 @@ func (j *Janitor) retire(rn *runningJob) {
 	rn.mu.Unlock()
 }
 
-// Start begins the janitor's run on ctx, paused; Stop, or ctx's end, ends it. Call it once.
+// Start begins the janitor's run, still paused. Call it once. When ctx ends, the jobs stop as they do on Pause, but
+// only Stop releases what they registered, so call Stop as well.
 func (j *Janitor) Start(ctx context.Context) {
 	j.life.Lock()
 	defer j.life.Unlock()
 	j.run = ctx
 }
 
-// Resume makes the janitor active: its jobs start over - every position forgotten, since a replica that dispatches
-// the shard again saw nothing of what happened meanwhile - each on a goroutine of its own unless it is Manual. A no-op
-// while active, before Start and after Stop.
+// Resume makes the janitor active. Its jobs start over, with their positions and what they observed forgotten, each on
+// a goroutine of its own unless the janitor is manual (SetManual). Resume does nothing while the janitor is active,
+// before Start and after Stop.
+//
+// After a Pause, Resume first waits for the jobs that the Pause cancelled to end. That is normally brief, but can take
+// up to 15 seconds if archive retention was making a day's tables.
 func (j *Janitor) Resume() {
 	j.life.Lock()
 	defer j.life.Unlock()
@@ -257,8 +282,8 @@ func (j *Janitor) goLocked(rn *runningJob) {
 	})
 }
 
-// Pause makes the janitor inactive: its jobs are cancelled, and a batch in flight is abandoned - its statement
-// cancelled, its transaction rolled back. It does not wait for them.
+// Pause makes the janitor inactive and cancels its jobs, without waiting for them. The statement of a batch in flight
+// is cancelled and its transaction rolled back. Pause does nothing while the janitor is paused.
 func (j *Janitor) Pause() {
 	j.life.Lock()
 	defer j.life.Unlock()
@@ -269,8 +294,11 @@ func (j *Janitor) Pause() {
 	j.active, j.stopActive = nil, nil
 }
 
-// Stop ends the run: it pauses the janitor, returns once its jobs' goroutines have, and releases what its jobs
-// registered. A stopped janitor never resumes.
+// Stop ends the run for good: it cancels the jobs as Pause does, waits for them to end, and releases what they
+// registered on the meter. A stopped janitor never resumes. Calling Stop again does nothing, and it may be called
+// without a Start.
+//
+// Stop can take up to 15 seconds if archive retention was making a day's tables.
 func (j *Janitor) Stop() {
 	j.edit.Lock()
 	defer j.edit.Unlock()
@@ -299,15 +327,19 @@ func (j *Janitor) activeContext() context.Context {
 	return j.active
 }
 
-// Drain runs the jobs' rounds while the janitor is active, each job's until a round makes no progress, over and over
-// until a pass over every job makes none, and returns there: where a running job would wait. A job whose candidates
-// keep failing or are held therefore does not keep it going. It returns early when ctx ends or the janitor pauses.
+// Drain runs the jobs until none has more to do for now: each job in turn, in the order they were added, until a round
+// of it makes no progress, and then all of them again until a pass over every job makes none. A job whose trees are
+// held by another transaction or keep failing does not keep Drain going.
+//
+// Drain returns early when ctx ends or the janitor pauses, and at once when the janitor is not active. It does not run
+// a job that is added meanwhile.
 func (j *Janitor) Drain(ctx context.Context) {
 	j.drain(ctx, func(string) bool { return true })
 }
 
-// DrainKinds is Drain over the jobs of kinds alone - each added under a kind's name or a share of it (ShareName) - until
-// a pass over them makes no progress; the other jobs run no round. No kinds drains nothing.
+// DrainKinds runs only the jobs of the given kinds, as Drain runs all of them. A kind is a job's name without its
+// share, such as JobFastArchiving, and stands for every share of it (ShareName). With no kinds, DrainKinds does
+// nothing.
 func (j *Janitor) DrainKinds(ctx context.Context, kinds ...string) {
 	j.drain(ctx, func(name string) bool {
 		return slices.ContainsFunc(kinds, func(kind string) bool { return ofKind(name, kind) })
@@ -344,8 +376,9 @@ func (j *Janitor) drain(ctx context.Context, match func(name string) bool) {
 	}
 }
 
-// JobAges returns, by job, how long at now since its last round that made progress, or since the janitor resumed or
-// the job was added to it while active; nothing for a job before then.
+// JobAges returns, by job name, how long before now each job last made progress. It counts from the last Resume, or
+// from when the job was added to an active janitor, if the job has made none since. A job that has not been active yet
+// is left out. The ages go on growing while the janitor is paused, so read them only while it is active.
 func (j *Janitor) JobAges(now time.Time) map[string]time.Duration {
 	j.life.Lock()
 	jobs := slices.Clone(j.jobs)
@@ -406,7 +439,6 @@ func (j *Janitor) round(ctx context.Context, rn *runningJob) bool {
 	return true
 }
 
-// batch returns the batchFunc of the job named name.
 // stopped reports whether ctx ended because the job is stopping - a pause, a stop, its removal - rather than because the
 // batch's deadline passed. Inside a batch, ctx is the batch's deadline context, and a deadline is the batch failing:
 // it takes the failure path, its roots split and taken again one at a time, its failure episode begun, as any failed
@@ -416,6 +448,7 @@ func stopped(ctx context.Context) bool {
 	return ctx.Err() != nil && !database.IsShardDeadline(context.Cause(ctx))
 }
 
+// batch returns the batchFunc of the job named name.
 func (j *Janitor) batch(name string) batchFunc {
 	return func(ctx context.Context, fn func(ctx context.Context, h handle) error) error {
 		if database.HasClaim(ctx) {

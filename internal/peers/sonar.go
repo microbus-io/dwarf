@@ -14,50 +14,51 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package peers reports the fleet sharing one shard's database, from that shard's replica registry.
+// Package peers reports the replicas that share one shard's database, from the registry that the shard keeps of them.
 //
-// One Sonar works one shard: it owns this replica's registry row there - creating it, refreshing it,
-// deleting it - reads the whole registry on its own clock, and publishes what the reading implies. An owner
-// with N shards runs N of them, and nothing here spans shards.
+// One [Sonar] works one shard. It owns this replica's row in the registry: it creates the row, refreshes it and deletes
+// it. It also reads the whole registry every [Cadence] and publishes what the reading implies. An owner with N shards
+// runs N Sonars, and nothing here spans shards.
 //
-// A Sonar is a CONSUMER of its shard. The shard arrives already open and is closed by whoever opened it, so
-// there is no Open, no Close, and no say over pool sizes. Each pass takes a priority turn on the shard, and the
-// work partition it reads is published on the shard for the shard's other actors.
+// The shard arrives open, and whoever opened it closes it, after the Sonar's last call. The Sonar does not size its
+// connection pool.
 //
 // # Driving one
 //
 //	s, err := peers.New(engineID, runID, shard, diags) // a *database.Shard, a *diagnostics.Diags
-//	s.SetProfile(peers.Profile{RTT: rtt, Working: true, OrderingSeq: seq}) // optional; what this replica states in its row
-//	s.SetEvidence(dispatcher.Liveness) // optional; without it this replica never claims to dispatch
-//	s.Join(ctx)                        // announce, wait for peers to notice, then read
-//	go s.Run(ctx)                      // ... and keep reading until ctx ends
+//	s.SetProfile(peers.Profile{RTT: rtt, Working: true, OrderingSeq: seq}) // what this replica states in its row
+//	s.SetCut(cut)                      // which ranks dispatch the shard; without it only rank 0 does
+//	s.SetEvidence(dispatcher.Liveness) // without it this replica never claims to dispatch
+//	err = s.Join(ctx)                  // announce, wait for peers to notice, then read
+//	go s.Run(ctx)                      // keep beating and reading until ctx ends
 //	<-runReturned
-//	s.Leave(liveCtx)                   // with a context that still works
+//	err = s.Leave(liveCtx)             // with a context that still works
 //
-// Join and Run must be driven by a SINGLE goroutine and must not overlap. Every getter is safe to call from
-// any goroutine at any time.
+// Join and Run must be driven by one goroutine at a time and must not overlap. Set the profile, the cut, the evidence
+// and the cadence before Join. Withdraw, SetDraining, LiveRuns and every getter are safe to call from any goroutine at
+// any time.
 //
-// Join BLOCKS for a fraction of a second by design - see its own doc. It returns with every getter seeded,
-// so an owner that sizes anything from this Sonar can do so immediately afterward and never against an
-// unknown fleet.
-//
-// Leave needs a live context, so the owner calls it after Run has returned rather than relying on Run to
-// clean up on the way out; with Run returned, no beat follows the delete.
+// Join blocks for two cadences, half a second by default, plus its database calls. If it returns nil, every getter
+// reports what it read, so the owner can size its pools from them at once. If it fails, the getters may still report
+// what [New] seeds: a fleet of this replica alone, which dispatches the shard.
 //
 // # What it publishes
 //
-// Replicas is how many replicas are registered on this shard, and Rank is this replica's place among those
-// that may dispatch, in an order every replica computes the same way and every shard shares. InCut is whether
-// the owner's cut for this shard (SetCut) puts this replica among its dispatchers - a decision the whole
-// fleet agrees on with no coordination, since every replica applies the same cut to the same order. Partition is the (replicas, ordinal) pair that splits candidate selection across the replicas that
-// actually serve this shard, in the shape a dispatcher consumes: ok=false means "select everything".
-// Draining is how many other replicas state that they hold a dispatcher-sized share of the shard's budget
-// from outside the cut, which an owner dividing that budget adds to its dispatcher count; SetDraining and
-// Withdraw make the same statement for this replica. BlindFor is how long it has been since the registry
-// was last read successfully, which an owner should surface: a Sonar that cannot read holds every one of its
-// published values frozen.
+// Replicas is how many replicas are registered on this shard. Rank is this replica's place among those that may
+// dispatch, in an order that every replica computes the same way. InCut is whether the owner's rule for this shard
+// ([Sonar.SetCut]) makes this replica one of its dispatchers. Since every replica applies the same rule to the same
+// order, they agree without talking to each other.
 //
-// A failed read publishes NOTHING: every getter keeps reporting the last good reading.
+// Partition is the (replicas, ordinal) pair that splits the steps of the shard among the replicas that serve it. If ok
+// is false, select everything. The Sonar also publishes the pair on the shard, for whoever else works the shard.
+//
+// Draining is how many other replicas hold a dispatcher-sized share of the shard's connection budget without being
+// dispatchers. An owner that divides the budget adds them to its dispatcher count. SetDraining and Withdraw make that
+// statement for this replica.
+//
+// A failed read publishes nothing: every count keeps reporting the last good reading. BlindFor is the age of that
+// reading, which an owner should surface. After two cadences without a successful read the Sonar is blind, and only
+// Partition and HealthyFor change: the first stops splitting the work, and the second returns to zero.
 package peers
 
 import (
@@ -85,10 +86,10 @@ import (
 // class is then run by nobody, so the dispatch window is tight. The two errors point in opposite
 // directions, so THE TWO WINDOWS MUST NOT BE DERIVED FROM ONE NUMBER.
 
-// Cadence is how often a Sonar reads the registry, and so how often every value it publishes can change.
+// Cadence is how often a Sonar reads the registry by default, and so how often the values it publishes can change.
+// Reads are further apart when one takes longer than that.
 //
-// An owner that polls those values should not tick slower than this, or it discards detection it has already
-// paid for. It is also what Join blocks for, twice over.
+// An owner that polls those values should not poll less often than this. Join waits for two cadences.
 const Cadence = 250 * time.Millisecond
 
 const (
@@ -124,12 +125,12 @@ const (
 	// stragglerAge is when a row becomes eligible for the hygiene delete - well past the point it stopped
 	// counting toward anything.
 	stragglerAge = 80 * time.Second
-	// StragglerAge is how long since its row was refreshed a replica must be before LiveRuns leaves its run out:
-	// stragglerAge, exported for an owner that also holds a gone replica's work to that age.
+	// StragglerAge is how long ago a replica last refreshed its row when LiveRuns stops counting its run as live. An
+	// owner that takes back the work of a replica that is gone can hold the work to the same age.
 	StragglerAge = stragglerAge
-	// PruneHealthyFor is how long the registry must have been continuously readable, this replica's own row fresh,
-	// before a stale row is taken for a replica that is gone: the patience the prune waits for, exported for an owner
-	// that acts on HealthyFor with the same patience.
+	// PruneHealthyFor is how long the registry must have been readable without a break, with this replica's own row
+	// fresh, before the Sonar deletes the rows of replicas that are gone. An owner that acts on a stale row should wait
+	// for HealthyFor to reach it too.
 	PruneHealthyFor = pruneHealthyFor
 	// pruneHealthyFor is how long the registry must have been continuously readable before anything is
 	// deleted from it. See prune: the most conservative of the three thresholds, because deleting is the only
@@ -142,7 +143,10 @@ const (
 	maxPruneBatch = 64
 )
 
-// EvidenceFunc reports whether the owner's dispatcher for this shard is turning - see SetEvidence.
+// EvidenceFunc reports whether the owner's dispatcher for this shard is turning. turns is a count that advances with
+// each completed turn, busy is whether a turn has been running for unusually long, and idle is whether the dispatcher
+// has been told not to dispatch. It is called on every reading, on the goroutine that drives the Sonar, so it must not
+// block, and calling it must not change what it reports next.
 type EvidenceFunc func() (turns uint64, busy, idle bool)
 
 // partition is the pair Partition reports: how many replicas serve this shard, and which of them this one
@@ -165,30 +169,31 @@ type standing struct {
 	inCut bool
 }
 
-// CutFunc decides from a replica's rank and the candidate count whether that replica dispatches the shard.
-// It must be pure and the same on every replica, since every replica applies it to the same order.
+// CutFunc decides from a replica's rank and the number of candidates whether that replica dispatches the shard. It must
+// depend on nothing else that differs between replicas, since every replica applies it to the same order. It is called
+// on the goroutine that drives the Sonar, so it must not block.
 type CutFunc func(rank, candidates int) bool
 
-// Profile is what a replica states about itself in its registry row, written when the row is created or
-// repaired and never by the beat: facts that hold for the life of the process.
+// Profile is what a replica states about itself in its registry row: facts that hold for the life of the process. They
+// are written when the row is created or repaired, and not by the regular beat.
 type Profile struct {
-	// RTT is the round-trip time this replica measured to the shard, recorded in whole microseconds for
-	// operators to query; nothing here reads it.
+	// RTT is the round-trip time that this replica measured to the shard, recorded in whole microseconds for operators
+	// to query. Nothing here reads it.
 	RTT time.Duration
-	// Working says this replica has workers and is taking on work. One that is not stays in Replicas, since
-	// it still holds connections, but takes no rank: a rank is a claim on a dispatcher slot, and a replica
-	// that will not dispatch would hold that slot empty.
+	// Working says that this replica has workers and is taking on work. A replica that is not working still counts in
+	// Replicas, since it holds connections, but takes no place in the order and never dispatches.
 	Working bool
-	// OrderingSeq places this replica in the shared order, lowest first, ties to the lower engine id. An owner
-	// with several shards must give every shard's Sonar the SAME value, so every shard orders its replicas the
-	// same way: a cut that staggers across shards only balances over one order. Zero takes the wall clock in
-	// Unix milliseconds when the row is first written.
+	// OrderingSeq places this replica in the order of the fleet, lowest first, ties to the lower engine id. An owner
+	// with several shards must give every shard's Sonar the same value, so that every shard orders its replicas the
+	// same way. At zero, a row that this engine id already has keeps its value, and a new row takes the wall clock in
+	// Unix milliseconds.
 	OrderingSeq int64
 }
 
-// Sonar owns this replica's row in one shard's peer registry and everything derived from reading it.
+// Sonar owns this replica's row in one shard's peer registry, and publishes what it reads there about the others.
+// Create it with [New].
 //
-// Join and Run must be driven by a single goroutine. Every getter is safe to call from another one, at any
+// Join and Run must be driven by one goroutine at a time. Every getter is safe to call from another goroutine at any
 // time.
 type Sonar struct {
 	// engineID identifies this replica in the registry. Immutable: it is the registry's primary key, and a
@@ -287,12 +292,14 @@ type Sonar struct {
 	sleep func(ctx context.Context, d time.Duration) bool
 }
 
-// New returns a Sonar for one already-open shard, reporting through d: its logger and its seams.
+// New returns a Sonar for one shard that is already open. It touches no database: Join or Run does. d supplies the
+// logger and the test seams, and a nil d gives neither.
 //
-// engineID leads because it is required rather than optional: it is the registry's PRIMARY KEY, so an unset
-// one is not a harmless default - every unconfigured replica in the fleet would collide on id 0 and fight
-// over a single row. A setter would make that state reachable; a constructor argument does not. runID is the run the
-// replica's row speaks for, fresh at each start, and positive for the same reason.
+// engineID identifies the replica in the registry and must be unique in the fleet: replicas that share one overwrite
+// each other's row. runID names this run of the replica, and must be a new one at each start. Both must be positive, or
+// New returns an error, as it does for a nil shard.
+//
+// Until the first successful reading, the getters report a fleet of this replica alone, which dispatches the shard.
 func New(engineID, runID int64, sh *database.Shard, d *diagnostics.Diags) (*Sonar, error) {
 	if engineID <= 0 {
 		return nil, errors.New("engine id must be positive, got %d", engineID)
@@ -326,25 +333,18 @@ func New(engineID, runID int64, sh *database.Shard, d *diagnostics.Diags) (*Sona
 	return s, nil
 }
 
-// SetEvidence supplies the one fact a Sonar cannot observe for itself: whether the owner's dispatcher for
-// this shard is turning. It decides whether a beat also stamps this replica as SERVING the shard, which is
-// what earns it a residue class of step ids.
+// SetEvidence supplies what tells whether the owner's dispatcher for this shard is turning. A replica that proves it
+// gets a share of the shard's steps to select, see Partition.
 //
-// The three returns are read together and interpreted as: turns advanced since the last beat, or a turn has
-// been running long enough to count on its own, and the dispatcher is not idling. The second term is for a
-// scan that legitimately runs far longer than the dispatch window on a deep backlog - but it must mean a
-// LONG turn rather than merely one in flight, because a turn that fails instantly is briefly in flight too,
-// and a reader sampling on a cadence catches that often enough to keep a dispatcher that serves nothing
-// looking alive for good.
+// A replica counts as serving the shard if fn reports that it is not idle, and either that turns has changed since the
+// last beat or that a turn is busy. Report busy only for a turn that has run for unusually long, such as a scan of a
+// deep backlog, and not for any turn in flight. A turn that fails at once is also in flight for a moment, and would
+// keep a dispatcher that serves nothing looking alive.
 //
-// It is a PURE READ and may be called any number of times - the "since the last beat" part is this
-// package's business, held against the turn count it last published. A consuming getter would make any
-// second caller (a metric, a test) silently clear the evidence and leave a healthy dispatcher looking
-// stalled.
-//
-// Without it a Sonar keeps its row alive and never claims to dispatch, which is exactly right for a replica
-// that holds connections but claims no work: it counts toward Replicas and toward nobody's partition.
-// Absence of evidence must never read as evidence.
+// fn is called on every reading, and not every reading sends a beat, so fn must not reset anything. Without evidence,
+// or with a nil fn, the Sonar keeps its row alive but never claims to dispatch. That is right for a replica that holds
+// connections and claims no work: it counts in Replicas and in nobody's partition. Peers stop counting a replica as
+// serving 5 seconds after its last proof.
 func (s *Sonar) SetEvidence(fn EvidenceFunc) {
 	if fn == nil {
 		s.evidence.Store(nil)
@@ -353,15 +353,14 @@ func (s *Sonar) SetEvidence(fn EvidenceFunc) {
 	s.evidence.Store(&fn)
 }
 
-// SetCadence overrides how often this Sonar reads the registry, for an owner whose whole fleet is
-// ephemeral - a test suite standing engines up and tearing them down, where the default's two-cadence Join
-// would dominate every startup. Zero or negative restores Cadence. It is the only timing an owner can set;
-// the windows and the beat are fixed.
+// SetCadence sets how often this Sonar reads the registry, in place of [Cadence]. It is meant for a fleet that is
+// short-lived, such as in a test suite, where the two cadences that Join waits for would dominate every startup. Zero
+// or less restores Cadence. Call it before Join: it is not safe once the Sonar is driven or read.
 //
-// Shortening it shortens what derives from it - Join's wait and the blindness grace - and nothing else, so
-// a short-cadence Sonar still applies the same windows to the same rows. The cut-entry stagger, counted in
-// readings, takes more of them (beat/scan per stale row ahead), so it still waits a beat per row. Not safe to
-// call once anything is being driven; set it before Join.
+// A shorter cadence also shortens the wait in Join and the time after which the Sonar counts as blind, two cadences. It
+// does not change how long the row of a peer counts, nor how long a replica waits per stale row ahead of it before it
+// enters the cut. The beat, once a second, goes out only with a reading, so a cadence longer than a second slows it
+// down. Past 5 seconds, peers stop counting this replica in Partition between beats.
 func (s *Sonar) SetCadence(d time.Duration) {
 	if d <= 0 {
 		d = scanInterval
@@ -378,52 +377,56 @@ func (s *Sonar) faulted(name string) bool {
 	return sm.IsFault(name) || sm.IsFault(diagnostics.Join(name, strconv.Itoa(s.shard)))
 }
 
-// Replicas is how many replicas hold connections to this shard, self included, never below one. It
-// withholds a fall on the reading that ended a blind spell, and believes a rise at once, so an owner that
-// sizes anything per replica from it errs toward smaller shares.
+// Replicas is how many replicas hold connections to this shard, this one included, so at least one. It counts the
+// replicas that refreshed their row in the last 40 seconds, so one that crashed counts for that long.
+//
+// It believes a rise at once. It believes a fall at once too, except on the first reading after more than two cadences
+// without one, where the larger of that reading and the one before it counts. An owner that sizes a share per replica
+// from it thus errs toward smaller shares.
 func (s *Sonar) Replicas() int { return max(1, int(s.replicas.Load())) }
 
-// Rank is this replica's 0-based place in the fleet's shared order on this shard, and the number of candidates
-// it ranks among:
-// the replicas counted by Replicas that are not await-only. Every replica computes both from the same rows
-// with no coordination, so a cut applied to them (SetCut) yields a set of dispatchers they all agree on.
+// Rank is this replica's 0-based place in the order of the fleet on this shard, and the number of candidates in that
+// order: the replicas that Replicas counts and whose Profile says that they work. Every replica computes both from the
+// same rows, so a rule applied to them ([Sonar.SetCut]) gives dispatchers that all replicas agree on.
 //
-// Like Replicas, it counts this replica even when its own row is missing (unless its Profile says it is
-// await-only). On the reading that ended a blind spell the candidate count is held at the larger of its old and
-// new value, so there are no fewer candidates to divide by; the rank is published as read, and entering the cut
-// still takes two agreeing readings (see InCut).
+// A working replica counts itself even if its own row is missing, and then ranks last. A replica that is not working is
+// no candidate, so its rank can equal candidates, which is never below 1. On the first reading after more than two
+// cadences without one, candidates is the larger of that reading and the one before it, while rank is as read.
 func (s *Sonar) Rank() (rank, candidates int) {
 	st := s.standing.Load()
 	return st.rank, max(1, st.candidates)
 }
 
-// Standing is one reading of this replica's place on the shard: its Rank among Candidates, InCut and Draining
-// as those methods report them, taken together. An owner deriving several quantities from them reads Standing once, so a reading published
-// between two getter calls cannot give those quantities different answers.
+// Standing is one reading of this replica's place on the shard: its Rank among Candidates, Draining and InCut, as the
+// methods of [Sonar] with those names report them. An owner that derives several quantities from them should read one
+// Standing, since a new reading can arrive between two getter calls.
 type Standing struct {
 	Rank, Candidates, Draining int
 	InCut                      bool
 }
 
-// Standing returns Rank, InCut and Draining from the same reading.
+// Standing returns this replica's rank, the candidates, Draining and InCut, all from the same reading.
 func (s *Sonar) Standing() Standing {
 	st := s.standing.Load()
 	return Standing{Rank: st.rank, Candidates: max(1, st.candidates), Draining: st.draining, InCut: st.inCut}
 }
 
-// InCut reports whether the owner's cut (SetCut) puts this replica among the shard's dispatchers on the
-// latest reading. It is false for a replica that is not working, and true only if the previous reading also
-// put the replica in the cut: leaving is believed at once, entering waits a reading - so a handoff between two
-// replicas goes leave-then-enter, and no replica enters on the reading that ends a blind spell, which every
-// peer may have seen as a fleet of one. Entering also waits a beat for each peer ahead of this replica whose
-// row reads stale, counted in successful readings (a failed read earns nothing). It is false while this replica's
-// own row is not fresh. The first reading after New is the one exception to the wait: it keeps the cut New seeds.
+// InCut reports whether this replica is one of the shard's dispatchers, by the rule given to SetCut.
+//
+// A replica leaves on the first reading that puts it outside the cut, and enters on the second reading in a row that
+// puts it inside. In a handoff the replica that leaves therefore goes first. Entering takes longer while working
+// replicas ahead of it in the order have stale rows, such as after a crash: about a second more for each, counted in
+// successful readings.
+//
+// InCut is false for a replica that is not working, and for one whose own row is missing or has not been refreshed for
+// 40 seconds, since its peers have by then dropped it. It is true before the first reading, and the first reading
+// applies without a wait. While the registry cannot be read, it keeps its last value.
 func (s *Sonar) InCut() bool {
 	return s.standing.Load().inCut
 }
 
-// SetCut sets the rule for which ranks dispatch this shard. Call it before Join; it is applied to every
-// reading from the next one on. Without one, only rank 0 dispatches.
+// SetCut sets the rule for which ranks dispatch this shard. Without one, or with a nil cut, only rank 0 dispatches.
+// Call it before Join. It applies from the next reading on.
 func (s *Sonar) SetCut(cut CutFunc) {
 	s.cut.Store(&cut)
 }
@@ -436,49 +439,45 @@ func (s *Sonar) inCut(rank, candidates int) bool {
 	return rank == 0
 }
 
-// Draining is how many OTHER replicas state they are draining a dispatcher-sized share of this shard's
-// budget from outside the dispatcher cut - see SetDraining. An owner dividing the budget among dispatchers
-// adds it to the dispatcher count. Held across the reading that ended a blind spell like Replicas, so a
-// fall is believed a reading late and a rise at once.
+// Draining is how many other replicas state that they hold a dispatcher-sized share of this shard's connection budget
+// without being among its dispatchers. An owner that divides the budget among the dispatchers adds it to their count.
+//
+// A change is believed at once, except that a fall on the first reading after more than two cadences without one waits
+// for the next reading.
 func (s *Sonar) Draining() int {
 	return s.standing.Load().draining
 }
 
-// SetDraining states whether this replica holds a dispatcher-sized share of the shard's connection budget
-// while outside the dispatcher cut, for peers to count in Draining. Published by the next pass rather than
-// the next beat.
+// SetDraining states whether this replica holds a dispatcher-sized share of the shard's connection budget without being
+// among its dispatchers, for its peers to count in Draining. While Run runs, the statement goes out with the next
+// reading, without waiting for the next beat.
 //
-// Raise it after resizing into the draining share and lower it after resizing out of it, so peers never
-// divide by fewer shares than are held.
+// Raise it once the pool has the size of that share, and lower it only after the pool has shrunk, so that peers never
+// divide the budget by fewer shares than are held.
 func (s *Sonar) SetDraining(draining bool) {
 	s.draining.Store(draining)
 }
 
-// SetProfile states the facts this replica writes into its registry row. Call it before Join: the row is
-// written at registration and at a repair, never by the beat, so a later change reaches the registry only
-// if the row is ever re-created.
+// SetProfile states the facts that this replica writes into its registry row. It replaces the whole profile, so set
+// Working every time: a zero Profile states a replica that is not working. Without a call the replica states that it
+// works.
 //
-// It replaces the whole profile, and a zero Profile states a replica that is NOT working. A Sonar that is
-// never given one registers as working - the default New seeds - so set Working explicitly whenever this is
-// called.
+// Call it before Join, which writes the row. After that, a changed Working or non-zero OrderingSeq is written on the
+// next reading, which finds the row different, but a change of RTT alone is not. Do not call it once Withdraw may have
+// been called: it would undo the withdrawal.
 func (s *Sonar) SetProfile(p Profile) {
 	s.profile.Store(&p)
 }
 
-// Partition is the (replicas, ordinal) pair that splits candidate selection across the replicas serving
-// this shard, or ok=false when selection must not be partitioned at all.
+// Partition is the (replicas, ordinal) pair that splits the steps of this shard among the replicas that serve it. If
+// ok, select the steps whose id modulo replicas is ordinal. If not, select every step and ignore the other two.
 //
-// It reports the DISPATCHER count, not Replicas: the pool divisor counts every replica holding connections,
-// while this divides work, and handing a residue class to a replica that claims none would leave those steps
-// selected by nobody.
+// replicas counts only the replicas that proved in the last 5 seconds that they dispatch ([Sonar.SetEvidence]), so it
+// can be less than Replicas. The steps of a replica that dispatches nothing would otherwise be selected by nobody.
 //
-// ok=false whenever the answer cannot be justified - a solo dispatcher, this replica absent from the roster,
-// an ordinal outside the divisor, or a Sonar gone blind. Every one of those fails OPEN: not partitioning
-// means replicas select overlapping candidates, which costs a lost claim round trip, while partitioning on a
-// stale pair means a class of steps nobody selects.
-//
-// Blindness is evaluated HERE rather than published by the loop, so a shard that stops answering stops being
-// partitioned within a round trip rather than within a cadence.
+// ok is false if fewer than two replicas serve the shard, if this replica is not one of them, or if the registry has
+// not been read successfully for two cadences. Selecting everything is always safe: replicas then try to claim the same
+// steps, which costs a round trip for the ones that lose.
 func (s *Sonar) Partition() (replicas, ordinal int, ok bool) {
 	p := s.part.Load()
 	if s.blind(s.now()) || !p.divides() {
@@ -493,13 +492,14 @@ func (p *partition) divides() bool {
 	return p.dispatchers >= 2 && p.ordinal >= 0 && p.ordinal < p.dispatchers
 }
 
-// BlindFor is how long it has been since the registry was last read successfully. Zero on a healthy Sonar.
+// BlindFor is how long ago the registry was last read successfully, or since New if it never was. On a healthy Sonar it
+// stays at about a cadence or less. Past two cadences the Sonar is blind.
 func (s *Sonar) BlindFor() time.Duration {
 	return max(0, s.now().Sub(*s.lastGood.Load()))
 }
 
-// Blind reports whether the registry has gone unread for longer than the blindness grace, the test Partition
-// applies. It is evaluated at the call, so it turns true while a read is still hanging.
+// Blind reports whether the registry has not been read successfully for more than two cadences, after which Partition
+// no longer splits the work. It is evaluated at the call, so it turns true while a read is still hanging.
 func (s *Sonar) Blind() bool {
 	return s.blind(s.now())
 }
@@ -510,9 +510,12 @@ type healthRun struct {
 	readAt, since time.Time
 }
 
-// HealthyFor is how long the registry has been continuously readable with this replica's own row fresh: the run the
-// prune waits PruneHealthyFor of before it takes a stale row for a replica that is gone. It is zero while blind and
-// before the first such reading, and it starts over after a gap or a reading with this replica's own row not fresh.
+// HealthyFor is how long the registry has been readable without a break, with this replica's own row fresh. It starts
+// over after two cadences without a successful reading, and on a reading that finds this replica's own row missing or
+// not refreshed for 40 seconds. It is zero before the first reading and while blind.
+//
+// Before you take a stale row for a replica that is gone, wait for HealthyFor to reach [PruneHealthyFor]. After an
+// outage, the rows of live replicas are stale too.
 func (s *Sonar) HealthyFor() time.Duration {
 	now := s.now()
 	h := s.health.Load()
@@ -522,12 +525,16 @@ func (s *Sonar) HealthyFor() time.Duration {
 	return max(0, now.Sub(h.since))
 }
 
-// LiveRuns reads the registry now and returns the runs whose rows were refreshed within the straggler age - a run
-// missing from them is gone, or has stopped proving it is alive: its replica crashed, or restarted under its id as a
-// new run. Read it only once HealthyFor has run long enough to trust a stale row, and check HealthyFor again after
-// it: the run may have broken during the read. ok is false, and live nil, when this replica's own row is not fresh in
-// the same read, or does not yet name this run - its own beats are not landing, so every other row's age says
-// nothing about its replica. It takes no turn; the caller holds the one it runs under.
+// LiveRuns reads the registry now and returns the runs whose rows were refreshed within [StragglerAge]. A run that is
+// missing is gone or has stopped proving that it is alive: its replica crashed, or restarted under its engine id as a
+// new run.
+//
+// ok is false, and live nil, if this replica's own row is missing, has not been refreshed for 40 seconds, or does not
+// name this run yet. Its own beats are then not landing, so the age of the other rows proves nothing.
+//
+// Trust a missing run only if HealthyFor has run for long enough, and check HealthyFor again after the call, since the
+// run may have broken during the read. LiveRuns takes no turn on the shard: the caller holds the one that it runs
+// under. It has a short deadline of its own, 30 seconds by default.
 func (s *Sonar) LiveRuns(ctx context.Context) (live map[int64]bool, ok bool, err error) {
 	rows, err := s.read(ctx)
 	if err != nil {
@@ -549,23 +556,14 @@ func (s *Sonar) LiveRuns(ctx context.Context) (live map[int64]bool, ok bool, err
 	return live, true, nil
 }
 
-// Join announces this replica and returns with every getter seeded. It BLOCKS for two scan intervals, and
-// that wait is the point rather than an implementation detail: it is what keeps a join from exceeding the
-// shard's connection budget even momentarily.
+// Join announces this replica to its peers, waits for two cadences, and reads the registry. During the wait, the peers
+// notice the newcomer and shrink their shares of the shard's connection budget. Call it before the replica takes its
+// own share, so that the fleet does not exceed the budget by that share. A peer that cannot read the registry does not
+// shrink.
 //
-// A joining replica sizes its own pool for the fleet it is joining, but its peers go on holding pools sized
-// for the fleet WITHOUT it until they read the registry again, so consuming immediately puts the shard's
-// server over budget by roughly one replica's share until they catch up. Announcing first inverts that:
-// peers shrink, then the newcomer grows. What it buys is peers having STOPPED ACQUIRING beyond their new cap
-// - lowering a pool's limit closes nothing, so any surplus drains as connections are returned.
-//
-// TWO intervals, not one: a peer's read may have begun just before this replica's row was committed, so
-// that read proves nothing and only the one after it must see the row. It also gives a simultaneously
-// starting fleet's rows time to land, so the reading that follows is of a settled roster rather than a
-// partial one - and a partial one would UNDER-count, which over-sizes pools.
-//
-// The whole sequence runs even if part of it fails, so a transient error still leaves the getters as well
-// seeded as they can be; the first error is returned for the owner to log.
+// Join goes through the whole sequence even if part of it fails, and returns the first error. An error is no reason to
+// stop: Run writes a missing row and reads again. But if the read failed, the getters still report what they did
+// before, on a new Sonar a fleet of this replica alone. If ctx ends, Join cuts the wait short and returns an error.
 func (s *Sonar) Join(ctx context.Context) error {
 	err := s.register(ctx)
 	if err != nil {
@@ -579,11 +577,12 @@ func (s *Sonar) Join(ctx context.Context) error {
 	return errors.Trace(err)
 }
 
-// Run beats, reads and publishes until ctx ends. It blocks; the owner puts it in a goroutine.
+// Run beats, reads and publishes until ctx ends. It blocks, so run it on a goroutine of its own. Cancelling ctx is the
+// way to stop it, even in the middle of a call to the database. Run also repairs this replica's row if it is missing or
+// states another profile, and deletes the rows of replicas that are gone.
 //
-// A cancelled context is the only stop signal it needs, and no second one is wanted: the read is a pure read
-// and the beat is one idempotent UPDATE, so abandoning either mid-flight commits nothing and strands
-// nothing.
+// Join is not required first, but without it the replica announces itself only once the first reading finds its row
+// missing. Run does not delete this replica's row: call Leave once Run has returned.
 func (s *Sonar) Run(ctx context.Context) {
 	for {
 		if ctx.Err() != nil {
@@ -619,13 +618,15 @@ func (s *Sonar) untilNextPass() time.Duration {
 	return max(s.scan-s.now().Sub(s.lastPass), s.scan/4)
 }
 
-// Withdraw marks this replica's row as running no steps, so every peer re-ranks without it on its next
-// reading while still counting it. The owner calls it when it stops taking on work but is not yet gone -
-// a shutdown draining tasks already in flight - so that another replica takes over its dispatcher slots
-// for the length of the drain rather than after it. It also sticks: a later registration repair writes
-// the same flag.
+// Withdraw marks this replica as no longer working, so that on their next reading its peers rank without it while they
+// still count its connections. Call it when the replica stops taking on work but is not gone yet, such as for a
+// shutdown that waits for tasks in flight. Another replica then takes over as dispatcher during the wait rather than
+// after it.
 //
-// draining raises the SetDraining statement in the same write; a statement already raised stays raised.
+// If draining, it also makes the statement of SetDraining, in the same write. If not, a statement made before stands.
+//
+// It is safe to call while Run runs. The withdrawal cannot be taken back other than by SetProfile. If the write fails,
+// Withdraw returns the error, and the next successful reading by Run writes it again.
 func (s *Sonar) Withdraw(ctx context.Context, draining bool) error {
 	s.rowMu.Lock()
 	defer s.rowMu.Unlock()
@@ -645,11 +646,13 @@ func (s *Sonar) Withdraw(ctx context.Context, draining bool) error {
 	return errors.Trace(err)
 }
 
-// StoredOrderingSeq reads the ordering sequence this replica's row already holds on this shard, if it has one: a
-// replica restarting under a pinned engine id finds the value it ran with, where its row outlived it. An owner
-// with several shards reads every shard's before setting any profile and gives them all one value, since a row
-// may have been pruned on some shards and not others. Registration writes the profile's value either way, so
-// the read decides only which place the replica returns to, never whether its shards agree.
+// StoredOrderingSeq reads the ordering sequence that this replica's row already holds on this shard. found is false if
+// it has no row. A replica that restarts under the same engine id finds the value it ran with before, if no peer has
+// deleted its row since, and can keep its place in the order.
+//
+// An owner with several shards should read the value of every shard before it sets any profile, and give them all one
+// value, since the row may be gone from some shards and not from others. Joining writes the value of the profile either
+// way.
 func (s *Sonar) StoredOrderingSeq(ctx context.Context) (seq int64, found bool, err error) {
 	dbCtx, cancel := s.sh.DeadlineShort(ctx)
 	err = s.db.QueryRowContext(dbCtx, "SELECT ordering_seq FROM dwarf_peers WHERE engine_id=?", s.engineID).Scan(&seq)
@@ -664,11 +667,11 @@ func (s *Sonar) StoredOrderingSeq(ctx context.Context) (seq int64, found bool, e
 	return seq, true, nil
 }
 
-// Leave deletes this replica's row, so peers recount without waiting out the freshness window.
+// Leave deletes this replica's row, so that peers stop counting it on their next reading instead of 40 seconds after
+// its last beat.
 //
-// Call it with a LIVE context after Run has returned. Run cannot do it on the way out - its context is
-// already cancelled by then - and Run having returned is what makes the delete stick, since no beat can
-// follow it and a beat never creates a row.
+// Call it after Run has returned, with a context that is still live, which the one that stopped Run is not. While Run
+// runs, it would write the row again. If Leave fails, the row ages out by itself.
 func (s *Sonar) Leave(ctx context.Context) error {
 	dbCtx, cancel := s.sh.DeadlineShort(ctx)
 	_, err := s.db.ExecContext(dbCtx, "DELETE FROM dwarf_peers WHERE engine_id=?", s.engineID)

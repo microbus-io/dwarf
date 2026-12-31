@@ -29,8 +29,11 @@ const (
 	defaultSecondaryText = "#434343"
 )
 
-// GraphRenderer renders a workflow Graph to a Mermaid flowchart. Configure via
-// the With* builder methods, then call Render.
+// GraphRenderer draws a [Graph] as a Mermaid flowchart. Create one with [NewGraphRenderer], adjust it with its With
+// methods, which return the same renderer so that you can chain them, and call [GraphRenderer.Render].
+//
+// Colors are CSS colors, such as "#32a7c1" or "var(--primary)". They are written into the diagram as they are, so do
+// not take them from an untrusted source.
 type GraphRenderer struct {
 	g             *Graph
 	primaryFill   string
@@ -41,7 +44,7 @@ type GraphRenderer struct {
 	linkParam     string
 }
 
-// NewGraphRenderer creates a renderer for the given graph with default styling.
+// NewGraphRenderer creates a renderer for a graph, with default colors and the diagram running from left to right.
 func NewGraphRenderer(g *Graph) *GraphRenderer {
 	return &GraphRenderer{
 		g:             g,
@@ -53,48 +56,45 @@ func NewGraphRenderer(g *Graph) *GraphRenderer {
 	}
 }
 
-// WithPrimaryColors overrides the primary brand pair.
+// WithPrimaryColors sets the fill and text colors of the tasks. The fill is also the color of the lines.
 func (r *GraphRenderer) WithPrimaryColors(fill, text string) *GraphRenderer {
 	r.primaryFill = fill
 	r.primaryText = text
 	return r
 }
 
-// WithSecondaryColors overrides the secondary surface pair.
+// WithSecondaryColors sets the fill and text colors of everything that is not a task: the start and the end, the
+// choices and the points where branches converge.
 func (r *GraphRenderer) WithSecondaryColors(fill, text string) *GraphRenderer {
 	r.secondaryFill = fill
 	r.secondaryText = text
 	return r
 }
 
-// WithTopDown renders the diagram top-to-bottom.
+// WithTopDown draws the diagram from top to bottom.
 func (r *GraphRenderer) WithTopDown() *GraphRenderer {
 	r.direction = "TD"
 	return r
 }
 
-// WithLeftRight renders the diagram left-to-right.
+// WithLeftRight draws the diagram from left to right, which is the default.
 func (r *GraphRenderer) WithLeftRight() *GraphRenderer {
 	r.direction = "LR"
 	return r
 }
 
-// WithLinks makes every task node clickable, emitting a Mermaid click directive that navigates to
-// "?<paramName>=<taskName>", with the task name query-escaped - so a host page can turn the diagram into a
-// task inspector by reading that query parameter. paramName is at most 32 characters: an ASCII letter or
-// underscore, then ASCII letters, digits, underscores or hyphens. Any other name, like empty (the default), emits
-// no click directives.
+// WithLinks makes every task in the diagram a link to "?<paramName>=<task name>", with the task name escaped for a URL.
+// The page that shows the diagram can read that query parameter to show the details of the task.
+//
+// paramName is at most 32 characters: an ASCII letter or underscore, then ASCII letters, digits, underscores or
+// hyphens. With an empty or any other name the diagram has no links, which is the default.
 func (r *GraphRenderer) WithLinks(paramName string) *GraphRenderer {
 	r.linkParam = linkParamOrNone(paramName)
 	return r
 }
 
-// Render returns a fully-styled Mermaid flowchart representation of the graph.
-//
-// It renders whatever it is given, including a graph that would fail Validate: a diagram is a diagnostic, and
-// the moment an author most wants to SEE a graph is the moment it is malformed. (Graphs reaching the engine are
-// validated at Create, so an invalid one only exists in author space anyway.) A nil graph renders as an empty
-// string rather than panicking.
+// Render returns the graph as the text of a Mermaid flowchart. It also draws a graph that [Graph.Validate] rejects, so
+// that you can look at it to find the mistake. For a nil graph it returns "".
 func (r *GraphRenderer) Render() string {
 	if r.g == nil {
 		return ""

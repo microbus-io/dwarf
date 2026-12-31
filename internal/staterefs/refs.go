@@ -27,32 +27,38 @@ import (
 	"github.com/microbus-io/errors"
 )
 
-// Refs maps a state field name to where its bytes physically live.
+// Refs maps the name of a state field to where its bytes are stored. It is the content of a step's refs column: a field
+// named here is absent from the step's state column.
 type Refs map[string]Ref
 
-// The columns a ref can name. ColAny reads the anchor's changes (a field it overwrote first), else its state:
-// the lookup for a whole field, which a step that rewrote it holds in changes and one that carried it holds in
-// state. A range names its column, because a step can hold one field in both.
+// ColAny, ColState and ColChanges are the columns of the anchor step that a [Ref] can name.
+//
+// ColAny reads the whole field: from the changes column if the step wrote the field, and from the state column
+// otherwise. It is an error if the step's changes hold only the elements that it added to the field, because those are
+// not the whole value. ColState and ColChanges read that column only. For such a field, ColChanges reads the elements
+// added. A ref with a Span should name its column, because a step can hold one list in its state and more elements of
+// it in its changes.
 const (
 	ColAny     byte = 0
 	ColState   byte = 's'
 	ColChanges byte = 'c'
 )
 
-// Span is a Go-style slice of an array's elements, [From:To). A negative To runs to the end.
+// Span is a range of the elements of an array, from From up to but not including To, as in a Go slice. A negative To
+// means to the end of the array.
 type Span struct {
 	From int
 	To   int
 }
 
-// Ref locates one field's bytes.
+// Ref locates the bytes of one field.
 //
-// A plain ref is the field of the same name at Anchor. Field names a different field there (a forEach source
-// array), Path indexes into it one level at a time, outermost first, and Span takes a range of elements at the
-// last level. Col picks the column.
+// A plain ref sets only Anchor, and stands for the field of the same name at that step. Field names another field
+// there, such as the source array of a forEach. Path then selects an element of it, one level at a time with the
+// outermost first, and Span takes a range of the elements of the array that Path arrives at. Col picks the column.
 //
-// A list ref (List non-nil) is an array made of its entries, concatenated in order: an entry with a Span adds
-// those elements, one without adds its value as one element.
+// A list ref sets only List. It stands for an array made of its entries in order. An entry with a Span adds those
+// elements, and an entry without one adds its value as one element. An entry cannot be a list itself.
 type Ref struct {
 	Anchor int    // the step whose row holds the bytes
 	Col    byte   // ColAny, ColState or ColChanges
@@ -82,8 +88,8 @@ func (r Ref) count() (int, bool) {
 	}
 }
 
-// Remap returns the ref with every anchor it names passed through m. It is false, with the anchor m could not
-// map, when one fails.
+// Remap returns a copy of the ref in which every anchor, including those of a list's entries, is replaced by what m
+// returns for it. If m reports false for an anchor, Remap returns that anchor and false.
 func (r Ref) Remap(m func(anchor int) (int, bool)) (Ref, int, bool) {
 	if r.List == nil {
 		to, ok := m(r.Anchor)
@@ -106,11 +112,15 @@ func (r Ref) Remap(m func(anchor int) (int, bool)) (Ref, int, bool) {
 	return r, 0, true
 }
 
-// MarshalJSONTo writes a plain ref as a bare number and any other as a string. One grammar covers every form:
-// "<anchor><col> <field>[i][j]" for one ref, with any part but the anchor optional and "[a:b]" for a range,
-// and entries joined by ';' for a list - a list of one entry ends with ';'. The number form is the only one a
-// plain ref ever takes, so a refs column holding only plain refs is readable by a reader that knows nothing
-// else.
+// MarshalJSONTo writes a plain ref as a bare number, and any other ref as a string. The string holds the anchor, then
+// the letter of the column, a space and the field, the indices and the range, each only if the ref has it:
+//
+//	1234                the field of the same name at step 1234
+//	"1234 pages[5]"     element 5 of the field pages
+//	"1234c[0:2]"        the first two elements of the field in the changes column
+//	"1201s[:2];1204c;"  a list; one with a single entry ends with a semicolon
+//
+// A From of 0 and a negative To are left out of the range.
 func (r Ref) MarshalJSONTo(enc *jsontext.Encoder) error {
 	if r.List == nil && r.Col == ColAny && r.Field == "" && len(r.Path) == 0 && r.Span == nil {
 		return enc.WriteToken(jsontext.Int(int64(r.Anchor)))
@@ -163,7 +173,8 @@ func (r Ref) appendEntry(b []byte) []byte {
 	return b
 }
 
-// UnmarshalJSONFrom reads any form MarshalJSONTo writes. A string holding a ';' is a list; any other is one ref.
+// UnmarshalJSONFrom reads any form that MarshalJSONTo writes, and returns an error for a string of any other form. It
+// accepts any integer, so a number that is no step's ID fails only when the ref is resolved.
 func (r *Ref) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	if dec.PeekKind() != jsontext.KindString {
 		var anchor int
@@ -310,21 +321,20 @@ func unresolvableError(pattern string, args ...any) error {
 	return unresolvable{errors.New(pattern, args...)}
 }
 
-// IsUnresolvable reports whether err follows from the stored data alone - a ref to a step that does not exist, a
-// field or element that is not where a ref says, a refs or state column that cannot be read - rather than from a
-// failure to read it. Reading again gives the same error, so a caller that retries on errors should not retry it.
+// IsUnresolvable reports whether err follows from the stored data alone, and not from a failure to read it: a ref to a
+// step that does not exist, a field or element that is not where a ref says, or a refs or state column that cannot be
+// decoded. Reading again gives the same error, so do not retry. An error that a [Loader] returned is not unresolvable,
+// unless the Loader got it from this package, as from [Parse].
 func IsUnresolvable(err error) bool {
 	var u unresolvable
 	return errors.As(err, &u)
 }
 
-// Parse decodes a refs column. An empty or absent value yields no refs and allocates nothing, which is the
-// overwhelmingly common case.
+// Parse decodes a refs column. An empty column, a JSON null and an empty object give nil Refs.
 //
-// A value it cannot decode is an error, never "no refs": the step's state is then missing every field the
-// column points at, and running on without them loses them silently - for good, once the next mint writes a
-// successor without them. Such a value is either a bug-state row or one written by a newer version in a
-// format this one does not know.
+// If the column cannot be decoded, Parse returns an error for which [IsUnresolvable] is true. Never treat that as "no
+// refs": the state is then missing every field that the column points at, and a successor minted from it loses them for
+// good. Such a column was corrupted, or was written by a newer version in a format that this one does not know.
 func Parse(refsJSON []byte) (Refs, error) {
 	refsJSON = bytes.TrimSpace(refsJSON)
 	if len(refsJSON) == 0 || bytes.Equal(refsJSON, []byte("{}")) {

@@ -38,7 +38,8 @@ func IsValidName(name string) bool {
 }
 
 // IsValidURL reports whether url is a valid task URL or workflow URL: 1 to 512 printable ASCII characters, neither
-// beginning nor ending with a space. A host percent-encodes any other character.
+// beginning nor ending with a space. It does not check that url has the form of a URL. Percent-encode any other
+// character.
 func IsValidURL(url string) bool {
 	return isStorableKey(url)
 }

@@ -14,23 +14,23 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package planner decides which work a shard may dispatch, given what every shard last reported.
+// Package planner decides which work each shard may dispatch, given what every shard last reported.
 //
-// Two scheduling rules are global while the thing that enforces them is per-shard: strict priority says
-// a worse band gets only the capacity every better band leaves unused, and weighted fairness says the
-// distinct keys at each band split that band's share of the batch by weight. So each shard reports what
-// it sees and plans against the merged picture, on its own clock - no shard ever waits for another.
+// Two scheduling rules span the shards. Strict priority gives a worse band (a higher priority number) only the capacity
+// that every better band leaves unused. Weighted fairness splits each band's share of the batch between its fairness
+// keys by weight. So each shard reports what it sees, and plans against the merged picture on its own clock. No shard
+// waits for another:
 //
-//	plan := p.Plan(shard, capacity) // after this shard's own Tally or Clear
+//	p.Tally(shard, tallies)         // or p.Clear(shard), if the scan failed
+//	plan := p.Plan(shard, capacity)
 //
-// A shard's participation is DECLARED, never inferred. Every cycle a shard either Tally's what it saw or
-// Clear's because it could not look; there is no timeout, and a merely slow shard keeps its last tally
-// and stays counted. A shard that fails to scan MUST Clear, or the band it last claimed goes on
-// outranking every peer that could actually serve work.
+// One planner is shared by all the shards that a replica dispatches, and knows nothing of other replicas. A shard takes
+// part from its first [Planner.Tally] until a [Planner.Clear], and nothing times it out: a slow shard keeps its last
+// report and stays counted. A shard whose scan fails must be cleared. Otherwise the band that it last claimed goes on
+// taking capacity from the shards that could serve work.
 //
-// The planner holds no steps, touches no database, and does no I/O. It deals in fairness keys and
-// counts; resolving a key to actual steps is the caller's job. Every method is safe for concurrent use -
-// one planner is shared by every shard on a replica.
+// The planner deals in fairness keys and counts, and does no I/O: the caller resolves a key to actual steps. All
+// methods of [Planner] are safe for concurrent use.
 package planner
 
 import (
@@ -41,79 +41,71 @@ import (
 	"time"
 )
 
-// DefaultWeight is the weight of a flow that sets none, and what a weight the draw cannot use is read as.
+// DefaultWeight is the weight of a flow that sets none. [Planner.Tally] also uses it in place of a weight that is not a
+// positive finite number.
 const DefaultWeight = 1000
 
-// Tally is one fairness key's aggregate on one shard at one due band: how many due steps the key has
-// there, the age of its OLDEST one, and its weight. A key with due work at two bands reports two Tallies.
-//
-// It is not a step. A Tally with Count 40 stands for 40 steps, and a shard reports one Tally per
-// distinct key - so a tally set is O(keys), never O(backlog). That is the property the whole
-// three-phase shape exists to preserve, and a caller that reports one Tally per step defeats it.
-//
-// Count is expected to be capped at the planning capacity by whoever produced it. The cap is lossless
-// here: no key is ever assigned more than the whole batch, so a count above capacity is
-// indistinguishable from capacity. For the same reason a producer may stop reporting bands once the
-// counts it has reported reach capacity: no fill reaches past the band where one shard alone fills it.
-//
-// Weight is the LOWEST fairness weight among the key's due steps at the band. Taking the lowest is what stops
-// a tenant self-promoting: queueing heavier work can never raise its key's share.
+// Tally is the aggregate of one fairness key's due steps on one shard at one band. A key with due work at two bands has
+// two Tallies. Report one Tally per key and band, not one per step: a key with 40 due steps is one Tally with a Count
+// of 40.
 type Tally struct {
-	Band   int
-	Key    string
+	// Band is the priority of the steps. A lower band is better.
+	Band int
+	Key  string
+	// Weight is the lowest fairness weight among the key's due steps at the band, so that a tenant cannot raise its
+	// key's share by queueing heavier work.
 	Weight float64
-	AgeMs  float64
-	Count  int
+	// AgeMs is the age of the key's oldest due step at the band, in milliseconds.
+	AgeMs float64
+	// Count is how many due steps the key has at the band. You may cap it at the planning capacity, since no key wins
+	// more slots than that. The cap does count when a key has steps on several shards: they split its slots by the
+	// counts that they report, so two shards that both report the cap split them evenly.
+	Count int
 }
 
-// Slot is one fairness key at one band - the unit the plan hands out, one per step.
+// Slot is one fairness key at one band: the unit that a plan hands out, one per step.
 type Slot struct {
 	Band int
 	Key  string
 }
 
-// Fetch is what a caller loads for one band of a Plan: the distinct keys its Slots name at that band, and
-// the largest number of slots any one of them won on this shard. A caller fetching with a uniform per-key cap
-// uses PerKeyCap: it over-fetches for the lighter keys, but keeps the fetch one query, and both
-// factors are bounded by capacity.
+// Fetch is what to load for one band of a [Plan]. A single query that loads up to PerKeyCap steps for each of the Keys
+// covers every slot of the band, and may load more than the plan needs for the keys that won fewer slots.
 type Fetch struct {
-	Band      int
-	Keys      []string
+	Band int
+	// Keys are the distinct keys that the plan's Slots name at the band.
+	Keys []string
+	// PerKeyCap is the largest number of slots that any one of the Keys won on this shard.
 	PerKeyCap int
 }
 
-// Plan is one shard's answer for one cycle.
+// Plan is what one shard should dispatch in one cycle.
 //
-// An empty Slots means this shard dispatches nothing, and it deliberately does not say why - nothing
-// is due anywhere, nothing is due here, this shard's work is past the plan's reach, or the slots all
-// went to shards holding more of the planned keys. The caller's action is the same in every case (hold
-// no candidates), so distinguishing them would be surface with no consumer.
+// If Tallied is true and Slots is empty, the shard has nothing to dispatch and should hold no candidates. The plan does
+// not say why: nothing may be due, the shard's work may be worse than Reach, or other shards may have won all the
+// slots.
 type Plan struct {
-	// Tallied is whether this shard has a live tally here - orthogonal to Slots, and the one distinction
-	// a caller genuinely acts on differently. All four empty-Slots cases above are POSITIVE statements
-	// made by a shard that reported; Tallied=false says the shard is not in the planner at all, which is
-	// UNKNOWN. A caller holding candidates for this shard must not throw them away on an unknown: they
-	// are the last good information anyone has, and a shard whose scan blipped will be back within a
-	// cycle. It is false before a shard's first Tally and after any Clear.
+	// Tallied reports whether the planner held a report from this shard when it planned. It is false before the shard's
+	// first Tally and after a Clear or a Reset. What the shard has due is then unknown, so keep the candidates that you
+	// already hold for it.
 	Tallied bool
-	// GlobalBand is the best (lowest) band any live shard has due work at, or math.MaxInt when the
-	// fleet has nothing due.
+	// GlobalBand is the best (lowest) band at which any shard of this planner reports due work, or math.MaxInt if none
+	// does.
 	GlobalBand int
-	// Reach is the worst band the plan admits: the band at which the fill reached capacity, or
-	// math.MaxInt when every due step reported fit. Work at a worse band is held back by strict priority
-	// this cycle, and a caller admitting work outside the plan holds it back too.
+	// Reach is the worst band that the plan admits: the band at which it ran out of capacity, or math.MaxInt if
+	// capacity was left over or was not positive. Strict priority holds back work at a worse band for this cycle, so
+	// hold it back too if you admit work outside the plan.
 	Reach int
-	// Slots is the ordered sequence of slots this shard should dispatch, one entry per step, best band
-	// first. A slot appearing three times means three of that key's steps at that band. Within a band the
-	// order is the global plan's fairness interleave, filtered to this shard's occurrences, so replaying it
-	// preserves the interleave.
+	// Slots is what this shard should dispatch, one entry per step, best band first. A slot that appears three times
+	// stands for three of the key's steps at that band. Dispatch in this order to keep the fairness between the keys of
+	// a band.
 	Slots []Slot
-	// Fetches is one entry per band in Slots, best band first - the caller's fetch predicates.
+	// Fetches is what to load to fill the Slots: one entry per band, best band first.
 	Fetches []Fetch
 }
 
-// Planner holds the most recent Tally from each shard and turns them into per-shard Plans.
-// Safe for concurrent use: one goroutine per shard is the expected caller shape.
+// Planner holds the last report of each shard and draws each shard's [Plan] from all of them. Create one with [New]. It
+// is safe for concurrent use.
 type Planner struct {
 	mu     sync.Mutex
 	shards map[int]*shardTally
@@ -146,15 +138,15 @@ type entry struct {
 // defaultRand is the lottery's production source, named so a test can drive pick directly.
 func defaultRand() float64 { return rand.Float64() }
 
-// New returns an empty Planner.
+// New returns a Planner that holds no reports.
 func New() *Planner {
 	p := &Planner{randFloat: defaultRand}
 	p.Reset()
 	return p
 }
 
-// Reset drops every tally. Call it when the owning process restarts its shard set; a stale tally from
-// a previous run would otherwise claim a band nobody is serving.
+// Reset drops the reports of all shards. Call it when you restart with a new set of shards: the report of a shard that
+// no longer runs would otherwise go on claiming capacity.
 func (p *Planner) Reset() {
 	p.mu.Lock()
 	p.shards = map[int]*shardTally{}
@@ -163,19 +155,15 @@ func (p *Planner) Reset() {
 	p.mu.Unlock()
 }
 
-// Tally records what one shard currently sees: one Tally per fairness key per due band, best bands
-// first if the shard stopped short of its worst. It replaces that shard's previous report.
+// Tally replaces a shard's report with what its scan just saw: one Tally per fairness key and band. You may leave out
+// the bands past the one at which the shard's counts add up to the planning capacity, since no plan of that capacity
+// reaches past it.
 //
-// A shard with nothing due must still report (no tallies), and one that tried to look
-// and FAILED must call Clear. Between them those cover every outcome, which is what lets the planner
-// know a shard's state outright instead of inferring it from silence. Staying quiet is not an option a
-// caller has: the previous tally stands until something replaces or clears it.
+// Report on every scan. If nothing is due, call Tally with no tallies. If the scan failed, call [Planner.Clear]
+// instead. Until you call either, the previous report stands.
 //
-// The tallies slice is HANDED OVER, not copied: it is retained, and normalized in place (a non-positive
-// weight is rewritten to the default - see below). So a caller must neither mutate nor reuse a slice it has passed,
-// and in particular must not pass the same backing array twice: the second call's normalization would
-// write into an array a snapshot of the first is still handing out to an unlocked Plan. Every producer
-// today allocates a fresh slice per cycle, which is what the contract asks for.
+// The planner keeps the slice and may modify it: a weight that is not a positive finite number becomes [DefaultWeight].
+// Pass a new slice each time, and do not touch it afterward.
 func (p *Planner) Tally(shard int, tallies []Tally) {
 	st := &shardTally{tallies: tallies, at: time.Now()}
 	if len(tallies) > 0 {
@@ -195,19 +183,11 @@ func (p *Planner) Tally(shard int, tallies []Tally) {
 	p.mu.Unlock()
 }
 
-// TallyAge is how long ago the STALEST shard still in the planner reported, and zero when none is - the
-// one number that says how mixed the freshness of a plan's inputs is.
+// TallyAge returns the time since the report of the shard that reported longest ago, or zero if the planner holds no
+// reports. It is for observability: no plan depends on it.
 //
-// It measures a real coupling with no other readout. Every shard plans from a merged view of every
-// shard's LAST report, so a piston cycling slowly holds its peers' plans on a picture that old: the
-// fill and the slice rule are both computed from those mixed-freshness tallies, and a shard
-// whose cycle stretched to 400ms while its peers spin at 67ms has them planning against a view six of
-// their own cycles stale. Nothing detects or corrects that today, and nothing here should start to -
-// see Clear on why a timeout would be the wrong fix. This exists so the question "are the inputs
-// diverging" can be ASKED, since a throughput number alone cannot distinguish it from a slow database.
-//
-// Expect roughly one cycle interval in a healthy fleet. Sustained multiples of that name a shard whose
-// piston has fallen behind its peers.
+// Expect about one tally interval while all shards are healthy. If it stays at several times that, a shard's scan is
+// slow or stuck, and the plans of all shards are based on its old report.
 func (p *Planner) TallyAge() time.Duration {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -223,36 +203,28 @@ func (p *Planner) TallyAge() time.Duration {
 	return time.Since(oldest)
 }
 
-// Clear drops a shard's tally, excluding it from planning until it reports again. A caller whose scan
-// FAILED calls this: it holds that fact directly, so the planner never has to infer a shard's absence
-// from silence and a clock.
+// Clear drops a shard's report, so that plans leave the shard out until it reports again. Call it when the shard's scan
+// fails or when you stop scanning the shard. Otherwise its last report stands forever, and if that report claims enough
+// work at a good band to fill the batch, the other shards of the planner dispatch nothing.
 //
-// Excluding a shard that could not look is the accurate model, not a safety hack. It cannot dispatch
-// this cycle regardless, and the fill means the due work that someone can actually serve. Nothing is lost
-// either: if the shard recovers still holding that work, its next Tally restores it within a cycle.
-//
-// Leaving a failed shard's last tally in place is what makes this necessary rather than optional. When
-// that tally claims a better band deep enough to fill the batch, every peer finds no capacity left to
-// spill into and dispatches nothing - forever, waiting on a shard that will never report again. A
-// shard that is merely SLOW is a different case and must not be cleared: it is alive, its last tally is
-// still the best information anyone has, and it will replace it when its scan returns.
+// Do not clear a shard whose scan is only slow: its last report is still the best information there is. Clearing a
+// shard that has no report does nothing.
 func (p *Planner) Clear(shard int) {
 	p.mu.Lock()
 	delete(p.shards, shard)
 	p.mu.Unlock()
 }
 
-// Plan returns what one shard should dispatch this cycle, capped at capacity slots across the whole fleet.
-// The fill takes the best band first and spills to the next band only while capacity remains, so a worse
-// band gets exactly the capacity the better ones leave unused.
+// Plan returns what one shard should dispatch this cycle. The capacity is that of the whole batch, which all shards of
+// the planner share, so the shard gets its part of it. The batch takes the best band first, and a worse band gets only
+// the capacity that the better ones leave unused. Within a band, each slot goes to a key drawn at random in proportion
+// to the weights. If capacity is not positive, the plan has no slots.
 //
-// A caller that both tallies and plans in one pass calls Tally first: planning first means planning against
-// your own previous report, which at best wastes a cycle and at worst claims a band you no longer hold. A
-// caller whose planning runs on its own cadence plans from whatever report stands, and reads Plan.Tallied to
-// learn whether one stands at all.
+// If you both scan and plan in one pass, call [Planner.Tally] first, or you plan against your previous report. If you
+// plan on a cadence of your own, the plan uses whatever report stands, and Plan.Tallied says whether there is one.
 //
-// Every shard rolls its own plan from its own snapshot. The lottery is independent per caller, which
-// changes nothing in expectation and needs no coordination.
+// Each call makes its own draw, so the plans of different shards are not parts of one batch. Taken together, their
+// slots can come to somewhat more or less than the capacity.
 func (p *Planner) Plan(shard, capacity int) Plan {
 	entries := p.snapshot()
 	bands := merge(entries)
@@ -286,19 +258,17 @@ func (p *Planner) Plan(shard, capacity int) Plan {
 	return out
 }
 
-// LastBand reports the best band and its distinct-key count of the most recent plan, for a caller inspecting what
-// this planner last decided - which today is the piston's and this package's own tests. A NEGATIVE band
-// means there is nothing to report: either nothing has been planned yet, or the last plan found the fleet
-// idle. Treat that as "no answer" rather than as a band.
+// LastBand returns the best band of the most recent plan, for whichever shard it was, and the number of distinct keys
+// at that band. A negative band means that nothing was planned yet, or that the last plan found nothing due.
 func (p *Planner) LastBand() (band, keyCount int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.lastBand, p.lastKeys
 }
 
-// Reach is the worst band a plan computed now at capacity would serve - see Plan.Reach - or -1 when no shard
-// reports due work. It reads the standing tallies rather than the last plan, so it moves as soon as a shard
-// reports, however long it has been since anything planned.
+// Reach returns the worst band that a plan of this capacity would admit if you drew it now: the band at which it would
+// run out of capacity, or math.MaxInt if capacity would be left over. It returns -1 if no shard reports due work. It
+// reads the standing reports and not the last plan, so it changes as soon as a shard reports.
 func (p *Planner) Reach(capacity int) int {
 	bands := merge(p.snapshot())
 	if len(bands) == 0 {

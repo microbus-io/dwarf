@@ -17,24 +17,26 @@ limitations under the License.
 // Package archiver keeps one shard's archive tables: a pair per day, dwarf_flows_archive_<n> and
 // dwarf_steps_archive_<n>, where n counts days since 2000-01-01 UTC on the database clock.
 //
-// A day's tables are made by the archive migrations (migrations.Archive) for that day, run as its own sequence, so a
-// later archive migration reaches the existing days within the retention through MigrateDays, run at Startup right
-// after the schema migrations. Today's tables and those of the days after it are made ahead - two days, or 30 seconds of
-// days shorter than 15 seconds - so a day exists before it begins.
+// Each day's tables are made by running the archive migrations for that day. The tables of today and of the days after
+// it are made ahead: two days, or as many as cover 30 seconds when a day is shorter than 15 seconds. A migration added
+// later reaches the existing days through MigrateDays.
 //
-// One Archive serves one shard:
+// One Archive serves one shard. At startup, once the shard's schema is migrated and before anything reads a day:
 //
 //	a := archiver.New(db, archiver.DefaultDayLength, migrations.Archive())
-//	err := a.EnsureToday(ctx)             // at Startup: the tables of today and the days ahead must exist
-//	err = a.MigrateDays(ctx, retention)   // at Startup: the existing days within the retention brought up to date
-//	_, n, err := a.Maintain(ctx, retention) // periodically: the days ahead made, expired days dropped
-//	n, err = a.DropBefore(ctx, day)       // an operator's purge of every day before one
-//	err = a.Refresh(ctx)                  // periodically, where Maintain does not run: the days LocateFlow probes
-//	day, err := a.LocateFlow(ctx, id, hour) // the day an archived flow is in, or a 404
+//	err := a.EnsureToday(ctx)
+//	if err == nil {
+//		err = a.MigrateDays(ctx, retentionDays)
+//	}
 //
-// The Archive assumes every replica of the shard connects as the role that owns dwarf's tables.
+// After that, call Maintain periodically to make the days ahead and drop the expired ones, or Refresh on a replica that
+// leaves this to its peers. LocateFlow finds the day that an archived flow is in, and DropBefore is an operator's
+// purge.
 //
-// Every method is safe to call concurrently, from any number of replicas.
+// The Archive assumes that every replica of the shard connects as the role that owns Dwarf's tables, and that they all
+// use the same day length.
+//
+// Every method is safe to call concurrently, from any number of goroutines and replicas.
 package archiver
 
 import (
@@ -51,13 +53,14 @@ import (
 	"github.com/microbus-io/sequel"
 )
 
-// DefaultDayLength is how long a day is.
+// DefaultDayLength is the length of a day in production. Tests and benchmarks use shorter ones.
 const DefaultDayLength = 24 * time.Hour
 
 // epochUnix is 2000-01-01T00:00:00Z, the origin of the day count, in seconds since the Unix epoch.
 const epochUnix = 946684800
 
-// DayOf returns the day t falls in, for days of dayLength.
+// DayOf returns the day that t falls in, for days of dayLength: 0 is the day that begins on 2000-01-01 UTC, and earlier
+// days are negative. The length counts in whole seconds, and as one second when it is shorter.
 func DayOf(t time.Time, dayLength time.Duration) int {
 	return floorDiv(t.Unix()-epochUnix, dayLengthSeconds(dayLength))
 }
@@ -85,7 +88,7 @@ func floorDiv(a, b int64) int {
 	return int(q)
 }
 
-// Archive keeps one shard's archive tables.
+// Archive keeps one shard's archive tables. Make it with New. There is nothing to close.
 type Archive struct {
 	db        *sequel.DB
 	dayLength time.Duration
@@ -109,8 +112,12 @@ type Archive struct {
 	forgetSelected func()
 }
 
-// New returns the Archive of the shard db is open on, for days of dayLength. fsys holds the archive migrations,
-// migrations.Archive() outside tests. The Archive never opens or closes db.
+// New returns the Archive of the shard that db is open on, for days of dayLength, counted in whole seconds and at least
+// one. fsys holds the archive migrations: migrations.Archive() outside tests. New does not touch the database, and the
+// Archive never closes db.
+//
+// A database must only ever see one day length, since the days are numbered by it: with a shorter one, the retention
+// would drop the days of the longer one as long expired.
 func New(db *sequel.DB, dayLength time.Duration, fsys fs.FS) *Archive {
 	return &Archive{db: db, dayLength: dayLength, fsys: fsys}
 }
@@ -124,7 +131,8 @@ func (a *Archive) Today(ctx context.Context) (day int, err error) {
 	return floorDiv(secs-epochUnix, dayLengthSeconds(a.dayLength)), nil
 }
 
-// TodayLeft returns the current day on the database clock and how long it has left.
+// TodayLeft returns the current day on the database clock and how long it has left, in whole seconds. The time left can
+// be up to a second too short, and is never too long.
 func (a *Archive) TodayLeft(ctx context.Context) (day int, left time.Duration, err error) {
 	secs, err := a.now(ctx)
 	if err != nil {
@@ -187,9 +195,13 @@ func (a *Archive) ensure(ctx context.Context, day int) error {
 	return nil
 }
 
-// EnsureToday makes sure the tables of today and of the days ahead of it exist: two, or as many as cover 30 seconds when
-// days are shorter than 15 seconds. Once it has seen them whole, it reads only the clock until the day changes. It
-// retries a failure a few times before returning it.
+// EnsureToday makes sure that the tables of today and of the days ahead of it exist: two days, or as many as cover 30
+// seconds when a day is shorter than 15 seconds. Once it has seen them all, it reads only the clock until the day
+// changes.
+//
+// It tries three times, about a second in all beside the attempts themselves, and then returns the last error. An error
+// that names a day whose tables are missing although its migrations are recorded does not clear by itself: the tables
+// were dropped, or a restore left them out. Delete the day's rows from sequel_migrations to have them made again.
 func (a *Archive) EnsureToday(ctx context.Context) error {
 	backoff := 200 * time.Millisecond
 	for attempt := 1; ; attempt++ {
@@ -235,12 +247,15 @@ func (a *Archive) ensureCurrent(ctx context.Context, today int) (newDay bool, er
 	return true, nil
 }
 
-// MigrateDays brings every existing day before today, within the retention, up to the day's migrations,
-// so a later archive migration reaches those days before anything reads them; run it after
-// EnsureToday, which brings today and the days ahead. A day is existing when the catalog lists a table of it. An older day
-// is left as it is, for the next Maintain to drop. A day whose migration fails fails the call, as a failed schema
-// migration does, unless it is missing a table by then. A retention of 0 migrates nothing: every day before today is
-// expired.
+// MigrateDays runs the archive migrations that are still pending on each existing day before today, back to retention
+// days ago, so that a migration added later reaches those days before anything reads them. Run it after EnsureToday,
+// which migrates today and the days ahead. A retention of 0 or less migrates nothing.
+//
+// Days older than the retention are left for the next Maintain to drop. They can lack a migration, so do not read them.
+//
+// The first day that fails to migrate ends the call with an error, unless one of its two tables is missing by then,
+// since such a day is being dropped. MigrateDays also fails if the database holds a day later than the last one that is
+// made ahead: those tables were made with a shorter day length.
 func (a *Archive) MigrateDays(ctx context.Context, retention int) error {
 	if retention <= 0 {
 		return nil
@@ -296,10 +311,17 @@ func (a *Archive) migrateExisting(ctx context.Context, day int) error {
 	return errors.New("migrating the archive tables of day %d: %w", day, err)
 }
 
-// Maintain makes sure the tables of today and of the days ahead of it exist, and drops every day that ended at least
-// retention days ago. A retention of 0 keeps today's tables and those ahead, which nothing writes, and drops every day
-// before today. It returns whether it saw the days of a today whole for the first time - a new day, and with it the
-// next day ahead made - and how many days it dropped, which a failure does not undo.
+// Maintain does one pass of the periodic upkeep: it makes sure that the tables of today and of the days ahead of it
+// exist, drops every day that ended at least retention days ago, and deletes the rows of those days from the directory
+// (DirectoryTable). A retention of 0 or less drops every day before today, and keeps today's tables and those ahead.
+//
+// newDay reports whether this pass is the first of this Archive to see all of the current day's tables and those ahead,
+// so it is true about once a day. dropped is how many days the pass dropped. A peer that runs a pass at the same time
+// can count the same day.
+//
+// A failure to make a day or to drop one does not hold back the rest. The errors are returned joined, beside what was
+// done, and the next pass retries. A drop waits for the statements that are reading the day: for up to 2 seconds on
+// PostgreSQL, and until ctx ends on MySQL, MariaDB and SQL Server.
 func (a *Archive) Maintain(ctx context.Context, retention int) (newDay bool, dropped int, err error) {
 	// Negative would reach today, which is being written.
 	retention = max(retention, 0)
@@ -316,10 +338,13 @@ func (a *Archive) Maintain(ctx context.Context, retention int) (newDay bool, dro
 	return newDay, dropped, errors.Join(err, dropErr, a.forgetDaysBefore(ctx, today-retention))
 }
 
-// DropBefore drops the tables of every day before day, and returns how many days it dropped. It returns a 400 for a
-// day after today: today's tables are the ones being written, those ahead will be, and a day dropped is never made
-// again.
-// Dropping only the oldest days leaves no gap between the days kept.
+// DropBefore drops the tables of every day before day, whatever the retention, with those days' rows in the directory
+// (DirectoryTable), and returns how many days it dropped. It returns a 400 for a day after today, whose tables are
+// being written or will be. A dropped day is never made again.
+//
+// A day that cannot be dropped, such as one whose tables are being read for more than 2 seconds on PostgreSQL, does not
+// hold back the days after it. The errors are returned joined, beside the count of those that were dropped. Call
+// DropBefore again to retry: Maintain drops the day only once its retention has passed.
 func (a *Archive) DropBefore(ctx context.Context, day int) (dropped int, err error) {
 	today, err := a.Today(ctx)
 	if err != nil {
@@ -384,8 +409,9 @@ func (a *Archive) dropDay(ctx context.Context, day int) error {
 	return errors.Trace(err)
 }
 
-// Whole reports whether the archive knows both of day's tables to exist: from its last catalog read, or from making
-// the day since.
+// Whole reports whether both of day's tables exist, as of this Archive's last read of the catalog: by EnsureToday,
+// MigrateDays, Maintain, DropBefore or Refresh. It does not query the database, so it does not see a day that a peer
+// has made or dropped since.
 func (a *Archive) Whole(day int) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -393,9 +419,10 @@ func (a *Archive) Whole(day int) bool {
 	return ok
 }
 
-// DaysIn returns the days from through to, inclusive and ascending, whose tables the archive knows to exist: from its
-// last catalog read, or from making the day since. A day dropped since by a peer is still listed until the next read
-// (Refresh), and a read of it then fails on its missing table.
+// DaysIn returns the days from through to, inclusive and ascending, that have both tables, as of this Archive's last
+// read of the catalog: by EnsureToday, MigrateDays, Maintain, DropBefore or Refresh. It does not query the database. A
+// day that a peer has dropped since is still listed, and reading its tables fails with an error that
+// sequel.IsUndefinedTableError recognizes. Days past the retention are listed until they are dropped.
 func (a *Archive) DaysIn(from, to int) []int {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -408,18 +435,18 @@ func (a *Archive) DaysIn(from, to int) []int {
 	return days
 }
 
-// DayLength returns how long the archive's days are.
+// DayLength returns the length of a day, as it was given to New.
 func (a *Archive) DayLength() time.Duration {
 	return a.dayLength
 }
 
-// DayEnds returns the instant day ends, which is the instant the next day begins.
+// DayEnds returns the instant at which day ends and the next one begins, in UTC.
 func (a *Archive) DayEnds(day int) time.Time {
 	return time.Unix(epochUnix+int64(day+1)*dayLengthSeconds(a.dayLength), 0).UTC()
 }
 
-// Refresh reads which days exist, for LocateFlow. Maintain and DropBefore read them too, so a replica that runs neither
-// on the shard calls it periodically instead.
+// Refresh reads from the database's catalog which days exist, for LocateFlow, Whole and DaysIn. Maintain does so too,
+// so call Refresh periodically only on a replica that does not run Maintain on the shard.
 func (a *Archive) Refresh(ctx context.Context) error {
 	_, _, err := a.catalog(ctx)
 	return errors.Trace(err)

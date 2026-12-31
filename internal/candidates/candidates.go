@@ -14,9 +14,27 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package candidates holds the per-replica bounded set of step candidates produced by the
-// engine's refillers. It is a hint cache, not a work queue: entries confer no ownership, so a stale
-// or duplicated candidate is harmless. The engine claims the underlying step via CAS before running it.
+// Package candidates holds the steps that this replica may run next, by shard. Each shard's refiller replaces the
+// shard's candidates with every plan, and the workers take them, best band first.
+//
+// A candidate is a hint and not a grant: the step may have been taken, may be gone, or may be cached twice. Claim it in
+// the database before you run it.
+//
+// A worker takes a candidate in two steps, so that it can wait for a permit in between while it holds no candidate:
+//
+//	for {
+//		shard, ok := cache.WaitForWork()
+//		if !ok {
+//			return // the cache is closed
+//		}
+//		// ... wait for a permit to work on the shard ...
+//		job, ok := cache.TryPopFrom(shard)
+//		if !ok {
+//			// Another worker was first. Give the permit back and wait again.
+//			continue
+//		}
+//		// ... claim the step of the job, and run it ...
+//	}
 package candidates
 
 import (
@@ -27,24 +45,20 @@ import (
 	"sync"
 )
 
-// Job holds a step ID, its shard index, and its priority band for the worker pool. A Refill batch carries
-// each job's band as the plan chose it; Offer stamps the offered priority onto the single job it admits.
+// Job is a candidate: a step, the shard that it is on, and its priority band. A lower band is better.
 type Job struct {
-	StepID   int
-	Shard    int
+	StepID int
+	Shard  int
+	// Priority is the step's band. [Cache.Offer] overwrites it with the priority that it is given.
 	Priority int
-	// LineageID is the step's lineage on its shard, 0 for none. The cache holds back every candidate of a
-	// lineage its owner has held (HoldLineage) and gives it no other meaning.
+	// LineageID names a group of steps on the shard that [Cache.HoldLineage] can hold back together, or is 0 for none.
 	LineageID int
 
 	offered bool // admitted by Offer rather than planned; cleared before a job leaves the cache
 }
 
-// Cache is a bounded per-replica set of step candidates - hints, not ownership - partitioned by
-// shard. Each shard's refiller wholesale-replaces its own partition; workers Pop from whichever
-// partition's next candidate is at the best (lowest) band. One mutex and one condition variable span all
-// partitions, so a worker blocked on an empty cache wakes when ANY partition fills - N separate
-// cond vars would let a worker sleep through another shard's refill.
+// Cache holds the candidates of all shards of this replica. Call [Cache.Init] before anything else. All other methods
+// are safe for concurrent use.
 type Cache struct {
 	mu    sync.Mutex
 	cond  *sync.Cond
@@ -134,7 +148,9 @@ func (p *partition) take() Job {
 	return j
 }
 
-// Init sizes the cache to twice the worker count and resets it for reuse.
+// Init empties the cache, opens it, and sets its capacity to twice the number of workers, or 1 if workers is not
+// positive. Call it before first use, or to use the cache again after [Cache.Close]. No other call may be in progress,
+// including those of workers that Close is still releasing.
 func (c *Cache) Init(workers int) {
 	c.cond = sync.NewCond(&c.mu)
 	c.parts = map[int]*partition{}
@@ -142,8 +158,9 @@ func (c *Cache) Init(workers int) {
 	c.closed = false
 }
 
-// Capacity returns the cache's global bound (twice the worker count). It bounds the SUM of the
-// partitions, and it is the capacity each refiller draws its global plan at.
+// Capacity returns how many candidates the cache should hold, over all shards together. Use it as the capacity of the
+// plan that each refill is based on. The cache can hold more for a while, since only Offer and Resize enforce the
+// capacity.
 func (c *Cache) Capacity() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -170,17 +187,13 @@ func (c *Cache) totalLen() int {
 	return n
 }
 
-// Resize re-bounds the cache to a new worker count, live, and applies to ALL partitions: when the
-// sum overflows the new bound, each partition's tail is trimmed proportionally to its depth
-// (largest-remainder rounding, lower shard first on ties, so the trim is deterministic). A trimmed
-// candidate stays `pending` in the database and is simply re-selected, so this adds no new state, only a
-// smaller bound.
+// Resize sets the capacity to twice the number of workers, or 1 if workers is not positive. Call it when the number of
+// candidates that this replica can claim changes, such as when replicas join or leave and its share of the database
+// connections with them.
 //
-// The engine calls this when the observed replica count changes and each shard's connection budget is
-// re-divided. The cache MUST follow that split: it is sized from what the replica can actually CLAIM,
-// and one still holding a cache sized for the WHOLE fleet's budget is handed far more candidates than
-// it can claim - stale hints whose claim CAS loses to a peer, and wasted round-trips, precisely when
-// the fleet is busiest.
+// If the cache holds more than the new capacity, each shard loses candidates in proportion to how many it has, worst
+// band first. Their steps stay pending in the database, and a later refill can select them again. Candidates that
+// [Cache.HoldLineage] holds back neither count nor get dropped. On a closed cache, Resize does nothing.
 func (c *Cache) Resize(workers int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -241,11 +254,12 @@ func (c *Cache) Resize(workers int) {
 	}
 }
 
-// Pop removes and returns the front candidate of the best partition, blocking until one is available
-// or the cache closes. Partition selection is the best band at the head; ties break by depth (deepest first -
-// round-robin would hand every shard an equal share of workers regardless of backlog), then by lower
-// shard index for determinism. It neither makes nor releases reservations: it is the single-call form,
-// and routing a worker ahead of its pop is what reservations are for.
+// Pop takes the next candidate, and waits for one if there is none. It picks the shard with the best band, then the one
+// with the most candidates, then the lowest shard number. ok is false once the cache is closed and empty: the
+// candidates that are left at a close are still handed out.
+//
+// Pop is for a caller that needs no permit between finding work and taking it. It ignores the reservations of
+// [Cache.WaitForWork], so do not use the two together.
 func (c *Cache) Pop() (j Job, ok bool) {
 	c.mu.Lock()
 	for c.totalLen() == 0 && !c.closed {
@@ -295,23 +309,16 @@ func (c *Cache) bestPartition(routing bool, skip func(shard int) bool) (*partiti
 	return best, bestShard
 }
 
-// WaitForWork blocks until some partition holds a candidate no routed worker is already on its way to take,
-// routes the caller to the best such partition, and reserves one of its candidates for it. ok is false ONLY
-// when the cache CLOSES, so a worker parked here distinguishes "drained" from "nothing yet" without a second
-// signal - the same contract Pop has.
+// WaitForWork waits until there is a candidate that no other worker is already on its way to, and returns the shard to
+// take it from. It picks the shard by the band of that candidate, then by how many such candidates the shard has, then
+// by the lowest shard number. ok is false only once the cache is closed, even if it still holds candidates.
 //
-// The reservation is released by the caller's TryPopFrom on that shard, whether it takes a candidate or
-// finds the partition empty, so every WaitForWork must be followed by exactly one TryPopFrom. A caller that
-// stops in between leaves its reservation behind; the crew does so only when its gate closes, which happens
-// with this cache already closed.
+// WaitForWork reserves one of the shard's candidates for the caller, so that other workers are sent elsewhere. Follow
+// it with exactly one [Cache.TryPopFrom] on that shard, which ends the reservation. If you stop in between, the shard
+// keeps one candidate that no worker is sent to, so do that only once the cache is closed.
 //
-// It exists so a worker can park holding NOTHING. A worker that took a permit and then blocked waiting for
-// work would hoard admission capacity it is not using, so the order must be park, then acquire, then take
-// work non-blockingly - which is why this is separate from TryPopFrom.
-//
-// The shard is a HINT and nothing more. By the time the caller acts on it another worker may have taken the
-// peeked entry and a better-banded arrival may have landed, which is why the pop that follows must tolerate
-// finding the partition empty.
+// The reservation is not a promise. The candidate can be gone by the time you take it, or a better one can have
+// arrived.
 func (c *Cache) WaitForWork() (shard int, ok bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -328,17 +335,9 @@ func (c *Cache) WaitForWork() (shard int, ok bool) {
 	return shard, true
 }
 
-// TryPopFrom removes and returns the front candidate of ONE shard's partition without blocking. ok is false
-// when that partition is empty (lost the race, or it drained) or the cache is closed.
-//
-// THE TWO CASES ARE DELIBERATELY NOT DISTINGUISHED HERE, because the caller must treat them identically:
-// retry the park. It is WaitForWork that reports a close, and a worker that returned on an empty partition
-// instead of looping would erode the crew under exactly the contention that caused the race - on a signal
-// that says nothing about whether that worker was surplus.
-//
-// It releases the reservation WaitForWork made, and does so on BOTH outcomes: a worker that took its candidate
-// leaves the unreserved depth others route by unchanged, and one that found the partition empty must not
-// keep it looking spoken for. Floored at zero for a caller that never reserved.
+// TryPopFrom takes the best candidate of one shard without waiting, and ends the caller's reservation there, whether it
+// gets a candidate or not. ok is false if the shard has none or the cache is closed. Go back to [Cache.WaitForWork] in
+// both cases, which tells you if the cache is closed. An empty shard only means that others were faster.
 func (c *Cache) TryPopFrom(shard int) (j Job, ok bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -355,13 +354,10 @@ func (c *Cache) TryPopFrom(shard int) (j Job, ok bool) {
 	return p.take(), true
 }
 
-// Reroute moves the reservation a WaitForWork made on from to the best other partition with an unreserved
-// candidate, skipping the shards in tried, and reports that shard. It is for a caller that could not get
-// started on from - in the engine, a shard with no free turn - and has somewhere else to go. ok is false
-// when there is nowhere else, or the cache closed; the reservation then stays on from.
-//
-// A better band left behind is not an inversion: it is on another shard, whose resource had nothing free
-// for this caller to use.
+// Reroute moves the caller's reservation from one shard to the best other shard with a candidate that no worker is on
+// its way to, and returns that shard. Use it when you cannot start on the shard that [Cache.WaitForWork] returned, such
+// as when it has no permit free. List in tried the shards that you already gave up on. ok is false if there is no other
+// shard or the cache is closed. The reservation then stays where it is, and shard is the one that you passed in.
 func (c *Cache) Reroute(from int, tried []int) (shard int, ok bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -376,8 +372,9 @@ func (c *Cache) Reroute(from int, tried []int) (shard int, ok bool) {
 	return shard, true
 }
 
-// MoveReservation moves a reservation from one shard to another, for a caller that rerouted and then found
-// nowhere better to start and goes back to wait where it was first routed.
+// MoveReservation moves the caller's reservation from one shard to another, whether or not that shard has a candidate.
+// Use it to go back to the first shard and wait there, after [Cache.Reroute] found no shard that you could start on. If
+// the two shards are the same or the cache is closed, it does nothing.
 func (c *Cache) MoveReservation(from, to int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -400,10 +397,9 @@ func (c *Cache) moveReservationLocked(from int, to *partition) {
 	to.reserved++
 }
 
-// PeekShard reports which shard WaitForWork would route to right now, without blocking, reserving or
-// removing anything. ok is false when no partition holds an unreserved candidate or the cache is closed.
-//
-// A HINT - the answer can be stale before the caller acts on it.
+// PeekShard returns the shard that [Cache.WaitForWork] would return right now, without waiting or reserving anything.
+// ok is false if there is no candidate that no worker is on its way to, or the cache is closed. The answer can be out
+// of date by the time you use it.
 func (c *Cache) PeekShard() (shard int, ok bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -414,24 +410,22 @@ func (c *Cache) PeekShard() (shard int, ok bool) {
 	return shard, p != nil
 }
 
-// Refill replaces one shard's partition with batch and wakes up to ONE WAITER PER UNRESERVED CANDIDATE -
-// never all of them, since a wake beyond those cannot be given anything to do. Each job carries its own
-// band; the batch is put in band order (stably, so the plan's order survives within a band), and limit is
-// the worst band Offer admits until the next Refill - the plan's reach, or math.MaxInt when the plan held
-// everything due.
+// Refill replaces all candidates of one shard with batch, and wakes a waiting worker for each new candidate that no
+// other worker is on its way to. The cache sorts the batch by band and keeps the order within a band. It takes over the
+// slice, so do not use it afterward.
 //
-// The replacement is WHOLESALE, and the empty case must not be short-circuited. An empty batch is the
-// scan's statement that nothing is due on that shard, so every candidate still cached there is a dead hint
-// a worker would pop and burn a claim-CAS round trip on. Do not return early on len(batch)==0: that keeps
-// the whole dead batch, and nothing breaks loudly - the cache self-corrects within a cycle, so it reads as
-// wasted work rather than a wedge.
+// Pass an empty batch if nothing is due on the shard, so that no worker wastes a claim on what was cached before. If
+// the scan or the fetch failed, do not call Refill: what is due is then unknown, and the cached candidates are the best
+// that the workers have.
 //
-// The caller must NOT route a FAILED scan here. An error means "unknown", not "nothing is due", and
-// replacing a healthy partition with nothing on a transient blip idles its workers in Pop.
+// The limit is the worst band that [Cache.Offer] accepts for the shard until the next Refill. Pass the worst band that
+// the plan had capacity for, or math.MaxInt if the plan covered everything due.
 //
-// discarded counts the candidates thrown away un-popped, MINUS those the doorbell admitted - it is the
-// refiller's oversupply signal, and charging it for work it never selected would read worst exactly when
-// the doorbell is working best.
+// Candidates of a lineage that [Cache.HoldLineage] holds are replaced too, and those in the batch are held back in
+// turn.
+//
+// discarded is how many candidates were thrown away before a worker took them, without those that came from Offer. It
+// tells how much the refiller supplies in excess. On a closed cache, Refill does nothing and returns 0.
 func (c *Cache) Refill(shard int, batch []Job, limit int) (discarded int) {
 	c.mu.Lock()
 	if c.closed {
@@ -494,24 +488,21 @@ func (c *Cache) Refill(shard int, batch []Job, limit int) (discarded int) {
 	return discarded
 }
 
-// Offer admits a candidate onto its shard's partition (routing is j.Shard) without consulting the plan.
-// Callers are step-origination sites, most often the successor of a step that just completed, so what it
-// answers is whether this replica can run the step now or must wait for a cycle to select it.
+// Offer adds a single candidate to its shard between two refills, so that a step that just became due can run without
+// waiting for the next plan. It sets the job's priority to the given one, and wakes a waiting worker. If admitted is
+// false, the step waits for a later refill to select it.
 //
-// Three rules, and each is load-bearing:
+// Offer accepts the candidate by these rules:
 //
-//   - A band WORSE than the partition's limit is DECLINED, empty partition or not. The limit is where the plan
-//     ran out of capacity, so work at that band is still waiting uncached, and admitting a worse band would run
-//     it first - a strict-priority inversion rather than the soft staleness the design accepts. A partition
-//     DRAINING does not lift it: the plan that set it is still the latest word on what waits uncached.
-//   - Within the limit, an EMPTY partition admits REGARDLESS of the global bound. That bound is a sum over all
-//     partitions, so gating this on it lets one busy shard silence an idle one's doorbell - and a caller reads
-//     a decline as "this partition needs nothing", so the step then waits for a scan nobody asked for.
-//   - Otherwise admit while a slot has been freed (totalLen < size), in BAND ORDER: behind every candidate
-//     at its own band or better, so nothing the plan chose at those bands is reordered, and ahead of every
-//     worse one, so a worker never takes a worse band while it waits here.
+//   - The priority must be no worse than the limit of the shard's last [Cache.Refill]. Work at the limit may still be
+//     waiting outside the cache, and a worse band must not run before it. This holds even if the shard has no
+//     candidates left. A shard that was never refilled has no limit.
+//   - If the shard has no candidates, nothing else is required, even if the cache as a whole is full.
+//   - Otherwise the cache must hold fewer candidates than its capacity. The new candidate goes behind those of its own
+//     band or better, and ahead of the worse ones.
 //
-// Admissions are counted (partition.offered) so Refill's discard count stays the refiller's own waste.
+// Offer declines a candidate of a lineage that [Cache.HoldLineage] holds, and every candidate once the cache is closed.
+// It does not check whether the step is already cached.
 func (c *Cache) Offer(j Job, priority int) (admitted bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -544,12 +535,12 @@ func (c *Cache) Offer(j Job, priority int) (admitted bool) {
 	return true
 }
 
-// HoldLineage stops the cache handing out any candidate of one lineage on one shard: those it holds now, those a
-// later Refill brings, and any Offer (declined). They stay cached, so a release hands them out at once rather
-// than after the next Refill. Holding a held lineage, or lineage 0, does nothing.
+// HoldLineage stops handing out the candidates of one lineage on one shard, until [Cache.ReleaseLineage]. It holds back
+// those that are cached now and those that a later Refill brings, and Offer declines new ones. Held candidates stay
+// cached, so that a release can hand them out at once, but do not count toward the capacity.
 //
-// A held candidate is invisible to everything that routes, takes or wakes, and is outside the bound: no worker
-// can be on its way to one, and none can occupy a worker.
+// Holding a lineage twice is the same as holding it once, and one release ends it. Lineage 0 cannot be held. On a
+// closed cache, HoldLineage does nothing.
 func (c *Cache) HoldLineage(shard, lineageID int) {
 	if lineageID == 0 {
 		return
@@ -588,9 +579,9 @@ func (c *Cache) HoldLineage(shard, lineageID int) {
 	p.held[lineageID] = heldJobs
 }
 
-// ReleaseLineage hands a held lineage's candidates out again: they rejoin their partition in band order, each
-// behind the candidates already cached at its band, as an Offer does, and one waiter is woken per candidate
-// released, as a Refill does. Releasing a lineage that is not held does nothing.
+// ReleaseLineage hands out the candidates of a held lineage again. Each goes behind the cached candidates of its own
+// band or better, and a waiting worker is woken for each one that no other worker is on its way to. If the lineage is
+// not held or the cache is closed, it does nothing.
 func (c *Cache) ReleaseLineage(shard, lineageID int) {
 	c.mu.Lock()
 	if c.closed {
@@ -637,7 +628,7 @@ func mergeByBand(a, b []Job) []Job {
 	return append(out, b[k:]...)
 }
 
-// Len returns the number of buffered candidates across all partitions, held ones included.
+// Len returns the number of cached candidates of all shards, including those that [Cache.HoldLineage] holds back.
 func (c *Cache) Len() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -648,7 +639,8 @@ func (c *Cache) Len() int {
 	return n
 }
 
-// Close permanently unblocks all waiters. Offer/Refill become no-ops after close.
+// Close releases every worker that waits in [Cache.WaitForWork] or [Cache.Pop], and makes later calls that add or
+// change candidates do nothing. Closing twice, or closing a cache that was never initialized, does nothing.
 func (c *Cache) Close() {
 	if c.cond == nil {
 		return

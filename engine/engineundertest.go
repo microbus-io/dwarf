@@ -40,38 +40,36 @@ import (
 // internal columns directly (failStep, the refiller, pool sizing, ...) stays a white-box test in package
 // engine, where it reaches those directly.
 
-// NewEngineUnderTest constructs an engine wired for testing: isolated, auto-dropped databases keyed by the
-// given test name. It takes a name rather than a testing.TB, so a host driving the engine under its
-// own harness (one with no *testing.T to hand over) reaches it the same way a Go test does. The caller
-// configures the engine (SetHost, SetShard, ...), drives Startup, and owns teardown:
+// NewEngineUnderTest creates an engine for a test, with databases of its own. They are dropped when the last engine
+// that uses them shuts down. Configure it, start it and shut it down as you would any other engine. It needs a host,
+// but no shard:
 //
-//	e := NewEngineUnderTest(t.Name())
-//	defer e.Shutdown(ctx)
-//	e.SetHost(h)
-//	e.Startup(ctx)
+//	eng := engine.NewEngineUnderTest(t.Name())
+//	defer eng.Shutdown(ctx)
+//	eng.SetHost(host)
+//	err := eng.Startup(ctx)
 //
-// The name is the isolation key: engines given the SAME name share one set of isolated databases (which is
-// how a multi-replica test gives its peer engines shared state), and engines given DIFFERENT names are
-// independent deployments. So a test standing up several INDEPENDENT engines gives each its own name
-// (t.Name()+"#"+suffix), and a benchmark reused across warmup/measure passes gives each pass a fresh one.
+// testName says which engines share their databases. In one process, engines with the same name act as replicas of one
+// deployment, and engines with different names are independent. A test that needs several independent engines gives
+// each a name of its own, such as t.Name()+"#2". The name need not be that of a test.
 //
-// The engine's background jobs do not run in it: they archive, delete and expire flows, recover the steps of a crashed
-// replica, and wake steps that wait. So a Cancel or a Terminate of a flow that is interrupted, or that sleeps or backs
-// off for more than a minute, is recorded, but the flow never closes, and an Await of it runs out of time. The same goes
-// for a flow with several branches of which any waits like that. After a shorter sleep or backoff, the flow closes when
-// the wait ends. A Sleep or a Retry backoff of more than a minute never ends. ListClosed never shows a closed flow, and
-// Purge never removes one: list it with ListRecentlyClosed, or read it with Await or Snapshot.
+// The databases are SQLite databases in memory. To run your tests against another database server, set the
+// SEQUEL_TESTING_DSN environment variable to its connection string, or register shards with one. If a test has several
+// shards, put a "%d" in the name of the database, which stands for the index of the shard. An engine opens at most 4
+// connections to each shard, so do not measure throughput with it.
 //
-// Logging default: stderr at Error, so a CI failure surfaces the engine's error-level alarms without the
-// Info-level play-by-play noise (stderr, not t.Log, because a `go test` timeout
-// panic drops buffered t.Log output but not stderr). DWARF_TESTING_LOG_LEVEL overrides the level (e.g. "info"
-// or "debug" for the flow-status play-by-play; "silent" or "off" for the discard logger). A benchmark or
-// fuzz target silences the engine itself with SetLogger, since per-iteration logging would dominate the
-// measurement / flood the fuzz output; SetLogger before Startup takes over entirely either way.
+// The engine logs errors to stderr. Set the DWARF_TESTING_LOG_LEVEL environment variable to "info" or "debug" to see
+// more, or to "off" to see nothing, or call SetLogger, which replaces the logger. In a benchmark, turn logging off.
 //
-// DWARF_TESTING_STAGE_ROWS and DWARF_TESTING_STAGE_BYTES, whole numbers of at least 0, replace the sizes above which
-// a closed tree is archived in stages, to run a suite with staging on (1 stages every tree of more than one row). A
-// value that is not one panics: the run is misconfigured. A test that sets the thresholds itself overrides them.
+// Unlike other engines, this one does no background work: it does not archive, delete or expire flows, recover the
+// tasks of a crashed replica, or wake steps that wait for long. Expect the following in a test:
+//
+//   - A Sleep or a Retry backoff of more than a minute never ends.
+//   - A Cancel or Terminate of a flow that is interrupted is recorded, but the flow never closes, and an Await of it
+//     runs out of time. The same holds if the flow sleeps or backs off for more than a minute, or if any of its
+//     branches waits like that. After a shorter wait, the flow closes when the wait ends.
+//   - ListClosed never shows a closed flow, and Purge never removes one. Use ListRecentlyClosed, Await or Snapshot.
+//   - A deleted flow, and one with DeleteOnCompletion, can still be read with Await and Snapshot.
 func NewEngineUnderTest(testName string) *Engine {
 	e := NewEngine()
 	level := slog.LevelError
