@@ -1506,8 +1506,8 @@ func (e *Engine) Snapshot(ctx context.Context, flowKey string) (outcome *workflo
 //
 // The fingerprint differs when the flow's status does, when its tree is asked to terminate, when its Cancelling
 // changes, and when a step of the flow or of any subflow beneath it is created or changes. It stays the same while
-// nothing does, also when the flow is archived. Changes to steps are told apart by their time, to the millisecond, so
-// one in the same millisecond as the latest change already counted can go unnoticed until the next change.
+// nothing does, also when the flow is archived. Another version of the engine can compute it differently, so after an
+// upgrade it may differ once although nothing changed.
 //
 // Any flow key works, a subflow's included, and so does an archived flow's. If you delete a flow before it is archived,
 // Fingerprint still answers for it until the flow is removed, shortly after. Returns 404 for an unknown key, including

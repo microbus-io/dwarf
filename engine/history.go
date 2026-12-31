@@ -520,6 +520,31 @@ func (e *Engine) skipSurgraphBackward(ctx context.Context, db *sequel.DB, t flow
 	return id, nil
 }
 
+// fingerprintSQL is what Fingerprint's digest reads of a set of steps, each an aggregate over their rows:
+//
+//   - The count of steps in each status and the sum of their lease_seq. A change of status moves two counts, and a step
+//     comes back to running by a claim, which raises its lease_seq, never lowered. Only a caller whose child waits or goes
+//     on changes between running and interrupted without a claim, and then a step of the child has changed too.
+//   - The sum of their ids. A Retry of a caller takes its child's steps out of the tree and the next child brings its
+//     own, which can match in every other column. A new step's id is above all those before it, so for the same count of
+//     steps the sum is higher.
+//   - The sums of parked and advance_on_error, for the two writes a reader can see that change nothing above: the wake of
+//     a sleeper, and the route of a completed step whose caller takes a cancellation.
+//   - The latest updated_at, for what is left. Do not rely on it for a change that must show: a statement stamps its row
+//     before its transaction commits, so a change can commit with an earlier time than one that was read, and two
+//     changes can fall in one millisecond.
+var fingerprintSQL, fingerprintColumns = func() (string, int) {
+	columns := []string{"SUM(step_id)", "SUM(lease_seq)", "SUM(parked)", "SUM(advance_on_error)", "MAX(updated_at)"}
+	for _, status := range []string{
+		workflow.StatusPending, workflow.StatusRunning, workflow.StatusInterrupted, workflow.StatusCompleted,
+		workflow.StatusFailed, workflow.StatusTerminated, workflow.StatusCancelled,
+	} {
+		columns = append(columns, "SUM(CASE WHEN status='"+status+"' THEN 1 ELSE 0 END)")
+	}
+	return strings.Join(columns, ", "), len(columns)
+}()
+
+// fingerprint is Fingerprint. The aggregates read the rows of the flow's steps once, whatever they count.
 func (e *Engine) fingerprint(ctx context.Context, flowKey string) (_, _ string, err error) {
 	shardNum, flowHour, flowID, flowToken, err := keys.ParseFlowKey(flowKey)
 	if err != nil {
@@ -588,20 +613,23 @@ func (e *Engine) fingerprint(ctx context.Context, flowKey string) (_, _ string, 
 			digest = append(digest, "|cancelling"...)
 		}
 		for _, c := range chunks {
-			var count int
-			// MAX(updated_at) is an untyped aggregate expression; SQLite returns it as a
-			// string (no column affinity) while other dialects return a time value. Scan
-			// into any and hash its string form — the fingerprint only needs a stable,
-			// change-detecting digest, not a parsed timestamp.
-			var maxUpdated any
-			err = db.QueryRowContext(ctx, "SELECT COUNT(*), MAX(updated_at) FROM "+t.steps+" WHERE "+c.where, c.args...).Scan(&count, &maxUpdated)
+			// Every driver returns an aggregate in a type of its own - SQLite the maximum as text, MySQL and PostgreSQL
+			// a sum as a decimal - and only a stable form is needed, so each is hashed as it reads.
+			values := make([]any, fingerprintColumns)
+			dest := make([]any, fingerprintColumns)
+			for i := range values {
+				dest[i] = &values[i]
+			}
+			err = db.QueryRowContext(ctx, "SELECT "+fingerprintSQL+" FROM "+t.steps+" WHERE "+c.where, c.args...).Scan(dest...)
 			if err != nil {
 				return false, errors.Trace(err)
 			}
-			if b, ok := maxUpdated.([]byte); ok {
-				maxUpdated = string(b)
+			for _, v := range values {
+				if b, ok := v.([]byte); ok {
+					v = string(b)
+				}
+				digest = fmt.Appendf(digest, "|%v", v)
 			}
-			digest = fmt.Appendf(digest, "|%d|%v", count, maxUpdated)
 		}
 		return true, nil
 	})
