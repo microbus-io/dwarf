@@ -289,6 +289,54 @@ func TestDispatchers_PinnedRestartKeepsOneOrder(t *testing.T) {
 	}
 }
 
+// TestDispatchers_PinnedRestartTakesItsPlaceAtOnce pins what a stable engine id buys after a crash: the row the crashed
+// run left still holds a dispatcher's place, and the run that restarts under the same id dispatches from its Startup on.
+// One under another id finds both places taken, the crashed one's too, until its row ages out.
+func TestDispatchers_PinnedRestartTakesItsPlaceAtOnce(t *testing.T) {
+	t.Parallel()
+	const crashed = int64(777)
+	for _, c := range []struct {
+		name       string
+		id         int64
+		dispatches bool
+	}{
+		{"same_id", crashed, true},
+		{"another_id", 888, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			assert := testarossa.For(t)
+			ctx := t.Context()
+			peer := NewEngineUnderTest(t.Name())
+			assert.NoError(peer.SetHost(noopHost{}))
+			assert.MustNoError(peer.Startup(ctx))
+			defer peer.Shutdown(ctx)
+			sh, err := peer.db.Shard(1)
+			assert.MustNoError(err)
+			// The crashed run joined first and beat a moment ago.
+			_, err = sh.DB().ExecContext(ctx,
+				"INSERT INTO dwarf_peers (engine_id, run_id, seen_at, dispatched_at, ordering_seq, working, draining, rtt_us) VALUES (?, 1, NOW_UTC(), NOW_UTC(), 100, 1, 0, 0)",
+				crashed)
+			assert.MustNoError(err)
+
+			e := NewEngineUnderTest(t.Name())
+			assert.NoError(e.SetHost(noopHost{}))
+			assert.NoError(e.SetEngineID(c.id))
+			assert.MustNoError(e.Startup(ctx))
+			defer e.Shutdown(ctx)
+			assert.Equal(c.dispatches, e.dispatchesOn(1))
+			rank, candidates := e.sonarFor(1).Rank()
+			if c.dispatches {
+				assert.Equal(0, rank)
+				assert.Equal(2, candidates)
+			} else {
+				assert.Equal(2, rank)
+				assert.Equal(3, candidates)
+			}
+		})
+	}
+}
+
 // TestDispatchers_Slots pins how many replicas dispatch a shard: maxDispatchers, never more than the
 // replicas there are, and never zero.
 func TestDispatchers_Slots(t *testing.T) {
