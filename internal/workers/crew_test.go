@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"log/slog"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1024,4 +1025,109 @@ func TestCrew_TheCoinFlipShrinksOnlyPartOfTheSurplus(t *testing.T) {
 	stop()
 	c.Close()
 	crew.Drain()
+}
+
+// TestCrew_TheLastIdleWorkerStays gives a verdict to retire to the one worker that is idle while all others are in long
+// tasks. If it went, nobody would be left to take the next candidate, and only a take grows the crew.
+func TestCrew_TheLastIdleWorkerStays(t *testing.T) {
+	t.Parallel()
+	one := func(id int) []candidates.Job { return []candidates.Job{{StepID: id, Shard: 1}} }
+	for name, tc := range map[string]struct {
+		max int
+		// wake brings the idle worker round to its verdict, which comes after its window has passed.
+		wake func(c *candidates.Cache, set *turnstile.Set, gate *turnstile.Gate)
+	}{
+		// It wakes, and a Refill replaces the candidate before it takes it.
+		"after a lost pop": {max: 8, wake: func(c *candidates.Cache, set *turnstile.Set, gate *turnstile.Gate) {
+			_, release, _ := gate.Acquire(context.Background(), 1)
+			c.Refill(1, one(100), math.MaxInt)
+			eventually(func() bool { _, waiting := set.Snapshot(); return waiting[1] == 1 })
+			c.Refill(1, nil, math.MaxInt)
+			release()
+		}},
+		// It finishes a short job that, at Max, it took without starting a reserve.
+		"at Max": {max: 3, wake: func(c *candidates.Cache, _ *turnstile.Set, _ *turnstile.Gate) {
+			c.Refill(1, one(100), math.MaxInt)
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			assert := testarossa.For(t)
+			c := newCache(t)
+			set, gate := newGateSet(t, 1)
+			hold := make(chan struct{})
+			var long, short atomic.Int32
+			crew, err := New(c, gate, func(_ context.Context, j *Job) error {
+				j.Release()
+				if j.StepID < 100 {
+					long.Add(1)
+					<-hold
+				} else {
+					short.Add(1)
+				}
+				return nil
+			})
+			assert.MustNoError(err)
+			clk := retireOn(crew)
+			var rolls atomic.Int32
+			crew.roll = func() float64 { rolls.Add(1); return 0 } // the coin always says go
+			crew.SetMax(tc.max)
+			crew.Start(context.Background(), 1)
+			for n := int32(1); n <= 2; n++ {
+				c.Refill(1, one(int(n)), math.MaxInt)
+				assert.True(eventually(func() bool { return long.Load() == n && crew.Resident() == int(n)+1 && crew.Idle() == 1 }))
+			}
+			// Once the reserve is listed, its window is open.
+			assert.True(eventually(func() bool { return listed(crew) == 3 }))
+			clk.Advance(crew.retireWindow)
+			tc.wake(c, set, gate)
+			assert.True(eventually(func() bool { return rolls.Load() == 1 }), "the idle worker's verdict")
+
+			served := short.Load()
+			c.Refill(1, one(101), math.MaxInt)
+			assert.True(eventually(func() bool { return short.Load() > served }), "served while the others are busy")
+			assert.Equal(int32(2), long.Load())
+			assert.True(crew.Resident() >= 3, "got %d", crew.Resident())
+			close(hold)
+			c.Close()
+			crew.Drain()
+			assert.Equal(0, crew.Resident())
+			assert.Equal(0, crew.Idle())
+		})
+	}
+}
+
+// listed is how many goroutines of the crew have started.
+func listed(crew *Crew) int {
+	crew.workersMu.Lock()
+	defer crew.workersMu.Unlock()
+	return len(crew.workers)
+}
+
+// TestCrew_RaisingMaxGrowsABusyCrew raises Max while every worker is in a long task, so none is left to grow the crew.
+func TestCrew_RaisingMaxGrowsABusyCrew(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	c := newCache(t)
+	hold := make(chan struct{})
+	var inTask atomic.Int32
+	crew, err := New(c, newGate(t, 32), func(_ context.Context, j *Job) error {
+		j.Release()
+		inTask.Add(1)
+		<-hold
+		return nil
+	})
+	assert.MustNoError(err)
+	crew.SetMax(2)
+	assert.Equal(0, crew.Resident(), "SetMax starts nothing before Start")
+	crew.Start(context.Background(), 2)
+	fill(c, 6)
+	assert.True(eventually(func() bool { return inTask.Load() == 2 && crew.Idle() == 0 }))
+	crew.SetMax(8)
+	assert.True(eventually(func() bool { return inTask.Load() == 6 }), "got %d in the callback", inTask.Load())
+	close(hold)
+	c.Close()
+	crew.Drain()
+	crew.SetMax(16)
+	assert.Equal(0, crew.Resident(), "nor after Drain")
 }

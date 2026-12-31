@@ -177,9 +177,12 @@ take (every candidate already has a worker on its way), which *is* the reserve.
 `TestCrew_WorkArrivingWhileFullyCommittedStillGrows` pins it and hangs against the work-waiting rule
 (verified: it stalls at its 2 residents with 8 candidates unserved).
 
-**Two paths still rest at `idle == 0`.** The shrink rule does not ask whether the worker that retires is the last idle
-one, and a take at `Max` starts no reserve. If every other worker is then in a long call, nothing is taken until one
-returns, whatever arrives and whatever `Max` is raised to.
+**Nothing but `Max` may take the reserve away.** The last idle worker does not retire (`retire`), whatever its verdict: with
+every other one in a long call, nobody would be left to take a candidate, and a replica with room to spare would take
+nothing, on any shard, until one returned. The check lowers the idle count in the same atomic step, since a worker taking a
+candidate holds no lock: it lowers the count and then reads it, so one of the two always sees the other. At `Max` a take
+starts no reserve, so the crew does rest at `idle == 0` there; raising `Max` is therefore an edge of its own, and starts a
+worker if nobody is idle. Pinned by `TestCrew_TheLastIdleWorkerStays` and `TestCrew_RaisingMaxGrowsABusyCrew`.
 
 **Do NOT restore a "work is waiting" condition.** It looks free — the trigger runs after a *successful* pop,
 so work demonstrably existed, and it only asks whether *more* remains — but that question is exactly what
@@ -200,7 +203,7 @@ and `Max` absolutely. Not a clock.
 
 ```
 retire when:  I held a candidate for less than THRESHOLD of my own last WINDOW
-              — and the coin says so — and the crew is above MIN
+              — and the coin says so — and the crew is above MIN — and I am not the last idle one
 ```
 
 Each worker times itself, in its own two locals, over the region where it **holds a candidate** — the same

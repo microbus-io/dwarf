@@ -59,8 +59,9 @@ import (
 // RESTING state: growth also required work to be waiting, so a crew that took the last candidate settled
 // with nobody parked, and the next arrival had no one to wake and fired no edge (measured: 130 candidates
 // against a 96-worker resident set stalled at 96). Spawning whenever idle reaches zero makes zero transient
-// instead below Max, so a parked worker is there to be woken - unless the last idle one retired, which the shrink rule
-// does not prevent. Pinned by TestCrew_WorkArrivingWhileFullyCommittedStillGrows.
+// instead below Max, so a parked worker is there to be woken: the last idle one never retires (retire). At Max it can rest
+// at zero, and the first worker to finish, or a raised Max, ends that. Pinned by
+// TestCrew_WorkArrivingWhileFullyCommittedStillGrows and TestCrew_TheLastIdleWorkerStays.
 
 // ProcessFunc handles one candidate, the job j. It is called on a goroutine of the crew, for many jobs at once. An
 // error is logged and a panic is caught and logged, and in both cases the goroutine goes on to the next candidate. The
@@ -227,10 +228,17 @@ func New(cache *candidates.Cache, gate Gate, process ProcessFunc) (*Crew, error)
 // SetMax sets how many goroutines the crew may grow to. Call it before Start, since the crew starts with a Max of 0, at
 // which nothing runs. A negative n counts as 0.
 //
-// It can be changed at any time, and the next worker that takes a candidate goes by the new value. A crew whose workers
-// are all busy therefore starts to use a raised Max only once one of them finishes. Lowering Max ends no goroutine: the
-// crew stops growing, and comes down as its workers find too little to do, but never below Min.
-func (c *Crew) SetMax(n int) { c.max.Store(int32(max(0, n))) }
+// It can be changed at any time. A running crew whose workers are all busy starts one more at once if a raised Max
+// allows it, and grows from there. Lowering Max ends no goroutine: the crew stops growing, and comes down as its
+// workers find too little to do, but never below Min.
+func (c *Crew) SetMax(n int) {
+	c.max.Store(int32(max(0, n)))
+	// A crew that stood at the old Max can have nobody idle, and so nobody to take a candidate and grow it. A crew that
+	// is not running has no residents: Start spawns those.
+	if c.resident.Load() > 0 {
+		c.considerGrowth()
+	}
+}
 
 // Max is how many goroutines the crew may grow to, as last given to SetMax.
 func (c *Crew) Max() int { return int(c.max.Load()) }
@@ -357,9 +365,16 @@ func (c *Crew) considerRetirement(window *time.Time, busy *time.Duration) bool {
 	return c.retire()
 }
 
-// retire gives up this goroutine's place if the crew is above Min, reporting whether it may go.
+// retire gives up this goroutine's place if the crew is above Min and another goroutine stays idle, reporting whether it
+// may go. The caller is counted idle, and no longer is once it may.
 //
-// The check and the decrement are ONE step under spawnLock, and they must be: every worker measures the same
+// THE LAST IDLE ONE STAYS, or the reserve that considerGrowth keeps is gone: with everyone else in a long call, nobody
+// is left to take a candidate, which is the only thing that grows the crew. The idle count is checked and lowered in
+// one atomic step, not under the lock, which the worker taking a candidate does not hold: that worker lowers the count
+// and then reads it, so either it is counted first and this one stays, or it reads zero and spawns a peer. The verdict
+// of one that stays is spent all the same, and its next window decides again.
+//
+// The check of Min and the decrement are ONE step under spawnLock, and they must be: every worker measures the same
 // load and reaches the same verdict at the same instant, so an unreserved check lets an arbitrary number of
 // them read "above Min" together and step straight through it. Sharing the lock with spawn is the point -
 // the two are the same decision in opposite directions.
@@ -368,6 +383,14 @@ func (c *Crew) retire() bool {
 	defer c.spawnLock.Unlock()
 	if c.resident.Load() <= c.min.Load() {
 		return false
+	}
+	for idle := c.idle.Load(); ; idle = c.idle.Load() {
+		if idle <= 1 {
+			return false
+		}
+		if c.idle.CompareAndSwap(idle, idle-1) {
+			break
+		}
 	}
 	c.resident.Add(-1)
 	return true
@@ -382,10 +405,11 @@ func (c *Crew) spawn(n int) {
 	if c.spawnClosed || n <= 0 {
 		return
 	}
-	c.resident.Add(int32(n))
 	// All n counted idle BEFORE the first goroutine exists, so no worker taking a candidate can read the crew
-	// as fully committed while peers spawned with it are still uncounted - Start's resident set included.
+	// as fully committed while peers spawned with it are still uncounted - Start's resident set included. Before
+	// they are counted resident too, or SetMax could read the same between the two.
 	c.idle.Add(int32(n))
+	c.resident.Add(int32(n))
 	for range n {
 		c.group.Go(func() {
 			c.work(c.runCtx)
@@ -419,25 +443,25 @@ func (c *Crew) spawn(n int) {
 func (c *Crew) work(ctx context.Context) {
 	// spawn already counted this goroutine as idle, so the loop's invariant on entry - and at the top of
 	// every iteration - is "this worker is counted idle". Every return below sits inside that region, so one
-	// deferred decrement covers every exit without ever double-counting.
+	// deferred decrement covers every other exit without ever double-counting.
 	//
 	// resident is decremented on the way out too, and it MUST be: it gates spawning, so a crew that retired
 	// most of its goroutines while still believing it held them would never grow again. Retirement is the one
-	// exit that has already accounted for itself, under spawnLock - hence the flag rather than a second Add.
+	// exit that has already accounted for itself, in both counts - hence the flag rather than a second Add.
 	counted := true
+	// Per worker, starting now: a freshly spawned goroutine gets a full window of grace before it can judge
+	// itself - it was spawned because somebody needed it. Opened before it joins, so a worker that is listed has one.
+	window, busy := c.now(), time.Duration(0)
 	w := &worker{crew: c}
 	w.job.w = w
 	c.join(w)
 	defer func() {
 		c.leave(w)
-		c.idle.Add(-1)
 		if counted {
+			c.idle.Add(-1)
 			c.resident.Add(-1)
 		}
 	}()
-	// Per worker, starting now: a freshly spawned goroutine gets a full window of grace before it can judge
-	// itself - it was spawned because somebody needed it.
-	window, busy := c.now(), time.Duration(0)
 	for {
 		if c.considerRetirement(&window, &busy) {
 			counted = false
