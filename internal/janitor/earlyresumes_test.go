@@ -17,11 +17,13 @@ limitations under the License.
 package janitor
 
 import (
+	"context"
 	"slices"
 	"testing"
 
 	"github.com/microbus-io/dwarf/internal/diagnostics"
 	"github.com/microbus-io/dwarf/workflow"
+	"github.com/microbus-io/errors"
 	"github.com/microbus-io/testarossa"
 )
 
@@ -84,4 +86,42 @@ func TestEarlyResumes_DeletesThoseOfClosedAndMissingFlows(t *testing.T) {
 	assert.MustNoError(err)
 	assert.True(j.round(ctx, j.jobs[0]))
 	assert.Equal([]int{waiting, waiting, waiting, waiting}, left())
+}
+
+// TestEarlyResumes_AFailedPassIsReported pins a pass whose second batch fails: it is reported as the job's failure, and
+// is progress for the rows that its first batch deleted. A pass that fails before it deletes anything is none, and a
+// stop is not reported.
+func TestEarlyResumes_AFailedPassIsReported(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	r := newRig(t, 30)
+	d := diagnostics.New()
+	d.SetSeams(r.seams)
+	j := New(r.shard, d)
+	job := NewEarlyResumes()
+	job.batchRows = 1
+	job.attach(j, "")
+	for _, name := range []string{"a", "b"} {
+		_, err := r.db.ExecContext(ctx, "INSERT INTO dwarf_early_resumes (flow_id, interrupt_name, resume_data, resume_data_bytes) VALUES (1000000, ?, ?, 2)", name, []byte("{}"))
+		assert.MustNoError(err)
+	}
+	batches, failAt := 0, 2
+	batch := func(ctx context.Context, fn func(ctx context.Context, h handle) error) error {
+		batches++
+		if batches == failAt {
+			return errors.New("refused")
+		}
+		return fn(ctx, r.db)
+	}
+	assert.True(job.round(ctx, batch), "the first batch deleted a row")
+	assert.Equal(1, r.seams.Visits(diagnostics.CheckpointJanitorFailed))
+	batches, failAt = 0, 1
+	assert.False(job.round(ctx, batch))
+	assert.Equal(2, r.seams.Visits(diagnostics.CheckpointJanitorFailed))
+	stop()
+	batches = 0
+	assert.False(job.round(ctx, batch))
+	assert.Equal(2, r.seams.Visits(diagnostics.CheckpointJanitorFailed), "a stop is not reported")
 }

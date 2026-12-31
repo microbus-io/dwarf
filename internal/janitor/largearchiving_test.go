@@ -878,6 +878,37 @@ func TestStage_ADroppedDayIsReplacedWhileWaitingToPublish(t *testing.T) {
 	assert.Equal(11, visibleInDay(t, r, today, root), "published into today")
 }
 
+// TestStage_TheLastRowsOfAWaitingCopyAreProgress pins a copy that has to wait for the day after its own: every chunk that
+// copied rows is progress, the last included, and a chunk that only finds it waiting is none.
+func TestStage_TheLastRowsOfAWaitingCopyAreProgress(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx := t.Context()
+	r := stageRig(t)
+	today, err := r.archive.Today(ctx)
+	assert.NoError(err)
+	dest := today - 2 // its next day is not made
+	assert.MustNoError(makeArchiveDay(t, r, dest))
+	assert.MustNoError(r.archive.Refresh(ctx))
+	root := seedWideTree(t, r.db, 3, 10, 3)
+	setAttempt(t, r, root, r.archive.DayEnds(dest).Add(-2*time.Minute))
+	rows := func() (n int) { // the root's steps included, which are the last that the copy inserts
+		assert.NoError(r.db.QueryRowContext(ctx, "SELECT (SELECT COUNT(*) FROM "+migrations.FlowsTable(dest)+") + (SELECT COUNT(*) FROM "+migrations.StepsTable(dest)+")").Scan(&n))
+		return n
+	}
+	for before, i := rows(), 0; i < 50; i++ {
+		progress := r.chunk(ctx)
+		after := rows()
+		assert.Equal(after > before, progress, "chunk %d: from %d rows to %d", i, before, after)
+		if after == before {
+			break
+		}
+		before = after
+	}
+	assert.True(rows() > 0)
+	assert.True(attemptAt(t, r, root).Equal(r.archive.DayEnds(dest).Add(-2*time.Minute)), "still waiting")
+}
+
 // TestStage_ALostPublicationResponse pins chunks, the publication's included, whose commits succeed but whose
 // responses are lost: each is a failure of the job, the copy's position is kept from the commit, and a turn on a
 // published tree finds it stamped and copies nothing again; the archive holds the tree once, and the live tree goes.

@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/microbus-io/dwarf/internal/database"
+	"github.com/microbus-io/dwarf/internal/diagnostics"
 	"github.com/microbus-io/errors"
 )
 
@@ -37,7 +38,7 @@ const earlyResumesBatch = 1000
 
 // EarlyResumes is the job that deletes the answers that no interrupt took: the rows of dwarf_early_resumes whose flow
 // has closed or has left the live tables. A round is one pass over the table. A pass that deleted something is followed
-// at once by another, and any other pass, a failed one included, by a wait of 5 minutes.
+// at once by another, even if it then failed, and any other pass by a wait of 5 minutes.
 type EarlyResumes struct {
 	j         *Janitor
 	batchRows int
@@ -61,7 +62,7 @@ func (r *EarlyResumes) idleWait() time.Duration { return earlyResumesIdle }
 func (r *EarlyResumes) reset() {}
 
 // round passes over the table once, a batch at a time in id order, and reports whether it deleted anything. A pass that
-// fails ends, and the next starts over.
+// fails ends, and the next starts over: at once if it deleted rows first, and it runs out of those.
 func (r *EarlyResumes) round(ctx context.Context, batch batchFunc) (progress bool) {
 	after, more := 0, true
 	for more {
@@ -84,8 +85,9 @@ func (r *EarlyResumes) round(ctx context.Context, batch batchFunc) (progress boo
 			if !stopped(ctx) {
 				r.j.diags.Logger().ErrorContext(ctx, "Janitor: deleting the early resumes of closed flows; the next pass retries",
 					"shard", r.j.shard.Index(), "error", err)
+				r.j.diags.Seams().Checkpoint(ctx, diagnostics.CheckpointJanitorFailed)
 			}
-			return false
+			return progress
 		}
 	}
 	return progress

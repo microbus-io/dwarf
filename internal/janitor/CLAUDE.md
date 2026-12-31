@@ -530,7 +530,8 @@ pass interval (`PassInterval`): hourly for a day of a day or longer, a twenty-fo
 The job that deletes the answers no interrupt took (`JobEarlyResumes`): the rows of `dwarf_early_resumes` whose flow is
 closed, or gone from the live tables. The interrupt that takes an answer deletes its row, so these are strays, and the
 table is nearly always empty.
-- **A pass every 5 minutes.** Nothing reads a row whose flow has closed, so nothing waits for it.
+- **A pass every 5 minutes.** Nothing reads a row whose flow has closed, so nothing waits for it. A pass that deleted
+  rows is progress even if it then failed, and the next runs at once: each such pass has fewer rows left to delete.
 - **A batch is bounded by the rows it reads**, 1,000 by id past the last batch's, not by those it finds: a search for
   the first 1,000 strays reads every answer of an open flow that comes before them, again on every batch. It stays under
   the ~5,000 row locks at which SQL Server takes the table.
@@ -540,7 +541,8 @@ table is nearly always empty.
   need the statement, with a bound of its own, since one flow can hold any number. Nor at the flow's close, a statement
   in every flow's last transaction for a table that holds nothing for nearly all of them.
 
-Pinned by `TestEarlyResumes_DeletesThoseOfClosedAndMissingFlows` and the engine's `TestEarlyResume_LeftoversAreDeleted`.
+Pinned by `TestEarlyResumes_DeletesThoseOfClosedAndMissingFlows`, `TestEarlyResumes_AFailedPassIsReported` and the
+engine's `TestEarlyResume_LeftoversAreDeleted`.
 
 ## Expiration (`expiration.go`)
 
@@ -873,9 +875,8 @@ the archive metrics - and its own copy of the seeder.
 
 **Every failure a job reports fires `CheckpointJanitorFailed`** - a statement it logs, a batch refused for carrying a
 claim, a failed pass, a root a sweep holds, an archive failure past its episode's first log - never at a stop, so a
-test asserting that no job failed counts its visits rather than log lines. The exception is the early-resumes job,
-whose failed pass is only logged (`earlyresumes.go`). One failure can fire it twice (a sweep's held root is an archive
-failure and a hold), so a count is a floor, not a tally. **A batch a sweep splits is no report**: taken again a root at
+test asserting that no job failed counts its visits rather than log lines. One failure can fire it twice (a sweep's
+held root is an archive failure and a hold), so a count is a floor, not a tally. **A batch a sweep splits is no report**: taken again a root at
 a time, only a root that then fails alone is held and fires it, as only it is logged. The expiration job's pass is the
 engine's and fires it beside its own logs (`expiration.go`). Pinned a site at a time, one job's round so no other
 reports: `TestStage_AFailedChunkIsRetried` (a logged statement), `TestSweep_HeldRootsAreVisibleBeforeTheSweepCompletes`

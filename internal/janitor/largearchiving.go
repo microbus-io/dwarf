@@ -261,9 +261,8 @@ func (l *LargeArchiving) round(ctx context.Context, batch batchFunc) bool {
 }
 
 // batch takes one chunk of the tree after the position whose attempt has started, on h, and reports whether it made
-// progress - copied rows, published, or replaced an attempt whose day was dropped; not a chunk that copied the last
-// rows and then found the day after the attempt's not whole - and the root it took, 0 for none. A root in lap, already
-// taken this round, is not taken again: the round's lap is over.
+// progress - copied rows, published, or replaced an attempt whose day was dropped - and the root it took, 0 for none. A
+// root in lap, already taken this round, is not taken again: the round's lap is over.
 func (l *LargeArchiving) batch(ctx context.Context, h handle, lap map[int]bool) (progress bool, root int) {
 	if l.archive == nil || l.retentionDays <= 0 {
 		return false, 0 // nothing is archived: a tree with an attempt is fast archiving's to delete
@@ -358,7 +357,7 @@ func (l *LargeArchiving) batch(ctx context.Context, h handle, lap map[int]bool) 
 		} else {
 			l.remember(root, pos)
 		}
-		return false, root
+		return copied > 0, root // the last rows of a copy that then waits are progress too
 	case copied == 0:
 		finish()
 		return false, root
