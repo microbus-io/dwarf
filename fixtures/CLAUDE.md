@@ -121,6 +121,11 @@ cooperate.
   budget throttles concurrency to stay under the cap (~80/4 ≈ 20 live engines on Postgres), `Acquire` blocking the
   21st engine until one finishes rather than letting it open a connection the server would reject.
 
+  **If a run on a server hangs with several tests waiting in `Startup`, suspect the connection budget**
+  (`internal/database/testbudget.go`). An engine reserves its connections from `Startup` to `Shutdown`, so tests that
+  start a second engine beside a running one can together hold the whole budget while each waits for more. It has not been
+  seen: nearly all tests running at once would have to be such tests. Do not answer it by dropping `t.Parallel`, which
+  slows every run and comes back with the next such test: have a test reserve for all of its engines at once.
   **SQL Server's suite runtime is NOT concurrency-bound, so do not reach for this budget to fix it.**
   `fixtures` costs **~25x SQLite against SQL Server (160-280s vs 8s)** where Postgres and MySQL cost ~3-9x,
   and the suite lands in that same band whether the mssql budget is 120 or effectively unbounded (**231s at
