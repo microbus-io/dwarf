@@ -177,27 +177,27 @@ func (r *Remote) LoadGraph(ctx context.Context, workflowURL string) (graph *work
 	defer cancel()
 	resp, p, err := r.send(ctx, client, http.MethodGet, workflowURL, nil, header)
 	if err != nil {
-		return nil, graphFailure(ctx, workflowURL, err, p)
+		return nil, graphFailure(ctx, err, p)
 	}
 	defer drain(resp.Body)
 	switch {
 	case resp.StatusCode == http.StatusNotFound:
 		return nil, nil
 	case isRedirect(resp):
-		return nil, redirectRefused("graph server for "+workflowURL, http.MethodGet, resp)
+		return nil, redirectRefused("graph server "+p.host, http.MethodGet, resp)
 	case resp.StatusCode/100 != 2:
 		return nil, replyError(resp)
 	}
 	body, err := readReply(resp.Body)
 	if err == errReplyTooLarge {
-		return nil, errors.New("graph from %s is over %d bytes", workflowURL, maxReplyBytes, http.StatusBadGateway)
+		return nil, errors.New("graph from %s is over %d bytes", p.host, maxReplyBytes, http.StatusBadGateway)
 	}
 	if err != nil {
-		return nil, graphFailure(ctx, workflowURL, err, p)
+		return nil, graphFailure(ctx, err, p)
 	}
 	graph = &workflow.Graph{}
 	if err := json.Unmarshal(body, graph); err != nil {
-		return nil, errors.New("graph from %s cannot be decoded: %w", workflowURL, err, http.StatusBadGateway)
+		return nil, errors.New("graph from %s cannot be decoded: %w", p.host, err, http.StatusBadGateway)
 	}
 	return graph, nil
 }
@@ -212,7 +212,7 @@ func (r *Remote) LoadGraph(ctx context.Context, workflowURL string) (graph *work
 // Remote must not call [workflow.ValidateResult] on the flow, which would take the redelivery for an error of the task.
 func (r *Remote) ExecuteTask(ctx context.Context, taskURL string, flow *workflow.Flow) error {
 	if !isHTTP(taskURL) {
-		return errors.New("task not found: %s", taskURL, http.StatusNotFound)
+		return errors.New("task not found: its URL is not http or https", http.StatusNotFound)
 	}
 	body, err := json.Marshal(workflow.RequestCarrier(flow))
 	if err != nil {
@@ -230,67 +230,81 @@ func (r *Remote) ExecuteTask(ctx context.Context, taskURL string, flow *workflow
 	defer cancel()
 	resp, p, err := r.send(ctx, client, http.MethodPost, taskURL, body, header)
 	if err != nil {
-		return r.taskFailure(ctx, taskURL, flow, err, p)
+		return r.taskFailure(ctx, flow, err, p)
 	}
 	defer drain(resp.Body)
 	switch {
 	case isRedirect(resp):
-		return redirectRefused("task "+taskURL, http.MethodPost, resp)
+		return redirectRefused("task server "+p.host, http.MethodPost, resp)
 	case resp.StatusCode/100 != 2:
 		return replyError(resp)
 	}
 	reply, err := readReply(resp.Body)
 	if err == errReplyTooLarge {
-		return errors.New("reply from %s is over %d bytes", taskURL, maxReplyBytes, http.StatusBadGateway)
+		return errors.New("reply from %s is over %d bytes", p.host, maxReplyBytes, http.StatusBadGateway)
 	}
 	if err != nil {
-		return r.taskFailure(ctx, taskURL, flow, err, p)
+		return r.taskFailure(ctx, flow, err, p)
 	}
 	if err := json.Unmarshal(reply, workflow.ResultCarrier(flow)); err != nil {
-		return errors.New("reply from %s cannot be decoded: %w", taskURL, err, http.StatusBadGateway)
+		return errors.New("reply from %s cannot be decoded: %w", p.host, err, http.StatusBadGateway)
 	}
 	err = workflow.ValidateResult(flow)
 	return errors.Trace(err)
 }
 
 // taskFailure is ExecuteTask's outcome for a request that got no complete reply.
-func (r *Remote) taskFailure(ctx context.Context, taskURL string, flow *workflow.Flow, err error, p *progress) error {
+func (r *Remote) taskFailure(ctx context.Context, flow *workflow.Flow, err error, p *progress) error {
 	switch p.classify(ctx, err) {
 	case failInvalid:
-		return errors.New("request to %s cannot be sent: %w", taskURL, err, http.StatusBadRequest)
+		return errors.New("request to %s cannot be sent: %w", p.host, cause(err), http.StatusBadRequest)
 	case failCertificate:
-		return errors.New("certificate of %s refused: %w", taskURL, err, http.StatusBadGateway)
+		return errors.New("certificate of %s refused: %w", p.host, cause(err), http.StatusBadGateway)
 	case failRedirects:
-		return errors.New("task %s redirects more than %d times", taskURL, maxRedirects, http.StatusBadGateway)
+		return errors.New("task server %s redirects more than %d times", p.host, maxRedirects, http.StatusBadGateway)
 	case failUnfollowable:
-		return errors.New("task %s replied with a redirect that cannot be followed: %w", taskURL, err, http.StatusBadGateway)
+		return errors.New("task server %s replied with a redirect that cannot be followed", p.host, http.StatusBadGateway)
 	case failCancelled:
 		return errors.Trace(ctx.Err())
 	case failTimedOut:
-		return errors.New("task %s did not reply within its time budget", taskURL, http.StatusRequestTimeout)
+		return errors.New("task on %s did not reply within its time budget", p.host, http.StatusRequestTimeout)
 	case failAbsent:
-		return r.wait(flow, errors.New("task server for %s cannot be reached: %w", taskURL, err))
+		return r.wait(flow, errors.New("task server %s cannot be reached: %w", p.host, cause(err)))
 	default:
-		return r.wait(flow, errors.New("reply from %s was lost: %w", taskURL, err))
+		return r.wait(flow, errors.New("reply from %s was lost: %w", p.host, cause(err)))
 	}
 }
 
 // graphFailure is LoadGraph's outcome for a request that got no complete reply.
-func graphFailure(ctx context.Context, workflowURL string, err error, p *progress) error {
+func graphFailure(ctx context.Context, err error, p *progress) error {
 	switch p.classify(ctx, err) {
 	case failInvalid:
-		return errors.New("request to %s cannot be sent: %w", workflowURL, err, http.StatusBadRequest)
+		return errors.New("request to %s cannot be sent: %w", p.host, cause(err), http.StatusBadRequest)
 	case failCertificate:
-		return errors.New("certificate of %s refused: %w", workflowURL, err, http.StatusBadGateway)
+		return errors.New("certificate of %s refused: %w", p.host, cause(err), http.StatusBadGateway)
 	case failRedirects:
-		return errors.New("graph %s redirects more than %d times", workflowURL, maxRedirects, http.StatusBadGateway)
+		return errors.New("graph server %s redirects more than %d times", p.host, maxRedirects, http.StatusBadGateway)
 	case failUnfollowable:
-		return errors.New("graph server for %s replied with a redirect that cannot be followed: %w", workflowURL, err, http.StatusBadGateway)
+		return errors.New("graph server %s replied with a redirect that cannot be followed", p.host, http.StatusBadGateway)
 	case failCancelled:
 		return errors.Trace(ctx.Err())
 	default:
-		return errors.New("graph server for %s cannot be reached: %w", workflowURL, err, http.StatusServiceUnavailable)
+		return errors.New("graph server %s cannot be reached: %w", p.host, cause(err), http.StatusServiceUnavailable)
 	}
+}
+
+// cause returns the error inside the one that the HTTP client wraps around it, whose text holds the request's URL.
+//
+// An error of a Remote shows no more of a URL than its hostname (hostname), whether of the URL it was given or of the
+// Location of a redirect. A URL can carry credentials, in its user part, its path or its query, and a task's error is
+// stored with its step and flow, and logged. Do not redact one instead: what does not parse, or is no password by its
+// form, gets through.
+func cause(err error) error {
+	var wrapped *url.Error
+	for errors.As(err, &wrapped) {
+		err = wrapped.Err
+	}
+	return err
 }
 
 // wait redelivers the step for a task server that gave no answer, and returns nil; past the retry horizon it returns
@@ -369,7 +383,7 @@ var errTooManyRedirects = errors.New("too many redirects")
 // its budget afresh at each hop.
 func (r *Remote) send(ctx context.Context, client *http.Client, method, target string, body []byte, header http.Header) (resp *http.Response, p *progress, err error) {
 	for hops := 0; ; hops++ {
-		p = &progress{}
+		p = &progress{host: hostname(target)}
 		var reader io.Reader
 		if body != nil {
 			reader = bytes.NewReader(body)
@@ -384,7 +398,7 @@ func (r *Remote) send(ctx context.Context, client *http.Client, method, target s
 		}
 		resp, err = client.Do(req)
 		if err != nil && p.replied.Load() {
-			return nil, p, fmt.Errorf("%w: %w", errUnfollowable, err) // the server answered: no lost reply to wait for
+			return nil, p, errUnfollowable // the server answered: no lost reply to wait for
 		}
 		if err != nil || !keepsTheRequest(method, resp) {
 			return resp, p, err
@@ -421,17 +435,20 @@ func keepsTheRequest(method string, resp *http.Response) bool {
 }
 
 // redirectRefused is the error for a redirect send did not follow, from what: a 301, 302 or 303 of a POST, with that
-// status, or one whose Location cannot be followed, with status 502. The reply's own message and properties stay
-// with it.
+// status, or one whose Location cannot be followed, with status 502. The message and properties of a JSON error in the
+// reply stay with it. Any other body is left out: a redirect's is commonly a page that links to its Location (cause).
 func redirectRefused(what, method string, resp *http.Response) error {
-	refused := errors.Convert(replyError(resp))
-	location := resp.Header.Get("Location")
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
+	refused := jsonError(resp.StatusCode, body)
+	if refused == nil {
+		refused = &errors.TracedError{Err: errors.New("no error in the reply"), StatusCode: resp.StatusCode}
+	}
 	if keepsTheRequest(method, resp) {
-		refused.Err = fmt.Errorf("%s redirects with %s to %q, which cannot be followed: %w", what, resp.Status, location, refused.Err)
+		refused.Err = fmt.Errorf("%s redirects with %s to a location that cannot be followed (host %q): %w", what, resp.Status, hostname(resp.Header.Get("Location")), refused.Err)
 		refused.StatusCode = http.StatusBadGateway
 		return refused
 	}
-	refused.Err = fmt.Errorf("%s redirects with %s to %s, which would resend it as a GET without its body: %w", what, resp.Status, location, refused.Err)
+	refused.Err = fmt.Errorf("%s redirects with %s to host %q, which would resend the request as a GET without its body: %w", what, resp.Status, hostname(resp.Header.Get("Location")), refused.Err)
 	return refused
 }
 
@@ -442,8 +459,9 @@ func (r *Remote) horizon() time.Duration {
 	return r.HTTPRetryHorizon
 }
 
-// progress records how far a request got, which tells a server that never received it from a reply that was lost.
+// progress records where a request went and how far it got, which tells a server that never received it from a reply that was lost.
 type progress struct {
+	host       string      // the hostname of the server that the request goes to, for errors
 	connecting atomic.Bool // the transport asked for a connection
 	wrote      atomic.Bool // the whole request went out
 	replied    atomic.Bool // its round trip brought a reply
@@ -502,6 +520,16 @@ func (p *progress) classify(ctx context.Context, err error) failure {
 	return failLost
 }
 
+// hostname returns the part of a URL that an error may show, or "" for one that does not parse. The port is left out: of
+// a malformed URL such as http://user:12/34@host, it is the start of the password.
+func hostname(u string) string {
+	parsed, err := url.Parse(u)
+	if err != nil {
+		return ""
+	}
+	return parsed.Hostname()
+}
+
 // isHTTP reports whether u is an http or https URL.
 func isHTTP(u string) bool {
 	parsed, err := url.Parse(u)
@@ -550,6 +578,18 @@ func asciiJSON(b []byte) string {
 // dropped, and faultCode is the error's own.
 func replyError(resp *http.Response) error {
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
+	if traced := jsonError(resp.StatusCode, body); traced != nil {
+		return traced
+	}
+	text := strings.TrimSpace(string(body))
+	if text == "" {
+		text = resp.Status
+	}
+	return errors.New("%s", truncated(text), resp.StatusCode)
+}
+
+// jsonError is the error in a reply's JSON body, as replyError describes it, or nil if the body holds none.
+func jsonError(statusCode int, body []byte) *errors.TracedError {
 	var fields map[string]jsontext.Value
 	// A bad byte or a repeated name must not cost the error, whose properties can hold the cancellation's marker. The
 	// last of a repeated name replaces the others, as the errors package reads it, rather than merge with them.
@@ -557,7 +597,7 @@ func replyError(resp *http.Response) error {
 		jsonv1.MergeWithLegacySemantics(true))
 	var msg *string // nil for an "error" that is absent, null or not a string
 	if json.Unmarshal(body, &fields, lenient) == nil && json.Unmarshal(fields["error"], &msg, lenient) == nil && msg != nil {
-		traced := &errors.TracedError{Err: fmt.Errorf("%s", truncated(*msg)), StatusCode: resp.StatusCode}
+		traced := &errors.TracedError{Err: fmt.Errorf("%s", truncated(*msg)), StatusCode: statusCode}
 		for name, raw := range fields {
 			switch name {
 			case "error", "statusCode", "stack", "trace":
@@ -576,11 +616,7 @@ func replyError(resp *http.Response) error {
 		}
 		return traced
 	}
-	text := strings.TrimSpace(string(body))
-	if text == "" {
-		text = resp.Status
-	}
-	return errors.New("%s", truncated(text), resp.StatusCode)
+	return nil
 }
 
 // truncated cuts a message to maxErrorMessage bytes, on a character boundary.

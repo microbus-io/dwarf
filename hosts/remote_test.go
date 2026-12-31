@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -1059,4 +1060,100 @@ func TestRemote_SpreadsItsRedeliveries(t *testing.T) {
 		}
 	}
 	assert.True(len(delays) > 1, "every redelivery waited exactly %v", delays)
+}
+
+// TestRemote_ShowsOnlyTheHostOfAURL provokes every error about a request, for a task and for a graph, with a secret in each part of
+// the URL that can hold one, and in the Location of a redirect.
+func TestRemote_ShowsOnlyTheHostOfAURL(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	const secret = "s3cret"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirect := func(status int, location string) {
+			w.Header()["Location"] = []string{location}
+			w.WriteHeader(status)
+			_, _ = io.WriteString(w, "<a href=\""+location+"\">Moved</a>")
+		}
+		switch name, _, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/"); name {
+		case "loop":
+			redirect(http.StatusTemporaryRedirect, "http://"+secret+":"+secret+"@"+r.Host+r.URL.RequestURI())
+		case "get":
+			redirect(http.StatusFound, "http://"+secret+":"+secret+"@"+r.Host+"/undecodable/"+secret)
+		case "scheme":
+			redirect(http.StatusTemporaryRedirect, "ftp://"+secret+":"+secret+"@"+r.Host+"/"+secret)
+		case "unparsable":
+			redirect(http.StatusTemporaryRedirect, "http://user:"+secret+" \"/@"+r.Host+"/"+secret)
+		case "undecodable":
+			_, _ = io.WriteString(w, "not JSON")
+		case "lost":
+			w.Header().Set("Content-Length", "100")
+			_, _ = io.WriteString(w, "{")
+		case "late":
+			_, _ = io.Copy(io.Discard, r.Body)
+			<-r.Context().Done()
+		}
+	}))
+	defer srv.Close()
+	tlsSrv := httptest.NewUnstartedServer(http.NotFoundHandler())
+	tlsSrv.Config.ErrorLog = log.New(io.Discard, "", 0) // the refused handshake
+	tlsSrv.StartTLS()
+	defer tlsSrv.Close()
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	tlsAddr := strings.TrimPrefix(tlsSrv.URL, "https://")
+
+	remote := &hosts.Remote{HTTPRetryHorizon: -1} // a lost reply is an error at once
+	for _, tc := range []struct{ name, scheme, addr string }{
+		{"loop", "http", addr},
+		{"get", "http", addr},
+		{"scheme", "http", addr},
+		{"unparsable", "http", addr},
+		{"undecodable", "http", addr},
+		{"lost", "http", addr},
+		{"late", "http", addr},
+		{"unreachable", "http", "127.0.0.1:1"},
+		{"certificate", "https", tlsAddr},
+		{"invalid", "ftp", "host"},
+	} {
+		url := tc.scheme + "://" + secret + ":" + secret + "@" + tc.addr + "/" + tc.name + "/" + secret + "?token=" + secret
+		budget := 10 * time.Second
+		if tc.name == "late" {
+			budget = 100 * time.Millisecond
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), budget)
+		err := remote.ExecuteTask(ctx, url, workflow.NewFlow())
+		if assert.Error(err, tc.name) {
+			assert.NotContains(err.Error(), secret, tc.name)
+			if tc.name != "invalid" {
+				assert.Contains(err.Error(), "127.0.0.1", tc.name)
+			}
+		}
+		cancel()
+		if tc.name == "invalid" {
+			continue // no such graph, which is no error
+		}
+		ctx, cancel = context.WithTimeout(t.Context(), budget)
+		_, err = remote.LoadGraph(ctx, url)
+		if assert.Error(err, tc.name) {
+			assert.NotContains(err.Error(), secret, tc.name)
+			assert.Contains(err.Error(), "127.0.0.1", tc.name)
+		}
+		cancel()
+	}
+	// The port of a malformed URL can be the start of a password: 12/34 here.
+	err := (&hosts.Remote{Client: &http.Client{Transport: refusingDials{}}, HTTPRetryHorizon: -1}).ExecuteTask(
+		t.Context(), "http://user:12/34@host.verify/x", workflow.NewFlow())
+	if assert.Error(err) {
+		assert.Contains(err.Error(), "user")
+		assert.NotContains(err.Error(), "12")
+	}
+}
+
+// refusingDials is a transport whose every connection is refused.
+type refusingDials struct{}
+
+func (refusingDials) RoundTrip(req *http.Request) (*http.Response, error) {
+	if trace := httptrace.ContextClientTrace(req.Context()); trace != nil && trace.GetConn != nil {
+		trace.GetConn("")
+	}
+	return nil, syscall.ECONNREFUSED
 }
