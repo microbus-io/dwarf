@@ -995,7 +995,7 @@ func (e *Engine) outcome(ctx context.Context, d *dispatch, execErr error) (done 
 		return true, errors.Trace(e.failAndReturn(ctx, d, err))
 	}
 	// Flow.Interrupt refuses such a name; one from the wire did not come through it.
-	if interruptArmed && interruptName != "" && !workflow.IsValidName(interruptName) {
+	if interruptArmed && interruptName != "" && (!workflow.IsValidName(interruptName) || generatedInterruptNameForm.MatchString(interruptName)) {
 		err = errors.New("task '%s' interrupted under an invalid name %q", taskName, interruptName)
 		return true, errors.Trace(e.failAndReturn(ctx, d, err))
 	}

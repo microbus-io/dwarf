@@ -242,8 +242,9 @@ matching one before working there:**
   `\u` escape of a lone surrogate or an object with a duplicate member name is a 400. PostgreSQL and MySQL refuse
   invalid UTF-8 while SQLite and SQL Server store it, so without this a flow that passes the SQLite suite fails on
   PostgreSQL. A `\u0000` escape is stored as written.
-  Names are held to more: a graph name and task name pass `workflow.IsValidName`, a task URL and workflow URL
-  `workflow.IsValidURL` - 1 to 512 printable ASCII characters (the columns' width), not padded with a space.
+  Names are held to more: a task URL and workflow URL pass `workflow.IsValidURL` - 1 to 512 printable ASCII characters
+  (the columns' width), not padded with a space - and a graph name, task name and interrupt name `workflow.IsValidName`,
+  which also refuses `|`.
   (`engine/CLAUDE.md`)
 - **Write-first transactions:** every flow-terminating transaction must take the flow-row lock first
   (`lockFlowRows`: a locking read on PostgreSQL and MySQL, a `touch` flip elsewhere), or the flow strands as a

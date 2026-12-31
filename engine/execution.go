@@ -19,6 +19,7 @@ package engine
 import (
 	"context"
 	"encoding/json/v2"
+	"regexp"
 	"strconv"
 
 	"github.com/microbus-io/dwarf/internal/database"
@@ -96,17 +97,16 @@ var errLeaseFenced = errors.New("dispatch lease fenced")
 // the same clean no-op as a bail before any write, so the transaction's caller maps it to nil.
 var errTransitionFlowTerminal = errors.New("flow terminal at transition")
 
-// generatedInterruptName is the name of an interrupt whose task chose none: the task's name, cut so that the whole fits
-// its column, with the step's id and the generation of its claim. No two steps of a shard share an id, and every claim
-// raises the generation, so a step that asks again after a flow.Retry gets a new name. A chosen name could equal one only
-// by copying it, so nothing reserves the form, and an interrupt checks every name alike.
-func generatedInterruptName(taskName string, stepID, leaseSeq int) string {
-	suffix := " [" + strconv.Itoa(stepID) + "-" + strconv.Itoa(leaseSeq) + "]"
-	return taskName[:min(len(taskName), maxInterruptName-len(suffix))] + suffix // a task's name is ASCII
+// generatedInterruptName is the name of an interrupt whose task chose none: the step's id and the generation of its
+// claim, as in "interrupt-81234-3". No two steps of a shard share an id, and every claim raises the generation, so a step
+// that asks again after a flow.Retry gets a new name. A task may not choose a name of this form
+// (generatedInterruptNameForm), so none equals a generated one. Resume takes both alike.
+func generatedInterruptName(stepID, leaseSeq int) string {
+	return "interrupt-" + strconv.Itoa(stepID) + "-" + strconv.Itoa(leaseSeq)
 }
 
-// maxInterruptName is the width of dwarf_steps.interrupt_name.
-const maxInterruptName = 512
+// generatedInterruptNameForm matches the names generatedInterruptName makes. Flow.Interrupt refuses the same form.
+var generatedInterruptNameForm = regexp.MustCompile(`^interrupt-[0-9]+-[0-9]+$`)
 
 // interruptNameTakenSQL finds another step of the flow that interrupted under a name, waiting or answered.
 const interruptNameTakenSQL = "SELECT COUNT(*) FROM dwarf_steps WHERE flow_id=? AND interrupt_name=? AND interrupt_name<>'' AND step_id<>?"
@@ -119,7 +119,7 @@ func (e *Engine) handleInterrupt(ctx context.Context, d *dispatch, interruptName
 	shardNum, db, stepID, leaseSeq, changesJSON := d.shard, d.db, d.stepID, d.row.leaseSeq, d.changesJSON
 	flowID, flowHour, flowToken := d.row.flowID, d.row.createdHour, d.row.flowToken
 	if interruptName == "" {
-		interruptName = generatedInterruptName(d.row.taskName, stepID, leaseSeq)
+		interruptName = generatedInterruptName(stepID, leaseSeq)
 	}
 	// Short: a chain is at most maxDepth+1 flows, read a query per level and written a statement per kind of row.
 	dbCtx, dbCancel := e.deadlineShort(ctx, shardNum)

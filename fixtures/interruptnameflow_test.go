@@ -53,7 +53,7 @@ func stepsOf(t *testing.T, eng *engine.Engine, flowKey, task string) (steps []wo
 }
 
 // TestInterruptNameFlow_Recorded pins the name that an interrupt records on its step: the task's, or a generated one
-// that no other step has, which fits its column under a task name of the greatest length. It outlives the answer.
+// that no other step has. It outlives the answer.
 func TestInterruptNameFlow_Recorded(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
@@ -118,8 +118,7 @@ func TestInterruptNameFlow_Recorded(t *testing.T) {
 		names := map[string]bool{}
 		for _, s := range steps {
 			names[s.InterruptName] = true
-			assert.Equal(512, len(s.InterruptName))
-			assert.True(regexp.MustCompile(`^n+ \[\d+-\d+\]$`).MatchString(s.InterruptName), "%s", s.InterruptName)
+			assert.True(regexp.MustCompile(`^interrupt-\d+-\d+$`).MatchString(s.InterruptName), "%s", s.InterruptName)
 		}
 		assert.Len(names, 5)
 	})
@@ -402,7 +401,7 @@ func TestInterruptNameFlow_Invalid(t *testing.T) {
 		}
 		return json.Unmarshal(reply, workflow.ResultCarrier(f))
 	})
-	for _, name := range []string{" padded", "línea", strings.Repeat("n", 513)} {
+	for _, name := range []string{" padded", "a|b", "interrupt-7-1", "línea", strings.Repeat("n", 513)} {
 		_, outcome, err := eng.Run(ctx, "interruptname/invalid", map[string]any{"name": name}, nil)
 		assert.MustNoError(err)
 		assert.Equal(workflow.StatusFailed, outcome.Status, "%s", name)

@@ -41,4 +41,8 @@ func TestIsValidName(t *testing.T) {
 		assert.False(IsValidName(name), "%q", name)
 		assert.False(IsValidURL(name), "%q", name)
 	}
+	for _, name := range []string{"|", "a|b", "a|"} {
+		assert.False(IsValidName(name), "%q", name)
+		assert.True(IsValidURL(name), "%q", name)
+	}
 }

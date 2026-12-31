@@ -905,7 +905,7 @@ func TestFlow_RetryBudgetBoundaries(t *testing.T) {
 func TestFlow_InterruptName(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
-	for _, name := range []string{"", "approval", "Ask [7-1]", strings.Repeat("n", 512)} {
+	for _, name := range []string{"", "approval", "Ask [7/1]", "7-1", "interrupt-7", "interrupt-7-1-2", "my-interrupt-7-1", strings.Repeat("n", 512)} {
 		f := NewRawFlow()
 		yield, err := f.Interrupt(name, nil, nil)
 		assert.NoError(err)
@@ -914,7 +914,7 @@ func TestFlow_InterruptName(t *testing.T) {
 		assert.True(armed)
 		assert.Equal(name, got)
 	}
-	for _, name := range []string{" approval", "approval ", "línea", "two\nlines", strings.Repeat("n", 513)} {
+	for _, name := range []string{" approval", "approval ", "a|b", "interrupt-7-1", "línea", "two\nlines", strings.Repeat("n", 513)} {
 		f := NewRawFlow()
 		yield, err := f.Interrupt(name, nil, nil)
 		assert.Equal(http.StatusBadRequest, errors.StatusCode(err), "%q", name)

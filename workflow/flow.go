@@ -20,6 +20,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"net/http"
+	"regexp"
 	"slices"
 	"time"
 
@@ -377,19 +378,24 @@ func (f *Flow) Goto(taskName string) {
 	f.gotoNext = taskName
 }
 
+// generatedInterruptName is the form of the names the engine generates, which a task may not choose. The engine holds the
+// same form, for a reply that did not come through Interrupt.
+var generatedInterruptName = regexp.MustCompile(`^interrupt-[0-9]+-[0-9]+$`)
+
 /*
 Interrupt parks the flow to await external input, or returns the resume data once it has arrived.
 
 A name must be unique in its flow. If another step of the flow has already interrupted under the same name, whether it
 still waits or was answered, the step fails, and the failure does not go to the task's onError transition. Unique
 includes a name that a step used before it called Retry. The simplest way to keep to the rule is to pass an empty name:
-the engine then generates one, such as "Approve [81234-3]", which is always unique. Choose a name when something outside
+the engine then generates one, such as "interrupt-81234-3", which is always unique. Choose a name when something outside
 the flow must know it in advance, and make each one distinct: a forEach adds its item ("approval-<item>") and a loop its
 round ("approval-<round>"). A subgraph is a flow of its own, so two subgraphs may use the same name. A step that calls
 Retry may interrupt again under its own name, but an answer to the first asking that is sent twice can then answer the
 second. To rule that out, pass an empty name or add the attempt to it.
 
-A chosen name is 1 to 512 printable ASCII characters, neither beginning nor ending with a space (IsValidName).
+A chosen name is 1 to 512 printable ASCII characters other than '|', neither beginning nor ending with a space (IsValidName).
+It cannot have the form of a generated name, "interrupt-<number>-<number>".
 
 On the first call (not yet resumed) it records the interrupt request with the given payload - surfaced to the
 awaiting caller so it can see what input the task needs - and returns yield=true. The task must return
@@ -436,6 +442,9 @@ func (f *Flow) Interrupt(name string, payload any, out any) (yield bool, err err
 	}
 	if name != "" && !IsValidName(name) {
 		return false, errors.New("cannot interrupt: invalid name %q: %s", name, nameRule, http.StatusBadRequest)
+	}
+	if generatedInterruptName.MatchString(name) {
+		return false, errors.New("cannot interrupt: name %q has the form of a generated name", name, http.StatusBadRequest)
 	}
 	payloadState, err := NewState(payload)
 	if err != nil {
@@ -504,7 +513,7 @@ func (f *Flow) Subgraph(workflowURL string, in any, out any) (yield bool, err er
 	// An empty URL is also how "no subgraph requested" reads (SubgraphRequested), so arming one would answer
 	// yield=true for a request the engine never sees: the step would complete with no child.
 	if !IsValidURL(workflowURL) {
-		return false, errors.New("cannot start subgraph: invalid workflow URL %q: %s", workflowURL, nameRule, http.StatusBadRequest)
+		return false, errors.New("cannot start subgraph: invalid workflow URL %q: %s", workflowURL, urlRule, http.StatusBadRequest)
 	}
 	// Single-park guard: a step parks at most once - interrupt XOR subgraph, and at most once per kind.
 	// Reject arming a subgraph when this step already parked for an interrupt (resolved interruptDone, or

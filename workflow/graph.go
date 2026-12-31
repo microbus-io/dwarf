@@ -467,7 +467,7 @@ func (g *Graph) Validate() error {
 		}
 		taskSet[t.Name] = true
 		if !IsValidURL(t.URL) {
-			return errors.New("invalid URL %q for task '%s' in graph '%s': %s", t.URL, stripProto(t.Name), g.name, nameRule)
+			return errors.New("invalid URL %q for task '%s' in graph '%s': %s", t.URL, stripProto(t.Name), g.name, urlRule)
 		}
 	}
 	if !taskSet[g.entryPoint] {

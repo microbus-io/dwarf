@@ -588,7 +588,7 @@ Tasks signal the engine via control methods on the `Flow` carrier (distinct from
   to `target`, if registered. Goto transitions are never taken during normal evaluation.
 - **`flow.Interrupt(name, payload, out) (yield bool, err error)`** - pause and park the flow, or return the resume data
   once it has arrived. The name is unique in its flow, one step's alone: the engine generates one when it is empty, and
-  fails a step that reuses another's. A chosen one passes `IsValidName`; the engine checks again, for a carrier
+  fails a step that reuses another's. A chosen one passes `IsValidName` and is not of the generated form, `interrupt-<n>-<n>`; the engine checks again, for a carrier
   that did not come through the call. On the first call the name and the payload are stored on the
   step, the callers above it are interrupted with it, and `yield` is true: the task returns at once. On re-dispatch after `Resume` it unmarshals the resume data
   into `out` with `yield` false and does not re-arm. The engine sets the flow `interrupted`; a caller wanting to be

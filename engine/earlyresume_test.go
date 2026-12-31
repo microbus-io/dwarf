@@ -169,7 +169,7 @@ func TestEarlyResume_AGeneratedNameIsNoException(t *testing.T) {
 	mustReceive(t, inside, "the task to begin")
 	var stepID, leaseSeq int
 	assert.MustNoError(firstShard(e).DB().QueryRowContext(ctx, "SELECT step_id, lease_seq FROM dwarf_steps").Scan(&stepID, &leaseSeq))
-	assert.NoError(e.Resume(ctx, flowKey, generatedInterruptName("Ask", stepID, leaseSeq), answer("yes")))
+	assert.NoError(e.Resume(ctx, flowKey, generatedInterruptName(stepID, leaseSeq), answer("yes")))
 	open()
 	enginetest.AwaitFlowStatus(t, e, flowKey, workflow.StatusCompleted, 10*time.Second)
 	neverInterrupted(t, e, flowKey)
