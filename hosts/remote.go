@@ -101,29 +101,34 @@ func newDefaultTransport() *http.Transport {
 	return t
 }
 
-// Remote implements engine.Host over HTTP. Use the zero value for tests, development and low-volume use on a trusted
-// network. If your servers require authentication, configure it through Client. Remote is safe for concurrent
-// calls while its configuration stays fixed.
+// Remote implements engine.Host over HTTP. It is meant for tests, development and low-volume use on a trusted network.
+// If your servers require authentication, configure it through Client. The zero value is ready to use. Remote is safe
+// for concurrent use, as long as you do not change its fields while the engine runs.
 //
 // LoadGraph sends a GET and reads a [workflow.Graph]. A 404 reply or a URL outside HTTP and HTTPS yields no graph.
 // ExecuteTask sends a POST with a [workflow.RequestCarrier] and reads a [workflow.ResultCarrier]. A task server
 // using these carriers replies in the version it received.
 //
-// Graph and task requests can carry [HeaderBaggage]. Task requests also carry [HeaderIdempotencyKey] and
-// [HeaderAttempt], and [HeaderBudgetMillis] if the request has a deadline. Keep baggage small enough for any
-// intermediaries. Stop the task when the request is cancelled or when its budget expires.
+// Graph and task requests carry the flow's baggage in [HeaderBaggage], if it has any. Task requests also carry
+// [HeaderIdempotencyKey] and [HeaderAttempt], and [HeaderBudgetMillis] if the request has a deadline. Keep baggage
+// small: a proxy in front of a server may refuse large headers, often those over about 8 KB. A task server must stop
+// the task when its request is cancelled or when its budget expires.
 //
 // A non-2xx reply normally supplies the error status. Remote reads up to 1 MiB of the error body. A JSON object with
 // an "error" string supplies the message and can carry error properties, including a cancellation. Otherwise the
 // message comes from the body text or the status line. Messages are limited to 16 KiB. A 2xx graph or task reply
 // that cannot be decoded or exceeds 512 MiB gives a 502. A task result requesting Redeliver gives a 400.
 //
-// A graph server that gives no complete reply typically gives a 503. An unavailable task server or a lost task
-// reply can cause redelivery. The delay starts at 1 second, doubles up to 30 seconds and is shortened by up to 20%.
-// Remote returns 503 if that backoff would exceed [Remote.HTTPRetryHorizon]. A task reply cut short by the request's
-// deadline gives a 408 once the request was sent. A reply status such as 429 or 503 is a task error. To ask for a
-// retry, return a result in which the task called flow.Retry. If a task server closes the connection on panic,
-// recover in the server and send an error status to fail the attempt without redelivery.
+// A graph server that cannot be reached, or whose reply does not arrive whole, gives a 503. If this happens with a task
+// server, the step is sent again later. The delay starts at 1 second, doubles up to 30 seconds, and is shortened by a
+// random part of up to 20%. Remote returns a 503 once the delays would add up to more than [Remote.HTTPRetryHorizon]. A
+// task that was sent but gave no reply by the deadline gives a 408.
+//
+// Any status other than a 2xx is the task's error, even a 429, or the 502 or 503 of a proxy whose task server is
+// down: the step is not sent again. A task server that wants the step to run again replies with a result in which the
+// task called flow.Retry. A handler that panics in a Go net/http server closes the connection without a reply, which
+// Remote takes for a lost one, so the task runs again until HTTPRetryHorizon. To fail it at once, recover from the
+// panic in the server and reply with an error status.
 //
 // Make side effects idempotent using the step key. It stays the same across redelivery, Retry and re-entry after an
 // interrupt or subgraph. If you cache replies, allow the task to run again when a control signal requires it. The Go
@@ -197,13 +202,14 @@ func (r *Remote) LoadGraph(ctx context.Context, workflowURL string) (graph *work
 	return graph, nil
 }
 
-// ExecuteTask posts flow to taskURL and decodes the task's changes and control signals onto it. Error replies retain
-// their HTTP status. A deadline after sending the request can give a 408. Cancellation that cuts the request short
-// returns the context error.
+// ExecuteTask posts flow to taskURL and decodes the task's changes and control signals onto it. An error reply keeps
+// its HTTP status. A request that was sent but got no reply by the deadline gives a 408, a URL outside HTTP and HTTPS a
+// 404, and a request that cannot be sent a 400. A reply that is not a task result or is too large, an invalid redirect
+// and a refused certificate give a 502. If ctx is cancelled, ExecuteTask returns the context error.
 //
-// If the server is unreachable or the reply is lost, ExecuteTask can request flow.Redeliver and return nil. When
-// the backoff horizon is exhausted it returns a 503. Leave [workflow.ValidateResult] to Remote when delegating
-// to it, since a second check would reject the redelivery it requested.
+// If the server is unreachable or the reply is lost, ExecuteTask calls flow.Redeliver and returns nil, so that the
+// engine sends the step again later. Once the backoff horizon is reached, it returns a 503. A host that delegates to a
+// Remote must not call [workflow.ValidateResult] on the flow, which would take the redelivery for an error of the task.
 func (r *Remote) ExecuteTask(ctx context.Context, taskURL string, flow *workflow.Flow) error {
 	if !isHTTP(taskURL) {
 		return errors.New("task not found: %s", taskURL, http.StatusNotFound)

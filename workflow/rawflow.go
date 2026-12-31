@@ -79,7 +79,7 @@ func (f *RawFlow) SetCreatedAt(createdAt time.Time) {
 	f.createdAt = createdAt
 }
 
-// SetUpdatedAt sets when the flow last changed status, which [Flow.UpdatedAt] returns.
+// SetUpdatedAt sets the time that [Flow.UpdatedAt] returns.
 func (f *RawFlow) SetUpdatedAt(updatedAt time.Time) {
 	f.updatedAt = updatedAt
 }

@@ -17,7 +17,7 @@ limitations under the License.
 /*
 Package janitor runs one shard's background jobs on the live and archive tables, each on a goroutine of its own.
 
-A tree consists of a root flow and all its subflows. Fast jobs walk closed trees eligible for archiving or marked
+A tree consists of a root flow and all its subflows. Fast jobs walk closed trees that are due to be archived, or stamped
 for deletion. Their sweeps revisit trees the fast jobs left behind. Large-tree archiving copies trees in stages.
 Other jobs maintain the archive's day tables, enforce retention and expiration, clear unused answers, wake sleepers,
 process stop requests and run repairs.
@@ -266,8 +266,9 @@ func (j *Janitor) goLocked(rn *runningJob) {
 	})
 }
 
-// Pause makes the janitor inactive and cancels the job contexts. It returns while jobs can still be unwinding
-// database work. Pause does nothing while the janitor is paused.
+// Pause makes the janitor inactive and cancels its jobs, without waiting for them, so their database work can still be
+// unwinding when it returns. The transaction of a batch in flight is rolled back unless it had already committed. Pause
+// does nothing while the janitor is paused.
 func (j *Janitor) Pause() {
 	j.life.Lock()
 	defer j.life.Unlock()

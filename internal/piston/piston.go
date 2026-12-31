@@ -32,8 +32,7 @@ limitations under the License.
 // SetIdle(true) stops both loops from working, for a replica that holds connections to the shard but claims no steps
 // there. It also removes the shard from the planner and empties its part of the cache.
 //
-// SetMaxPriority is a configuration call to make before Run. Cadence, idle and steal settings can change while
-// Run is active, and concurrent getters are safe.
+// Call SetMaxPriority before Run. The other Set methods and every getter are safe to call while Run runs.
 package piston
 
 import (
@@ -94,8 +93,8 @@ type instruments struct {
 
 // Piston runs the two loops that supply one shard's candidates. Create it with [New].
 //
-// Every Set method and every getter are safe to call from any goroutine at any time. Run, Cycle, TallyCycle and
-// SupplyCycle are not safe to run at the same time as one another.
+// Call SetMaxPriority before Run. The other Set methods and every getter are safe to call from any goroutine at any
+// time. Run, Cycle, TallyCycle and SupplyCycle are not safe to run at the same time as one another.
 type Piston struct {
 	shard int
 	// shardAttr labels every instrument this piston records, built once because the shard is immutable
@@ -582,7 +581,8 @@ func (p *Piston) advanceTurn() {
 
 // recordTally translates a tally cycle's result into this piston's instruments.
 //
-// The tally and supply loops run independently. Use their phase timings to identify slow queries or planning.
+// Do not add an end-to-end cycle histogram: the tally and supply loops run independently, so the phases that this and
+// recordSupply emit sum to the same work, and say which part was slow.
 func (p *Piston) recordTally(ctx context.Context, r pipeline.TallyResult) {
 	if r.Tallying > 0 {
 		p.inst.queryDuration.Record(ctx, r.Tallying.Seconds(),

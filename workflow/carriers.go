@@ -56,7 +56,7 @@ const CarrierVersion = 1
 // and backoffMaxDelayMillis round positive fractional milliseconds up.
 //
 // For a truncated body, encoding/json/v2 reports a carrier error with status 400. The older encoding/json package
-// can reject the same body before calling the carrier, so its syntax error has no Dwarf status.
+// can reject the same body before calling the carrier, so its syntax error has no status, and reads as a 500.
 type Carrier interface {
 	json.MarshalerTo
 	json.UnmarshalerFrom

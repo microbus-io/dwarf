@@ -227,7 +227,7 @@ func (f *Flow) CreatedAt() time.Time {
 
 // UpdatedAt returns when the flow was created, became running again or raised its latest interrupt, whichever
 // happened last, by the database's clock. An additional interrupt can update it while the flow stays interrupted.
-// It is zero outside an engine-run task unless set on the carrier.
+// It does not move as steps run. It is zero outside a task that the engine runs.
 func (f *Flow) UpdatedAt() time.Time {
 	return f.updatedAt
 }
@@ -571,32 +571,38 @@ func (f *Flow) Subgraph(workflowURL string, in any, out any) (yield bool, err er
 }
 
 /*
-Retry asks the engine to run this step's task again after a delay. Call it for an error your task can retry.
+Retry asks the engine to run this step's task again after a delay. Call it only for an error that is worth retrying,
+since most errors, such as a rejected input, are not.
 
+	result, err := callExternalAPI(ctx)
 	if isTransient(err) {
 		if yield, retryErr := flow.Retry(time.Second, 2, 30*time.Second, 0.2, time.Hour); yield || retryErr != nil {
-			return retryErr
+			return retryErr // nil: the retry is scheduled
 		}
 	}
 	if err != nil {
-		return err
+		return err // not transient, or past the limit
 	}
+	return flow.Set("result", result)
 
-Return nil when yield is true. If the delay exceeds the remaining giveUpAfter, Retry returns (false, nil) and the
-task can return its original error. A subgraph caller running during cancellation receives the cancellation
-instead. Negative delays, a negative or nonfinite multiplier, and jitter outside [0, 1] return 400.
+Return nil when yield is true: an error would end the step instead of retrying it. If the delay exceeds the remaining
+giveUpAfter, Retry returns (false, nil) and the task can return its original error. If the flow was cancelled, and this
+step runs once more only because its subgraph returned, Retry schedules nothing and returns the cancellation, which the
+task must return. Negative delays, a negative or nonfinite multiplier, and jitter outside [0, 1] return 400.
 
 For attempt N, counted from 0, the delay is initialDelay multiplied by delayMultiplier to the power N, capped by
 maxIntervalDelay. A zero cap means unlimited, and a multiplier of 0 or 1 keeps the delay constant. Jitter shortens
 a delay d to a random value from (1-jitter)*d to d. Sleep adds its duration after jitter, for example to honor a
-Retry-After value as a minimum.
+Retry-After value as a minimum. Pass a jitter if many steps can fail in the same moment, such as when a service that
+they all call goes down, or they all come due together on every attempt.
 
 giveUpAfter bounds the sum of backoff delays through the proposed retry, before jitter and excluding Sleep, task
 execution and scheduling waits. A nonpositive limit allows indefinite retries. The calculation uses the arguments
 from the current call for all attempts, so keep them constant. With zero initialDelay, use Attempt to bound the
 number of retries since the delays spend none of the budget.
 
-The next run sees this run's writes. It asks again if it interrupts and starts a new child if it calls Subgraph.
+The next run sees this run's writes, so call Retry before an append that must not repeat. A retry starts the step
+over: an answered Interrupt asks again, and a Subgraph that returned runs a new child.
 To retain an answer across retries, put the work that can retry in a separate step.
 */
 func (f *Flow) Retry(initialDelay time.Duration, delayMultiplier float64, maxIntervalDelay time.Duration, jitter float64, giveUpAfter time.Duration) (yield bool, err error) {
@@ -606,8 +612,18 @@ func (f *Flow) Retry(initialDelay time.Duration, delayMultiplier float64, maxInt
 }
 
 /*
-Redeliver asks the engine to retry delivery of a step. A host calls it when it cannot reach a worker or loses the
-reply. Redelivery keeps the step's state, attempt, interrupt answer and subgraph result.
+Redeliver asks the engine to send this step to its task again later. It is for a host, never for a task: a host calls
+it when it cannot reach the worker that runs the task, or loses the reply. Redelivery keeps the step's state, attempt,
+interrupt answer and subgraph result.
+
+	err := send(ctx, taskURL, flow)
+	if isUnreachable(err) {
+		yield, redeliverErr := flow.Redeliver(time.Second, 2, 30*time.Second, 0.2, 10*time.Minute)
+		if yield || redeliverErr != nil {
+			return redeliverErr // nil: sent again later
+		}
+		return errors.New("worker unreachable", http.StatusServiceUnavailable) // github.com/microbus-io/errors
+	}
 
 Return nil when yield is true. Return your dispatch error if Redeliver returns (false, nil). A subgraph caller
 running during cancellation receives the cancellation instead. Return that error as received. Negative delays,
@@ -615,7 +631,8 @@ a negative or nonfinite multiplier, and jitter outside [0, 1] return 400.
 
 For N prior redeliveries, the delay is initialDelay multiplied by delayMultiplier to the power N, capped by
 maxIntervalDelay. A zero cap means unlimited, and a multiplier of 0 or 1 keeps the delay constant. Jitter shortens
-a delay d to a random value from (1-jitter)*d to d.
+a delay d to a random value from (1-jitter)*d to d. Pass a jitter if many steps can wait for one worker, or they all
+come due at once when it returns.
 
 giveUpAfter bounds the sum of backoff delays through the proposed delivery before jitter. Scheduling and execution
 time do not count. A nonpositive limit allows indefinite redelivery. Keep the backoff arguments constant across

@@ -19,8 +19,8 @@ package workflow
 import "time"
 
 // Query selects the flows that ListOpen, ListRecentlyClosed and ListClosed return, and that Purge removes. A flow has
-// to match every filter that is set. A filter left at zero allows all values. Text filters other than Search use
-// whole-value equality with the database's collation.
+// to match every filter that is set, and a filter left at zero matches every flow. Text filters other than Search match
+// the whole value, case included.
 //
 // Limit is always required. FromTime and ToTime are required for ListClosed and Purge, and optional for ListOpen and
 // ListRecentlyClosed. A query that is not valid is refused with a 400, such as one with a text filter that is not valid

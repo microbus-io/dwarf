@@ -59,8 +59,8 @@ import (
 // RESTING state: growth also required work to be waiting, so a crew that took the last candidate settled
 // with nobody parked, and the next arrival had no one to wake and fired no edge (measured: 130 candidates
 // against a 96-worker resident set stalled at 96). Spawning whenever idle reaches zero makes zero transient
-// instead, so a parked worker is always there to be woken. Pinned by
-// TestCrew_WorkArrivingWhileFullyCommittedStillGrows.
+// instead below Max, so a parked worker is there to be woken - unless the last idle one retired, which the shrink rule
+// does not prevent. Pinned by TestCrew_WorkArrivingWhileFullyCommittedStillGrows.
 
 // ProcessFunc handles one candidate, the job j. It is called on a goroutine of the crew, for many jobs at once. An
 // error is logged and a panic is caught and logged, and in both cases the goroutine goes on to the next candidate. The

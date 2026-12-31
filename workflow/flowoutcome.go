@@ -43,8 +43,8 @@ type FlowOutcome struct {
 	// waiting at the time, to cut a sleep short or to withdraw a prompt. Status is still running or interrupted meanwhile.
 	// The prompt of an interrupted flow that is cancelling may be about to be withdrawn.
 	//
-	// After Cancelling clears, cancellation can still reach successors of tasks that were running and steps whose
-	// waits were missed. A flow can continue after a handler catches the cancellation.
+	// After Cancelling clears, cancellation can still reach the steps after tasks that were running, and steps
+	// that began to wait too late to be woken. A flow can continue after a handler catches the cancellation.
 	Cancelling bool `json:"cancelling,omitzero"`
 }
 

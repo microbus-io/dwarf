@@ -56,9 +56,9 @@ type FlowSummary struct {
 	// closed flow it is when the flow closed. ListOpen and ListRecentlyClosed order by it, and apply the time window of
 	// the Query to it.
 	UpdatedAt time.Time `json:"updatedAt,omitzero"`
-	// ArchivedAt is when archiving started, by the database's clock. A tree is listed once archiving finishes,
-	// which can be later than this timestamp. It is zero for a flow that is not archived. ListClosed uses it to
-	// order results and apply the time window.
+	// ArchivedAt is when archiving started, by the database's clock, normally about a minute after the flow closed. A
+	// tree is listed once archiving finishes, which can be later than this timestamp. It is zero for a flow that is not
+	// archived. ListClosed uses it to order results and apply the time window.
 	ArchivedAt time.Time `json:"archivedAt,omitzero"`
 	// Priority is the priority that the flow runs at: 1 or more, where a lower number runs first.
 	Priority int `json:"priority,omitzero"`

@@ -31,9 +31,11 @@ func Join(parts ...string) string {
 	return strings.Join(parts, ":")
 }
 
-// Arm a fault with Inject for one matching call or InjectN for several. Where a comment specifies a scope,
-// combine the name and scope with [Join]. Use the task's graph name for task scopes. CommitLost faults also
-// pass [CheckpointCommitLost], except FaultSubgraphSpawnCommitLost.
+// The faults that a test can arm, with Inject for one matching call or InjectN for several. Each makes one place in the
+// engine fail in the way that its comment describes. Where a comment says "joined with", combine the name with that
+// entity by [Join]: arming the bare name does nothing there, unless the comment says otherwise. A task's name is its
+// name in the graph, and not its URL. The faults whose names end in CommitLost also pass [CheckpointCommitLost], except
+// FaultSubgraphSpawnCommitLost.
 const (
 	// --- Startup and connection pools ---
 
@@ -569,8 +571,10 @@ const (
 
 	// --- Finding due steps ---
 
-	// CheckpointRefillCycleDone follows replacement of a shard's cached steps. Use the bare name or join it
-	// with the shard index. When testing order across shards, wait for a replacement on each shard.
+	// CheckpointRefillCycleDone is passed when a shard's cached steps have been replaced by the ones just chosen. Use
+	// the bare name for any shard, or join it with a shard's index. Until it is passed, a shard's cache can hold a step
+	// that was added as it became due, so a test of the order in which steps run must first wait for it on every shard,
+	// and not for an amount of time.
 	CheckpointRefillCycleDone = "refillCycleDone"
 
 	// CheckpointRefillTallyDone is passed when a scan for a shard's due steps succeeded. Use the bare name for any

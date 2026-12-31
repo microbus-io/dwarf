@@ -807,7 +807,8 @@ func (g *Graph) MarshalJSONTo(enc *jsontext.Encoder) error {
 
 // UnmarshalJSON decodes the graph from JSON and replaces everything that the graph held. A task without a URL gets its
 // name as its URL. The entry point must be given: the first task is not the default here. UnmarshalJSON does not
-// validate the graph, so call [Graph.Validate] after decoding one from outside.
+// validate the graph, so call [Graph.Validate] after decoding one from outside. Use the graph only if UnmarshalJSON
+// succeeds.
 func (g *Graph) UnmarshalJSON(data []byte) error {
 	return json.Unmarshal(data, g)
 }

@@ -264,10 +264,11 @@ func mentions(s workflow.State, field string) bool {
 // fields that are stored by ref, and the state column holds the others. Mint reads nothing from the database, and
 // modifies none of its arguments.
 //
-// Unchanged inherited fields can keep their refs. Eligible fields in anchorID are considered together against
-// the size threshold for the successor count. If the resulting state refers to more than four distinct steps
-// outside list refs, Mint can inline an anchor's fields when all their values are available and their combined
-// size is below the threshold. It inlines the smallest eligible anchors first.
+// A field that the step received by ref and did not change keeps its ref, whatever its size. The other fields that are
+// not very small are priced together, and get refs to the step anchorID if they total 1024 bytes of JSON with one
+// successor, or less with a wide fan-out, where more copies are saved. If the state then points at more than four
+// steps, not counting lists, Mint writes out the fields at the steps that hold the least of it, as long as all values
+// at that step are in merged and total less than that limit.
 //
 // The arguments are:
 //
