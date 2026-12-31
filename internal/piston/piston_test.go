@@ -1540,3 +1540,67 @@ func TestPiston_AHugeStealAfterStaysAGrace(t *testing.T) {
 	_, err := r.p.countBands(t.Context(), part, args, 10)
 	assert.NoError(err)
 }
+
+// TestPiston_ASleepIsNoTimeInLine pins when a cycle joins the line for a turn: as its query begins, not as its sleep does.
+// A heartbeat that asked during the sleep goes first when a turn frees up. It makes a step due before it returns its
+// turn, so a scan that finds the step came after it, for both of its queries.
+func TestPiston_ASleepIsNoTimeInLine(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"tally", "supply"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			assert := testarossa.For(t)
+			ctx := t.Context()
+			r := newRig(t)
+			if name == "supply" {
+				r.insertStep(t, 1, 5, "k", 1) // for a plan to fetch
+			}
+			r.sh.SetTurnLimit(1)
+			tr, sr := r.p.Cycle(ctx) // the next cycle sleeps out its cadence
+			assert.NoError(tr.Err)
+			assert.NoError(sr.Err)
+			_, held := r.sh.WaitTurn(ctx)
+			defer held.Return()
+			waiting := func(want int) bool {
+				for range 1000 {
+					if _, n := r.sh.Turns(); n == want {
+						return true
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+				return false
+			}
+
+			tallied, supplied := make(chan pipeline.TallyResult, 1), make(chan pipeline.SupplyResult, 1)
+			if name == "tally" {
+				r.p.SetTallyCadence(time.Second, 0)
+				go func() { tallied <- r.p.TallyCycle(ctx) }()
+			} else {
+				r.p.SetSupplyCadence(time.Second, 0)
+				go func() { supplied <- r.p.SupplyCycle(ctx) }()
+			}
+			time.Sleep(200 * time.Millisecond) // the cycle is asleep
+			beat := make(chan database.Pass, 1)
+			go func() {
+				_, pass := r.sh.WaitPriorityTurn(ctx)
+				beat <- pass
+			}()
+			assert.Must(assert.True(waiting(1), "the heartbeat never queued"))
+			assert.Must(assert.True(waiting(2), "the cycle never queued"))
+			held.Return()
+			pass := <-beat
+			defer pass.Return()
+			_, behind := r.sh.Turns()
+			assert.Equal(1, behind, "the cycle went ahead of the heartbeat")
+			r.insertStep(t, 2, 5, "k", 1)
+			pass.Return()
+			if name == "tally" {
+				tr = <-tallied
+				assert.NoError(tr.Err)
+				assert.Equal(5, tr.Band, "the scan went ahead of the heartbeat")
+			} else {
+				assert.NoError((<-supplied).Err)
+			}
+		})
+	}
+}

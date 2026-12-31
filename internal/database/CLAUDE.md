@@ -35,7 +35,7 @@ separately.
   band below it (a single-permit pool that gave completions precedence collapsed short-task throughput 3x). Nor
   one for EXITING (completing) work: exits arrive as fast as steps finish, and precedence for them serialises
   dispatch behind them - the host call's duration is taken off an exit's claim instead (`Away`).
-  `ContextWithPriority` stamps for priority turns without taking one, for the piston's one stamp per cycle.
+  `ContextWithPriority` stamps for priority turns without taking one, for the piston's one stamp per scan, which takes two.
 - **The turnstile is not exposed.** `Pass`, `Gate`, `WaitTurn`, `Away` and `HasClaim` wrap it, so callers depend
   on this package's turns, not on how they are implemented.
 - **The turns follow the pool.** `SetShardPool` sizes a shard's turns at `Config.TurnsPerConn` per connection of

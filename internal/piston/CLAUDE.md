@@ -13,8 +13,9 @@ N shards runs N of them.
 
 **It is a CONSUMER of its database, never the owner.** It works through the `database.Shard` it is given, already open
 and closed by whoever opened it, so there is no `Open`, no `Close`, and no pool control here: its queries run on the
-shard's database, take the shard's priority turns (stamped once per cycle, `ContextWithPriority`: stamped again, the
-fetch would look like a newer arrival than the plan that it resolves), and keep to the residue class the shard reports.
+shard's database, take the shard's priority turns (each query function stamps its own, after the cycle's sleep, which
+would otherwise count as time in line; `ScanBand` stamps once for its two queries, so that the scan keeps its place
+between them), and keep to the residue class the shard reports.
 That is also why it is not called a *shard*: the shard is the database partition; this is the thing that works it.
 
 It **owns** the pipeline, the two queries behind it, and its instruments. It **borrows** the planner and

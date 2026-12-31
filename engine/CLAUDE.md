@@ -3674,7 +3674,7 @@ host call also moves the claim forward like `ExecuteTask`'s. Nothing wraps `sequ
 when the connection is released.
 
 **Two bands, and the priority band holds only the piston and its shard's peer Sonar.** A shard's priority turns
-(`WaitPriorityTurn`, and `ContextWithPriority` for the piston's once-per-cycle stamp) are served before its common
+(`WaitPriorityTurn`, and `ContextWithPriority` for the piston's scan, which takes two) are served before its common
 ones (`WaitTurn`), and bands are strict — a band is exhausted before the next is looked at
 (`internal/database/CLAUDE.md`). The piston has it because it is bounded by construction (a derived period, and two loops
 each holding at most one turn at a time - two statements per scan, one per fetch - against a turn count of 2x

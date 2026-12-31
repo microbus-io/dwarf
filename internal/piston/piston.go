@@ -538,7 +538,6 @@ func (p *Piston) Cycle(ctx context.Context) (pipeline.TallyResult, pipeline.Supp
 // Do not call it while Run runs, or at the same time as itself.
 func (p *Piston) SupplyCycle(ctx context.Context) pipeline.SupplyResult {
 	p.fireCheckpoint(ctx, diagnostics.CheckpointRefillSupplyBegin)
-	ctx = p.sh.ContextWithPriority(ctx)
 	r := p.supplier.Cycle(ctx)
 	p.recordSupply(ctx, r)
 	// A cycle that pushed nothing still counts: an untallied shard and an outranked one are both honest
@@ -556,7 +555,6 @@ func (p *Piston) SupplyCycle(ctx context.Context) pipeline.SupplyResult {
 // Do not call it while Run runs, or at the same time as itself.
 func (p *Piston) TallyCycle(ctx context.Context) pipeline.TallyResult {
 	p.fireCheckpoint(ctx, diagnostics.CheckpointRefillTallyBegin)
-	ctx = p.sh.ContextWithPriority(ctx)
 	r := p.tallier.Cycle(ctx)
 	p.recordTally(ctx, r)
 	// A cycle that found nothing due still counts: it proves this piston looked and could have served.
@@ -780,6 +778,8 @@ func (s *residueSort) Less(i, j int) bool { return s.tiers[i] < s.tiers[j] }
 // It returns one row per key and priority, but reads every due step at the priorities it tallies, so its cost grows
 // with the backlog there. It ignores shard, which is always the piston's own.
 func (p *Piston) ScanBand(ctx context.Context, shard int) (band int, tallies []planner.Tally, err error) {
+	// Here rather than in TallyCycle, whose sleep would count as time in line; and once, for both of the scan's queries.
+	ctx = p.sh.ContextWithPriority(ctx)
 	// diagnostics.FaultRefillScanErr fails the scan without touching the database, so a test can drive the pipeline's
 	// scan-error policy - clear this shard from planning, leave its cache partition intact - which is
 	// otherwise reachable only by breaking a real database mid-run.
@@ -1040,7 +1040,7 @@ func (p *Piston) FetchSteps(ctx context.Context, shard int, fetches []planner.Fe
 	}
 	// The turn must outlive the ROWS, not just the call, so this is deferred before the query - same
 	// ordering argument as in ScanBand.
-	pass := database.WaitTurn(ctx)
+	ctx, pass := p.sh.WaitPriorityTurn(ctx)
 	defer pass.Return()
 	dbCtx, cancel := p.sh.DeadlineLong(ctx)
 	defer cancel() // after the rows close, which a defer below does first
