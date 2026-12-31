@@ -38,8 +38,8 @@ const gaugeSampleInterval = 50 * time.Millisecond
 // For anything that fluctuates at dispatch frequency that reads as noise, and for anything that is zero
 // while idle it reads as ZERO - measured: dwarf_state_in_flight_bytes/_steps snapshot 0 and 0 on every
 // edge of a run that was executing hundreds of steps a second throughout, because both edges land between
-// dispatches. The engine's own notes flag the same hazard for dwarf_permits_available ("an instantaneous
-// sample cannot tell a reservation that is saturated all window from one that is idle"), so this is not
+// dispatches. The engine's own notes flag the same hazard for dwarf_turnstile_available ("an instantaneous
+// sample cannot tell a turnstile saturated all window from an idle one"), so this is not
 // specific to one instrument - it is what an edge snapshot structurally cannot do.
 //
 // Mean and peak answer different questions and both are kept: the mean is what the engine held on average

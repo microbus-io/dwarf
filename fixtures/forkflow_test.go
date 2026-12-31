@@ -498,7 +498,7 @@ func (b *budgetRec) get(task string) time.Duration {
 	return b.m[task]
 }
 
-// findStepKeyDeep searches a History (and nested SubHistories) for the first step with the given task.
+// findStepKeyDeep searches a History (and each nested SubHistory) for the first step with the given task.
 func findStepKeyDeep(steps []workflow.FlowStep, task string) string {
 	for _, s := range steps {
 		if s.TaskName == task {

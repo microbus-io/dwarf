@@ -1842,7 +1842,7 @@ func (e *Engine) transition(ctx context.Context, d *dispatch) error {
 func (e *Engine) advance(ctx context.Context, d *dispatch) error {
 	// The transition (insert next steps, then advance or fail the flow) runs as one retryable
 	// transaction. Under pessimistic locking it can deadlock with a concurrent worker, and a deadlocked
-	// attempt MUST re-run rather than leave the just-completed step with no successor — which would wedge
+	// attempt MUST re-run rather than leave the just-completed step with no successor, which would wedge
 	// the flow, since a completed step is not lease-recoverable. Transact rolls back and re-runs the
 	// closure (re-reading the fan-in counts so the decision stays correct), and its Tx records any
 	// statement error so a partial transition can never commit.
