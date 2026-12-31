@@ -577,7 +577,12 @@ func TestMetrics_APriorityPastFiveIsOther(t *testing.T) {
 			assert.Equal(workflow.StatusCompleted, outcome.Status)
 		}
 	}
-	assert.NoError(reader.Collect(ctx, &rm))
+	// A flow is counted after its commit, so an Await that read the row can return before the count.
+	enginetest.WaitUntil(t, 10*time.Second, func() bool {
+		assert.NoError(reader.Collect(ctx, &rm))
+		closed, _ := sumCounter(rm, "dwarf_flows_closed", "", "")
+		return closed == int64(len(flowKeys))
+	})
 	closed, ok := sumCounter(rm, "dwarf_flows_closed", "priority", "other")
 	assert.True(ok)
 	assert.Equal(int64(3), closed)
