@@ -1157,3 +1157,100 @@ func (refusingDials) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	return nil, syscall.ECONNREFUSED
 }
+
+// TestRemote_EndsAReplyThatSwitchesProtocols answers with a 101 and holds the connection, which a request's deadline does
+// not end: the call must return at once, and close the connection.
+func TestRemote_EndsAReplyThatSwitchesProtocols(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ended := make(chan struct{}, 8)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		conn, rw, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: x\r\n\r\n")
+		_ = rw.Flush()
+		_, _ = io.Copy(io.Discard, rw) // until the client closes the connection
+		ended <- struct{}{}
+	}))
+	defer srv.Close()
+
+	remote := &hosts.Remote{}
+	calls := map[string]func(ctx context.Context) error{
+		"task": func(ctx context.Context) error {
+			flow := workflow.NewRawFlow()
+			err := remote.ExecuteTask(ctx, srv.URL+"/task", &flow.Flow)
+			_, _, _, redelivered := flow.RedeliverRequested()
+			assert.False(redelivered, "the server answered: there is no reply to wait for")
+			return err
+		},
+		"graph": func(ctx context.Context) error {
+			_, err := remote.LoadGraph(ctx, srv.URL+"/graph")
+			return err
+		},
+	}
+	for name, call := range calls {
+		returned := make(chan error, 1)
+		go func() { returned <- call(t.Context()) }()
+		select {
+		case err := <-returned:
+			if assert.Error(err, name) {
+				assert.Equal(http.StatusBadGateway, errors.StatusCode(err), name)
+				assert.Contains(err.Error(), "101", name)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s: still reading the connection after 10s", name)
+		}
+		select {
+		case <-ended:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s: the connection is still open", name)
+		}
+	}
+}
+
+// TestRemote_ShutsDownAfterAReplyThatSwitchesProtocols runs a flow against such a server: its step fails, and nothing is
+// left for Shutdown to wait for.
+func TestRemote_ShutsDownAfterAReplyThatSwitchesProtocols(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	release := make(chan struct{})
+	mux := hosts.NewMux()
+	graphs := serve(mux)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			graphs(w, r)
+			return
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		conn, rw, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: x\r\n\r\n")
+		_ = rw.Flush()
+		<-release
+	}))
+	defer srv.Close()
+	defer close(release)
+	graph := workflow.NewGraph("Switching")
+	graph.SetURL("Work", srv.URL+"/work")
+	graph.AddTransition("Work", workflow.End)
+	mux.HandleGraph(srv.URL+"/graph", graph)
+
+	eng := engine.NewEngineUnderTest(t.Name())
+	assert.NoError(eng.SetHost(&hosts.Remote{}))
+	assert.MustNoError(eng.Startup(t.Context()))
+	outcome := enginetest.BoundedRun(t, eng, srv.URL+"/graph")
+	if assert.NotNil(outcome) {
+		assert.Equal(workflow.StatusFailed, outcome.Status)
+		assert.Contains(outcome.Error, "101")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	assert.NoError(eng.Shutdown(ctx))
+}

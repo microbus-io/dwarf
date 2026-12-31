@@ -117,7 +117,8 @@ func newDefaultTransport() *http.Transport {
 // A non-2xx reply normally supplies the error status. Remote reads up to 1 MiB of the error body. A JSON object with
 // an "error" string supplies the message and can carry error properties, including a cancellation. Otherwise the
 // message comes from the body text or the status line. Messages are limited to 16 KiB. A 2xx graph or task reply
-// that cannot be decoded or exceeds 512 MiB gives a 502. A task result requesting Redeliver gives a 400.
+// that cannot be decoded or exceeds 512 MiB gives a 502, as does a 101, which switches protocols. A task
+// result requesting Redeliver gives a 400.
 //
 // A graph server that cannot be reached, or whose reply does not arrive whole, gives a 503. If this happens with a task
 // server, the step is sent again later. The delay starts at 1 second, doubles up to 30 seconds, and is shortened by a
@@ -264,6 +265,8 @@ func (r *Remote) taskFailure(ctx context.Context, flow *workflow.Flow, err error
 		return errors.New("task server %s redirects more than %d times", p.host, maxRedirects, http.StatusBadGateway)
 	case failUnfollowable:
 		return errors.New("task server %s replied with a redirect that cannot be followed", p.host, http.StatusBadGateway)
+	case failSwitched:
+		return errors.New("task server %s replied with a 101, which was not asked for", p.host, http.StatusBadGateway)
 	case failCancelled:
 		return errors.Trace(ctx.Err())
 	case failTimedOut:
@@ -286,6 +289,8 @@ func graphFailure(ctx context.Context, err error, p *progress) error {
 		return errors.New("graph server %s redirects more than %d times", p.host, maxRedirects, http.StatusBadGateway)
 	case failUnfollowable:
 		return errors.New("graph server %s replied with a redirect that cannot be followed", p.host, http.StatusBadGateway)
+	case failSwitched:
+		return errors.New("graph server %s replied with a 101, which was not asked for", p.host, http.StatusBadGateway)
 	case failCancelled:
 		return errors.Trace(ctx.Err())
 	default:
@@ -341,7 +346,8 @@ func (r *Remote) client() *http.Client {
 }
 
 // replyRecorder marks a request's progress once its round trip brought a reply, so an error the client raises after
-// it - on a Location it cannot parse - is told from a request that got no reply.
+// it - on a Location it cannot parse - is told from a request that got no reply. It also ends the connection of a reply
+// that switches protocols (errSwitched).
 type replyRecorder struct{ base http.RoundTripper }
 
 func (t replyRecorder) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -349,8 +355,18 @@ func (t replyRecorder) RoundTrip(req *http.Request) (*http.Response, error) {
 	if p, ok := req.Context().Value(progressKey{}).(*progress); ok && err == nil {
 		p.replied.Store(true)
 	}
+	if err == nil && resp.StatusCode == http.StatusSwitchingProtocols {
+		if resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		return nil, errSwitched
+	}
 	return resp, err
 }
+
+// errSwitched is the error for a 101 reply, which no request of a Remote asks for. Do not read such a reply: its body is
+// the raw connection, which the request's context no longer bounds, so the read lasts for as long as the server likes.
+var errSwitched = errors.New("reply switches protocols")
 
 // errUnfollowable marks a reply whose redirect the client could not follow.
 var errUnfollowable = errors.New("redirect cannot be followed")
@@ -397,6 +413,9 @@ func (r *Remote) send(ctx context.Context, client *http.Client, method, target s
 			req.Header.Set(HeaderBudgetMillis, strconv.FormatInt(max(0, time.Until(deadline).Milliseconds()), 10))
 		}
 		resp, err = client.Do(req)
+		if errors.Is(err, errSwitched) {
+			return nil, p, err
+		}
 		if err != nil && p.replied.Load() {
 			return nil, p, errUnfollowable // the server answered: no lost reply to wait for
 		}
@@ -492,6 +511,7 @@ const (
 	failCertificate                 // the server's certificate was refused
 	failRedirects                   // redirected more than maxRedirects times
 	failUnfollowable                // a reply came, with a redirect the client could not follow
+	failSwitched                    // a reply came, switching protocols, which was not asked for
 	failCancelled                   // the caller's context was cancelled
 	failAbsent                      // the request never reached the server
 	failTimedOut                    // the request reached the server, and its deadline passed before the reply
@@ -510,6 +530,8 @@ func (p *progress) classify(ctx context.Context, err error) failure {
 		return failRedirects
 	case errors.Is(err, errUnfollowable):
 		return failUnfollowable
+	case errors.Is(err, errSwitched):
+		return failSwitched
 	case !p.connecting.Load() && !p.replied.Load() && ctx.Err() == nil:
 		return failInvalid
 	case !p.wrote.Load() && !p.replied.Load():
