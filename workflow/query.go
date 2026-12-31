@@ -56,7 +56,9 @@ type Query struct {
 	// shards. An index that the engine does not have is refused with a 400.
 	Shard int `json:"shard,omitzero"`
 	// Search selects the flows with this text anywhere in their WorkflowURL, WorkflowName, Error, TerminateReason,
-	// CancelReason or flow key, ignoring case. The text is matched literally: '%' and '_' are not wildcards.
+	// CancelReason or flow key, ignoring case as the database's LOWER function does. That of SQLite ignores the case of
+	// the letters A to Z only, so there an accented letter matches only in the same case. The text is matched literally:
+	// '%' and '_' are not wildcards.
 	Search string `json:"search,omitzero"`
 	// Limit is the most flows that the call returns, or that Purge removes, over all shards: from 1 to 65,536. The call
 	// takes the first ones in its order, which is the latest first for the lists and the oldest first for Purge. Subgraphs

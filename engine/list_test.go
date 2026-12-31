@@ -18,7 +18,11 @@ package engine
 
 import (
 	"context"
+	"fmt"
 	"net/http"
+	"net/url"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -33,6 +37,7 @@ import (
 	"github.com/microbus-io/dwarf/internal/migrations"
 	"github.com/microbus-io/dwarf/workflow"
 	"github.com/microbus-io/errors"
+	"github.com/microbus-io/sequel"
 	"github.com/microbus-io/testarossa"
 )
 
@@ -657,10 +662,148 @@ func TestList_SearchPatternIsLiteral(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
 	for _, driver := range []string{"sqlite", "pgx", "mysql", "mariadb"} {
-		assert.Equal("%a~_b~%c~~d[x]%", likePattern(driver, "A_B%C~D[X]"), driver)
+		assert.Equal("%A~_B~%C~~D[X]%", likePattern(driver, "A_B%C~D[X]"), driver)
 	}
-	assert.Equal("%a~_b~%c~~d~[x]%", likePattern("mssql", "A_B%C~D[X]"))
+	assert.Equal("%A~_B~%C~~D~[X]%", likePattern("mssql", "A_B%C~D[X]"))
 	assert.Equal("%~[a-c]~[^z]]%", likePattern("mssql", "[a-c][^z]]"))
+}
+
+// TestList_SearchFindsNonASCIIText pins that a flow is found, and purged, by the exact text of its error and by the text
+// with its ASCII letters in another case, when the text holds an accented capital.
+func TestList_SearchFindsNonASCIIText(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx := t.Context()
+	mux := hosts.NewMux()
+	g := workflow.NewGraph("Accented")
+	g.SetURL("Pay", "accented/pay")
+	g.AddTransition("Pay", workflow.End)
+	mux.HandleGraph("accented/g", g)
+	mux.HandleTask("accented/pay", func(ctx context.Context, f *workflow.Flow) error {
+		return errors.New("ÉCHEC du paiement")
+	})
+	e := NewEngineUnderTest(t.Name())
+	defer e.Shutdown(ctx)
+	e.SetHost(mux)
+	e.archiveGrace = 0 // a drain archives the flow, for Purge
+	assert.MustNoError(e.Startup(ctx))
+	flowKey, outcome, err := e.Run(ctx, "accented/g", nil, nil)
+	assert.MustNoError(err)
+	assert.Equal("ÉCHEC du paiement", outcome.Error)
+	for _, search := range []string{"ÉCHEC du paiement", "ÉCHEC DU PAIEMENT", "Échec"} {
+		flows, err := enginetest.ListAll(ctx, e, workflow.Query{Search: search})
+		assert.NoError(err)
+		if assert.Len(flows, 1, search) {
+			assert.Equal(flowKey, flows[0].FlowKey)
+		}
+	}
+	e.drainJanitors(ctx)
+	n, _, err := e.Purge(ctx, enginetest.Recent(workflow.Query{Search: "ÉCHEC du paiement"}))
+	assert.NoError(err)
+	assert.Equal(1, n)
+}
+
+// TestList_SearchFoldsAsTheColumnDoes pins the search on a PostgreSQL database whose default collation is Turkish, where
+// LOWER of a bare parameter turns I into a dotless i. The names are collated "C" and the free text as the database, and
+// each is found by its own text.
+func TestList_SearchFoldsAsTheColumnDoes(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx := t.Context()
+	e := NewEngineUnderTest(t.Name())
+	defer e.Shutdown(context.Background())
+	e.SetHost(hosts.NewMux())
+	assert.MustNoError(e.Startup(ctx))
+	sh, err := e.db.Shard(1)
+	assert.MustNoError(err)
+	if sh.DB().DriverName() != "pgx" {
+		t.Skip("PostgreSQL only")
+	}
+	u, err := url.Parse(strings.ReplaceAll(os.Getenv("SEQUEL_TESTING_DSN"), "%d", "1"))
+	assert.MustNoError(err)
+	name := fmt.Sprintf("dwarf_turkish_%d", time.Now().UnixNano())
+	_, err = sh.DB().ExecContext(ctx, "CREATE DATABASE "+name+" TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C' LOCALE_PROVIDER icu ICU_LOCALE 'tr'")
+	if err != nil {
+		t.Skipf("no database with an ICU collation can be made here: %v", err)
+	}
+	defer func() {
+		_, err := sh.DB().ExecContext(context.Background(), "DROP DATABASE "+name)
+		assert.NoError(err)
+	}()
+	u.Path = "/" + name
+	db, err := sequel.Open("pgx", u.String())
+	assert.MustNoError(err)
+	defer db.Close()
+
+	var folded string
+	assert.MustNoError(db.QueryRowContext(ctx, "SELECT LOWER('INVOICE')").Scan(&folded))
+	assert.Equal("ınvoıce", folded, "the default collation is not Turkish")
+	for _, column := range []string{"workflow_url", "workflow_name", "flow_token", "error", "cancel_reason"} {
+		row := `SELECT 1 AS created_hour, 1 AS flow_id`
+		for _, c := range []string{"workflow_url", "workflow_name", "flow_token"} {
+			row += `, CAST('` + map[bool]string{true: "INVOICE", false: "-"}[c == column] + `' AS TEXT) COLLATE "C" AS ` + c
+		}
+		for _, c := range []string{"error", "cancel_reason"} {
+			row += `, CAST('` + map[bool]string{true: "INVOICE", false: "-"}[c == column] + `' AS TEXT) AS ` + c
+		}
+		where, args := searchClause("pgx", 1, "INVOICE")
+		var n int
+		assert.NoError(db.QueryRowContext(ctx, "SELECT COUNT(*) FROM ("+row+") f WHERE "+where, args...).Scan(&n), column)
+		assert.Equal(1, n, column)
+	}
+}
+
+// TestList_SearchUnderATurkishConnection pins the search on MySQL and MariaDB when the DSN sets a Turkish collation, which
+// is then that of a bare parameter and folds I to a dotless i: a flow is found by its name and by its error, and purged.
+func TestList_SearchUnderATurkishConnection(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx := t.Context()
+	dsn := os.Getenv("SEQUEL_TESTING_DSN")
+	if dsn == "" {
+		t.Skip("MySQL and MariaDB only")
+	}
+	probe, err := sequel.Open("", strings.ReplaceAll(dsn, "%d", "1")) // connects to nothing
+	assert.MustNoError(err)
+	driver := probe.DriverName()
+	probe.Close()
+	if driver != "mysql" && driver != "mariadb" {
+		t.Skip("MySQL and MariaDB only")
+	}
+	if strings.Contains(dsn, "?") {
+		dsn += "&"
+	} else {
+		dsn += "?"
+	}
+	mux := hosts.NewMux()
+	g := workflow.NewGraph("INVOICE")
+	g.SetURL("Pay", "turkish/pay")
+	g.AddTransition("Pay", workflow.End)
+	mux.HandleGraph("turkish/g", g)
+	mux.HandleTask("turkish/pay", func(ctx context.Context, f *workflow.Flow) error { return errors.New("MISSING") })
+	e := NewEngineUnderTest(t.Name())
+	defer e.Shutdown(context.Background())
+	e.SetHost(mux)
+	e.archiveGrace = 0 // a drain archives the flow, for Purge
+	assert.NoError(e.SetShard(ShardSpec{Index: 1, DSN: dsn + "collation=utf8mb4_turkish_ci"}))
+	assert.MustNoError(e.Startup(ctx))
+	sh, err := e.db.Shard(1)
+	assert.MustNoError(err)
+	var collation string
+	assert.MustNoError(sh.DB().QueryRowContext(ctx, "SELECT @@collation_connection").Scan(&collation))
+	assert.Equal("utf8mb4_turkish_ci", collation)
+
+	_, _, err = e.Run(ctx, "turkish/g", nil, nil)
+	assert.MustNoError(err)
+	for _, search := range []string{"INVOICE", "invoice", "MISSING"} {
+		flows, err := enginetest.ListAll(ctx, e, workflow.Query{Search: search})
+		assert.NoError(err)
+		assert.Len(flows, 1, search)
+	}
+	e.drainJanitors(ctx)
+	n, _, err := e.Purge(ctx, enginetest.Recent(workflow.Query{Search: "INVOICE"}))
+	assert.NoError(err)
+	assert.Equal(1, n)
 }
 
 // TestList_SearchFindsTheFlowOfACorrelationID pins that the correlation id telemetry carries finds its flow through

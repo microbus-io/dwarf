@@ -529,13 +529,15 @@ var likeEscaper = strings.NewReplacer(likeEscape, likeEscape+likeEscape, "%", li
 // do not get the escape: SQLite defines its escape character only before %, _ and itself.
 var mssqlLikeEscaper = strings.NewReplacer(likeEscape, likeEscape+likeEscape, "%", likeEscape+"%", "_", likeEscape+"_", "[", likeEscape+"[")
 
-// likePattern is the %...% pattern that matches search as a literal substring under ESCAPE likeEscape, lowercased.
+// likePattern is the %...% pattern that matches search as a literal substring under ESCAPE likeEscape. Do not lowercase
+// it here: the database lowercases the columns, and the two must fold alike. SQLite's LOWER folds only A to Z where
+// strings.ToLower folds all of Unicode, so a text with an accented capital would not be found by itself, nor purged.
 func likePattern(driverName string, search string) string {
 	escaper := likeEscaper
 	if driverName == "mssql" {
 		escaper = mssqlLikeEscaper
 	}
-	return "%" + escaper.Replace(strings.ToLower(search)) + "%"
+	return "%" + escaper.Replace(search) + "%"
 }
 
 func searchClause(driverName string, shardIdx int, search string) (string, []any) {
@@ -554,8 +556,25 @@ func searchClause(driverName string, shardIdx int, search string) (string, []any
 	default:
 		flowKeyExpr = fmt.Sprintf("'%d-' || f.created_hour || '-' || f.flow_id || '-' || TRIM(f.flow_token)", shardIdx)
 	}
+	// The term is folded under the collation of the column it is compared with: LOWER follows its argument's, a parameter
+	// has that of the database or the connection, and a Turkish one folds I to a dotless i where a binary one folds it to
+	// i. PostgreSQL's free text is collated as the database, and every other text column has a binary collation. MySQL
+	// refuses a collation of another character set than the connection's, hence the CONVERT.
+	name, freeText := "LOWER(?)", "LOWER(?)"
+	switch driverName {
+	case "pgx":
+		name = `LOWER(? COLLATE "C")`
+	case "mssql":
+		name = "LOWER(? COLLATE Latin1_General_100_BIN2)"
+		freeText = name
+	case "mysql", "mariadb":
+		name = "LOWER(CONVERT(? USING utf8mb4) COLLATE utf8mb4_bin)"
+		freeText = name
+	}
 	e := " ESCAPE '" + likeEscape + "'"
-	sql := "(LOWER(f.workflow_url) LIKE ?" + e + " OR LOWER(f.workflow_name) LIKE ?" + e + " OR LOWER(f.error) LIKE ?" + e + " OR LOWER(f.cancel_reason) LIKE ?" + e + " OR LOWER(" + flowKeyExpr + ") LIKE ?" + e + ")"
+	sql := "(LOWER(f.workflow_url) LIKE " + name + e + " OR LOWER(f.workflow_name) LIKE " + name + e +
+		" OR LOWER(f.error) LIKE " + freeText + e + " OR LOWER(f.cancel_reason) LIKE " + freeText + e +
+		" OR LOWER(" + flowKeyExpr + ") LIKE " + name + e + ")"
 	return sql, []any{pattern, pattern, pattern, pattern, pattern}
 }
 

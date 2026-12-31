@@ -712,7 +712,12 @@ defaults, all three servers: each list filter returned both flows and the `Purge
   `flow.Subgraph`, and the spawn in `parkSubgraph` for a carrier that bypassed it), and a fairness key is letters,
   digits, `-`, `_` and `.` only (the tag on `FlowOptions.FairnessKey`).
 - **Case-insensitive matching is spelled out where it is wanted**: `Query.Search` lowercases both sides
-  (`LOWER(...) LIKE ?`), so it stays case-insensitive under a binary collation.
+  (`LOWER(...) LIKE LOWER(?)`), so it stays case-insensitive under a binary collation. The database folds both, since
+  SQLite's `LOWER` folds only A to Z and Go's would not match it, **and under one collation**: `LOWER` follows its
+  argument's, a parameter has the database's default (on MySQL and MariaDB the connection's, the DSN's `collation`),
+  and under a Turkish one `INVOICE` folds to `ınvoıce` against a binary column's `invoice`. So the parameter is given
+  the column's collation. Pinned by `TestList_SearchFoldsAsTheColumnDoes` on PostgreSQL and
+  `TestList_SearchUnderATurkishConnection` on MySQL and MariaDB; no test has a Turkish SQL Server database.
 
 ### Timestamps come from the database clock, never from Go
 
